@@ -1,0 +1,644 @@
+# src/ultimate_project/train.py
+import torch
+import os
+import math
+import numpy as np
+import time
+import torch.distributed as dist
+import torch.nn.functional as F
+from tqdm.auto import tqdm
+from contextlib import nullcontext
+from torch.utils.tensorboard import SummaryWriter
+from itertools import islice
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+
+from ultimate_project.cli import parse_args
+from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY
+from ultimate_project.checkpoints import (
+    find_latest_checkpoint,
+    resolve_resume_path,
+    load_checkpoint,
+    save_checkpoint,
+)
+from ultimate_project.data.loaders import build_loader, build_train_loader, build_val_loader
+from ultimate_project.distributed import (
+    setup_distributed,
+    cleanup_distributed,
+    is_main_process,
+    broadcast_object,
+    optimizer_to_device,
+    unwrap_model,
+    make_batched_pupil,
+    seed_everything,
+)
+from ultimate_project.flops import (compute_flops_per_update, flops_to_pfd, compute_unet_flops_per_update, compute_densevit_flops_per_update)
+from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
+from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
+from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
+from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
+from ultimate_project.models.unet import DensePhaseUNet
+from ultimate_project.models.densevit import denseViT
+from ultimate_project.optimizers import (
+    set_lr,
+    get_lr,
+    set_optimizer_lr,
+    split_muon_adamw_params,
+    build_hybrid_optimizers,
+    zero_optimizers,
+    set_all_lrs,
+    step_hybrid_optimizers,
+)
+from ultimate_project.precision import autocast_context
+from ultimate_project.transforms import PhaseMicronsToRad, PhaseRadToMicrons, TupleTransform
+from ultimate_project.visualization import (
+    log_validation_figure_from_batch,
+    log_model_histograms,
+    show_batch_training,
+    log_line,
+)
+
+@torch.no_grad()
+def evaluate_dense_rmse_subset(model, pupil, valloader, device,
+                               precision, max_batches=1, max_samples=8,
+                               fillvalue=0.0):
+    if valloader is None:
+        return None
+
+    was_training = model.training
+    model.eval()
+
+    pupil = pupil.to(device)
+    rmses = []
+    seen = 0
+
+    for frame, phase in islice(iter(valloader), max_batches):
+        if seen >= max_samples:
+            break
+
+        take = min(frame.shape[0], max_samples - seen)
+        frame = frame[:take].to(device, non_blocking=True)
+        phase = phase[:take].to(device, non_blocking=True)
+
+        H, W = phase.shape[-2], phase.shape[-1]
+        pupil_batch = make_batched_pupil(pupil, take)
+
+        with autocast_context(device, precision):
+            pred_dense = model(
+                frame,
+                pupil_batch,
+                H,
+                W,
+                fill_value=fillvalue,
+                return_sparse=False,
+            )
+
+        if pred_dense.ndim == 3:
+            pred_dense = pred_dense.unsqueeze(1)
+
+        for b in range(take):
+            rmses.append(calculate_rmse(pred_dense[b, 0], phase[b, 0], pupil))
+
+        seen += take
+
+    if was_training:
+        model.train()
+
+    if len(rmses) == 0:
+        return None
+
+    return float(sum(rmses) / len(rmses))
+
+def make_scaler(device, precision):
+    # use GradScaler only for fp16
+    enabled = (device.type == "cuda" and precision == "fp16")
+    return torch.amp.GradScaler("cuda", enabled=enabled)
+
+@torch.no_grad()
+def evaluate_small(
+    model,
+    pupil,
+    valloader,
+    device,
+    dense_rmse_batches=1,
+    dense_rmse_samples=8,
+    run_dense=False,
+    pbar=None,
+    main_process=False,
+    distributed=False,
+    args=None
+):
+    if valloader is None:
+        return None
+    precision = args.precision
+    max_batches = args.val_batches
+    was_training = model.training
+    model.eval()
+
+    pupil = pupil.to(device)
+    total_loss = 0.0
+    num_batches = 0
+
+    iterator = iter(valloader) if max_batches is None else islice(iter(valloader), max_batches)
+
+    for step, (frame, phase) in enumerate(iterator):
+        
+        frame = frame.to(device, non_blocking=True)
+        phase = phase.to(device, non_blocking=True)
+
+        H, W = phase.shape[-2], phase.shape[-1]
+        pupil_batch = make_batched_pupil(pupil, frame.shape[0])
+
+        with autocast_context(device, precision):
+            if args.unet:
+                pred = model(frame, pupil_batch, H, W)
+                loss = F.mse_loss(pred, phase)
+            elif args.densevit:
+                pred = model(frame, pupil_batch)
+                loss = F.mse_loss(pred, phase)
+            else:
+                phase_sparse, query_idx = model(frame, pupil_batch, H, W,
+                                                num_queries=512, 
+                                                return_sparse=True)
+                gt_sparse = phase.view(phase.shape[0], -1).gather(1, query_idx)
+                loss = F.mse_loss(phase_sparse, gt_sparse)
+        total_loss += loss.detach().float().item()
+        num_batches += 1
+        if pbar is not None and main_process:
+            pbar.set_postfix(val_local=f"{total_loss / max(1, num_batches):.4e}", refresh=False)
+            pbar.update(1)
+
+        global_loss_sum, global_num_batches = reduce_sum_count(
+            total_loss, num_batches, device=device, 
+            distributed=distributed)
+
+        val_loss = global_loss_sum / max(1, global_num_batches)
+        # dense_rmse = None
+        # if run_dense:
+        #     dense_rmse_local = evaluate_dense_rmse_subset(
+        #         model=model,
+        #         pupil=pupil,
+        #         valloader=valloader,
+        #         device=device,
+        #         precision=precision,
+        #         max_batches=dense_rmse_batches,
+        #         max_samples=dense_rmse_samples,
+        #     )
+        #     if dense_rmse_local is not None:
+        #         dense_sum, dense_count = reduce_sum_count(
+        #             dense_rmse_local,
+        #             1,
+        #             device=device,
+        #             distributed=distributed,
+        #         )
+        #         dense_rmse = dense_sum / max(1, dense_count)
+
+    if was_training:
+        model.train()
+    out = {"val_loss": val_loss}
+    # if dense_rmse is not None:
+    #     out["dense_rmse"] = dense_rmse
+    return out
+
+def main():
+    torch.backends.cuda.enable_flash_sdp(True)  # Enable once
+    torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
+
+    args = parse_args()
+    distributed, rank, local_rank, world_size, device = setup_distributed()
+    seed_everything(args.seed, rank)
+   
+    if args.unet:
+        def model_ctor():
+            pupil = torch.from_numpy(np.load("pupil.npy"))
+            model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=88)
+            return model, pupil
+    elif args.densevit:
+        def model_ctor():
+            pupil = torch.from_numpy(np.load("pupil.npy"))
+            model = denseViT(in_res=64, out_res=320, enc_hidden=624, dec_hidden=192, nhead=6, dec_layers=5, enc_layers=4, mlp_ratio=4.)
+            return model, pupil
+    else:
+        def model_ctor():
+            pupil = torch.from_numpy(np.load("pupil.npy"))
+            encoder = D4RTLikeEncoder(
+                img_size=8*8,
+                nSubaps=8,
+                in_chans=1,
+                embed_dim=384,
+                depth=12,
+                num_heads=6,
+                mlp_ratio=4.0,
+                num_registers=4,
+                layerscale_init=1e-4,
+                rope_base=1e-4,
+                reg_rope_base=1e-3
+            )
+            decoder = D4RTLikeDecoder(
+                encoder_embed_dim=384,
+                nSubaps=8,
+                embed_dim=192,
+                depth=4,
+                num_heads=6,
+                n_coords_diam=pupil.shape[-1],
+                local_context_dim=64
+            )
+
+            model = SHViT(encoder, decoder)
+            return model, pupil
+
+    if args.mode == "lr_range_test":
+        if world_size != 1:
+            raise ValueError("lr_range_test must be run on exactly 1 GPU.")
+        model, pupil = model_ctor()
+        model = model.to(device)
+        pupil = pupil.to(device)
+        if args.unet:
+            optimizer = torch.optim.AdamW(
+                model.parameters(),
+                lr=args.lr_min,
+                weight_decay=args.weight_decay,
+            )
+            run_lr_range_test(model, pupil, optimizer, args, device)
+
+        else:
+            muon_optimizer, adamw_optimizer, muon_names, adamw_names = build_hybrid_optimizers(model, args)
+            run_lr_range_test(model, pupil, (muon_optimizer, adamw_optimizer), args, device)
+        return
+
+    if args.mode == "const_lr_sweep":
+        if world_size != 1:
+            raise ValueError("const_lr_sweep must be run on exactly 1 GPU.")
+        run_const_lr_sweep(model_ctor, args, device)
+        return
+    
+    model, pupil = model_ctor()
+    model = model.to(device)
+    pupil = pupil.to(device)
+
+    if distributed:
+        model = DDP(
+            model,
+            device_ids=[local_rank],
+            output_device=local_rank,
+            find_unused_parameters=False,
+        )
+
+    if args.unet:
+        _unet = unwrap_model(model)
+        flops_per_update = compute_unet_flops_per_update(
+                    batch_size=args.batch_size,
+                    grad_accum=args.grad_accum,
+                    image_size=64,
+                    in_chans=1,
+                    out_chans=1,
+                    base_ch=_unet.base_ch,
+                    levels=4,
+                    blocks_per_stage=1,
+                    bottleneck_blocks=2,
+                    up_mode="bilinear",
+                    norm=True,
+                    activation="gelu",
+                    pool_kind="avg",
+                    decoder_fuse="concat",
+                    stem_kernel_size=3,
+                    resblock_projection=False,
+                )
+    if args.densevit:
+        _densevit = unwrap_model(model)
+        flops_per_update = compute_densevit_flops_per_update(
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            in_chans=1,
+            out_chans=1,
+            in_res=_densevit.in_res,
+            out_res=_densevit.out_res,
+            out_patch=_densevit.out_patch,
+            enc_patch_size=8,
+            enc_hidden=_densevit.enc_hidden,
+            dec_hidden=_densevit.dec_hidden,
+            enc_layers=_densevit.enc_layers,
+            dec_layers=_densevit.dec_layers,
+            mlp_ratio=_densevit.mlp_ratio,
+            out_indices=(0, 1, 2, 3),
+            pseudo_scales=False,
+        )
+
+    else:
+        _enc = unwrap_model(model).encoder
+        _dec = unwrap_model(model).decoder
+        flops_per_update = compute_flops_per_update(
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+            num_queries=512,
+            enc_embed_dim=_enc.patch_embed.embed_dim,
+            enc_depth=len(_enc.blocks),
+            enc_n_patches=_enc.patch_embed.num_patches,
+            enc_n_registers=_enc.num_registers,
+            dec_embed_dim=_dec.embed_dim,
+            dec_depth=len(_dec.blocks),
+            dec_n_mem=_enc.patch_embed.num_patches,
+            dec_n_registers=_dec.num_registers,
+            local_context_dim=_dec.query_builder.local_context.proj[0].in_features,
+        )
+
+    cumulative_flops = 0.0  
+
+    loader = build_loader(args)
+
+    val_loader = build_val_loader(args, distributed=distributed) if args.val_shards is not None else None
+    main_process = is_main_process(rank)
+
+    fixed_val_batch = None
+    if main_process and val_loader is not None:
+        fixed_val_batch = next(iter(val_loader), None)
+
+    os.makedirs(args.outdir, exist_ok=True)
+    writer = SummaryWriter("runs/testing") if is_main_process(rank) else None
+
+    muon_optimizer, adamw_optimizer, muon_names, adamw_names = build_hybrid_optimizers(model, args)
+
+    updates_per_epoch = math.ceil(args.steps_per_epoch / args.grad_accum)
+    total_updates = math.ceil(updates_per_epoch * args.epochs / args.grad_accum)
+
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        adamw_optimizer, T_max=max(total_updates - args.warmup_steps - args.cooldown_steps, 1), eta_min=1e-6)
+    scaler = make_scaler(device, args.precision)
+    if main_process:
+        if muon_optimizer is not None:
+            log_line(f"Muon params: {len(muon_names)}")
+        log_line(f"AdamW params: {len(adamw_names)}")
+    start_epoch = 0
+    global_step = 0  # optimizer-update counter only
+    cumulative_flops = 0.0
+    resume_path = resolve_resume_path(args) if main_process else None
+    resume_path = broadcast_object(resume_path, distributed, src=0)
+    if resume_path is not None:
+        if args.constant_lr:
+            resume_state = load_checkpoint(
+                path=resume_path,
+                model=model,
+                optimizer=optimizer,
+                scheduler=None,          # do not use scheduler from checkpoint
+                scaler=scaler,
+                device=device,
+                load_optimizer=True,
+                load_scheduler=False,    # skip scheduler restore
+                load_scaler=True,
+                strict=True,
+                reset_global_step=False,
+                mainprocess=main_process,
+            )
+            set_optimizer_lr(optimizer, args.lr)  # override optimizer LR with target LR    
+            scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1.0)  # override scheduler with constant LR
+        else:
+            resume_state = load_checkpoint(
+                path=resume_path,
+                model=model,
+                adamw_optimizer=None if args.no_resume_opt else adamw_optimizer,
+                muon_optimizer=None if args.no_resume_opt else muon_optimizer,
+                scheduler=None if args.no_resume_opt else scheduler,
+                scaler=None if args.no_resume_opt else scaler,
+                device=device,
+                strict=args.resume_strict or (not args.no_resume_opt),
+                mainprocess=main_process,
+            )
+        if not args.no_resume_opt:
+            start_epoch = resume_state["start_epoch"]
+            global_step = resume_state["global_step"]
+            cumulative_flops = resume_state["cumulative_flops"]
+
+    if distributed:
+        dist.barrier()
+
+    for epoch in range(start_epoch, args.epochs):
+        model.train()
+        t0 = time.time()
+        if muon_optimizer is not None:
+            zero_optimizers(muon_optimizer, adamw_optimizer)
+        else:
+            zero_optimizers(adamw_optimizer)
+
+
+        accum_loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+        accum_micro_steps = 0
+        updates_this_epoch = 0
+
+        pbar = tqdm(
+            total=args.steps_per_epoch,
+            desc=f"epoch {epoch + 1}/{args.epochs}",
+            disable=(not main_process) or args.no_tqdm,
+            dynamic_ncols=True,
+            mininterval=args.tqdm_mininterval,
+            leave=True,
+        )
+
+        for step, (frame, phase) in enumerate(loader):
+            if step >= args.steps_per_epoch:
+                break
+
+            micro_step = step + 1
+
+            frame = frame.to(device, non_blocking=True)
+            phase = phase.to(device, non_blocking=True)
+            pupil_batch = make_batched_pupil(pupil, frame.shape[0])
+
+            with autocast_context(device, args.precision):
+                if args.unet:
+                    pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
+                    raw_loss = F.mse_loss(pred, phase)
+                    loss = raw_loss / args.grad_accum
+                elif args.densevit:
+                    pred = model(frame, pupil_batch)
+                    raw_loss = F.mse_loss(pred, phase)
+                    loss = raw_loss / args.grad_accum
+                else:
+                    phase_sparse, query_idx = model(
+                        frame,
+                        pupil_batch,
+                        phase.shape[-2],
+                        phase.shape[-1],
+                        num_queries=512,
+                        return_sparse=True,
+                    )
+                    gt_sparse = phase.view(phase.shape[0], -1).gather(1, query_idx)
+                    raw_loss = F.mse_loss(phase_sparse, gt_sparse)
+                    loss = raw_loss / args.grad_accum
+
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+
+            accum_loss_sum += raw_loss.detach().float()
+            accum_micro_steps += 1
+
+            do_update = ((micro_step % args.grad_accum) == 0) or (micro_step == args.steps_per_epoch)
+
+            loss_mean = None
+
+            if do_update:
+                if global_step < args.warmup_steps:
+                    step_lr = linear_warmup_lr(
+                        step_idx=global_step,
+                        warmup_steps=args.warmup_steps,
+                        lr_start=args.warmup_init_lr,
+                        lr_target=args.lr,
+                    )
+                    if muon_optimizer is not None:
+                        set_all_lrs(step_lr, muon_optimizer, adamw_optimizer)
+                    else:
+                        set_optimizer_lr(adamw_optimizer, step_lr)
+                elif global_step > total_updates - args.cooldown_steps:
+                    step_lr = linear_cooldown_lr(
+                        total_updates=total_updates,
+                        global_step=global_step,
+                        cooldown_steps=args.cooldown_steps,
+                        lr_peak=1e-6,
+                        lr_end=0,
+                    )
+                    if muon_optimizer is not None:  
+                        set_all_lrs(step_lr, muon_optimizer, adamw_optimizer)
+                    else:
+                        set_optimizer_lr(adamw_optimizer, step_lr)
+                else:
+                    scheduler.step()
+                    step_lr = get_lr(adamw_optimizer)
+                    if muon_optimizer is not None:
+                        set_all_lrs(step_lr, muon_optimizer, adamw_optimizer)
+
+
+                step_hybrid_optimizers(
+                                    model=model,
+                                    muon_optimizer=muon_optimizer,
+                                    adamw_optimizer=adamw_optimizer,
+                                    scaler=scaler,
+                                    clip_grad=args.clip_grad,
+                                )
+                # if scaler.is_enabled():
+                #     if args.clip_grad > 0:
+                #         scaler.unscale_(adamw_optimizer)
+                #         scaler.unscale_(muon_optimizer)
+                #         torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                #     scaler.step(optimizer)
+                #     scaler.update()
+                # else:
+                #     if args.clip_grad > 0:
+                #         torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
+                #     optimizer.step()
+
+                # optimizer.zero_grad(set_to_none=True)                    
+
+                updates_this_epoch += 1
+
+                train_loss_update = accum_loss_sum / max(1, accum_micro_steps)
+                accum_loss_sum.zero_()
+                accum_micro_steps = 0
+
+                # Compute accounting 
+                cumulative_flops += flops_per_update
+                petaflop_days = flops_to_pfd(cumulative_flops)  
+
+                loss_mean = reduce_mean(train_loss_update, distributed)
+
+                if main_process:
+                    if global_step % LOG_SCALARS_EVERY == 0 or global_step == total_updates - 1:
+                        writer.add_scalar("train/loss", loss_mean.item(), global_step)
+                        writer.add_scalar("train/lr", step_lr, global_step)
+                        writer.add_scalar("compute/petaflop_days", petaflop_days, global_step)
+                        writer.add_scalar("train/loss_vs_compute",
+                              loss_mean.item(),
+                              int(petaflop_days * 1e9))
+
+                    if global_step % LOG_HIST_EVERY == 0 or global_step == total_updates - 1:
+                        log_model_histograms(writer, model, global_step)
+                        
+
+                global_step += 1
+
+            if main_process:
+                if do_update and loss_mean is not None:
+                    pbar.set_postfix(
+                        upd=f"{global_step}",
+                        loss=f"{loss_mean.item():.4e}",
+                        lr=f"{step_lr:.2e}",
+                        refresh=False,
+                    )
+                pbar.update(1)
+
+            if not do_update:
+                continue
+
+            do_fig = (args.val_shards is not None) and (global_step % LOG_FIG_EVERY == 0 or global_step == 1)                 
+
+            if do_fig:
+                if distributed:
+                    dist.barrier()
+                if main_process:
+                    log_validation_figure_from_batch(
+                        writer=writer,
+                        model=model,
+                        pupil=pupil,
+                        batch=fixed_val_batch,
+                        device=device,
+                        global_step=global_step,
+                        args=args                    )
+            writer.flush()
+            if distributed:
+                    dist.barrier()
+
+        dt = time.time() - t0
+        if main_process:
+            pbar.close()
+            print(f"finished epoch {epoch + 1} in {dt:.1f}s", flush=True)
+            print(f"Running Validation for epoch {epoch + 1}...", flush=True)
+
+        if val_loader is not None:
+            if distributed:
+                dist.barrier()
+            val_pbar = None
+            if main_process:
+                val_pbar = tqdm(
+                    total=(500 * 700) // args.val_batch_size,
+                    desc=f"val {epoch + 1}/{args.epochs}",
+                    disable=args.no_tqdm,
+                    dynamic_ncols=True,
+                    mininterval=args.tqdm_mininterval,
+                    leave=True,
+                )
+
+            valstats = evaluate_small(
+                model=model,
+                pupil=pupil,
+                valloader=val_loader,
+                device=device,
+                precision=args.precision,
+                pbar=val_pbar,
+                main_process=main_process,
+                distributed=distributed,
+                args=args
+                )
+            if main_process:
+                if val_pbar is not None:
+                    val_pbar.close()
+                writer.add_scalar("val/val_loss", valstats["val_loss"], global_step)
+                log_line(
+                    f"[val] epoch={epoch + 1} "
+                    f"update_step={global_step} "
+                    f"val_loss={valstats['val_loss']:.6f}"
+                )
+            if distributed:
+                dist.barrier()
+
+        if (epoch + 1) % args.save_every == 0:
+            if main_process:
+                ckpt = os.path.join(args.outdir, f"epoch-{epoch:04d}.pt")
+                save_checkpoint(ckpt, model, muon_optimizer, adamw_optimizer, scheduler, scaler,
+                                epoch + 1, global_step, cumulative_flops)
+            if distributed:
+                dist.barrier()
+                
+    if writer is not None:
+        writer.close()
+    cleanup_distributed(distributed)

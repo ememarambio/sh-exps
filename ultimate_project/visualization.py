@@ -1,0 +1,134 @@
+# src/ultimate_project/visualization.py
+import torch
+import matplotlib.pyplot as plt
+import numpy as np
+from ultimate_project.distributed import unwrap_model, make_batched_pupil
+from ultimate_project.precision import autocast_context
+from ultimate_project.metrics import calculate_rmse
+
+@torch.no_grad()
+def log_validation_figure_from_batch(writer, model, pupil, batch, device, global_step, args):
+    if batch is None:
+        return
+    frame, phase = batch
+    fig, rmse = show_batch_training(
+        model=model,
+        inputs=frame,
+        labels=phase,
+        pupil=pupil,
+        device=device,
+        example_idx=0,
+        args=args
+    )
+    writer.add_figure("val/dense_example", fig, global_step=global_step, close=True)
+    writer.add_scalar("val/dense_rmse_subset", rmse, global_step)
+    plt.close(fig)
+
+def log_model_histograms(writer, model, global_step):
+    model_to_log = unwrap_model(model)
+    for name, param in model_to_log.named_parameters():
+        writer.add_histogram(f"params/{name}", param.detach().float().cpu(), global_step)
+        if param.grad is not None:
+            writer.add_histogram(f"grads/{name}", param.grad.detach().float().cpu(), global_step)
+
+@torch.no_grad()
+def show_batch_training(
+    model,
+    inputs,
+    labels,
+    pupil,
+    device,
+    example_idx=0,
+    fillvalue=0.0,
+    args=None,
+):
+    """
+    Run one dense validation-style inference and plot a single example.
+    inputs:  B,1,H,W
+    labels:  B,1,H,W
+    pupil:   H,W
+    """
+    was_training = model.training
+    model.eval()
+
+    idx = min(example_idx, inputs.shape[0] - 1)
+
+    # Slice on CPU first so only one sample is moved to GPU.
+    inputs_1 = inputs[idx:idx+1].to(device, non_blocking=True)
+    labels_1 = labels[idx:idx+1].to(device, non_blocking=True)
+
+    H, W = labels_1.shape[-2], labels_1.shape[-1]
+    pupil = pupil.to(device)
+    pupil_1 = make_batched_pupil(pupil, 1)
+
+    with autocast_context(device, args.precision):
+        if args.unet:
+            preds = model(inputs_1, pupil_1, H, W, fill_value=fillvalue)
+        elif args.densevit:
+            preds = model(inputs_1, pupil_1, fill_value=fillvalue)
+        else:
+            preds = model(inputs_1, pupil_1, H, W, fill_value=fillvalue,
+                         return_sparse=False)
+
+    if preds.ndim == 3:
+        preds = preds.unsqueeze(1)
+
+    if was_training:
+        model.train()
+
+
+    inp = inputs_1[0, 0].detach().float().cpu()
+    gt = labels_1[0, 0].detach().float().cpu()
+    pr = preds[0, 0].detach().float().cpu()
+    pupil_cpu = pupil_1[0].detach().cpu().bool()
+
+    inp_np = inp.numpy()
+    gt_np = gt.numpy()
+    pr_np = pr.numpy()
+    mask_np = pupil_cpu.numpy()
+
+    gt_masked = np.ma.masked_where(~mask_np, gt_np)
+    pr_masked = np.ma.masked_where(~mask_np, pr_np)
+    res_np = gt_np - pr_np
+    res_masked = np.ma.masked_where(~mask_np, res_np)
+
+    valid_gt = gt_np[mask_np]
+    valid_pr = pr_np[mask_np]
+    valid_res = res_np[mask_np]
+
+    vmin = float(min(valid_gt.min(), valid_pr.min()))
+    vmax = float(max(valid_gt.max(), valid_pr.max()))
+    rmax = float(np.max(np.abs(valid_res)))
+    rmse = calculate_rmse(pr.unsqueeze(0), gt.unsqueeze(0), pupil_cpu)
+
+    fig, axes = plt.subplots(1, 5, figsize=(18, 4.5),
+        gridspec_kw={"width_ratios": [1, 1, 1, 1, 0.06]})
+
+    ax_in, ax_gt, ax_pr, ax_res, cax = axes
+
+    im_in = ax_in.imshow(inp_np, cmap="gray")
+    ax_in.set_title("SHWFS frame")
+
+    im_gt = ax_gt.imshow(gt_masked, vmin=vmin, vmax=vmax, cmap="viridis")
+    ax_gt.set_title("GT OPD")
+
+    im_pr = ax_pr.imshow(pr_masked, vmin=vmin, vmax=vmax, cmap="viridis")
+    ax_pr.set_title("Predicted OPD")
+
+    im_res = ax_res.imshow(res_masked, vmin=-rmax, vmax=rmax, cmap="RdBu_r")
+    ax_res.set_title("Residual")
+    ax_res.set_xlabel(f"RMSE = {rmse:.4f} microns")
+
+    for ax in (ax_in, ax_gt, ax_pr, ax_res):
+        ax.tick_params(left=False, bottom=False, labelleft=False, labelbottom=False)
+
+    cbar = fig.colorbar(im_gt, cax=cax)
+    cbar.set_label("OPD micron")
+
+    return fig, rmse
+
+def log_line(msg, pbar=None):
+    if pbar is not None:
+        pbar.write(msg)
+    else:
+        print(msg, flush=True)
