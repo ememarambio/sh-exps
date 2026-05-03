@@ -1,5 +1,16 @@
 # src/ultimate_project/lr_search.py
 import torch
+import torch.nn.functional as F
+import math
+import tqdm
+import os
+import csv
+from ultimate_project.models.unet import count_trainable_params
+from ultimate_project.distributed import seed_everything, make_scaler, autocast_context, make_batched_pupil
+from ultimate_project.data import build_train_loader, build_val_loader 
+from ultimate_project.lr_schedules import linear_warmup_lr, exp_lr, resolve_qr_lr_bounds, suggest_lr_window
+from ultimate_project.optimizers import set_lr, set_all_lrs, step_hybrid_optimizers, build_hybrid_optimizers
+from ultimate_project.constants import LOG_SCALARS_EVERY, LOG_HIST_EVERY
 
 def sobol_sample_adamw(draws, lr_low, lr_high, beta1_low, beta1_high,
                        weight_decay_low, weight_decay_high, seed):
@@ -39,6 +50,7 @@ def sobol_sample_adamw(draws, lr_low, lr_high, beta1_low, beta1_high,
     return configs
 
 def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
+    from ultimate_project.train import evaluate_small
     fixed_seed = args.trial_seed if args.trial_seed is not None else args.seed
     seed_everything(fixed_seed, rank=0)
     torch.cuda.empty_cache()
@@ -229,6 +241,7 @@ def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
     }
 
 def run_lr_range_test(model, pupil, optimizer, args, device):
+    from ultimate.project.train import evaluate_small
     pupil_batch = make_batched_pupil(pupil, int(args.batch_size))
     train_loader = build_train_loader(args)
     val_loader = build_val_loader(args)
