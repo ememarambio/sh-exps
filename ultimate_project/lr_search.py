@@ -242,8 +242,8 @@ def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
     }
 
 def run_lr_range_test(model, pupil, optimizer, args, device):
-    from ultimate.project.train import evaluate_small, make_scaler
-    from ultimate.project.precision import autocast_context
+    from ultimate_project.train import evaluate_small, make_scaler
+    from ultimate_project.precision import autocast_context
     pupil_batch = make_batched_pupil(pupil, int(args.batch_size))
     train_loader = build_train_loader(args)
     val_loader = build_val_loader(args)
