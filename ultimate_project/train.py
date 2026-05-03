@@ -355,7 +355,8 @@ def main():
         fixed_val_batch = next(iter(val_loader), None)
 
     os.makedirs(args.outdir, exist_ok=True)
-    writer = SummaryWriter("runs/testing") if is_main_process(rank) else None
+    os.makedirs(args.tb_logdir, exist_ok=True)
+    writer = SummaryWriter(args.tb_logdir) if is_main_process(rank) else None
 
     muon_optimizer, adamw_optimizer, muon_names, adamw_names = build_hybrid_optimizers(model, args)
 

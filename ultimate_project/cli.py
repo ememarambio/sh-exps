@@ -49,6 +49,8 @@ def parse_args():
                    help="Load model weights with strict=True (default behavior for exact resumes).")
     p.add_argument("--constant-lr", action="store_true",
                    help="Use a constant lr, only when resuming a run.")
+    p.add_argument("--tb-logdir", type=str, default=None,
+                   help="Tensorboard run logging directory. Used in training runs.")
     # precision
     p.add_argument("--precision", type=str, default="bf16",
                    choices=["fp32", "fp16", "bf16"])
