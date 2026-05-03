@@ -1,5 +1,6 @@
 # src/ultimate_project/precision.py
 import torch
+from contextlib import nullcontext
 
 def autocast_context(device, precision):
     if device.type != "cuda" or precision == "fp32":

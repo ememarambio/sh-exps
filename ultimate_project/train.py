@@ -7,7 +7,6 @@ import time
 import torch.distributed as dist
 import torch.nn.functional as F
 from tqdm.auto import tqdm
-from contextlib import nullcontext
 from torch.utils.tensorboard import SummaryWriter
 from itertools import islice
 from torch.nn.parallel import DistributedDataParallel as DDP
