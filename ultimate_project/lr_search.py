@@ -2,9 +2,10 @@
 import torch
 import torch.nn.functional as F
 import math
-import tqdm
 import os
 import csv
+
+from tqdm.auto import tqdm
 
 from ultimate_project.distributed import seed_everything, make_batched_pupil
 from ultimate_project.data import build_train_loader, build_val_loader 
@@ -159,6 +160,7 @@ def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
                         upd=f"{step}",
                         loss=f"{loss.item():.4e}",
                         lr=f"{lr:.2e}",
+                        mem=f"{torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
                         refresh=False,
                     )
         pbar.update(1)
