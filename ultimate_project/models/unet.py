@@ -79,25 +79,25 @@ class DensePhaseUNet(nn.Module):
         c2 = 2 * base_ch
         c3 = 4 * base_ch
         c4 = 8 * base_ch
+        c5 = 16 * base_ch
 
-        # 64x64
+        # 64x64, 320x320
         self.stem = ResBlock(in_chans, c1)
-        # 32x32
+        # 32x32, 160x160
         self.down1 = DownBlock(c1, c2)
-        # 16x16
+        # 16x16, 80x80
         self.down2 = DownBlock(c2, c3)
-        # 8x8
+        # 8x8, 40x40    
         self.down3 = DownBlock(c3, c4)
+        self.down4 = DownBlock(c4, c5)
 
-        #8x8 bottleneck
-        self.bottleneck = ResBlock(c4, c4)
+        #8x8 bottleneck 40x40 bottleneck
+        self.bottleneck = ResBlock(c5, c5)
 
         #decoder
-        # 16x16
+        self.up4 = UpBlock(c5, c4, c4)
         self.up3 = UpBlock(c4, c3, c3)
-        # 32x32
         self.up2 = UpBlock(c3, c2, c2)
-        # 64x64
         self.up1 = UpBlock(c2, c1, c1)
 
         self.head = nn.Sequential(
@@ -111,10 +111,12 @@ class DensePhaseUNet(nn.Module):
         s2 = self.down1(s1)
         s3 = self.down2(s2)
         s4 = self.down3(s3)
+        s5 = self.down4(s4)
 
-        z = self.bottleneck(s4)
+        z = self.bottleneck(s5)
 
-        y = self.up3(z, s3)
+        y = self.up4(z, s4)
+        y = self.up3(y, s3)
         y = self.up2(y, s2)
         y = self.up1(y, s1)
 
@@ -164,7 +166,7 @@ def build_param_matched_unet(
 
     return best_model, best_info
 
-def build_shvit_reference(pupil):
+def build_shvit_reference(pupil,):
     encoder = D4RTLikeEncoder(
         img_size=8*8,
         nSubaps=8,

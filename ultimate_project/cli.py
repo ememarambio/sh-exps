@@ -27,11 +27,12 @@ def parse_args():
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--unet", action="store_true",
                    help="Use U-Net architecture")
-    p.add_argument("--densevit", action="store_true", help="Use denseViT architecture instead of SHViT")
+    p.add_argument("--densevit", action="store_true",
+                   help="Use denseViT architecture instead of SHViT")
     p.add_argument("--no-tqdm", action="store_true",
-               help="disable tqdm progress bars")
+                   help="disable tqdm progress bars")
     p.add_argument("--tqdm-mininterval", type=float, default=1.5,
-               help="minimum seconds between tqdm refreshes")
+                   help="minimum seconds between tqdm refreshes")
     p.add_argument("--cooldown-steps", type=int, default=0,
                    help="Number of steps at end of training to linearly cooldown LR to zero.")
     p.add_argument("--warmup-steps", type=int, default=0,

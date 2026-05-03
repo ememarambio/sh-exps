@@ -548,9 +548,9 @@ def main():
                         writer.add_scalar("train/loss", loss_mean.item(), global_step)
                         writer.add_scalar("train/lr", step_lr, global_step)
                         writer.add_scalar("compute/petaflop_days", petaflop_days, global_step)
-                        writer.add_scalar("train/loss_vs_compute",
-                              loss_mean.item(),
-                              int(petaflop_days * 1e9))
+                        writer.add_scalar("train/loss_vs_compute", loss_mean.item(), int(petaflop_days * 1e6))
+                        free_mem, total_mem = torch.cuda.mem_get_info()
+                        writer.add_scalar("train/memory_gb", free_mem / 1e9, global_step )
 
                     if global_step % LOG_HIST_EVERY == 0 or global_step == total_updates - 1:
                         log_model_histograms(writer, model, global_step)
