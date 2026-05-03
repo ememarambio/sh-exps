@@ -5,6 +5,8 @@ import argparse
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--shards", type=str, required=True)
+    p.add_argument("--path-to-wds-stats", type=str, required=True,
+                   help="Path to a txt file containing the mean and std of the WDS dataset training split")
     p.add_argument("--val-shards", type=str, default=None,
                    help="validation shards for LR test / short sweeps")
     p.add_argument("--mode", type=str, default="train",

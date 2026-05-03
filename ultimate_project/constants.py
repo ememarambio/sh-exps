@@ -1,7 +1,15 @@
 # src/ultimate_project/constants.py
+from ultimate_project.cli import parse_args
 
-INPUT_MEAN        = 29.7245
-INPUT_STD         = 42.2827
+args = parse_args()
+# Read INPUT_MEAN and INPUT_STD from file
+with open(args.path_to_wds_stats, 'r') as f:
+    line = f.readline().strip()
+    # Expected format: "Mean: 30.3933, Std: 57.2404"
+    parts = line.split(', ')
+    INPUT_MEAN = float(parts[0].split(': ')[1])
+    INPUT_STD = float(parts[1].split(': ')[1])
+
 WAVELENGTH_UM     = 0.658
 LOG_SCALARS_EVERY = 500
 LOG_FIG_EVERY     = 2_000
