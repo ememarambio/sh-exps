@@ -736,7 +736,8 @@ class PupilQueryEmbed(nn.Module):
     """
     def __init__(self, pupil_map, embed_dim):
         super().__init__()
-        pupil_map = torch.from_numpy(pupil_map)
+        if isinstance(pupil_map, np.ndarray):
+            pupil_map = torch.from_numpy(pupil_map)
         pupil_map = pupil_map.float()
         assert pupil_map.ndim == 2, f"Expected pupil_map of shape (H, W), got {tuple(pupil_map.shape)}"
         H, W = pupil_map.shape
