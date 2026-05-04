@@ -220,7 +220,7 @@ def main():
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
             encoder = ViT5encoder(
-                img_size=320,
+                img_size=256,
                 nSubaps=32,
                 in_chans=1,
                 embed_dim=768,
@@ -309,7 +309,7 @@ def main():
         flops_per_update = compute_unet_flops_per_update(
                     batch_size=args.batch_size,
                     grad_accum=args.grad_accum,
-                    image_size=320,
+                    image_size=256,
                     in_chans=_unet.in_chans,
                     out_chans=_unet.out_chans,
                     base_ch=_unet.base_ch,
