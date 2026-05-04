@@ -1,4 +1,6 @@
 # src/ultimate_project/flops.py
+import math
+
 """
 FLOPs estimation and PetaFLOP/s-day (PFD) accounting for SHViT.
 
@@ -326,205 +328,160 @@ def compute_unet_flops_per_update(
     )
     return int(train_factor * batch_size * grad_accum * per_sample_forward)
 
-# ──────────────────────────────────────────────────────────────────────────────
-# denseViT FLOPs
-# ──────────────────────────────────────────────────────────────────────────────
+# densevit5
 
-def _self_attn_flops(n_tokens, dim):
-    """
-    FLOPs for standard self-attention over n_tokens with model dim=dim.
-    Includes Q, K, V projections, attention score matmul, weighted sum,
-    and output projection.
-    """
-    return (
-        _linear(n_tokens, dim, dim) * 3      # Q, K, V
-        + 2 * n_tokens * n_tokens * dim      # QK^T
-        + 2 * n_tokens * n_tokens * dim      # A @ V
-        + _linear(n_tokens, dim, dim)        # output projection
-    )
-
-
-def _cross_attn_flops(n_q, n_mem, dim):
-    """
-    FLOPs for cross-attention where queries have length n_q and memory has
-    length n_mem. Query/memory channels are both dim after projection.
-    """
-    return (
-        _linear(n_q, dim, dim)               # Q projection
-        + _linear(n_mem, dim, dim)           # K projection
-        + _linear(n_mem, dim, dim)           # V projection
-        + 2 * n_q * n_mem * dim              # QK^T
-        + 2 * n_q * n_mem * dim              # A @ V
-        + _linear(n_q, dim, dim)             # output projection
-    )
-
-
-def _mlp_flops(n_tokens, dim, mlp_ratio=4.0):
-    hidden = int(dim * mlp_ratio)
-    return (
-        _linear(n_tokens, dim, hidden)       # FC1
-        + _linear(n_tokens, hidden, dim)     # FC2
-    )
-
-
-def _densevit_memory_token_counts(
-    in_res=128,
-    enc_patch_size=8,
-    out_indices=(0, 1, 2, 3),
-    pseudo_scales=False,
+def _conv2d_single_sample_flops(
+    in_ch, out_ch, h, w, kernel_size, stride=1, padding=0, groups=1, bias=True
 ):
-    """
-    Returns token counts for each encoder feature that is exported to memory.
+    if isinstance(kernel_size, tuple):
+        kh, kw = kernel_size
+    else:
+        kh = kw = kernel_size
 
-    PlainViTMemoryAdapter collects one feature map per selected encoder block.
-    If pseudo_scales=False, all features stay at the same ViT grid resolution.
-    If pseudo_scales=True, later features are avg-pooled by factors 2, 4, 8, ...
-    in the order they are appended.
-    """
-    grid_size = in_res // enc_patch_size
-    selected = tuple(sorted(set(out_indices)))
-    counts = []
+    if isinstance(stride, tuple):
+        sh, sw = stride
+    else:
+        sh = sw = stride
 
-    for feat_idx, _ in enumerate(selected):
-        scale = (2 ** feat_idx) if pseudo_scales else 1
-        h = max(1, grid_size // scale)
-        w = max(1, grid_size // scale)
-        counts.append(h * w)
+    if isinstance(padding, tuple):
+        ph, pw = padding
+    else:
+        ph = pw = padding
 
-    return counts
+    h_out = (h + 2 * ph - kh) // sh + 1
+    w_out = (w + 2 * pw - kw) // sw + 1
+
+    macs_per_out = (in_ch // groups) * kh * kw
+    flops_per_out = 2 * macs_per_out + (1 if bias else 0)
+    return h_out * w_out * out_ch * flops_per_out
 
 
-def compute_densevit_flops_per_sample(
+def _fourier_num_bands(axis_len: int) -> int:
+    nyq = 0.5 * axis_len
+    if nyq < 1:
+        return 1
+
+    n = int(math.floor(math.log2(nyq))) + 1
+    count = sum(1 for i in range(n) if (2 ** i) <= nyq)
+    return max(count, 1)
+
+
+def _fourier_raw_dim(h: int, w: int) -> int:
+    num_bands_x = _fourier_num_bands(w)
+    num_bands_y = _fourier_num_bands(h)
+    return 2 * num_bands_x + 2 * num_bands_y
+
+
+def compute_densevit5_flops_per_sample(
+    img_size=320,
+    nSubaps=32,
     in_chans=1,
-    out_chans=1,
-    in_res=128,
-    out_res=160,
-    out_patch=4,
-    enc_patch_size=8,
-    enc_hidden=144,
-    dec_hidden=256,
-    enc_layers=4,
-    dec_layers=6,
-    mlp_ratio=4.0,
-    out_indices=(0, 1, 2, 3),
-    pseudo_scales=False,
+    embed_dim=176,
+    enc_depth=6,
+    decoder_depth=4,
+    num_registers=4,
+    enc_mlp_ratio=4.0,
+    dec_mlp_ratio=4.0,
+    out_h=320,
+    out_w=320,
 ):
     """
-    Estimated FLOPs for one forward pass of denseViT (single sample).
+    Approximate forward FLOPs for denseViT5 (single sample).
 
-    Mirrors denseViT.py:
-      1) ViT patch embedding conv
-      2) encoder transformer blocks
-      3) per-level memory projections (proj0..proj3 etc.)
-      4) decoder blocks: self-attn + cross-attn + FFN
-      5) conv upsampler head: pre_upsample + PixelShuffle + out_conv
+    Includes the dominant compute:
+    - Patch embedding conv
+    - Encoder Fourier positional projection
+    - Encoder self-attention + MLP blocks
+    - Decoder throughput/query positional projections
+    - Decoder cross-attention + MLP blocks
+    - Final phase head
 
-    Notes:
-    - PixelShuffle is treated as zero-FLOP tensor rearrangement.
-    - Positional embedding construction, residual adds, norms, and dropout
-      are omitted to stay consistent with the approximation style already used
-      in the transformer estimator above.
+    Omits smaller elementwise costs such as:
+    - RoPE trig / coordinate mixing
+    - RMSNorm
+    - GELU / Dropout
+    - residual adds / LayerScale
     """
-    if out_indices is None:
-        out_indices = tuple(range(enc_layers))
+    assert img_size % nSubaps == 0, "img_size must be divisible by nSubaps"
 
-    if out_res % out_patch != 0:
-        raise ValueError("out_res must be divisible by out_patch")
-
-    # ---- Encoder tokenization ------------------------------------------------
-    enc_grid = in_res // enc_patch_size
-    n_enc_tokens = enc_grid * enc_grid
+    patch_size = img_size // nSubaps
+    n_patches = nSubaps * nSubaps
+    n_enc_tokens = n_patches + num_registers
+    n_mem = n_patches
+    n_queries = out_h * out_w
 
     total = 0
 
-    # Patch embedding conv (VisionTransformer patch_embed)
-    f, _, _ = conv2d_flops(
-        batch_size=1,
+    # PatchEmbed: Conv2d(in_chans -> embed_dim, kernel=patch_size, stride=patch_size)
+    total += _conv2d_single_sample_flops(
         in_ch=in_chans,
-        out_ch=enc_hidden,
-        h=in_res,
-        w=in_res,
-        kernel_size=enc_patch_size,
-        stride=enc_patch_size,
+        out_ch=embed_dim,
+        h=img_size,
+        w=img_size,
+        kernel_size=patch_size,
+        stride=patch_size,
         padding=0,
         bias=True,
     )
-    total += f
 
-    # Encoder transformer blocks
-    enc_block = (
-        _self_attn_flops(n_enc_tokens, enc_hidden)
-        + _mlp_flops(n_enc_tokens, enc_hidden, mlp_ratio=mlp_ratio)
+    # Encoder FourierPosEmbed.embed_coords over patch coordinates
+    enc_pos_raw_dim = _fourier_raw_dim(nSubaps, nSubaps)
+    total += _linear(n_patches, enc_pos_raw_dim, embed_dim)
+
+    # Encoder blocks: ViT5Block self-attention + MLP
+    enc_self_attn = (
+        _linear(n_enc_tokens, embed_dim, embed_dim) * 3   # q, k, v
+        + 2 * n_enc_tokens * n_enc_tokens * embed_dim     # QK^T
+        + 2 * n_enc_tokens * n_enc_tokens * embed_dim     # A @ V
+        + _linear(n_enc_tokens, embed_dim, embed_dim)     # output proj
     )
-    total += enc_layers * enc_block
-
-    # ---- Memory construction -------------------------------------------------
-    mem_token_counts = _densevit_memory_token_counts(
-        in_res=in_res,
-        enc_patch_size=enc_patch_size,
-        out_indices=out_indices,
-        pseudo_scales=pseudo_scales,
+    enc_mlp_hidden = int(enc_mlp_ratio * embed_dim)
+    enc_mlp = (
+        _linear(n_enc_tokens, embed_dim, enc_mlp_hidden)
+        + _linear(n_enc_tokens, enc_mlp_hidden, embed_dim)
     )
-    n_mem = sum(mem_token_counts)
+    total += enc_depth * (enc_self_attn + enc_mlp)
 
-    # One linear projection per exported feature map (proj0, proj1, ...)
-    total += sum(_linear(n_i, enc_hidden, dec_hidden) for n_i in mem_token_counts)
+    # Decoder query construction from pupil_map
+    # throughput_proj: Linear(1 -> D) over all output locations
+    total += _linear(n_queries, 1, embed_dim)
 
-    # ---- Decoder -------------------------------------------------------------
-    out_h = out_w = out_res // out_patch
-    n_tgt = out_h * out_w
+    # Decoder FourierPosEmbed.get_pos() projection over all output locations
+    dec_pos_raw_dim = _fourier_raw_dim(out_h, out_w)
+    total += _linear(n_queries, dec_pos_raw_dim, embed_dim)
 
-    dec_block = (
-        _self_attn_flops(n_tgt, dec_hidden)
-        + _cross_attn_flops(n_tgt, n_mem, dec_hidden)
-        + _mlp_flops(n_tgt, dec_hidden, mlp_ratio=mlp_ratio)
+    # Decoder blocks: cross-attention only + MLP
+    dec_cross_attn = (
+        _linear(n_queries, embed_dim, embed_dim)          # q
+        + _linear(n_mem, embed_dim, embed_dim)            # k
+        + _linear(n_mem, embed_dim, embed_dim)            # v
+        + 2 * n_queries * n_mem * embed_dim               # QK^T
+        + 2 * n_queries * n_mem * embed_dim               # A @ V
+        + _linear(n_queries, embed_dim, embed_dim)        # output proj
     )
-    total += dec_layers * dec_block
-
-    # ---- Upsampling head -----------------------------------------------------
-    # pre_upsample: Conv2d(dec_hidden -> out_chans * out_patch^2, 3x3)
-    f, _, _ = conv2d_flops(
-        batch_size=1,
-        in_ch=dec_hidden,
-        out_ch=out_chans * (out_patch ** 2),
-        h=out_h,
-        w=out_w,
-        kernel_size=3,
-        stride=1,
-        padding=1,
-        bias=True,
+    dec_mlp_hidden = int(dec_mlp_ratio * embed_dim)
+    dec_mlp = (
+        _linear(n_queries, embed_dim, dec_mlp_hidden)
+        + _linear(n_queries, dec_mlp_hidden, embed_dim)
     )
-    total += f
+    total += decoder_depth * (dec_cross_attn + dec_mlp)
 
-    # pixel_shuffle: tensor rearrangement, assumed ~0 FLOPs
-
-    # out_conv: Conv2d(out_chans -> out_chans, 3x3) on full output resolution
-    f, _, _ = conv2d_flops(
-        batch_size=1,
-        in_ch=out_chans,
-        out_ch=out_chans,
-        h=out_res,
-        w=out_res,
-        kernel_size=3,
-        stride=1,
-        padding=1,
-        bias=True,
-    )
-    total += f
+    # Final phase head: Linear(D -> 1) over all queries
+    total += _linear(n_queries, embed_dim, 1)
 
     return float(total)
 
 
-def compute_densevit_flops_per_update(
+def compute_densevit5_flops_per_update(
     batch_size,
     grad_accum=1,
     train_factor=3.0,
     **model_kwargs,
 ):
-    """
-    Total training FLOPs per optimizer update.
-    Uses the same convention as the rest of compute.py:
-    forward + backward ≈ train_factor × forward.
-    """
-    per_sample_forward = compute_densevit_flops_per_sample(**model_kwargs)
-    return float(train_factor * batch_size * grad_accum * per_sample_forward)
+    per_sample_forward = compute_densevit5_flops_per_sample(**model_kwargs)
+    return int(train_factor * batch_size * grad_accum * per_sample_forward)
+
+
+# Optional aliases
+compute_densevit_flops_per_sample = compute_densevit5_flops_per_sample
+compute_densevit_flops_per_update = compute_densevit5_flops_per_update

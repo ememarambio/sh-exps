@@ -1,4 +1,5 @@
 # src/ultimate_project/__init__.py
-from ultimate_project.train import main
+import ultimate_project.models as models
+import ultimate_project.data as data
 
-__all__ = ["main"]
+__all__ = ["models", "data"]

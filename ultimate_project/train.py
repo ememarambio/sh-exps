@@ -13,7 +13,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 
 from ultimate_project.cli import parse_args
-from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY
+from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY, define_stats
 from ultimate_project.checkpoints import (
     find_latest_checkpoint,
     resolve_resume_path,
@@ -31,13 +31,13 @@ from ultimate_project.distributed import (
     make_batched_pupil,
     seed_everything,
 )
-from ultimate_project.flops import (compute_flops_per_update, flops_to_pfd, compute_unet_flops_per_update, compute_densevit_flops_per_update)
+from ultimate_project.flops import (compute_flops_per_update, flops_to_pfd, compute_unet_flops_per_update, compute_densevit5_flops_per_update)
 from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
 from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
 from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
 from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
 from ultimate_project.models.unet import DensePhaseUNet
-from ultimate_project.models.densevit import denseViT
+from ultimate_project.models.densevit import ViT5encoder, denseViT5
 from ultimate_project.optimizers import (
     set_lr,
     get_lr,
@@ -200,11 +200,14 @@ def evaluate_small(
     return out
 
 def main():
+    
     torch.backends.cuda.enable_flash_sdp(True)  # Enable once
     torch.backends.cudnn.benchmark = True
     torch.set_float32_matmul_precision("high")
 
     args = parse_args()
+    define_stats(args)
+
     distributed, rank, local_rank, world_size, device = setup_distributed()
     seed_everything(args.seed, rank)
    
@@ -216,7 +219,24 @@ def main():
     elif args.densevit:
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
-            model = denseViT(in_res=64, out_res=320, enc_hidden=624, dec_hidden=192, nhead=6, dec_layers=5, enc_layers=4, mlp_ratio=4.)
+            encoder = ViT5encoder(
+                img_size=320,
+                nSubaps=32,
+                in_chans=1,
+                embed_dim=768,
+                depth=12,
+                num_heads=8,
+                num_registers=4,
+            )
+
+            model = denseViT5(
+                encoder=encoder,
+                pupil_map=pupil,
+                embed_dim=768,
+                num_heads=8,
+                decoder_depth=4,
+            ).to(device="cuda")
+
             return model, pupil
     else:
         def model_ctor():
@@ -289,11 +309,11 @@ def main():
         flops_per_update = compute_unet_flops_per_update(
                     batch_size=args.batch_size,
                     grad_accum=args.grad_accum,
-                    image_size=64,
-                    in_chans=1,
-                    out_chans=1,
+                    image_size=320,
+                    in_chans=_unet.in_chans,
+                    out_chans=_unet.out_chans,
                     base_ch=_unet.base_ch,
-                    levels=4,
+                    levels=5,
                     blocks_per_stage=1,
                     bottleneck_blocks=2,
                     up_mode="bilinear",
@@ -306,22 +326,20 @@ def main():
                 )
     if args.densevit:
         _densevit = unwrap_model(model)
-        flops_per_update = compute_densevit_flops_per_update(
+        flops_per_update = compute_densevit5_flops_per_update(
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
-            in_chans=1,
-            out_chans=1,
-            in_res=_densevit.in_res,
-            out_res=_densevit.out_res,
-            out_patch=_densevit.out_patch,
-            enc_patch_size=8,
-            enc_hidden=_densevit.enc_hidden,
-            dec_hidden=_densevit.dec_hidden,
-            enc_layers=_densevit.enc_layers,
-            dec_layers=_densevit.dec_layers,
-            mlp_ratio=_densevit.mlp_ratio,
-            out_indices=(0, 1, 2, 3),
-            pseudo_scales=False,
+            img_size=_densevit.encoder.img_size,
+            nSubaps=_densevit.encoder.nSubaps,
+            in_chans=_densevit.encoder.in_chans,
+            embed_dim=_densevit.encoder.embed_dim,
+            enc_depth=_densevit.encoder.depth,
+            num_registers=_densevit.encoder.num_registers,
+            enc_mlp_ratio=_densevit.encoder.mlp_ratio,
+            decoder_depth=_densevit.decoder.depth,
+            dec_mlp_ratio=_densevit.decoder.mlp_ratio,
+            out_h=_densevit.query_embed.out_hw[0],
+            out_w=_densevit.query_embed.out_hw[1],
         )
 
     else:
