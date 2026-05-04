@@ -120,7 +120,7 @@ def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
                 pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
                 loss = F.mse_loss(pred, phase)
             elif args.densevit:
-                pred = model(frame, pupil_batch)
+                pred = model(frame)
                 loss = F.mse_loss(pred, phase)
             else:
                 phase_sparse, query_idx = model(frame, pupil_batch, phase.shape[-2], 
@@ -294,7 +294,7 @@ def run_lr_range_test(model, pupil, optimizer, args, device):
                     pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
                     loss = F.mse_loss(pred, phase)
                 elif args.densevit:
-                    pred = model(frame, pupil_batch)
+                    pred = model(frame)
                     loss = F.mse_loss(pred, phase)
                 else:
                     phase_sparse, query_idx = model(frame, pupil_batch, pupil.shape[-2],

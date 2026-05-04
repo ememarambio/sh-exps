@@ -153,7 +153,7 @@ def evaluate_small(
                 pred = model(frame, pupil_batch, H, W)
                 loss = F.mse_loss(pred, phase)
             elif args.densevit:
-                pred = model(frame, pupil_batch)
+                pred = model(frame)
                 loss = F.mse_loss(pred, phase)
             else:
                 phase_sparse, query_idx = model(frame, pupil_batch, H, W,
@@ -468,7 +468,7 @@ def main():
                     raw_loss = F.mse_loss(pred, phase)
                     loss = raw_loss / args.grad_accum
                 elif args.densevit:
-                    pred = model(frame, pupil_batch)
+                    pred = model(frame)
                     raw_loss = F.mse_loss(pred, phase)
                     loss = raw_loss / args.grad_accum
                 else:
