@@ -35,7 +35,7 @@ from ultimate_project.flops import (compute_flops_per_update, flops_to_pfd, comp
 from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
 from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
 from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
-from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
+# from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
 from ultimate_project.models.unet import DensePhaseUNet
 from ultimate_project.models.densevit import ViT5encoder, denseViT5
 from ultimate_project.optimizers import (
