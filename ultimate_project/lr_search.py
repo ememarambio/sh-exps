@@ -294,6 +294,7 @@ def run_lr_range_test(model, pupil, optimizer, args, device):
                     pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
                     loss = F.mse_loss(pred, phase)
                 elif args.densevit:
+                    print(frame.shape)
                     pred = model(frame)
                     loss = F.mse_loss(pred, phase)
                 else:
