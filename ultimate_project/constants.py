@@ -1,6 +1,6 @@
 # src/ultimate_project/constants.py
 
-INPUT_MEAN, INPUT_STD = None, None
+INPUT_MEAN, INPUT_STD = 30.3933, 57.2404
 
 def define_stats(args):
     global INPUT_MEAN, INPUT_STD
