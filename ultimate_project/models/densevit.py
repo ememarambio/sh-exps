@@ -1,6 +1,7 @@
 # src/ultimate_project/models/densevit.py
 import math
 import torch
+import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 from timm.models.vision_transformer import VisionTransformer
