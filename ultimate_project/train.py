@@ -1,6 +1,7 @@
 # src/ultimate_project/train.py
-import torch
 import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+import torch
 import math
 import numpy as np
 import time
