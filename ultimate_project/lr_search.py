@@ -360,6 +360,7 @@ def run_lr_range_test(model, pupil, optimizer, args, device):
                     f"step={step:04d} lr={lr:.3e} "
                     f"train={raw_loss:.8f} smooth={smooth:.8f} "
                     f"val={val_loss if val_loss is not None else float('nan'):.8f}",
+                    f"mem={torch.cuda.max_memory_allocated() / 1e9:.2f} GB",
                     flush=True,
                 )
 
