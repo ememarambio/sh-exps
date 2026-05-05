@@ -214,7 +214,7 @@ def main():
     if args.unet:
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
-            model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=20)
+            model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=18)
             return model, pupil
     elif args.densevit:
         def model_ctor():
@@ -224,7 +224,7 @@ def main():
                 nSubaps=32,
                 in_chans=1,
                 embed_dim=144,
-                depth=16,
+                depth=12,
                 num_heads=6,
                 num_registers=4,
             )
@@ -233,8 +233,8 @@ def main():
                 encoder=encoder,
                 pupil_map=pupil,
                 embed_dim=144,
-                num_heads=4,
-                decoder_depth=2,
+                num_heads=6,
+                decoder_depth=3,
             )
 
             return model, pupil
