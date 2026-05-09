@@ -69,11 +69,12 @@ class DensePhaseUNet(nn.Module):
     Dense U-Net for SHWFS -> phase regression.
     """
 
-    def __init__(self, in_chans=1, out_chans=1, base_ch=64):
+    def __init__(self, in_chans=1, out_chans=1, base_ch=64, nSubaps=32):
         super().__init__()
         self.in_chans = in_chans
         self.out_chans = out_chans
         self.base_ch = base_ch
+        self.nSubaps = nSubaps
 
         c1 = base_ch
         c2 = 2 * base_ch
@@ -81,17 +82,18 @@ class DensePhaseUNet(nn.Module):
         c4 = 8 * base_ch
         c5 = 16 * base_ch
 
-        # 64x64, 320x320
+        # 64x64, 128x128, 160x160, 256x256
         self.stem = ResBlock(in_chans, c1)
-        # 32x32, 160x160
+        # 32x32, 64x64, 80x80, 128x128
         self.down1 = DownBlock(c1, c2)
-        # 16x16, 80x80
+        # 16x16, 32x32, 40x40, 64x64
         self.down2 = DownBlock(c2, c3)
-        # 8x8, 40x40    
+        # 8x8, 16x16, 20x20, 32x32    
         self.down3 = DownBlock(c3, c4)
+        # 4x4, 8x8, 10x10, 16x16
         self.down4 = DownBlock(c4, c5)
 
-        #8x8 bottleneck 40x40 bottleneck
+        #4x4, 8x8, 10x10, 16x16 bottleneck
         self.bottleneck = ResBlock(c5, c5)
 
         #decoder
@@ -100,12 +102,38 @@ class DensePhaseUNet(nn.Module):
         self.up2 = UpBlock(c3, c2, c2)
         self.up1 = UpBlock(c2, c1, c1)
 
-        self.head = nn.Sequential(
-            ResBlock(c1, c1),
-            nn.Conv2d(c1, out_chans, kernel_size=1)
+        if nSubaps == 32:
+            self.head = nn.Sequential(
+                nn.Conv2d(c1, 16 * 5 * 5, kernel_size=3, padding=1),
+                nn.PixelShuffle(5),
+                nn.Conv2d(16, 16, kernel_size=4, stride=4),
+                nn.GELU(),
+                nn.Conv2d(16, 1, 3, padding=1)
             )
-        
-    def forward(self, x, pupil, out_h=None, out_w=None, fill_value=0.0):
+        elif nSubaps == 20:
+            self.head = nn.Sequential(
+                nn.Conv2d(c1, 16 * 2 * 2, kernel_size=3, padding=1),
+                nn.PixelShuffle(2),
+                nn.GELU(),
+                nn.Conv2d(16, 1, 3, padding=1)
+            )
+        elif nSubaps == 16:
+            self.head = nn.Sequential(
+                nn.Conv2d(c1, 16 * 5 * 5, kernel_size=3, padding=1),
+                nn.PixelShuffle(5),
+                nn.Conv2d(16, 16, kernel_size=2, stride=2),
+                nn.GELU(),
+                nn.Conv2d(16, 1, 3, padding=1)
+            )
+        elif nSubaps == 8:
+            self.head = nn.Sequential(
+                nn.Conv2d(c1, 16 * 5 * 5, kernel_size=3, padding=1),
+                nn.PixelShuffle(5),
+                nn.GELU(),
+                nn.Conv2d(16, 1, 3, padding=1)
+            )
+            
+    def forward(self, x, pupil, fill_value=0.0):
 
         s1 = self.stem(x)
         s2 = self.down1(s1)
@@ -122,8 +150,6 @@ class DensePhaseUNet(nn.Module):
 
         phase = self.head(y)
 
-        if out_h is not None and out_w is not None and phase.shape[-2:] != (out_h, out_w):
-            phase = F.interpolate(phase, size=(out_h, out_w), mode="bilinear", align_corners=False)
         if pupil.dim() == 2:
             pupil = pupil.unsqueeze(0)
         if pupil.dim() == 3:

@@ -174,7 +174,8 @@ class RotaryEmbedding(nn.Module):
         cos = emb.cos().unsqueeze(0).unsqueeze(0)
         sin = emb.sin().unsqueeze(0).unsqueeze(0)
         return x * cos.to(dtype=x.dtype) + rotate_half(x) * sin.to(dtype=x.dtype)
-    
+
+
 class FourierPosEmbed(nn.Module):
     """
     Fourier positional embedding using cell-center coordinates in [-1, 1].
@@ -651,6 +652,7 @@ class ViT5Block(nn.Module):
         x = x + self.ls2(self.mlp(self.norm2(x)))
         return x
 
+
 class ViT5encoder(nn.Module):
     def __init__(self, img_size, nSubaps, in_chans, embed_dim, depth, num_heads,
                  mlp_ratio=4.0, drop=0.0, attn_drop=0.0, num_registers=4,
@@ -731,6 +733,7 @@ class ViT5encoder(nn.Module):
             return patch_tokens, reg_tokens
         return patch_tokens
 
+
 class PupilQueryEmbed(nn.Module):
     """
     Query token = throughput value projection + Fourier positional embedding.
@@ -764,6 +767,7 @@ class PupilQueryEmbed(nn.Module):
         coords = self.query_coords.unsqueeze(0).expand(batch_size, -1, -1)
         valid = self.valid_base.unsqueeze(0).expand(batch_size, -1)
         return q, coords, valid, self.out_hw
+
 
 class ViT5decoder(nn.Module):
     def __init__(self, pupil_map, embed_dim, depth, num_heads, mlp_ratio=4.0,

@@ -12,6 +12,7 @@ def parse_args():
     p.add_argument("--mode", type=str, default="train",
                    choices=["train", "lr_range_test", "const_lr_sweep"])
     p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--nsubaps", type=int, required=True)
     p.add_argument("--val-batch-size", type=int, default=4,
                    help="validation batch size; can be smaller than training batch size")
     p.add_argument("--steps-per-epoch", type=int, default=2000)

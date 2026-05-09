@@ -151,7 +151,7 @@ def evaluate_small(
 
         with autocast_context(device, precision):
             if args.unet:
-                pred = model(frame, pupil_batch, H, W)
+                pred = model(frame, pupil_batch)
                 loss = F.mse_loss(pred, phase)
             elif args.densevit:
                 pred = model(frame)
@@ -215,14 +215,14 @@ def main():
     if args.unet:
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
-            model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=18)
+            model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=18, nSubaps=args.nsubaps)
             return model, pupil
     elif args.densevit:
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
             encoder = ViT5encoder(
-                img_size=256,
-                nSubaps=32,
+                img_size=args.nsubaps * 8,
+                nSubaps=args.nsubaps,
                 in_chans=1,
                 embed_dim=144,
                 depth=12,
@@ -465,7 +465,7 @@ def main():
 
             with autocast_context(device, args.precision):
                 if args.unet:
-                    pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
+                    pred = model(frame, pupil_batch)
                     raw_loss = F.mse_loss(pred, phase)
                     loss = raw_loss / args.grad_accum
                 elif args.densevit:
