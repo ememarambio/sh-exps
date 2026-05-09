@@ -117,7 +117,7 @@ def run_short_adamw_trial(model_ctor, args, device, lr, beta1, weight_decay):
 
         with autocast_context(device, args.precision):
             if args.unet:
-                pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
+                pred = model(frame, pupil_batch)
                 loss = F.mse_loss(pred, phase)
             elif args.densevit:
                 pred = model(frame)
@@ -291,7 +291,7 @@ def run_lr_range_test(model, pupil, optimizer, args, device):
 
             with autocast_context(device, args.precision):
                 if args.unet:
-                    pred = model(frame, pupil_batch, phase.shape[-2], phase.shape[-1])
+                    pred = model(frame, pupil_batch)
                     loss = F.mse_loss(pred, phase)
                 elif args.densevit:
                     pred = model(frame)
