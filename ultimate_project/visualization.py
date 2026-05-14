@@ -2,9 +2,11 @@
 import torch
 import matplotlib.pyplot as plt
 import numpy as np
+from pathlib import Path
 from ultimate_project.distributed import unwrap_model, make_batched_pupil
 from ultimate_project.precision import autocast_context
 from ultimate_project.metrics import calculate_rmse
+
 
 @torch.no_grad()
 def log_validation_figure_from_batch(writer, model, pupil, batch, device, global_step, args):
@@ -18,10 +20,17 @@ def log_validation_figure_from_batch(writer, model, pupil, batch, device, global
         pupil=pupil,
         device=device,
         example_idx=0,
+        global_step=global_step,
         args=args
     )
     writer.add_figure("val/dense_example", fig, global_step=global_step, close=True)
     writer.add_scalar("val/dense_rmse_subset", rmse, global_step)
+    if args.unet:
+        model="unet"
+    elif args.densevit:
+        model="vit"
+    else:
+        raise NotImplementedError
     plt.close(fig)
 
 def log_model_histograms(writer, model, global_step):
@@ -40,6 +49,7 @@ def show_batch_training(
     device,
     example_idx=0,
     fillvalue=0.0,
+    global_step=0,
     args=None,
 ):
     """
@@ -63,9 +73,9 @@ def show_batch_training(
 
     with autocast_context(device, args.precision):
         if args.unet:
-            preds = model(inputs_1, pupil_1, H, W, fill_value=fillvalue)
+            preds = model(frame, pupil_batch)
         elif args.densevit:
-            preds = model(inputs_1, pupil_1, fill_value=fillvalue)
+            preds = model(frame)
         else:
             preds = model(inputs_1, pupil_1, H, W, fill_value=fillvalue,
                          return_sparse=False)
@@ -109,13 +119,13 @@ def show_batch_training(
     im_in = ax_in.imshow(inp_np, cmap="gray")
     ax_in.set_title("SHWFS frame")
 
-    im_gt = ax_gt.imshow(gt_masked, vmin=vmin, vmax=vmax, cmap="viridis")
+    im_gt = ax_gt.imshow(gt_np, vmin=vmin, vmax=vmax, cmap="viridis")
     ax_gt.set_title("GT OPD")
 
-    im_pr = ax_pr.imshow(pr_masked, vmin=vmin, vmax=vmax, cmap="viridis")
+    im_pr = ax_pr.imshow(pr_np, vmin=vmin, vmax=vmax, cmap="viridis")
     ax_pr.set_title("Predicted OPD")
 
-    im_res = ax_res.imshow(res_masked, vmin=-rmax, vmax=rmax, cmap="RdBu_r")
+    im_res = ax_res.imshow(res_np, vmin=-rmax, vmax=rmax, cmap="RdBu_r")
     ax_res.set_title("Residual")
     ax_res.set_xlabel(f"RMSE = {rmse:.4f} microns")
 
@@ -124,6 +134,7 @@ def show_batch_training(
 
     cbar = fig.colorbar(im_gt, cax=cax)
     cbar.set_label("OPD micron")
+    plt.savefig(Path(args.savefigpath)/f"{args.nsubaps}x{args.nsubaps}_{model}_{global_step}.png")
 
     return fig, rmse
 

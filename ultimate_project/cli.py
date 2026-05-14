@@ -55,6 +55,8 @@ def parse_args():
                    help="Use a constant lr, only when resuming a run.")
     p.add_argument("--tb-logdir", type=str, default=None,
                    help="Tensorboard run logging directory. Used in training runs.")
+    p.add_argument("--savefigpath", type=str, default=None,
+                   help="Path to save training progress pngs. Only used in train mode.")
     # precision
     p.add_argument("--precision", type=str, default="bf16",
                    choices=["fp32", "fp16", "bf16"])
