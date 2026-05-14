@@ -585,7 +585,6 @@ def main():
                 pupil=pupil,
                 valloader=val_loader,
                 device=device,
-                precision=args.precision,
                 pbar=val_pbar,
                 main_process=main_process,
                 distributed=distributed,

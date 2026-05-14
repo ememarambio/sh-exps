@@ -13,6 +13,6 @@ def define_stats(args):
         INPUT_STD = float(parts[1].split(': ')[1])
 
 WAVELENGTH_UM     = 0.658
-LOG_SCALARS_EVERY = 500
-LOG_FIG_EVERY     = 2_000
+LOG_SCALARS_EVERY = 100
+LOG_FIG_EVERY     = 500
 LOG_HIST_EVERY    = 10_000
