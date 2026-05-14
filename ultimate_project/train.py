@@ -325,18 +325,18 @@ def main():
     writer = SummaryWriter(args.tb_logdir) if is_main_process(rank) else None
 
     if args.unet:
-        _unet = unwrap_model(model)
+        _unet = unwrap_model(model).to(dtype=torch.bfloat16)
         cfg = UNetProfilerFlopConfig(train_factor=3.0)
         counter = DensePhaseUNetProfilerFlopCounter(_unet, cfg)
         size = args.nsubaps * 8
-        x = torch.randn(args.batch_size, 1, size, size).to(device=_unet.device, dtype=_unet.dtype)
+        x = torch.randn(args.batch_size, 1, size, size).to(device=device, dtype=torch.bfloat16)
         logger = DensePhaseUNetTensorBoardLogger(model=_unet, writer=writer, x=x, pupil=pupil, cfg=cfg)
     elif args.densevit:
         _densevit = unwrap_model(model)
         cfg = DenseViT5FlopConfig(train_factor=3.0, count_softmax=False)
         counter = DenseViT5FlopCounter(_densevit, cfg)
         size = args.nsubaps * 8
-        x = torch.randn(args.batch_size, 1, size, size).to(device=_densevit.device, dtype=_densevit.dtype)
+        x = torch.randn(args.batch_size, 1, size, size).to(device=device)
         logger = DensePhaseUNetTensorBoardLogger(model=_densevit, writer=writer, x=x, pupil=pupil, cfg=cfg)
     else:
         raise NotImplementedError
