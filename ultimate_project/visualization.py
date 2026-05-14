@@ -25,12 +25,6 @@ def log_validation_figure_from_batch(writer, model, pupil, batch, device, global
     )
     writer.add_figure("val/dense_example", fig, global_step=global_step, close=True)
     writer.add_scalar("val/dense_rmse_subset", rmse, global_step)
-    if args.unet:
-        model="unet"
-    elif args.densevit:
-        model="vit"
-    else:
-        raise NotImplementedError
     plt.close(fig)
 
 def log_model_histograms(writer, model, global_step):
@@ -134,7 +128,13 @@ def show_batch_training(
 
     cbar = fig.colorbar(im_gt, cax=cax)
     cbar.set_label("OPD micron")
-    plt.savefig(Path(args.savefigpath)/f"{args.nsubaps}x{args.nsubaps}_{model}_{global_step}.png")
+    if args.unet:
+        name="unet"
+    elif args.densevit:
+        name="vit"
+    else:
+        raise NotImplementedError
+    plt.savefig(Path(args.savefigpath)/f"{args.nsubaps}x{args.nsubaps}_{name}_{global_step}.png")
 
     return fig, rmse
 
