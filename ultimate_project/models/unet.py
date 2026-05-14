@@ -3,7 +3,6 @@ import torch
 import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
-from .shvit import D4RTLikeEncoder, D4RTLikeDecoder, SHViT
 
 def _gn_groups(ch):
     for g in (16, 8, 4 ,2, 1):
@@ -191,49 +190,3 @@ def build_param_matched_unet(
             }
 
     return best_model, best_info
-
-def build_shvit_reference(pupil,):
-    encoder = D4RTLikeEncoder(
-        img_size=8*8,
-        nSubaps=8,
-        in_chans=1,
-        embed_dim=384,
-        depth=12,
-        num_heads=6,
-        mlp_ratio=4.0,
-        num_registers=4,
-        layerscale_init=1e-4,
-        rope_base=1e-4,
-        reg_rope_base=1e-3,
-    )
-    decoder = D4RTLikeDecoder(
-        encoder_embed_dim=384,
-        nSubaps=8,
-        embed_dim=192,
-        depth=4,
-        num_heads=6,
-        n_coords_diam=pupil.shape[-1],
-        local_context_dim=64,
-    )
-    return SHViT(encoder, decoder)
-
-
-def model_ctor():
-    pupil = torch.from_numpy(np.load("pupil.npy"))
-
-    ref_shvit = build_shvit_reference(pupil)
-    model, info = build_param_matched_unet(
-        ref_shvit,
-        in_chans=1,
-        out_chans=1,
-        base_candidates=(48, 56, 64, 72, 80, 88, 96),
-    )
-
-    print("Matched U-Net:", info)
-    return model, pupil    
-
-if __name__ == "__main__":
-    model, pupil = model_ctor()
-    x = torch.randn(1, 1, 64, 64)
-    out = model(x, pupil, out_w=320, out_h=320)
-    print("Output shape:", out.shape)

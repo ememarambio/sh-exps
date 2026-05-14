@@ -32,7 +32,13 @@ from ultimate_project.distributed import (
     make_batched_pupil,
     seed_everything,
 )
-from ultimate_project.flops import (compute_flops_per_update, flops_to_pfd, compute_unet_flops_per_update, compute_densevit5_flops_per_update)
+from ultimate_project.flops import (
+    UNetProfilerFlopConfig,
+    DensePhaseUNetProfilerFlopCounter,
+    DensePhaseUNetTensorBoardLogger,
+    DenseViT5FlopConfig,
+    DenseViT5FlopCounter,
+    DenseViT5TensorBoardLogger)
 from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
 from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
 from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
@@ -305,64 +311,6 @@ def main():
             find_unused_parameters=False,
         )
 
-    if args.unet:
-        _unet = unwrap_model(model)
-        flops_per_update = compute_unet_flops_per_update(
-                    batch_size=args.batch_size,
-                    grad_accum=args.grad_accum,
-                    image_size=256,
-                    in_chans=_unet.in_chans,
-                    out_chans=_unet.out_chans,
-                    base_ch=_unet.base_ch,
-                    levels=5,
-                    blocks_per_stage=1,
-                    bottleneck_blocks=2,
-                    up_mode="bilinear",
-                    norm=True,
-                    activation="gelu",
-                    pool_kind="avg",
-                    decoder_fuse="concat",
-                    stem_kernel_size=3,
-                    resblock_projection=False,
-                )
-    if args.densevit:
-        _densevit = unwrap_model(model)
-        flops_per_update = compute_densevit5_flops_per_update(
-            batch_size=args.batch_size,
-            grad_accum=args.grad_accum,
-            img_size=_densevit.encoder.img_size,
-            nSubaps=_densevit.encoder.nSubaps,
-            in_chans=_densevit.encoder.in_chans,
-            embed_dim=_densevit.encoder.embed_dim,
-            enc_depth=_densevit.encoder.depth,
-            num_registers=_densevit.encoder.num_registers,
-            enc_mlp_ratio=_densevit.encoder.mlp_ratio,
-            decoder_depth=_densevit.decoder.depth,
-            dec_mlp_ratio=_densevit.decoder.mlp_ratio,
-            out_h=_densevit.query_embed.out_hw[0],
-            out_w=_densevit.query_embed.out_hw[1],
-        )
-
-    else:
-        _enc = unwrap_model(model).encoder
-        _dec = unwrap_model(model).decoder
-        flops_per_update = compute_flops_per_update(
-            batch_size=args.batch_size,
-            grad_accum=args.grad_accum,
-            num_queries=512,
-            enc_embed_dim=_enc.patch_embed.embed_dim,
-            enc_depth=len(_enc.blocks),
-            enc_n_patches=_enc.patch_embed.num_patches,
-            enc_n_registers=_enc.num_registers,
-            dec_embed_dim=_dec.embed_dim,
-            dec_depth=len(_dec.blocks),
-            dec_n_mem=_enc.patch_embed.num_patches,
-            dec_n_registers=_dec.num_registers,
-            local_context_dim=_dec.query_builder.local_context.proj[0].in_features,
-        )
-
-    cumulative_flops = 0.0  
-
     loader = build_loader(args)
 
     val_loader = build_val_loader(args, distributed=distributed) if args.val_shards is not None else None
@@ -375,6 +323,23 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
     os.makedirs(args.tb_logdir, exist_ok=True)
     writer = SummaryWriter(args.tb_logdir) if is_main_process(rank) else None
+
+    if args.unet:
+        _unet = unwrap_model(model)
+        cfg = UNetProfilerFlopConfig(train_factor=3.0)
+        counter = DensePhaseUNetProfilerFlopCounter(_unet, cfg)
+        size = args.nsubaps * 8
+        x = torch.randn(args.batch_size, 1, size, size).to(device=_unet.device, dtype=_unet.dtype)
+        logger = DensePhaseUNetTensorBoardLogger(model=_unet, writer=writer, x=x, pupil=pupil, cfg=cfg)
+    elif args.densevit:
+        _densevit = unwrap_model(model)
+        cfg = DenseViT5FlopConfig(train_factor=3.0, count_softmax=False)
+        counter = DenseViT5FlopCounter(_densevit, cfg)
+        size = args.nsubaps * 8
+        x = torch.randn(args.batch_size, 1, size, size).to(device=_densevit.device, dtype=_densevit.dtype)
+        logger = DensePhaseUNetTensorBoardLogger(model=_densevit, writer=writer, x=x, pupil=pupil, cfg=cfg)
+    else:
+        raise NotImplementedError
 
     muon_optimizer, adamw_optimizer, muon_names, adamw_names = build_hybrid_optimizers(model, args)
 
@@ -426,7 +391,8 @@ def main():
         if not args.no_resume_opt:
             start_epoch = resume_state["start_epoch"]
             global_step = resume_state["global_step"]
-            cumulative_flops = resume_state["cumulative_flops"]
+            logger.cumulative_train_flops = resume_state["cumulative_flops"]
+            
 
     if distributed:
         dist.barrier()
@@ -534,20 +500,7 @@ def main():
                                     adamw_optimizer=adamw_optimizer,
                                     scaler=scaler,
                                     clip_grad=args.clip_grad,
-                                )
-                # if scaler.is_enabled():
-                #     if args.clip_grad > 0:
-                #         scaler.unscale_(adamw_optimizer)
-                #         scaler.unscale_(muon_optimizer)
-                #         torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
-                #     scaler.step(optimizer)
-                #     scaler.update()
-                # else:
-                #     if args.clip_grad > 0:
-                #         torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip_grad)
-                #     optimizer.step()
-
-                # optimizer.zero_grad(set_to_none=True)                    
+                                )                
 
                 updates_this_epoch += 1
 
@@ -555,18 +508,16 @@ def main():
                 accum_loss_sum.zero_()
                 accum_micro_steps = 0
 
-                # Compute accounting 
-                cumulative_flops += flops_per_update
-                petaflop_days = flops_to_pfd(cumulative_flops)  
-
                 loss_mean = reduce_mean(train_loss_update, distributed)
 
                 if main_process:
                     if global_step % LOG_SCALARS_EVERY == 0 or global_step == total_updates - 1:
                         writer.add_scalar("train/loss", loss_mean.item(), global_step)
                         writer.add_scalar("train/lr", step_lr, global_step)
+                        logger.log_step(global_step)
+                        petaflop_days = flops_to_pfd(logger.cumulative_train_flops)  
                         writer.add_scalar("compute/petaflop_days", petaflop_days, global_step)
-                        writer.add_scalar("train/loss_vs_compute", loss_mean.item(), int(petaflop_days * 1e6))
+                        writer.add_scalar("train/loss_vs_compute", loss_mean.item(), int(petaflop_days))
                         free_mem, total_mem = torch.cuda.mem_get_info()
                         writer.add_scalar("train/memory_gb", free_mem / 1e9, global_step )
 
@@ -654,7 +605,7 @@ def main():
             if main_process:
                 ckpt = os.path.join(args.outdir, f"epoch-{epoch:04d}.pt")
                 save_checkpoint(ckpt, model, muon_optimizer, adamw_optimizer, scheduler, scaler,
-                                epoch + 1, global_step, cumulative_flops)
+                                epoch + 1, global_step, logger.cumulative_train_flops)
             if distributed:
                 dist.barrier()
                 
