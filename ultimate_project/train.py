@@ -38,7 +38,9 @@ from ultimate_project.flops import (
     DensePhaseUNetTensorBoardLogger,
     DenseViT5FlopConfig,
     DenseViT5FlopCounter,
-    DenseViT5TensorBoardLogger)
+    DenseViT5TensorBoardLogger,
+    flops_to_pfd,
+    pfd_to_flops)
 from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
 from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
 from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
