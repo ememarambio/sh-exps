@@ -73,9 +73,9 @@ def show_batch_training(
 
     with autocast_context(device, args.precision):
         if args.unet:
-            preds = model(frame, pupil_batch)
+            preds = model(inputs_1, pupil_1)
         elif args.densevit:
-            preds = model(frame)
+            preds = model(inputs_1)
         else:
             preds = model(inputs_1, pupil_1, H, W, fill_value=fillvalue,
                          return_sparse=False)
