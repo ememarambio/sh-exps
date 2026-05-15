@@ -619,5 +619,5 @@ class DenseViT5TensorBoardLogger:
     @torch.no_grad()
     def log_step(self, global_step: int) -> Dict[str, Any]:
 
-        self.cumulative_train_flops += int(stats["train_flops"])
+        self.cumulative_train_flops += int(self.stats["train_flops"])
         self.writer.add_scalar(f"{self.prefix}/train_flops", self.cumulative_train_flops, global_step)
