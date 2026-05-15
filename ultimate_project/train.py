@@ -339,7 +339,7 @@ def main():
         counter = DenseViT5FlopCounter(_densevit, cfg)
         size = args.nsubaps * 8
         x = torch.randn(args.batch_size, 1, size, size).to(device=device)
-        logger = DensePhaseUNetTensorBoardLogger(model=_densevit, writer=writer, x=x, pupil=pupil, cfg=cfg)
+        logger = DenseViT5TensorBoardLogger(model=_densevit, writer=writer, x=x, pupil=pupil, cfg=cfg)
     else:
         raise NotImplementedError
 
@@ -519,7 +519,7 @@ def main():
                         logger.log_step(global_step)
                         petaflop_days = flops_to_pfd(logger.cumulative_train_flops)  
                         writer.add_scalar("compute/petaflop_days", petaflop_days, global_step)
-                        writer.add_scalar("train/loss_vs_compute", loss_mean.item(), int(petaflop_days))
+                        writer.add_scalar("train/loss_vs_compute", loss_mean.item(), petaflop_days)
                         free_mem, total_mem = torch.cuda.mem_get_info()
                         writer.add_scalar("train/memory_gb", free_mem / 1e9, global_step )
 

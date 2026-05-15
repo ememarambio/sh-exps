@@ -611,7 +611,6 @@ class DenseViT5TensorBoardLogger:
         self.counter = DenseViT5FlopCounter(model, cfg=cfg)
         self.writer = writer
         self.prefix = prefix.rstrip("/")
-        self.log_breakdown_every = int(log_breakdown_every)
 
         self.cumulative_train_flops = 0
         self.stats = self.counter.count_forward(x)
