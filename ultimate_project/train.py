@@ -339,7 +339,7 @@ def main():
         counter = DenseViT5FlopCounter(_densevit, cfg)
         size = args.nsubaps * 8
         x = torch.randn(args.batch_size, 1, size, size).to(device=device)
-        logger = DenseViT5TensorBoardLogger(model=_densevit, writer=writer, x=x, pupil=pupil, cfg=cfg)
+        logger = DenseViT5TensorBoardLogger(model=_densevit, writer=writer, x=x, cfg=cfg)
     else:
         raise NotImplementedError
 
