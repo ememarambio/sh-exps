@@ -43,7 +43,7 @@ from ultimate_project.flops import (
     pfd_to_flops)
 from ultimate_project.lr_search import run_lr_range_test, run_const_lr_sweep
 from ultimate_project.lr_schedules import linear_warmup_lr, linear_cooldown_lr
-from ultimate_project.metrics import calculate_rmse, reduce_mean, reduce_sum_count
+from ultimate_project.metrics import calculate_mse, reduce_mean, reduce_sum_count
 from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
 from ultimate_project.models.unet import DensePhaseUNet
 from ultimate_project.models.densevit import ViT5encoder, denseViT5
@@ -105,7 +105,7 @@ def evaluate_dense_rmse_subset(model, pupil, valloader, device,
             pred_dense = pred_dense.unsqueeze(1)
 
         for b in range(take):
-            rmses.append(calculate_rmse(pred_dense[b, 0], phase[b, 0], pupil))
+            rmses.append(torch.sqrt(calculate_mse(pred_dense[b, 0], phase[b, 0], pupil)).item())
 
         seen += take
 
@@ -117,25 +117,49 @@ def evaluate_dense_rmse_subset(model, pupil, valloader, device,
 
     return float(sum(rmses) / len(rmses))
 
+@torch.inference_mode()
+def evaluate_rmse(model, pupil, loader, device, precision,
+                  pbar=None, args=None):
+    """
+    Calculates RMS of the residuals of each predicted phase map compared to the ground truth.
+    Only considers valid pixels within the pupil.
+    Also calculates the marechal approximated strehl ratio.
+    """
+    model.eval()
+    pupil = pupil.to(device)
+    iterator = iter(loader)
+    pupil_batch = make_batched_pupil(pupil, args.batch_size)
+    save_path = Path(args.test_output_dir)
+    save_path.mkdir(parents=True, exist_ok=True)
+    for step, (frame, phase) in enumerate(iterator):
+        frame = frame.to(device, non_blocking=True)
+        phase = phase.to(device, non_blocking=True)
+        with autocast_context(device, precision):
+            if args.unet:
+                pred = model(frame, pupil_batch)
+            elif args.densevit:
+                pred = model(frame)
+            free_mem, total_mem = torch.cuda.mem_get_info()
+            batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
+            batch_rmse = torch.sqrt(batch_mse)  # in microns
+            batch_SR = torch.exp(-batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
+        np.save(save_path / f"mse_{step}.npy", batch_mse.cpu().numpy())
+        np.save(save_path / f"rmse_{step}.npy", batch_rmse.cpu().numpy())
+        np.save(save_path / f"SR_{step}.npy", batch_SR.cpu().numpy())
+        if pbar is not None and main_process:
+            pbar.set_postfix(f"mem={free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
+            pbar.update()
+
 def make_scaler(device, precision):
     # use GradScaler only for fp16
     enabled = (device.type == "cuda" and precision == "fp16")
     return torch.amp.GradScaler("cuda", enabled=enabled)
 
 @torch.no_grad()
-def evaluate_small(
-    model,
-    pupil,
-    valloader,
-    device,
-    dense_rmse_batches=1,
-    dense_rmse_samples=8,
-    run_dense=False,
-    pbar=None,
-    main_process=False,
-    distributed=False,
-    args=None
-):
+def evaluate_small(model, pupil, valloader, device,
+                   dense_rmse_batches=1, dense_rmse_samples=8,
+                   run_dense=False, pbar=None, main_process=False,
+                   distributed=False, args=None):
     if valloader is None:
         return None
     precision = args.precision
@@ -275,6 +299,28 @@ def main():
 
             model = SHViT(encoder, decoder)
             return model, pupil
+    if args.mode == "test":
+        model, pupil = model_ctor()
+        # load model weights from the specified checkpoint
+        load_checkpoint(path=args.testing_weights_path, model=model,
+                        loadoptimizer=False, loadscheduler=False, loadscaler=False)
+        model.to(device)
+        model.eval()
+        test_pbar = tqdm(
+                total=(500 * 700) // args.val_batch_size,
+                desc="testing",
+                disable=args.no_tqdm,
+                dynamic_ncols=True,
+                mininterval=args.tqdm_mininterval,
+                leave=True,
+            )
+
+        evaluate_rmse(model, pupil, build_val_loader(args, distributed=distributed),
+                      device, args.precision, pbar=test_pbar, args=args)
+        if main_process:
+            if test_pbar is not None:
+                    test_pbar.close()
+        return
 
     if args.mode == "lr_range_test":
         if world_size != 1:

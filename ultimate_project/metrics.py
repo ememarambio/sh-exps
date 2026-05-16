@@ -2,7 +2,7 @@
 import torch
 
 @torch.no_grad()
-def calculate_rmse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> float:
+def calculate_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> float:
     # Ensure mask is boolean and on same device as pred
     mask_bool = mask.to(device=pred.device).to(torch.bool)
 
@@ -23,8 +23,9 @@ def calculate_rmse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor)
     else:
         raise ValueError(f"Unsupported pred tensor shape: {pred.shape}")
 
-    res = pred_valid - target_valid
-    return torch.sqrt(torch.mean(res ** 2)).item()
+    opl = pred_valid - target_valid
+    delta_opl2 = torch.mean(torch.square(opl), dim=[-1, -2]) - torch.square(torch.mean(opl, dim=[-1, -2]))
+    return delta_opl2.item()
 
 @torch.no_grad()
 def reduce_mean(value, distributed):

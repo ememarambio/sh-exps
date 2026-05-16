@@ -10,7 +10,7 @@ def parse_args():
     p.add_argument("--val-shards", type=str, default=None,
                    help="validation shards for LR test / short sweeps")
     p.add_argument("--mode", type=str, default="train",
-                   choices=["train", "lr_range_test", "const_lr_sweep"])
+                   choices=["train", "lr_range_test", "const_lr_sweep", "test"])
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--nsubaps", type=int, required=True)
     p.add_argument("--val-batch-size", type=int, default=4,
@@ -34,7 +34,7 @@ def parse_args():
                    help="Use denseViT architecture instead of SHViT")
     p.add_argument("--no-tqdm", action="store_true",
                    help="disable tqdm progress bars")
-    p.add_argument("--tqdm-mininterval", type=float, default=1.5,
+    p.add_argument("--tqdm-mininterval", type=float, default=5,
                    help="minimum seconds between tqdm refreshes")
     p.add_argument("--cooldown-steps", type=int, default=0,
                    help="Number of steps at end of training to linearly cooldown LR to zero.")
@@ -57,6 +57,8 @@ def parse_args():
                    help="Tensorboard run logging directory. Used in training runs.")
     p.add_argument("--savefigpath", type=str, default=None,
                    help="Path to save training progress pngs. Only used in train mode.")
+    p.add_argument("--testing-weights-path", type=str, default=None,
+                   help="Path to model weights checkpoint for testing. Only used in test mode.")
     # precision
     p.add_argument("--precision", type=str, default="bf16",
                    choices=["fp32", "fp16", "bf16"])
