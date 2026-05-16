@@ -159,7 +159,7 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
             i += 1
             j = 0
         if pbar is not None and main_process:
-            pbar.set_postfix(f"mem={free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
+            pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()
 
 def make_scaler(device, precision):
