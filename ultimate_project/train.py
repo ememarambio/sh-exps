@@ -132,6 +132,11 @@ def evaluate_rmse(model, pupil, loader, device, precision,
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
     save_path = Path(args.test_output_dir)
     save_path.mkdir(parents=True, exist_ok=True)
+    mses = np.zeros(100)
+    rmses = np.zeros(100)
+    srs = np.zeros(100)
+    i = 0
+    j = 0
     for step, (frame, phase) in enumerate(iterator):
         frame = frame.to(device, non_blocking=True)
         phase = phase.to(device, non_blocking=True)
@@ -144,9 +149,16 @@ def evaluate_rmse(model, pupil, loader, device, precision,
             batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
             batch_rmse = torch.sqrt(batch_mse)  # in microns
             batch_SR = torch.exp(-batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
-        np.save(save_path / f"mse_{step}.npy", batch_mse.cpu().numpy())
-        np.save(save_path / f"rmse_{step}.npy", batch_rmse.cpu().numpy())
-        np.save(save_path / f"SR_{step}.npy", batch_SR.cpu().numpy())
+            mses[j] = batch_mse.item().item()
+            rmses[j] = batch_rmse.item()
+            srs[j] = batch_SR.item()
+            j += 1
+        if (step + 1) % 100 == 0:
+            np.save(save_path / f"mse_{i}.npy", mses)
+            np.save(save_path / f"rmse_{i}.npy", rmses)
+            np.save(save_path / f"SR_{i}.npy", srs)
+            i += 1
+            j = 0
         if pbar is not None and main_process:
             pbar.set_postfix(f"mem={free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()

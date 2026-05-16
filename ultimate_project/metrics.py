@@ -6,6 +6,7 @@ def calculate_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) 
     # Ensure mask is boolean and on same device as pred
     mask_bool = mask.to(device=pred.device).to(torch.bool)
 
+    assert pred.shape[0] == 1, f"For now, batch size is exclusively 1. Got pred.shape[0]={pred.shape[0]}"
     B = pred.shape[0]
     # Support both (B, C, H, W) and (B, H, W) pred/target shapes
     if pred.dim() == 4:
@@ -24,7 +25,7 @@ def calculate_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) 
         raise ValueError(f"Unsupported pred tensor shape: {pred.shape}")
 
     opl = pred_valid - target_valid
-    delta_opl2 = torch.mean(torch.square(opl), dim=[-1, -2]) - torch.square(torch.mean(opl, dim=[-1, -2]))
+    delta_opl2 = torch.mean(torch.square(opl)) - torch.square(torch.mean(opl))
     return delta_opl2.item()
 
 @torch.no_grad()
