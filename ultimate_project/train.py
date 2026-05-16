@@ -118,7 +118,7 @@ def evaluate_dense_rmse_subset(model, pupil, valloader, device,
     return float(sum(rmses) / len(rmses))
 
 @torch.inference_mode()
-def evaluate_rmse(model, pupil, loader, device, precision,
+def evaluate_rmse(model, pupil, loader, device, precision, main_process=False,
                   pbar=None, args=None):
     """
     Calculates RMS of the residuals of each predicted phase map compared to the ground truth.
