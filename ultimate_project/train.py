@@ -118,7 +118,7 @@ def evaluate_dense_rmse_subset(model, pupil, valloader, device,
     return float(sum(rmses) / len(rmses))
 
 @torch.inference_mode()
-def evaluate_rmse(model, pupil, loader, device, precision, main_process=False,
+def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
                   pbar=None, args=None):
     """
     Calculates RMS of the residuals of each predicted phase map compared to the ground truth.
@@ -131,9 +131,9 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=False,
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
     save_path = Path(args.test_output_dir)
     save_path.mkdir(parents=True, exist_ok=True)
-    mses = np.zeros(100)
-    rmses = np.zeros(100)
-    srs = np.zeros(100)
+    mses = np.zeros(500)
+    rmses = np.zeros(500)
+    srs = np.zeros(500)
     i = 0
     j = 0
     for step, (frame, phase) in enumerate(iterator):
@@ -152,7 +152,7 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=False,
             rmses[j] = batch_rmse.item()
             srs[j] = batch_SR.item()
             j += 1
-        if (step + 1) % 100 == 0:
+        if (step + 1) % 500 == 0:
             np.save(save_path / f"mse_{i}.npy", mses)
             np.save(save_path / f"rmse_{i}.npy", rmses)
             np.save(save_path / f"SR_{i}.npy", srs)
