@@ -9,6 +9,10 @@ def parse_args():
                    help="Path to a txt file containing the mean and std of the WDS dataset training split")
     p.add_argument("--val-shards", type=str, default=None,
                    help="validation shards for LR test / short sweeps")
+    p.add_argument("--test-shards", type=str, default=None,
+                   help="test shards for final evaluation of best model")
+    p.add_argument("--test-output-dir", type=str, default="test_results",
+                   help="Directory to save test results")
     p.add_argument("--mode", type=str, default="train",
                    choices=["train", "lr_range_test", "const_lr_sweep", "test"])
     p.add_argument("--batch-size", type=int, default=32)

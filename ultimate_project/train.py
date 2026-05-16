@@ -307,7 +307,7 @@ def main():
         model.to(device)
         model.eval()
         test_pbar = tqdm(
-                total=(500 * 700) // args.val_batch_size,
+                total=(500 * 700) // args.batch_size,
                 desc="testing",
                 disable=args.no_tqdm,
                 dynamic_ncols=True,
@@ -315,7 +315,7 @@ def main():
                 leave=True,
             )
 
-        evaluate_rmse(model, pupil, build_val_loader(args, distributed=distributed),
+        evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
                       device, args.precision, pbar=test_pbar, args=args)
         if main_process:
             if test_pbar is not None:

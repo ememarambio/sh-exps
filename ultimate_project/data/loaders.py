@@ -93,3 +93,35 @@ def build_val_loader(args, distributed=False):
         kwargs["prefetch_factor"] = 2
 
     return wds.WebLoader(dataset, **kwargs)
+
+def build_test_loader(args, distributed=False):
+    if args.test_shards is None:
+        return None
+
+    dataset_kwargs = dict(
+        urls=args.test_shards,
+        resampled=False,
+        shardshuffle=False,
+    )
+
+    if distributed:
+        dataset_kwargs["nodesplitter"] = wds.split_by_node
+        dataset_kwargs["workersplitter"] = wds.split_by_worker
+
+    dataset = (
+        wds.WebDataset(**dataset_kwargs)
+        .map(decode_with_tf)
+        .batched(args.batch_size, partial=False)
+    )
+
+    kwargs = dict(
+        batch_size=None,
+        shuffle=False,
+        num_workers=max(1, min(args.num_workers, 2)),
+        pin_memory=True,
+        persistent_workers=(args.num_workers > 0),
+    )
+    if kwargs["num_workers"] > 0:
+        kwargs["prefetch_factor"] = 2
+
+    return wds.WebLoader(dataset, **kwargs)
