@@ -5,7 +5,7 @@ import numpy as np
 from pathlib import Path
 from ultimate_project.distributed import unwrap_model, make_batched_pupil
 from ultimate_project.precision import autocast_context
-from ultimate_project.metrics import calculate_rmse
+from ultimate_project.metrics import calculate_mse
 
 
 @torch.no_grad()
@@ -103,7 +103,7 @@ def show_batch_training(
     vmin = float(min(valid_gt.min(), valid_pr.min()))
     vmax = float(max(valid_gt.max(), valid_pr.max()))
     rmax = float(np.max(np.abs(valid_res)))
-    rmse = calculate_rmse(pr.unsqueeze(0), gt.unsqueeze(0), pupil_cpu)
+    rmse = torch.sqrt(calculate_mse(pr.unsqueeze(0), gt.unsqueeze(0), pupil_cpu).item())
 
     fig, axes = plt.subplots(1, 5, figsize=(18, 4.5),
         gridspec_kw={"width_ratios": [1, 1, 1, 1, 0.06]})
