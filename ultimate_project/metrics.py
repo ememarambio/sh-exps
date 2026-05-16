@@ -26,7 +26,7 @@ def calculate_mse(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) 
 
     opl = pred_valid - target_valid
     delta_opl2 = torch.mean(torch.square(opl)) - torch.square(torch.mean(opl))
-    return delta_opl2.item()
+    return delta_opl2
 
 @torch.no_grad()
 def reduce_mean(value, distributed):
