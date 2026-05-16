@@ -148,7 +148,7 @@ def evaluate_rmse(model, pupil, loader, device, precision,
             batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
             batch_rmse = torch.sqrt(batch_mse)  # in microns
             batch_SR = torch.exp(-batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
-            mses[j] = batch_mse.item().item()
+            mses[j] = batch_mse.item()
             rmses[j] = batch_rmse.item()
             srs[j] = batch_SR.item()
             j += 1
