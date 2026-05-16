@@ -65,6 +65,7 @@ from ultimate_project.visualization import (
     show_batch_training,
     log_line,
 )
+from pathlib import Path
 
 @torch.no_grad()
 def evaluate_dense_rmse_subset(model, pupil, valloader, device,
