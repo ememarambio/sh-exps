@@ -21,7 +21,7 @@ from ultimate_project.checkpoints import (
     load_checkpoint,
     save_checkpoint,
 )
-from ultimate_project.data.loaders import build_loader, build_train_loader, build_val_loader
+from ultimate_project.data.loaders import build_loader, build_train_loader, build_val_loader, build_test_loader
 from ultimate_project.distributed import (
     setup_distributed,
     cleanup_distributed,
