@@ -12,9 +12,8 @@ from torch.utils.tensorboard import SummaryWriter
 from itertools import islice
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-
 from ultimate_project.cli import parse_args
-from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY, define_stats
+from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY, define_stats, WAVELENGTH_UM
 from ultimate_project.checkpoints import (
     find_latest_checkpoint,
     resolve_resume_path,
