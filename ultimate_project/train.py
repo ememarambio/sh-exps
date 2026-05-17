@@ -329,9 +329,8 @@ def main():
 
         evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
                       device, args.precision, pbar=test_pbar, args=args)
-        if main_process:
-            if test_pbar is not None:
-                    test_pbar.close()
+        if test_pbar is not None:
+            test_pbar.close()
         return
 
     if args.mode == "lr_range_test":
