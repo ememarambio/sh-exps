@@ -103,7 +103,7 @@ def show_batch_training(
     vmin = float(min(valid_gt.min(), valid_pr.min()))
     vmax = float(max(valid_gt.max(), valid_pr.max()))
     rmax = float(np.max(np.abs(valid_res)))
-    rmse = torch.sqrt(calculate_mse(pr.unsqueeze(0), gt.unsqueeze(0), pupil_cpu).item())
+    rmse = torch.sqrt(calculate_mse(pr.unsqueeze(0), gt.unsqueeze(0), pupil_cpu))
 
     fig, axes = plt.subplots(1, 5, figsize=(18, 4.5),
         gridspec_kw={"width_ratios": [1, 1, 1, 1, 0.06]})
