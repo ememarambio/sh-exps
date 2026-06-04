@@ -7,7 +7,8 @@ def parse_args():
     # linear model testing
     p.add_argument("--linear", action="store_true",
                    help="Use linear MAP reconstructor for testing")
-    p.add_argument("--calib-shards", type=str)
+    p.add_argument("--calib-shards", type=str, default=None,
+                   help="shards for interaction matrix")
     # general
     p.add_argument("--shards", type=str, required=True)
     p.add_argument("--path-to-wds-stats", type=str, required=True,

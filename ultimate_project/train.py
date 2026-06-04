@@ -295,7 +295,7 @@ def main():
             # pupil for bg flux
             shpupil = resizer(pupil.unsqueeze(0)).squeeze() > 0.5
 
-            calib_loader = build_linear_calib_loader(args.calib_shards)
+            calib_loader = build_linear_calib_loader(args)
             template_frame = calculate_average_frame(calib_loader)
             template = extract_subapertures(args.nsubaps, template_frame)
             WCoG = SHWFSWeightedCentroid(template, sigma_ron=1.6, subap_mask=shpupil.flatten(), device=device)
