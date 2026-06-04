@@ -7,13 +7,13 @@ import numpy as np
 import time
 import torch.distributed as dist
 import torch.nn.functional as F
-
 import poppy
 import astropy.units as u
 from tqdm.auto import tqdm
 from torch.utils.tensorboard import SummaryWriter
 from itertools import islice
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torchvision.transforms import Resize, InterpolationMode
 
 from ultimate_project.cli import parse_args
 from ultimate_project.constants import LOG_FIG_EVERY, LOG_HIST_EVERY, LOG_SCALARS_EVERY, define_stats, WAVELENGTH_UM
