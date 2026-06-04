@@ -8,8 +8,7 @@ import matplotlib.pyplot as plt
 import tqdm.auto as tqdm
 import webdataset as wds
 import io
-import poppy
-import astropy.units as u
+
 from scipy.special import kv, gamma
 from scipy.spatial.distance import cdist
 from functools import partial
