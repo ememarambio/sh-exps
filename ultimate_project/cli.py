@@ -4,6 +4,11 @@ import argparse
 
 def parse_args():
     p = argparse.ArgumentParser()
+    # linear model testing
+    p.add_argument("--linear", action="store_true",
+                   help="Use linear MAP reconstructor for testing")
+    p.add_argument("--calib-shards", type=str)
+    # general
     p.add_argument("--shards", type=str, required=True)
     p.add_argument("--path-to-wds-stats", type=str, required=True,
                    help="Path to a txt file containing the mean and std of the WDS dataset training split")

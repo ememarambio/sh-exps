@@ -20,7 +20,14 @@ from ultimate_project.checkpoints import (
     load_checkpoint,
     save_checkpoint,
 )
-from ultimate_project.data.loaders import build_loader, build_train_loader, build_val_loader, build_test_loader
+from ultimate_project.data.loaders import (
+    build_loader,
+    build_train_loader,
+    build_val_loader,
+    build_test_loader,
+    build_linear_test_loader,
+    build_linear_calib_loader
+    )
 from ultimate_project.distributed import (
     setup_distributed,
     cleanup_distributed,
@@ -46,6 +53,14 @@ from ultimate_project.metrics import calculate_mse, reduce_mean, reduce_sum_coun
 from ultimate_project.models.shvit import SHViT, D4RTLikeEncoder, D4RTLikeDecoder
 from ultimate_project.models.unet import DensePhaseUNet
 from ultimate_project.models.densevit import ViT5encoder, denseViT5
+from ultimate_project.models.linear import (
+    calculate_average_frame,
+    extract_subapertures,
+    distance_matrix,
+    cov_matrix,
+    SHWFSModalMAPLiveReconstructor,
+    SHWFSWeightedCentroid,
+    ) 
 from ultimate_project.optimizers import (
     set_lr,
     get_lr,
@@ -255,8 +270,118 @@ def main():
 
     distributed, rank, local_rank, world_size, device = setup_distributed()
     seed_everything(args.seed, rank)
-   
-    if args.unet:
+    if args.linear:
+        def model_ctor():
+            #IRCS+AO188 pupil parameters
+            sp_offset = 1.278  # Spider offset [m]
+            sp_angle = 51.75   # Spider angle [deg]
+            sp_thick = 0.224   # Spider thickness [m]
+
+            # Subaru IRCS+AO188
+            ap = poppy.CircularAperture(radius=7.92223/2.0*u.m)
+            sec = poppy.AsymmetricSecondaryObscuration(
+                    secondary_radius=2.59767/2.0*u.m,
+                    support_angle=(90-sp_angle, 90+sp_angle, 270-sp_angle, 270+sp_angle),
+                    support_width=[sp_thick, sp_thick, sp_thick, sp_thick],
+                    support_offset_x=[-sp_offset/2., -sp_offset/2., sp_offset/2., sp_offset/2.])
+            pupil = poppy.CompoundAnalyticOptic(opticslist=[ap,sec], name='AO188+IRCS')
+            mask = pupil.sample(npix=320, grid_size=7.92223, what='amplitude')
+            pupil = torch.from_numpy(mask).to(device)
+
+            resizer = Resize(size=(args.nsubaps, args.nsubaps), interpolation=InterpolationMode.BILINEAR)
+            # pupil for bg flux
+            shpupil = resizer(pupil.unsqueeze(0)).squeeze() > 0.5
+
+            calib_loader = build_linear_calib_loader(args.calib_shards)
+            template_frame = calculate_average_frame(calib_loader)
+            template = extract_subapertures(args.nsubaps, template_frame)
+            WCoG = SHWFSWeightedCentroid(template, sigma_ron=1.6, subap_mask=shpupil.flatten(), device=device)
+            low_res_N = 64
+            dx = 7.92223 / 320
+            dx_low = dx * (mask.shape[-1] / low_res_N)
+            mask_low = F.interpolate(torch.from_numpy(mask).to(device).unsqueeze(0).unsqueeze(0),
+                         size=(low_res_N, low_res_N), mode="bilinear").squeeze() > 0
+             # Extract physical coordinates for active pixels
+            y_idx_low, x_idx_low = torch.where(mask_low)
+            x_phys_low = (x_idx_low - low_res_N // 2) * dx_low
+            y_phys_low = (y_idx_low - low_res_N // 2) * dx_low
+            # compute downsampled distance
+            r_matrix_low = torch.sqrt(
+                    (x_phys_low.unsqueeze(1) - x_phys_low.unsqueeze(0))**2 + 
+                    (y_phys_low.unsqueeze(1) - y_phys_low.unsqueeze(0))**2
+                ).to(torch.float64)
+
+            C_low = cov_matrix(r_matrix_low, r0=0.118, L0=20)
+
+            # Piston carries massive variance that drowns out higher order modes.
+            # We analytically project it out to stabilize the numerical solver.
+            C_mean_row = C_low.mean(dim=0, keepdim=True)
+            C_mean_col = C_low.mean(dim=1, keepdim=True)
+            C_mean_all = C_low.mean()
+
+            C_low_centered = C_low - C_mean_row - C_mean_col + C_mean_all
+
+            eigenvalues_low, eigenvectors_low = torch.linalg.eigh(C_low_centered)
+            idx_sort = torch.argsort(eigenvalues_low, descending=True)
+            num_modes = 1000
+            eigenvalues_low = eigenvalues_low[idx_sort][:num_modes]
+            eigenvectors_low = eigenvectors_low[:, idx_sort][:, :num_modes]
+
+            kl_modes_2d = torch.zeros((num_modes, 64, 64), device=device, dtype=torch.float32)
+            for idx in range(num_modes):
+                kl_modes_2d[idx, mask_low] = eigenvectors_low[:, idx]
+
+            # Nystrom extension to high res grid
+            y_idx_high, x_idx_high = torch.where(torch.from_numpy(mask).to("cuda"))
+            x_phys_high = (x_idx_high - mask.shape[-1] // 2) * dx
+            y_phys_high = (y_idx_high - mask.shape[-1] // 2) * dx
+
+            # cross covariance
+            #distance between every high res pixel and every low res pixel
+            r_cross = torch.sqrt(
+                    (x_phys_high.unsqueeze(1) - x_phys_low.unsqueeze(0))**2 + 
+                    (y_phys_high.unsqueeze(1) - y_phys_low.unsqueeze(0))**2
+                )
+
+            C_cross = cov_matrix(r_cross, r0=0.118, L0=20)
+
+            C_cross_mean_col = C_cross.mean(dim=1, keepdim=True) # E_low [N_high, 1]
+            C_cross_mean_row = C_cross.mean(dim=0, keepdim=True) # E_high [1, N_low]
+            C_cross_mean_all = C_cross.mean()
+
+            C_cross_centered = C_cross - C_cross_mean_col - C_cross_mean_row + C_cross_mean_all
+
+            # nystrom formula = Phi_high = C_cross @ Phi_low @ diag(1 / lambda_low)
+            torch.cuda.empty_cache()
+            eigenvectors = torch.matmul(C_cross_centered, eigenvectors_low  / eigenvalues_low.unsqueeze(0))
+            torch.cuda.empty_cache()
+            # Ensure perfect discrete orthonormality on the high-res grid using QR
+            Q, R_matrix = torch.linalg.qr(eigenvectors)
+
+            # 2. Calculate the grid resolution ratio
+            downsample_ratio = mask.shape[-1] / low_res_N  # e.g., 320 / 64 = 5
+
+            # 3. Scale the low-res eigenvalues to the high-res grid (in rad^2)
+            eigenvalues_rad2 = eigenvalues_low * (downsample_ratio ** 2)
+
+            # 4. Convert the variances from rad^2 to microns^2 to match your OPD reconstructor
+            conversion_factor = (WAVELENGTH_UM / (2 * torch.pi)) ** 2
+            eigenvalues_um2 = eigenvalues_rad2 * conversion_factor
+
+            # Assign the corrected, decaying prior variances
+            eigenvalues = eigenvalues_um2
+            N = 320
+            kl_modes_2d = torch.zeros((num_modes, N, N), device=device, dtype=torch.float32)
+            for idx in range(num_modes):
+                kl_modes_2d[idx, mask > 0] = Q[:, idx]
+
+            R = SHWFSModalMAPLiveReconstructor(calib_loader,
+                kl_modes=kl_modes_2d,
+                variances=eigenvalues,
+                wfs=WCoG, mask=torch.from_numpy(mask).to(device))
+            return R, pupil
+
+    elif args.unet:
         def model_ctor():
             pupil = torch.from_numpy(np.load("pupil.npy"))
             model = DensePhaseUNet(in_chans=1, out_chans=1, base_ch=18, nSubaps=args.nsubaps)
@@ -314,23 +439,28 @@ def main():
     if args.mode == "test":
         model, pupil = model_ctor()
         # load model weights from the specified checkpoint
-        load_checkpoint(path=args.testing_weights_path, model=model,
-                        loadoptimizer=False, loadscheduler=False, loadscaler=False)
-        model.to(device)
-        model.eval()
         test_pbar = tqdm(
-                total=(500 * 700) // args.batch_size,
-                desc="testing",
-                disable=args.no_tqdm,
-                dynamic_ncols=True,
-                mininterval=args.tqdm_mininterval,
-                leave=True,
-            )
-
-        evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
-                      device, args.precision, pbar=test_pbar, args=args)
-        if test_pbar is not None:
-            test_pbar.close()
+                    total=(500 * 700) // args.batch_size,
+                    desc="testing",
+                    disable=args.no_tqdm,
+                    dynamic_ncols=True,
+                    mininterval=args.tqdm_mininterval,
+                    leave=True,
+                )
+        if not args.linear:
+            load_checkpoint(path=args.testing_weights_path, model=model,
+                            loadoptimizer=False, loadscheduler=False, loadscaler=False)
+            model.to(device)
+            model.eval()
+            evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
+                        device, args.precision, pbar=test_pbar, args=args)
+            if test_pbar is not None:
+                test_pbar.close()
+        else:
+            model.to(device)
+            mode.eval()
+            evaluate_rmse(model, pupil, build_linear_test_loader(args, distributed=distributed),
+                        device, args.precision, pbar=test_pbar, args=args)            
         return
 
     if args.mode == "lr_range_test":
