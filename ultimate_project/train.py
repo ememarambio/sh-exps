@@ -461,7 +461,7 @@ def main():
                 test_pbar.close()
         else:
             model.to(device)
-            mode.eval()
+            model.eval()
             evaluate_rmse(model, pupil, build_linear_test_loader(args, distributed=distributed),
                         device, args.precision, pbar=test_pbar, args=args)            
         return
