@@ -144,7 +144,7 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
     Also calculates the marechal approximated strehl ratio.
     """
     model.eval()
-    pupil = pupil.to(device)
+    pupil = pupil.to(device).unsqueeze(1)
     iterator = iter(loader)
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
     save_path = Path(args.test_output_dir)
