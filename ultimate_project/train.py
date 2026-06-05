@@ -275,6 +275,7 @@ def main():
     seed_everything(args.seed, rank)
     if args.linear:
         def model_ctor():
+            print("Defining pupil")
             #IRCS+AO188 pupil parameters
             sp_offset = 1.278  # Spider offset [m]
             sp_angle = 51.75   # Spider angle [deg]
@@ -294,7 +295,7 @@ def main():
             resizer = Resize(size=(args.nsubaps, args.nsubaps), interpolation=InterpolationMode.BILINEAR)
             # pupil for bg flux
             shpupil = resizer(pupil.unsqueeze(0)).squeeze() > 0.5
-
+            print("building calib template")
             calib_loader = build_linear_calib_loader(args)
             template_frame = calculate_average_frame(calib_loader)
             template = extract_subapertures(args.nsubaps, template_frame)
@@ -313,7 +314,7 @@ def main():
                     (x_phys_low.unsqueeze(1) - x_phys_low.unsqueeze(0))**2 + 
                     (y_phys_low.unsqueeze(1) - y_phys_low.unsqueeze(0))**2
                 ).to(torch.float64)
-
+            print("computing low res cov matrix")
             C_low = cov_matrix(r_matrix_low, r0=0.118, L0=20)
 
             # Piston carries massive variance that drowns out higher order modes.
@@ -323,7 +324,7 @@ def main():
             C_mean_all = C_low.mean()
 
             C_low_centered = C_low - C_mean_row - C_mean_col + C_mean_all
-
+            print("computing kl modes low res")
             eigenvalues_low, eigenvectors_low = torch.linalg.eigh(C_low_centered)
             idx_sort = torch.argsort(eigenvalues_low, descending=True)
             num_modes = 1000
@@ -345,7 +346,7 @@ def main():
                     (x_phys_high.unsqueeze(1) - x_phys_low.unsqueeze(0))**2 + 
                     (y_phys_high.unsqueeze(1) - y_phys_low.unsqueeze(0))**2
                 )
-
+            print("computing high res covariance matrix")
             C_cross = cov_matrix(r_cross, r0=0.118, L0=20)
 
             C_cross_mean_col = C_cross.mean(dim=1, keepdim=True) # E_low [N_high, 1]
@@ -353,7 +354,7 @@ def main():
             C_cross_mean_all = C_cross.mean()
 
             C_cross_centered = C_cross - C_cross_mean_col - C_cross_mean_row + C_cross_mean_all
-
+            print("computing high res kl modes")
             # nystrom formula = Phi_high = C_cross @ Phi_low @ diag(1 / lambda_low)
             torch.cuda.empty_cache()
             eigenvectors = torch.matmul(C_cross_centered, eigenvectors_low  / eigenvalues_low.unsqueeze(0))
@@ -377,7 +378,7 @@ def main():
             kl_modes_2d = torch.zeros((num_modes, N, N), device=device, dtype=torch.float32)
             for idx in range(num_modes):
                 kl_modes_2d[idx, mask > 0] = Q[:, idx]
-
+            print("building reconstructor")
             R = SHWFSModalMAPLiveReconstructor(calib_loader,
                 kl_modes=kl_modes_2d,
                 variances=eigenvalues,
