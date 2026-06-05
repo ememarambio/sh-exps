@@ -162,6 +162,8 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
                 pred = model(frame, pupil_batch)
             elif args.densevit:
                 pred = model(frame)
+            elif args.linear:
+                _, pred = model(frame)
             free_mem, total_mem = torch.cuda.mem_get_info()
             batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
             batch_rmse = torch.sqrt(batch_mse)  # in microns
@@ -463,6 +465,7 @@ def main():
         else:
             model.to(device)
             model.eval()
+            print("evaluating rmse")
             evaluate_rmse(model, pupil, build_linear_test_loader(args, distributed=distributed),
                         device, args.precision, pbar=test_pbar, args=args)            
         return

@@ -9,6 +9,8 @@ def parse_args():
                    help="Use linear MAP reconstructor for testing")
     p.add_argument("--calib-shards", type=str, default=None,
                    help="shards for interaction matrix")
+    p.add_argument("--calib-batch-size", type=int,
+                   help="batch size for calibration of interaction matrix")
     # general
     p.add_argument("--shards", type=str, required=True)
     p.add_argument("--path-to-wds-stats", type=str, required=True,

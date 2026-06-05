@@ -177,7 +177,7 @@ def build_linear_calib_loader(args, distributed=False):
     dataset = (
         wds.WebDataset(**dataset_kwargs)
         .map(decode_with_tf_onlyout)
-        .batched(args.batch_size, partial=False)
+        .batched(args.calib_batch_size, partial=False)
     )
 
     kwargs = dict(
