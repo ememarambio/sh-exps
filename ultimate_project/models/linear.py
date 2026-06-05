@@ -404,7 +404,8 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
             full_frames = full_frames.squeeze(1)
             
         s = self.wfs(full_frames, return_shift=True)
-        s_reordered = s.permute(0, 2, 1).reshape(32, -1)
+        B = s.shape[0]
+        s_reordered = s.permute(0, 2, 1).reshape(B, -1)
         
         # Reconstruct coefficients
         a_coefs = self.reconstruct_coefficients(full_frames, s_reordered)
