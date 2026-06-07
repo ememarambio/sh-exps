@@ -555,7 +555,7 @@ def main():
                             loadoptimizer=False, loadscheduler=False, loadscaler=False)
             model.to(device)
             model.eval()
-            evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
+            evaluate_rmse_noisetest(model, pupil, build_test_loader(args, distributed=distributed),
                         device, args.precision, pbar=test_pbar, args=args)
             if test_pbar is not None:
                 test_pbar.close()
