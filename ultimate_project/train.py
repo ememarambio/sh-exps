@@ -539,7 +539,7 @@ def main():
                         device, args.precision, pbar=test_pbar, args=args)            
         return
 
-    if args.mode == "noise_test":
+    if args.mode == "noisetest":
         model, pupil = model_ctor()
         # load model weights from the specified checkpoint
         test_pbar = tqdm(
