@@ -182,6 +182,75 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
             pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()
 
+@torch.inference_mode()
+def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_process=True,
+                  pbar=None, args=None):
+    """
+    Calculates RMS of the residuals of each predicted phase map compared to the ground truth.
+    Only considers valid pixels within the pupil.
+    Also calculates the marechal approximated strehl ratio.
+    """
+    model.eval()
+    pupil = pupil.to(device)
+    iterator = iter(loader)
+    pupil_batch = make_batched_pupil(pupil, args.batch_size)
+    save_path = Path(args.test_output_dir)
+    signal_path = save_path / "signal"
+    full_path = save_path / "full"
+    signal_path.mkdir(parents=True, exist_ok=True)
+    full_path.mkdir(parents=True, exist_ok=True)
+    mses = np.zeros(500)
+    rmses = np.zeros(500)
+    srs = np.zeros(500)
+    smses = np.zeros(500)
+    srmses = np.zeros(500)
+    ssrs = np.zeros(500)
+    i = 0
+    j = 0
+    for step, (frame, signal_frame, phase) in enumerate(iterator):
+        frame = frame.to(device, non_blocking=True)
+        signal_frame = signal_frame.to(device, non_blocking=True)
+        phase = phase.to(device, non_blocking=True)
+        with autocast_context(device, precision):
+            if args.unet:
+                pred = model(frame, pupil_batch)
+                signal_pred = model(signal_frame, pupil_batch)
+            elif args.densevit:
+                pred = model(frame)
+                signal_pred = model(signal_frame)
+            elif args.linear:
+                _, pred = model(frame)
+                _, signal_pred = model(signal_frame)
+            free_mem, total_mem = torch.cuda.mem_get_info()
+            # full frame
+            batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
+            batch_rmse = torch.sqrt(batch_mse)  # in microns
+            batch_SR = torch.exp(-batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
+            mses[j] = batch_mse.item()
+            rmses[j] = batch_rmse.item()
+            srs[j] = batch_SR.item()
+            # signal frame
+            sbatch_mse = calculate_mse(signal_pred, phase, pupil)  # in microns^2
+            sbatch_rmse = torch.sqrt(sbatch_mse)  # in microns
+            sbatch_SR = torch.exp(-sbatch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
+            smses[j] = sbatch_mse.item()
+            srmses[j] = sbatch_rmse.item()
+            ssrs[j] = sbatch_SR.item()
+            j += 1
+        if (step + 1) % 500 == 0:
+            np.save(full_path / f"mse_{i}.npy", mses)
+            np.save(full_path / f"rmse_{i}.npy", rmses)
+            np.save(full_path / f"SR_{i}.npy", srs)
+            np.save(signal_path / f"mse_{i}.npy", smses)
+            np.save(signal_path / f"rmse_{i}.npy", srmses)
+            np.save(signal_path / f"SR_{i}.npy", ssrs)
+            i += 1
+            j = 0
+        if pbar is not None and main_process:
+            pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
+            pbar.update()
+
+
 def make_scaler(device, precision):
     # use GradScaler only for fp16
     enabled = (device.type == "cuda" and precision == "fp16")
@@ -469,6 +538,35 @@ def main():
             evaluate_rmse(model, pupil, build_linear_test_loader(args, distributed=distributed),
                         device, args.precision, pbar=test_pbar, args=args)            
         return
+
+    if args.mode == "noise_test":
+        model, pupil = model_ctor()
+        # load model weights from the specified checkpoint
+        test_pbar = tqdm(
+                    total=(500 * 700) // args.batch_size,
+                    desc="testing",
+                    disable=args.no_tqdm,
+                    dynamic_ncols=True,
+                    mininterval=args.tqdm_mininterval,
+                    leave=True,
+                )
+        if not args.linear:
+            load_checkpoint(path=args.testing_weights_path, model=model,
+                            loadoptimizer=False, loadscheduler=False, loadscaler=False)
+            model.to(device)
+            model.eval()
+            evaluate_rmse(model, pupil, build_test_loader(args, distributed=distributed),
+                        device, args.precision, pbar=test_pbar, args=args)
+            if test_pbar is not None:
+                test_pbar.close()
+        else:
+            model.to(device)
+            model.eval()
+            print("evaluating rmse")
+            evaluate_rmse_noisetest(model, pupil, build_linear_test_loader(args, distributed=distributed),
+                        device, args.precision, pbar=test_pbar, args=args)            
+        return
+
 
     if args.mode == "lr_range_test":
         if world_size != 1:

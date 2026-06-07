@@ -22,7 +22,7 @@ def parse_args():
     p.add_argument("--test-output-dir", type=str, default="test_results",
                    help="Directory to save test results")
     p.add_argument("--mode", type=str, default="train",
-                   choices=["train", "lr_range_test", "const_lr_sweep", "test"])
+                   choices=["train", "lr_range_test", "const_lr_sweep", "test", "noisetest"])
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--nsubaps", type=int, required=True)
     p.add_argument("--val-batch-size", type=int, default=4,
