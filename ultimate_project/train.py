@@ -190,7 +190,6 @@ def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_proces
     Only considers valid pixels within the pupil.
     Also calculates the marechal approximated strehl ratio.
     """
-    model.eval()
     pupil = pupil.to(device)
     iterator = iter(loader)
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
@@ -219,8 +218,8 @@ def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_proces
                 pred = model(frame)
                 signal_pred = model(signal_frame)
             elif args.linear:
-                _, pred = model(frame)
-                _, signal_pred = model(signal_frame)
+                _, pred = model[0](frame)
+                _, signal_pred = model[1](signal_frame)
             free_mem, total_mem = torch.cuda.mem_get_info()
             # full frame
             batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
@@ -449,12 +448,18 @@ def main():
             kl_modes_2d = torch.zeros((num_modes, N, N), device=device, dtype=torch.float32)
             for idx in range(num_modes):
                 kl_modes_2d[idx, mask > 0] = Q[:, idx]
-            print("building reconstructor")
+            print("building reconstructor WCoG")
             R = SHWFSModalMAPLiveReconstructor(calib_loader,
                 kl_modes=kl_modes_2d,
                 variances=eigenvalues,
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device))
-            return R, pupil
+            print("building reconstructor CRLB")
+            CRLB = SHWFSModalMAPLiveReconstructor(calib_loader,
+                kl_modes=kl_modes_2d,
+                variances=eigenvalues,
+                wfs=WCoG, mask=torch.from_numpy(mask).to(device),
+                signal=True)
+            return (R, CRLB), pupil
 
     elif args.unet:
         def model_ctor():
@@ -540,7 +545,6 @@ def main():
         return
 
     if args.mode == "noisetest":
-        model, pupil = model_ctor()
         # load model weights from the specified checkpoint
         test_pbar = tqdm(
                     total=(500 * 700) // args.batch_size,
@@ -551,6 +555,7 @@ def main():
                     leave=True,
                 )
         if not args.linear:
+            model, pupil = model_ctor()
             load_checkpoint(path=args.testing_weights_path, model=model,
                             loadoptimizer=False, loadscheduler=False, loadscaler=False)
             model.to(device)
@@ -560,10 +565,13 @@ def main():
             if test_pbar is not None:
                 test_pbar.close()
         else:
-            model.to(device)
-            model.eval()
+            (fullR, signalR), pupil = model_ctor()
+            fullR.to(device)
+            signalR.to(device)
+            fullR.eval()
+            signalR.eval()
             print("evaluating rmse")
-            evaluate_rmse_noisetest(model, pupil, build_linear_test_loader(args, distributed=distributed),
+            evaluate_rmse_noisetest((fullR, signalR), pupil, build_linear_test_loader(args, distributed=distributed),
                         device, args.precision, pbar=test_pbar, args=args)            
         return
 

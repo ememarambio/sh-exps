@@ -128,16 +128,17 @@ def calculate_average_frame(loader):
     return average_frame
 
 class SHWFSModalMAPLiveReconstructor(nn.Module):
-    def __init__(self, loader, kl_modes, variances, wfs, mask):
+    def __init__(self, loader, kl_modes, variances, wfs, mask, signal=False):
         """
         Args:
             kl_modes (Tensor): [num_modes, N, N] continuous spatial KL modes.
             variances (Tensor): [num_modes] prior variance (eigenvalues) for each mode.
             wfs (SHWFSMatchedFilter): Initialized wfs slope calculator.
             mask (Tensor): [N, N] boolean mask of the padded pupil grid.
-            pad_factor (float): pad factor used during grid definition for FFT.
+            signal (float): wether to evaluate signal frames or full frames
         """
         super().__init__()
+        self.signal = signal
         self.device = kl_modes.device
         self.kl_cropped = None
         self.loader = loader
@@ -178,16 +179,23 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         total_samples_processed = 0
         
         with torch.no_grad():
-            for frame, gt in self.loader:
+            for frame, signal_frame, gt in self.loader:
                 batch_size = frame.shape[0]
-                frame_wfs = frame.squeeze(1).to(self.device) if frame.ndim == 4 else frame.to(self.device)
+                if self.signal:
+                    frame_wfs = signal_frame.squeeze(1).to(self.device) if signal_frame.ndim == 4 else signal_frame.to(self.device)
+                else:
+                    frame_wfs = frame.squeeze(1).to(self.device) if frame.ndim == 4 else frame.to(self.device)
                 
                 B = gt.to(self.device).reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution
                 s = self.wfs(frame_wfs, return_shift=True)
                 
                 # Compute analytical covariance for this batch to extract weights
-                cov_active = self.compute_centroid_noise_covariance(frame_wfs)
+                if self.signal:
+                    cov_active = self.compute_centroid_noise_covariance_CRLB(frame_wfs)
+                else:
+                    cov_active = self.compute_centroid_noise_covariance(frame_wfs)
+
                 var_x = cov_active[:, :, 0, 0] # [B, N_valid]
                 var_y = cov_active[:, :, 1, 1] # [B, N_valid]
                 batch_vars = torch.stack([var_x, var_y], dim=-1) # [B, N_valid, 2]
@@ -257,7 +265,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         self.D = torch.cat(D_list, dim=0)  # Shape [2 * N_valid, num_modes]
         return self.D
 
-    def compute_centroid_noise_covariance(self, full_frames):
+    def compute_centroid_noise_covariance_CRLB(self, full_frames):
         """
         Computes the analytical centroiding error covariance matrix [dx, dy] 
         for ONLY the active subapertures in the current batch.
@@ -290,67 +298,67 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
 
         return cov_active
 
-    # def compute_centroid_noise_covariance(self, full_frames):
-    #     """
-    #     Computes the analytical error covariance matrix [dx, dy] specifically
-    #     for the thresholded WCoG estimator using the delta method, leveraging
-    #     the precalculated slope response coefficient (gamma_s) from the WFS.
-    #     """
-    #     B = full_frames.shape[0]
+    def compute_centroid_noise_covariance(self, full_frames):
+        """
+        Computes the analytical error covariance matrix [dx, dy] specifically
+        for the thresholded WCoG estimator using the delta method, leveraging
+        the precalculated slope response coefficient (gamma_s) from the WFS.
+        """
+        B = full_frames.shape[0]
 
-    #     # Extract active subapertures [B, N_valid, Npix]
-    #     I_meas_all = self.wfs.extract_subapertures(full_frames).flatten(2)
-    #     I_meas = I_meas_all[:, self.wfs.subap_mask, :]  
+        # Extract active subapertures [B, N_valid, Npix]
+        I_meas_all = self.wfs.extract_subapertures(full_frames).flatten(2)
+        I_meas = I_meas_all[:, self.wfs.subap_mask, :]  
 
-    #     # Total flux per active subaperture
-    #     Np = I_meas.sum(dim=-1, keepdim=True).clamp_min(1.0) # [B, N_valid, 1]
+        # Total flux per active subaperture
+        Np = I_meas.sum(dim=-1, keepdim=True).clamp_min(1.0) # [B, N_valid, 1]
 
-    #     # Weighting template (w) and coordinate grids (x, y)
-    #     w = self.wfs.I_ref[self.wfs.subap_mask]  # [N_valid, Npix]
-    #     x = self.wfs.grid_x                      # [Npix]
-    #     y = self.wfs.grid_y                      # [Npix]
+        # Weighting template (w) and coordinate grids (x, y)
+        w = self.wfs.I_ref[self.wfs.subap_mask]  # [N_valid, Npix]
+        x = self.wfs.grid_x                      # [Npix]
+        y = self.wfs.grid_y                      # [Npix]
 
-    #     # 1. Compute pixel-wise variance: sigma_k^2 = Np * I_ref_k + sigma_ron^2
-    #     # Smooth expected profile is used to avoid noise-on-noise propagation
-    #     sigma2 = Np * w.unsqueeze(0) + self.wfs.sigma_r2
+        # 1. Compute pixel-wise variance: sigma_k^2 = Np * I_ref_k + sigma_ron^2
+        # Smooth expected profile is used to avoid noise-on-noise propagation
+        sigma2 = Np * w.unsqueeze(0) + self.wfs.sigma_r2
 
-    #     # 2. Compute numerator covariance: Sum_k w_k^2 * sigma_k^2 * r_k * r_k^T
-    #     w2_sigma2 = (w.unsqueeze(0) ** 2) * sigma2 # [B, N_valid, Npix]
+        # 2. Compute numerator covariance: Sum_k w_k^2 * sigma_k^2 * r_k * r_k^T
+        w2_sigma2 = (w.unsqueeze(0) ** 2) * sigma2 # [B, N_valid, Npix]
         
-    #     cov_N_xx = (w2_sigma2 * (x**2).view(1, 1, -1)).sum(dim=-1) # [B, N_valid]
-    #     cov_N_yy = (w2_sigma2 * (y**2).view(1, 1, -1)).sum(dim=-1) # [B, N_valid]
-    #     cov_N_xy = (w2_sigma2 * (x*y).view(1, 1, -1)).sum(dim=-1)  # [B, N_valid]
+        cov_N_xx = (w2_sigma2 * (x**2).view(1, 1, -1)).sum(dim=-1) # [B, N_valid]
+        cov_N_yy = (w2_sigma2 * (y**2).view(1, 1, -1)).sum(dim=-1) # [B, N_valid]
+        cov_N_xy = (w2_sigma2 * (x*y).view(1, 1, -1)).sum(dim=-1)  # [B, N_valid]
 
-    #     # 3. Dynamic Denominator: D = Sum_k w_k * I_thresholded_k
-    #     # Re-evaluating the actual online thresholding mirrors the dynamic signal
-    #     # loss due to clipping, scintillation, or edge obstructions.
-    #     bg = I_meas_all[:, :, self.wfs.border_mask_flat].mean(dim=-1, keepdim=True)
-    #     bg_active = bg[:, self.wfs.subap_mask, :]
-    #     I_sub = I_meas - bg_active
+        # 3. Dynamic Denominator: D = Sum_k w_k * I_thresholded_k
+        # Re-evaluating the actual online thresholding mirrors the dynamic signal
+        # loss due to clipping, scintillation, or edge obstructions.
+        bg = I_meas_all[:, :, self.wfs.border_mask_flat].mean(dim=-1, keepdim=True)
+        bg_active = bg[:, self.wfs.subap_mask, :]
+        I_sub = I_meas - bg_active
 
-    #     thresh_noise = self.wfs.threshold_sigma * self.wfs.sigma_ron
-    #     thresh_peak = self.wfs.threshold_fraction * I_sub.max(dim=-1, keepdim=True)[0]
-    #     thresh = torch.clamp(thresh_noise + thresh_peak, min=0.0)
-    #     I_thresh = torch.clamp(I_sub - thresh, min=0.0)
+        thresh_noise = self.wfs.threshold_sigma * self.wfs.sigma_ron
+        thresh_peak = self.wfs.threshold_fraction * I_sub.max(dim=-1, keepdim=True)[0]
+        thresh = torch.clamp(thresh_noise + thresh_peak, min=0.0)
+        I_thresh = torch.clamp(I_sub - thresh, min=0.0)
 
-    #     D = (w.unsqueeze(0) * I_thresh).sum(dim=-1) # [B, N_valid]
-    #     D2 = D.clamp_min(1e-12) ** 2
+        D = (w.unsqueeze(0) * I_thresh).sum(dim=-1) # [B, N_valid]
+        D2 = D.clamp_min(1e-12) ** 2
 
-    #     # 4. Retrieve the precalculated slope response coefficient (gamma_s)
-    #     # self.wfs.gamma_s shape is [1, N_sa, 2]
-    #     gamma_s_active = self.wfs.gamma_s[0, self.wfs.subap_mask, :]  # [N_valid, 2]
-    #     gamma_sx = gamma_s_active[:, 0].unsqueeze(0) # [1, N_valid]
-    #     gamma_sy = gamma_s_active[:, 1].unsqueeze(0) # [1, N_valid]
+        # 4. Retrieve the precalculated slope response coefficient (gamma_s)
+        # self.wfs.gamma_s shape is [1, N_sa, 2]
+        gamma_s_active = self.wfs.gamma_s[0, self.wfs.subap_mask, :]  # [N_valid, 2]
+        gamma_sx = gamma_s_active[:, 0].unsqueeze(0) # [1, N_valid]
+        gamma_sy = gamma_s_active[:, 1].unsqueeze(0) # [1, N_valid]
 
-    #     # 5. Assemble the physical unbiased covariance matrix [B, N_valid, 2, 2]
-    #     cov_active = torch.zeros((B, gamma_s_active.shape[0], 2, 2), device=self.device)
+        # 5. Assemble the physical unbiased covariance matrix [B, N_valid, 2, 2]
+        cov_active = torch.zeros((B, gamma_s_active.shape[0], 2, 2), device=self.device)
         
-    #     cov_active[:, :, 0, 0] = cov_N_xx / (D2 * (gamma_sx ** 2))
-    #     cov_active[:, :, 1, 1] = cov_N_yy / (D2 * (gamma_sy ** 2))
-    #     cov_active[:, :, 0, 1] = cov_N_xy / (D2 * (gamma_sx * gamma_sy))
-    #     cov_active[:, :, 1, 0] = cov_active[:, :, 0, 1]
+        cov_active[:, :, 0, 0] = cov_N_xx / (D2 * (gamma_sx ** 2))
+        cov_active[:, :, 1, 1] = cov_N_yy / (D2 * (gamma_sy ** 2))
+        cov_active[:, :, 0, 1] = cov_N_xy / (D2 * (gamma_sx * gamma_sy))
+        cov_active[:, :, 1, 0] = cov_active[:, :, 0, 1]
 
-    #     return cov_active
+        return cov_active
 
         
     def reconstruct_coefficients(self, full_frames, s):
@@ -358,7 +366,10 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         Vectorized batch solver replacing the dynamic frame-by-frame loop.
         """
         # 1. Compute dynamic centroiding error covariances
-        cov_active = self.compute_centroid_noise_covariance(full_frames)  # [B, N_valid, 2, 2]
+        if self.signal:
+            cov_active = self.compute_centroid_noise_covariance_CRLB(full_frames)
+        else:
+            cov_active = self.compute_centroid_noise_covariance(full_frames)  # [B, N_valid, 2, 2]
         var_x = cov_active[:, :, 0, 0]  # [B, N_valid]
         var_y = cov_active[:, :, 1, 1]  # [B, N_valid]
         
