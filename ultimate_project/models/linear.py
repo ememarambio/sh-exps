@@ -106,7 +106,7 @@ def calculate_average_frame(loader):
     total_sum = None
     total_samples = 0
     
-    for batch_frames, _ in loader:
+    for batch_frames, _, _ in loader:
         # Determine the size of the current batch (handles partial/last batches)
         batch_size = batch_frames.size(0)
         
