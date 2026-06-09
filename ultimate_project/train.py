@@ -196,14 +196,19 @@ def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_proces
     save_path = Path(args.test_output_dir)
     signal_path = save_path / "signal"
     full_path = save_path / "full"
+    meas_path = save_path / "meas"
     signal_path.mkdir(parents=True, exist_ok=True)
     full_path.mkdir(parents=True, exist_ok=True)
-    mses = np.zeros(500)
-    rmses = np.zeros(500)
-    srs = np.zeros(500)
-    smses = np.zeros(500)
-    srmses = np.zeros(500)
-    ssrs = np.zeros(500)
+    meas_path.mkdir(parents=True, exist_ok=True)
+    mses         = np.zeros(500)
+    rmses        = np.zeros(500)
+    srs          = np.zeros(500)
+    signal_mses  = np.zeros(500)
+    signal_rmses = np.zeros(500)
+    signal_srs   = np.zeros(500)
+    meas_mses    = np.zeros(500)
+    meas_rmses   = np.zeros(500)
+    meas_srs     = np.zeros(500)
     i = 0
     j = 0
     for step, (frame, signal_frame, phase) in enumerate(iterator):
@@ -220,6 +225,7 @@ def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_proces
             elif args.linear:
                 _, pred = model[0](frame)
                 _, signal_pred = model[1](signal_frame)
+            meas_pred = pred - signal_pred
             free_mem, total_mem = torch.cuda.mem_get_info()
             # full frame
             batch_mse = calculate_mse(pred, phase, pupil)  # in microns^2
@@ -229,20 +235,30 @@ def evaluate_rmse_noisetest(model, pupil, loader, device, precision, main_proces
             rmses[j] = batch_rmse.item()
             srs[j] = batch_SR.item()
             # signal frame
-            sbatch_mse = calculate_mse(signal_pred, phase, pupil)  # in microns^2
-            sbatch_rmse = torch.sqrt(sbatch_mse)  # in microns
-            sbatch_SR = torch.exp(-sbatch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
-            smses[j] = sbatch_mse.item()
-            srmses[j] = sbatch_rmse.item()
-            ssrs[j] = sbatch_SR.item()
+            signal_batch_mse = calculate_mse(signal_pred, phase, pupil)  # in microns^2
+            signal_batch_rmse = torch.sqrt(signal_batch_mse)  # in microns
+            signal_batch_SR = torch.exp(-signal_batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
+            signal_mses[j] = signal_batch_mse.item()
+            signal_rmses[j] = signal_batch_rmse.item()
+            signal_srs[j] = signal_batch_SR.item()
+            # full - signal = measurement frame
+            meas_batch_mse = torch.mean(torch.square(meas_pred)) - torch.square(torch.mean(meas_pred))  # in microns^2
+            meas_batch_rmse = torch.sqrt(meas_batch_mse)  # in microns
+            meas_batch_SR = torch.exp(-meas_batch_mse * (2. * torch.pi) ** 2. / (WAVELENGTH_UM ** 2.))  # radians
+            meas_mses[j] = meas_batch_mse.item()
+            meas_rmses[j] = meas_batch_rmse.item()
+            meas_srs[j] = meas_batch_SR.item()
             j += 1
         if (step + 1) % 500 == 0:
             np.save(full_path / f"mse_{i}.npy", mses)
             np.save(full_path / f"rmse_{i}.npy", rmses)
             np.save(full_path / f"SR_{i}.npy", srs)
-            np.save(signal_path / f"mse_{i}.npy", smses)
-            np.save(signal_path / f"rmse_{i}.npy", srmses)
-            np.save(signal_path / f"SR_{i}.npy", ssrs)
+            np.save(signal_path / f"mse_{i}.npy", signal_mses)
+            np.save(signal_path / f"rmse_{i}.npy", signal_rmses)
+            np.save(signal_path / f"SR_{i}.npy", signal_srs)
+            np.save(meas_path / f"mse_{i}.npy", meas_mses)
+            np.save(meas_path / f"rmse_{i}.npy", meas_rmses)
+            np.save(meas_path / f"SR_{i}.npy", meas_srs)
             i += 1
             j = 0
         if pbar is not None and main_process:
