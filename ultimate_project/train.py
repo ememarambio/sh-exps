@@ -238,7 +238,7 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
                 B = pred.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution
                 kl_WCoG[:, start_idx:end_idx].copy_(solution)
-
+            free_mem, total_mem = torch.cuda.mem_get_info()
         if pbar is not None and main_process:
             pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()
