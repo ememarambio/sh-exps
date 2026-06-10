@@ -128,7 +128,7 @@ def calculate_average_frame(loader):
     return average_frame
 
 class SHWFSModalMAPLiveReconstructor(nn.Module):
-    def __init__(self, loader, kl_modes, variances, wfs, mask, signal=False):
+    def __init__(self, loader, kl_modes, variances, wfs, mask, signal=False, CRLB=False):
         """
         Args:
             kl_modes (Tensor): [num_modes, N, N] continuous spatial KL modes.
@@ -139,8 +139,11 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         """
         super().__init__()
         self.signal = signal
+        self.CRLB = CRLB
         self.device = kl_modes.device
-        self.kl_cropped = None
+        self.kl_modes = kl_modes
+        self.num_modes = 1000        
+        self.kl_cropped = kl_modes[:self.num_modes]
         self.loader = loader
         
         # Buffers
@@ -149,9 +152,6 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         self.register_buffer("mask_padded", mask)
         
         self.wfs = wfs
-        self.num_modes = kl_modes.shape[0]
-        self.N_grid_padded = kl_modes.shape[-1]
-        
         # Precompute interaction and reconstruction matrices        
         self.D = self._compute_interaction_matrix()  # [2 * N_valid, num_modes]
         
@@ -166,10 +166,8 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         """
         # Crop to active pupil grid
         N_grid = 320
-        padding = self.N_grid_padded - N_grid
-        self.kl_cropped = self.kl_modes[:, padding // 2 : padding // 2 + N_grid,
-                                        padding // 2 : padding // 2 + N_grid]
-        A = self.kl_cropped[:self.num_modes].reshape(self.num_modes, -1).T
+
+        A = self.kl_cropped.reshape(self.num_modes, -1).T
         MAX_SAMPLES = 20000  
         N_valid = self.wfs.subap_mask.sum().item()
         
@@ -191,7 +189,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
                 s = self.wfs(frame_wfs, return_shift=True)
                 
                 # Compute analytical covariance for this batch to extract weights
-                if self.signal:
+                if self.CRLB:
                     cov_active = self.compute_centroid_noise_covariance_CRLB(frame_wfs)
                 else:
                     cov_active = self.compute_centroid_noise_covariance(frame_wfs)
@@ -366,7 +364,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         Vectorized batch solver replacing the dynamic frame-by-frame loop.
         """
         # 1. Compute dynamic centroiding error covariances
-        if self.signal:
+        if self.CRLB:
             cov_active = self.compute_centroid_noise_covariance_CRLB(full_frames)
         else:
             cov_active = self.compute_centroid_noise_covariance(full_frames)  # [B, N_valid, 2, 2]
