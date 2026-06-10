@@ -147,7 +147,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         
         # Buffers
         self.register_buffer("kl_modes", kl_modes)
-        self.register_buffer("variances", variances)
+        self.register_buffer("variances", variances[:self.num_modes])
         self.register_buffer("mask_padded", mask)
         
         self.wfs = wfs
