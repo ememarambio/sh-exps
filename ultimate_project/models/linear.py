@@ -194,7 +194,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
                 if self.signal:
                     cov_active = self.compute_centroid_noise_covariance_CRLB(frame_wfs)
                 else:
-                    cov_active = self.compute_centroid_noise_covariance_CRLB(frame_wfs) # use only CRLB
+                    cov_active = self.compute_centroid_noise_covariance(frame_wfs)
 
                 var_x = cov_active[:, :, 0, 0] # [B, N_valid]
                 var_y = cov_active[:, :, 1, 1] # [B, N_valid]
@@ -369,7 +369,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         if self.signal:
             cov_active = self.compute_centroid_noise_covariance_CRLB(full_frames)
         else:
-            cov_active = self.compute_centroid_noise_covariance_CRLB(full_frames)  # [B, N_valid, 2, 2] use only CRLB
+            cov_active = self.compute_centroid_noise_covariance(full_frames)  # [B, N_valid, 2, 2]
         var_x = cov_active[:, :, 0, 0]  # [B, N_valid]
         var_y = cov_active[:, :, 1, 1]  # [B, N_valid]
         
