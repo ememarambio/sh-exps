@@ -155,7 +155,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         self.D = self._compute_interaction_matrix()  # [2 * N_valid, num_modes]
         
         # Static prior inverse
-        self.inv_Ca = torch.diag(1.0 / (variances + 1e-12))
+        self.inv_Ca = torch.diag(1.0 / (self.variances + 1e-12))
 
     def _compute_interaction_matrix(self):
         """
