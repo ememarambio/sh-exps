@@ -529,7 +529,7 @@ def build_kl_modes(args, device="cuda"):
     for idx in range(num_modes):
         kl_modes_2d[idx, mask > 0] = Q[:, idx]
     if args.linear:
-        return kl_modes_2d, eigenvalues, mask, WCoG, calib_loader
+        return kl_modes_2d, eigenvalues, mask, WCoG, calib_loader, pupil
     else:
         return kl_modes_2d
 
@@ -546,7 +546,7 @@ def main():
     seed_everything(args.seed, rank)
     if args.linear:
         def model_ctor():
-            kl_modes_2d, eigenvalues, mask, WCoG, calib_loader = build_kl_modes(args)
+            kl_modes_2d, eigenvalues, mask, WCoG, calib_loader, pupil = build_kl_modes(args)
             print("building reconstructor WCoG")
             R = SHWFSModalMAPLiveReconstructor(calib_loader,
                 kl_modes=kl_modes_2d,
