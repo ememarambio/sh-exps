@@ -211,9 +211,12 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
         with autocast_context(device, precision):
             if args.unet:
                 pred = model(frame, pupil_batch)
+                B = pred.reshape(batch_size, -1).T.to(dtype=A.dtype)
+                solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
+                kl_model[:, start_idx:end_idx].copy_(solution)
             elif args.densevit:
                 pred = model(frame)
-                B = pred.reshape(batch_size, -1).T
+                B = pred.reshape(batch_size, -1).T.to(dtype=A.dtype)
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_model[:, start_idx:end_idx].copy_(solution)
             elif args.linear:
