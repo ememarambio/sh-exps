@@ -193,13 +193,14 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
     save_path = Path(args.test_output_dir)
     save_path.mkdir(parents=True, exist_ok=True)
-    total_samples = 500 * 200 
     num_modes = 2500
     if args.linear:
+        total_samples = 500 * 180 
         kl_gt    = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_CRLB  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_WCoG  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
     else:
+        total_samples = 500 * 200
         kl_model = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
     A = kl_modes_2d.reshape(num_modes, -1).T
     start_idx = 0
@@ -239,6 +240,7 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
                 solution = torch.linalg.lstsq(A, B).solution
                 kl_WCoG[:, start_idx:end_idx].copy_(solution)
             free_mem, total_mem = torch.cuda.mem_get_info()
+        start_idx += batch_size
         if pbar is not None and main_process:
             pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()
