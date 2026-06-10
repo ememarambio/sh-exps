@@ -421,7 +421,7 @@ def evaluate_small(model, pupil, valloader, device,
     #     out["dense_rmse"] = dense_rmse
     return out
 
-def build_kl_modes(args):
+def build_kl_modes(args, device="cuda"):
     print("Defining pupil")
     #IRCS+AO188 pupil parameters
     sp_offset = 1.278  # Spider offset [m]
