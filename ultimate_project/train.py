@@ -222,7 +222,7 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
             elif args.linear:
                 gt = gt.to(device="cuda", non_blocking=True)
                 _, pred = model[0](frame)
-                _, CRLB_pred = model[1](signal_frame)
+                _, CRLB_pred = model[1](frame)
                 if pred.dim() == 3:
                     pred = pred.unsqueeze(1)
                 if CRLB_pred.dim() == 3:
