@@ -141,7 +141,7 @@ class SHWFSModalMAPLiveReconstructor(nn.Module):
         self.signal = signal
         self.CRLB = CRLB
         self.device = kl_modes.device
-        self.num_modes = 688        
+        self.num_modes = 1000        
         self.kl_cropped = kl_modes[:self.num_modes]
         self.loader = loader
         

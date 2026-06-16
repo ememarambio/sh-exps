@@ -561,13 +561,13 @@ def main():
             kl_modes_2d, eigenvalues, mask, WCoG, calib_loader, pupil = build_kl_modes(args)
             print("building reconstructor WCoG")
             R = SHWFSModalMAPLiveReconstructor(calib_loader,
-                kl_modes=kl_modes_2d[:688],
-                variances=eigenvalues[:688],
+                kl_modes=kl_modes_2d[:1000],
+                variances=eigenvalues[:1000],
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device))
             print("building reconstructor CRLB")
             CRLB = SHWFSModalMAPLiveReconstructor(calib_loader,
-                kl_modes=kl_modes_2d[:688],
-                variances=eigenvalues[:688],
+                kl_modes=kl_modes_2d[:1000],
+                variances=eigenvalues[:1000],
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device),
                 signal=False,
                 CRLB=True)
