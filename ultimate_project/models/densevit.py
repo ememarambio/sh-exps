@@ -607,6 +607,82 @@ class denseViT5(nn.Module):
         )
         return phase
 
+class AttentionExtractor:
+    """
+    Temporarily patches the ViT5Attention forward method to extract and store
+    attention matrices during inference.
+    """
+    def __init__(self, model):
+        self.model = model
+        self.original_forwards = {}
+        self.saved_attentions = []
+
+    def _diagnostic_forward(self, module):
+        def forward(x, hw=None, num_registers=4, query=None, query_hw=None,
+                    query_num_registers=4, memory_coords=None, query_coords=None):
+            memory = x
+            B, N_mem, C = memory.shape
+
+            if query is None:
+                query = memory
+                query_hw = hw
+                query_num_registers = num_registers
+                query_coords = memory_coords
+
+            Bq, Nq, Cq = query.shape
+            
+            # Linear projections
+            q = module._reshape_heads(module.q_proj(query))
+            k = module._reshape_heads(module.k_proj(memory))
+            v = module._reshape_heads(module.v_proj(memory))
+
+            q = module.q_norm(q)
+            k = module.k_norm(k)
+
+            # Apply RoPE
+            k = module._apply_rope_to_token_set(
+                k, hw=hw, num_registers=num_registers, coords=memory_coords,
+                device=memory.device, dtype=memory.dtype,
+            )
+            q = module._apply_rope_to_token_set(
+                q, hw=query_hw, num_registers=query_num_registers, coords=query_coords,
+                device=query.device, dtype=query.dtype,
+            )
+
+            # --- Explicit Attention Calculation (to save weights) ---
+            # shapes: (B, num_heads, Nq, head_dim) @ (B, num_heads, head_dim, N_mem)
+            attn_scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(module.head_dim)
+            attn_weights = F.softmax(attn_scores, dim=-1) # (B, num_heads, Nq, N_mem)
+            
+            # Store a copy of the attention map for analysis
+            self.saved_attentions.append({
+                "name": module.name,
+                "weights": attn_weights.detach().cpu()
+            })
+
+            out = torch.matmul(attn_weights, v)
+            out = out.transpose(1, 2).reshape(B, Nq, C)
+            out = module.proj(out)
+            out = module.proj_drop(out)
+            return out
+        return forward
+
+    def __enter__(self):
+        self.saved_attentions = []
+        # Find and patch all ViT5Attention modules in the model
+        for name, module in self.model.named_modules():
+            if module.__class__.__name__ == "ViT5Attention":
+                module.name = name
+                self.original_forwards[name] = module.forward
+                module.forward = self._diagnostic_forward(module)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        # Restore original forward methods
+        for name, module in self.model.named_modules():
+            if module.__class__.__name__ == "ViT5Attention":
+                module.forward = self.original_forwards[name]
+
 if __name__ == "__main__":
     import numpy as np
     img_size = 320

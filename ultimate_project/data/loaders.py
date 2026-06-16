@@ -1,6 +1,6 @@
 # src/ultimate_project/data/loaders.py
 import webdataset as wds
-from ultimate_project.data.decoding import decode_sample
+from ultimate_project.data.decoding import decode_sample, decode_sample_nosignal
 from torchvision.transforms import Normalize
 from functools import partial
 from ultimate_project.transforms import TupleTransform, PhaseRadToMicrons
@@ -9,6 +9,8 @@ from ultimate_project.constants import INPUT_MEAN, INPUT_STD, WAVELENGTH_UM
 sample_transform = TupleTransform(input_transform=Normalize(mean=[INPUT_MEAN], std=[INPUT_STD]), 
                                       target_transform=PhaseRadToMicrons(WAVELENGTH_UM))
 decode_with_tf = partial(decode_sample, transform=sample_transform)
+
+decode_with_tf_nosignal = partial(decode_sample_nosignal, transform=sample_transform)
 
 output_transform = sample_transform = TupleTransform(input_transform=None, 
                                       target_transform=PhaseRadToMicrons(WAVELENGTH_UM))

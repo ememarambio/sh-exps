@@ -42,10 +42,17 @@ class TupleTransform:
         self.target_transform = target_transform
 
     def __call__(self, sample):
-        x, y, z = sample
+        if len(sample) == 2:
+            x, z = sample
+        elif len(sample) == 3:
+            x, y, z = sample
         if self.input_transform is not None:
             x = self.input_transform(x)
-            y = self.input_transform(y)
+            if len(sample) == 3:
+                y = self.input_transform(y)
         if self.target_transform is not None:
             z = self.target_transform(z)
-        return x, y, z
+        if len(sample) == 2:
+            return x, z
+        if len(sample) == 3:
+            return x, y, z

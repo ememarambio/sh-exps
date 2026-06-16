@@ -143,3 +143,68 @@ def log_line(msg, pbar=None):
         pbar.write(msg)
     else:
         print(msg, flush=True)
+
+def plot_q2s_attention(attn_extractor, query_pixel_idx, out_hw, nSubaps):
+    """
+    Plots the Query-to-Subaperture (Q2S) attention map for a specific output pixel coordinate.
+    """
+    # Grab the attention from the final decoder layer (usually the last entry in saved_attentions)
+    decoder_attns = [x for x in attn_extractor.saved_attentions if "decoder" in x["name"]]
+    if not decoder_attns:
+        print("No decoder cross-attentions found.")
+        return
+    
+    # Shape: (B, num_heads, N_query, N_memory)
+    last_layer_attn = decoder_attns[-1]["weights"][0] # Take first batch item
+    num_heads = last_layer_attn.shape[0]
+    
+    fig, axes = plt.subplots(1, num_heads, figsize=(4 * num_heads, 4))
+    fig.suptitle(f"Cross-Attention Map for Phase Pixel {query_pixel_idx}", fontsize=14)
+    
+    for head in range(num_heads):
+        # Extract row corresponding to our query pixel, discarding register dimensions if any
+        # shape: (N_memory)
+        attn_vec = last_layer_attn[head, query_pixel_idx, :nSubaps*nSubaps]
+        attn_grid = attn_vec.reshape(nSubaps, nSubaps).numpy()
+        
+        ax = axes[head] if num_heads > 1 else axes
+        im = ax.imshow(attn_grid, cmap='viridis', extent=[-1, 1, -1, 1])
+        ax.set_title(f"Head {head}")
+        ax.set_xlabel("x (Pupil normalized)")
+        ax.set_ylabel("y (Pupil normalized)")
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    
+    plt.tight_layout()
+    plt.show()
+
+def compute_attention_rollout(attn_extractor, nSubaps):
+    """
+    Computes end-to-end attention rollout combining encoder self-attentions and
+    decoder cross-attention.
+    """
+    encoder_attns = [x["weights"][0] for x in attn_extractor.saved_attentions if "encoder" in x["name"]]
+    decoder_attns = [x["weights"][0] for x in attn_extractor.saved_attentions if "decoder" in x["name"]]
+    
+    if not encoder_attns or not decoder_attns:
+        return None
+    
+    num_sub = nSubaps * nSubaps
+    
+    # 1. Rollout through the encoder (ignoring register tokens)
+    R_enc = torch.eye(num_sub)
+    for attn in encoder_attns:
+        # Mean across heads
+        attn_mean = attn.mean(dim=0)[:num_sub, :num_sub]
+        # Add residual connection identity and normalize
+        I = torch.eye(num_sub)
+        attn_norm = 0.5 * I + 0.5 * attn_mean
+        attn_norm = attn_norm / attn_norm.sum(dim=-1, keepdim=True)
+        R_enc = torch.matmul(attn_norm, R_enc)
+        
+    # 2. Bridge rollout to decoder queries using the final cross-attention block
+    cross_attn = decoder_attns[-1].mean(dim=0)[:, :num_sub] # (N_queries, N_subaps)
+    cross_attn = cross_attn / cross_attn.sum(dim=-1, keepdim=True)
+    
+    # Total mapping from output pixels (queries) directly to raw subapertures
+    R_total = torch.matmul(cross_attn, R_enc)
+    return R_total
