@@ -253,10 +253,10 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
         kl_model = kl_model.cpu().numpy()
         np.save(save_path / f"kl_vit.npy", kl_model)
     elif args.linear:
-        kl_gt = kl_gt.cpu().numpy()
+        # kl_gt = kl_gt.cpu().numpy()
         kl_CRLB = kl_CRLB.cpu().numpy()
         kl_WCoG = kl_WCoG.cpu().numpy()
-        np.save(save_path / f"kl_gt.npy", kl_gt)
+        # np.save(save_path / f"kl_gt.npy", kl_gt)
         np.save(save_path / f"kl_CRLB.npy", kl_CRLB)
         np.save(save_path / f"kl_WCoG.npy", kl_WCoG)
 
@@ -562,7 +562,7 @@ def main():
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device),
                 signal=False,
                 CRLB=True)
-            return (R, CRLB), pupil
+            return (R, CRLB), pupil, kl_modes_2d
 
     elif args.unet:
         def model_ctor():
@@ -668,12 +668,11 @@ def main():
             evaluate_klmode_variance(model, pupil, build_test_loader(args, distributed=distributed),
                                      device, args.precision, kl_modes_2d, pbar=test_pbar, args=args)
         else:
-            (fullR, CRLB_R), pupil = model_ctor()
+            (fullR, CRLB_R), pupil, kl_modes_2d = model_ctor()
             fullR.to(device)
             CRLB_R.to(device)
             fullR.eval()
             CRLB_R.eval()
-            kl_modes_2d = fullR.kl_modes
             print("evaluating KL modes variance")
             evaluate_klmode_variance((fullR, CRLB_R), pupil, build_linear_test_loader(args, distributed=distributed),
                                      device, args.precision, kl_modes_2d, pbar=test_pbar, args=args)
