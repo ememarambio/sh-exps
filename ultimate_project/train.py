@@ -186,10 +186,11 @@ def evaluate_rmse(model, pupil, loader, device, precision, main_process=True,
 def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2d, main_process=True,
                   pbar=None, args=None):
     """
-    Calculates variance of the output of the model for each kl mode.
+    Calculates variance of the residuals of the model for each kl mode.
     Only considers valid pixels within the pupil.
     """
     pupil = pupil.to(device)
+    pupil_mask = pupil == 1
     pupil_batch = make_batched_pupil(pupil, args.batch_size)
     save_path = Path(args.test_output_dir)
     save_path.mkdir(parents=True, exist_ok=True)
@@ -214,12 +215,14 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
             if args.unet:
                 pred = model(frame, pupil_batch)
                 res = pred - gt
+                res -= torch.mean(res.squeeze()[:, pupil_mask])
                 B = res.reshape(batch_size, -1).T.to(dtype=A.dtype)
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_model[:, start_idx:end_idx].copy_(solution)
             elif args.densevit:
                 pred = model(frame)
                 res = pred - gt
+                res -= torch.mean(res.squeeze()[:, pupil_mask])
                 B = res.reshape(batch_size, -1).T.to(dtype=A.dtype)
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_model[:, start_idx:end_idx].copy_(solution)
@@ -231,11 +234,13 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
                 if CRLB_pred.dim() == 3:
                     CRLB_pred = CRLB_pred.unsqueeze(1)
                 res = pred - gt
+                res -= torch.mean(res.squeeze()[:, pupil_mask])
                 B = res.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_WCoG[:, start_idx:end_idx].copy_(solution)
                 
                 res_CRLB = CRLB_pred - gt
+                res_CRLB -= torch.mean(res_CRLB.squeeze()[:, pupil_mask])
                 B = res_CRLB.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution
                 kl_CRLB[:, start_idx:end_idx].copy_(solution)
