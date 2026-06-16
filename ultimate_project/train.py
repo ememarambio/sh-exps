@@ -269,10 +269,10 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
         kl_model = kl_model.cpu().numpy()
         np.save(save_path / f"kl_vit.npy", kl_model)
     elif args.linear:
-        # kl_gt = kl_gt.cpu().numpy()
+        kl_gt = kl_gt.cpu().numpy()
         kl_CRLB = kl_CRLB.cpu().numpy()
         kl_WCoG = kl_WCoG.cpu().numpy()
-        # np.save(save_path / f"kl_gt.npy", kl_gt)
+        np.save(save_path / f"kl_gt.npy", kl_gt)
         np.save(save_path / f"kl_CRLB.npy", kl_CRLB)
         np.save(save_path / f"kl_WCoG.npy", kl_WCoG)
 
