@@ -197,7 +197,7 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
     num_modes = 2500
     if args.linear:
         total_samples = 500 * 180 
-        # kl_gt    = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
+        kl_gt    = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_CRLB  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_WCoG  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
     else:
@@ -248,6 +248,13 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
                 B = res_CRLB.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution
                 kl_CRLB[:, start_idx:end_idx].copy_(solution)
+
+                gt_mean = torch.mean(gt[:, :, pupil_mask], dim=(-1), keepdim=True)
+                gt_centered = gt.clone()
+                gt_centered[:, :, pupil_mask] -= gt_mean
+                B = gt_centered.reshape(batch_size, -1).T
+                solution = torch.linalg.lstsq(A, B).solution
+                kl_gt[:, start_idx:end_idx].copy_(solution)
                 
             free_mem, total_mem = torch.cuda.mem_get_info()
         start_idx = end_idx
