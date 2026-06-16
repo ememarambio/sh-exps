@@ -196,7 +196,7 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
     num_modes = 2500
     if args.linear:
         total_samples = 500 * 180 
-        kl_gt    = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
+        # kl_gt    = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_CRLB  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
         kl_WCoG  = torch.zeros((num_modes, total_samples), dtype=torch.float32, device="cuda")
     else:
@@ -206,41 +206,42 @@ def evaluate_klmode_variance(model, pupil, loader, device, precision, kl_modes_2
     start_idx = 0
     
     for frame, signal_frame, gt in loader:
+        gt = gt.to(device="cuda", non_blocking=True)
         frame = frame.to(device="cuda", non_blocking=True)
         batch_size = frame.shape[0]
         end_idx = start_idx + batch_size
         with autocast_context(device, precision):
             if args.unet:
                 pred = model(frame, pupil_batch)
-                B = pred.reshape(batch_size, -1).T.to(dtype=A.dtype)
+                res = pred - gt
+                B = res.reshape(batch_size, -1).T.to(dtype=A.dtype)
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_model[:, start_idx:end_idx].copy_(solution)
             elif args.densevit:
                 pred = model(frame)
-                B = pred.reshape(batch_size, -1).T.to(dtype=A.dtype)
+                res = pred - gt
+                B = res.reshape(batch_size, -1).T.to(dtype=A.dtype)
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
                 kl_model[:, start_idx:end_idx].copy_(solution)
             elif args.linear:
-                gt = gt.to(device="cuda", non_blocking=True)
                 _, pred = model[0](frame)
                 _, CRLB_pred = model[1](frame)
                 if pred.dim() == 3:
                     pred = pred.unsqueeze(1)
                 if CRLB_pred.dim() == 3:
                     CRLB_pred = CRLB_pred.unsqueeze(1)
-                B = gt.reshape(batch_size, -1).T
+                res = pred - gt
+                B = res.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution # Shape: [2500, batch_size] on GPU
-                kl_gt[:, start_idx:end_idx].copy_(solution)
+                kl_WCoG[:, start_idx:end_idx].copy_(solution)
                 
-                B = CRLB_pred.reshape(batch_size, -1).T
+                res_CRLB = CRLB_pred - gt
+                B = res_CRLB.reshape(batch_size, -1).T
                 solution = torch.linalg.lstsq(A, B).solution
                 kl_CRLB[:, start_idx:end_idx].copy_(solution)
                 
-                B = pred.reshape(batch_size, -1).T
-                solution = torch.linalg.lstsq(A, B).solution
-                kl_WCoG[:, start_idx:end_idx].copy_(solution)
             free_mem, total_mem = torch.cuda.mem_get_info()
-        start_idx += batch_size
+        start_idx = end_idx
         if pbar is not None and main_process:
             pbar.set_postfix(mem=f"{free_mem/1e9:.2f}/{total_mem/1e9:.2f} GB", refresh=False)
             pbar.update()
@@ -551,13 +552,13 @@ def main():
             kl_modes_2d, eigenvalues, mask, WCoG, calib_loader, pupil = build_kl_modes(args)
             print("building reconstructor WCoG")
             R = SHWFSModalMAPLiveReconstructor(calib_loader,
-                kl_modes=kl_modes_2d,
-                variances=eigenvalues,
+                kl_modes=kl_modes_2d[:688],
+                variances=eigenvalues[:688],
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device))
             print("building reconstructor CRLB")
             CRLB = SHWFSModalMAPLiveReconstructor(calib_loader,
-                kl_modes=kl_modes_2d,
-                variances=eigenvalues,
+                kl_modes=kl_modes_2d[:688],
+                variances=eigenvalues[:688],
                 wfs=WCoG, mask=torch.from_numpy(mask).to(device),
                 signal=False,
                 CRLB=True)
