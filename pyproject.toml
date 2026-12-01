@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ultimate_project"
+version = "0.1.0"
+description = "Single-frame Shack-Hartmann wavefront sensor reconstruction and evaluation"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "numpy",
+    "scipy",
+    "webdataset",
+    "torchvision",
+    "matplotlib",
+    "tqdm",
+    "tensorboard",
+    "poppy",
+    "astropy",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+ultimate-project = "ultimate_project.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = [
+    "slow: marks full-resolution CPU KL synthesis tests (run all tests with pytest -m '')",
+]
+addopts = "-m 'not slow'"

@@ -1,0 +1,19 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Packaging / build artifacts
+build/
+dist/
+*.egg-info/
+
+# OS / editor artifacts
+.DS_Store
+.vscode/
+
+# Notebooks & local datasets / outputs
+*.ipynb
+32x32_shwfs/
+checkpoints/
+test_results/
