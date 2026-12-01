@@ -1,0 +1,34 @@
+schema: spec-driven
+
+context: |
+  Project context: Brownfield scientific repository connected to Subaru/ULTIMATE
+  adaptive optics wavefront and PSF reconstruction.
+  Repository scope:
+  1. SPIE 2026 single-frame open-loop SHWFS wavefront reconstruction benchmark
+     (`ultimate_project`: custom ViT / denseViT5, Deep Residual U-Net, and MAP
+     linear reconstructors under TWCoG and CRLB noise covariances).
+  2. Ongoing extension toward closed-loop telemetry and wide-field PSF
+     reconstruction (`PSFReconstructionTransformer`, VGGT/D4RT-inspired) given
+     adaptive optics telemetry available on the Subaru Telescope.
+
+rules:
+  proposal:
+    - Identify exact integration points with existing repository modules, classes, and saved checkpoint formats.
+    - Keep changes strictly scoped to the requested objective; explicitly document any intentional CLI, layout, or API breaking changes.
+  specs:
+    - Specify explicit physical units (rad, um, m, nm, arcsec, electrons, photons), reference wavelengths, coordinate conventions, and tensor shapes.
+    - Account for floating-point precision and numerical conditioning (e.g., FP32 reductions under BF16/FP16 autocast, covariance/QR stability).
+  design:
+    - Preserve model state_dict compatibility with existing trained checkpoints unless the proposal explicitly authorizes breaking checkpoint compatibility.
+  tasks:
+    - Break work into small, independently verifiable tasks with concrete unit or smoke checks.
+    - Ensure implementations adhere to the specified physical units, coordinate axes, tensor shapes, and device portability (cpu/cuda/mps).
+operations:
+  apply:
+    guidance:
+      - Do not try to train the model on full production datasets.
+      - Follow existing repository code style, typing, device (cpu/cuda/mps), and dtype conventions.
+      - Run targeted pytest unit tests after each task before running the full test suite.
+  archive:
+    guidance:
+      - Ensure `openspec validate` and `pytest` pass cleanly before syncing specs.

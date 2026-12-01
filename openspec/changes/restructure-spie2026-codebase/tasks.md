@@ -1,0 +1,35 @@
+# Tasks
+
+## 1. Package Scaffolding & Git Hygiene
+
+- [x] 1.1 Replace the broken `**/.*` rule in `.gitignore` with explicit ignore patterns (`__pycache__/`, `*.py[cod]`, `.pytest_cache/`, `build/`, `dist/`, `*.egg-info/`, `.DS_Store`, `.vscode/`, `*.ipynb`, `32x32_shwfs/`, `checkpoints/`, `test_results/`) and verify `git check-ignore .gitignore` exits non-zero while `git check-ignore 32x32_shwfs test.ipynb` matches both paths
+- [x] 1.2 Create `pyproject.toml` configuring `src/ultimate_project` package discovery, runtime and `dev` (`pytest`) dependencies, and the `ultimate-project = "ultimate_project.cli:main"` entry point alongside `src/ultimate_project/{optics,data,models,training,evaluation,visualization}/` and `tests/`; verify editable installation or `PYTHONPATH=src pytest --collect-only` succeeds
+
+## 2. Optics & Data Subsystem (`optics/`, `data/`)
+
+- [x] 2.1 Implement `src/ultimate_project/optics/pupil.py` for canonical `320 x 320` `float32` Subaru `AO188+IRCS` analytic pupil generation (`poppy`, `D = 7.92223 m`) and `.npy` loading/saving, and verify unit tests in `tests/test_optics.py` pass for shape, nonnegative support, and `.npy` round-trip equality (`pytest tests/test_optics.py -k pupil`)
+- [x] 2.2 Implement `src/ultimate_project/optics/kl_modes.py` for piston-free von Kármán KL basis synthesis (`r0 = 0.118 m`, `L0 = 20 m`, CPU `float64` `64 x 64` eigensolve, target-device `float32` Nyström extension, discrete QR orthonormalization, `um^2` variance scaling at `0.658 um`, and optional `.pt` disk caching), and verify `tests/test_optics.py` confirms `Q^T @ Q == I`, zero pupil mean, device portability, and cache reload (`pytest tests/test_optics.py -k kl`)
+- [x] 2.3 Implement `src/ultimate_project/data/{stats.py,transforms.py,decoding.py,loaders.py}` with dynamic `DatasetStats` parsing from `wds_stats.txt` (eliminating import-time global `INPUT_MEAN`/`INPUT_STD` binding), `PhaseRadToMicrons(0.658)` target conversion, unstandardized MAP loaders, and dual-schema `decode_pair`/`decode_triplet` WebDataset loaders (`partial=True` on evaluation loaders); verify `tests/test_data.py` passes on synthetic 2-field and 3-field `.tar` shards (`pytest tests/test_data.py`)
+
+## 3. Wavefront Reconstructor Models & Checkpoint Compatibility (`models/`)
+
+- [x] 3.1 Migrate and clean `src/ultimate_project/models/densevit.py` (`ViT5encoder`, `ViT5decoder`, `denseViT5`, `ViT5Block`, `FourierPosEmbed`, `RotaryEmbedding`, `PupilQueryEmbed`, `AttentionExtractor`) with default `decoder_depth=3`, zero masking outside `query_embed.pupil_map > 0.0` (preserving exact `state_dict` keys), and inline documentation of the `RotaryEmbedding(base=1e-4)` algebraic equivalence to Paper Eq. (4); verify `tests/test_models.py` passes shape, outside-pupil zero, and `strict=True` `state_dict` tests including `32x32_shwfs/vit/epoch-0011.pt` when present (`pytest tests/test_models.py -k vit`)
+- [x] 3.2 Migrate and clean `src/ultimate_project/models/unet.py` (`DensePhaseUNet` with default `base_ch=18`, omitting unused `build_param_matched_unet`), and verify `tests/test_models.py` passes `[B, 1, 320, 320]` shape, outside-pupil zero, and `strict=True` `state_dict` tests across `N_subap` in `{8, 16, 20, 32}` including `32x32_shwfs/unet/epoch-0011.pt` when present (`pytest tests/test_models.py -k unet`)
+- [x] 3.3 Migrate and clean `src/ultimate_project/models/linear.py` (`SHWFSWeightedCentroid` without duplicate `I_ref` buffer registration and `SHWFSModalMAPLiveReconstructor` without `distance_matrix` or duplicate `reconstruct_phase`, returning `[B, 1, 320, 320]` OPD maps on `cpu`/`mps`/`cuda` with optional `.pt` calibration caching) and register `{vit, unet, map_twcog, map_crlb}` in `src/ultimate_project/models/__init__.py` (omitting `shvit.py`); verify `tests/test_models.py` passes for both MAP variants, calibration caching, and registry lookup (`pytest tests/test_models.py -k "map or registry"`)
+
+## 4. Metrics, Training, Hyperparameter Sweeps, Evaluation, & Visualization
+
+- [x] 4.1 Implement `src/ultimate_project/evaluation/metrics.py` with `float32` pupil-masked training MSE (no piston removal) and vectorized per-sample piston-removed pupil evaluation MSE (`[B]`), RMSE, and Maréchal Strehl ratio at `0.658 um` for `B >= 1`; verify hand-computable numerical checks in `tests/test_metrics.py` pass (`pytest tests/test_metrics.py`)
+- [x] 4.2 Implement `src/ultimate_project/training/{distributed.py,precision.py,optimizers.py,schedules.py,checkpoints.py}` without `flops.py`, duplicate helpers, or hardcoded CUDA calls, fixing `total_updates = ceil(steps_per_epoch / grad_accum) * epochs`, setting cooldown floor to `1e-12`, and preserving legacy checkpoint loading (`cumulativeflops`, `globalstep`, single `optimizer`); verify `tests/test_training.py` passes schedule, parameter-split, and checkpoint resume tests (`pytest tests/test_training.py -k "schedule or optimizer or checkpoint"`)
+- [x] 4.3 Implement `src/ultimate_project/visualization/{training_plots.py,attention.py}` and `src/ultimate_project/training/{trainer.py,lr_search.py}` (omitting `SHViT` sparse-query branches, `evaluate_dense_rmse_subset`, and broken `--constant-lr` resume, using pupil-masked MSE across `cpu`/`mps`/`cuda`), and verify CPU tests in `tests/test_training.py` and `tests/test_attention.py` pass for miniature training, LR-range CSVs, Sobol sweep CSVs, and Q2S/rollout extraction (`pytest tests/test_training.py tests/test_attention.py`)
+- [x] 4.4 Implement `src/ultimate_project/evaluation/runners.py` for dynamic-length `rmse`, `noisetest` (valid-pupil $\sigma^2_{\text{meas}}$ and `signal=True` CRLB noise-free reference pairing for `map_twcog`/`map_crlb`), and `klvariance` (2,500-mode batched least-squares projection on `cpu`/`mps`/`cuda` without hardcoded `500*N` lengths); verify `tests/test_evaluation.py` passes non-500 sample retention, valid-pupil measurement variance, and exact synthetic modal recovery (`pytest tests/test_evaluation.py`)
+
+## 5. Subcommand CLI, Documentation, Legacy Cleanup, & Integration Verification
+
+- [x] 5.1 Implement `src/ultimate_project/cli.py`, `src/ultimate_project/__main__.py`, and `src/ultimate_project/__init__.py` providing subcommands `train`, `eval` (`--eval-mode {rmse,noisetest,klvariance}`), `lr-range`, and `sobol-sweep`, write `README.md` documenting installation, WebDataset shard & `wds_stats.txt` schemas, physical units, and CLI usage, and verify end-to-end miniature CPU CLI smoke tests in `tests/test_cli.py` pass (`pytest tests/test_cli.py`)
+- [x] 5.2 Delete the obsolete root `ultimate_project/` directory (including `models/shvit.py` and `flops.py`), run the full `pytest` suite (`pytest`), and verify via `git status --ignored --short` that untracked SPECULA and local paths (`dev.py`, `__marimo__/`, `scripts/`, `docs/`, `output/`, `32x32_shwfs/`, `test.ipynb`) remain untouched
+
+## Workflow follow-up
+
+- Run `openspec validate --strict` and `pytest` before archiving `restructure-spie2026-codebase`.
+- Update untracked `dev.py` (`PSFReconstructionTransformer`) imports to reference `src/ultimate_project` in a separate subsequent OpenSpec change.
