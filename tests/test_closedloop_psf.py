@@ -44,6 +44,18 @@ def load_dev_definitions() -> dict:
 
     shim = types.ModuleType("marimo")
 
+    class _MiniCell:
+        def __init__(self, app_obj, fn):
+            self._app = app_obj
+            self._fn = fn
+
+        def __call__(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
+        def run(self):
+            outputs, defs = self._app._run_until(self._fn)
+            return outputs[-1], defs
+
     class _MiniApp:
         def __init__(self, **kwargs):
             self._cells = []
@@ -52,24 +64,64 @@ def load_dev_definitions() -> dict:
             if fn is None:
                 return lambda f: self.cell(f, **kwargs)
             self._cells.append(fn)
-            return fn
+            return _MiniCell(self, fn)
+
+        @staticmethod
+        def _exec_cell(fn, kwargs):
+            names = _extract_return_names(fn)
+            if names:
+                return fn(**kwargs), names, None
+            # Capture Marimo trailing expression output (e.g. `exposure_check\n return`).
+            source = inspect.getsource(fn)
+            tree = ast.parse(source)
+            func_def = tree.body[0]
+            func_def.decorator_list = []
+            if (
+                len(func_def.body) >= 2
+                and isinstance(func_def.body[-1], ast.Return)
+                and func_def.body[-1].value is None
+                and isinstance(func_def.body[-2], ast.Expr)
+            ):
+                expr_val = func_def.body[-2].value
+                out_name = expr_val.id if isinstance(expr_val, ast.Name) else None
+                func_def.body[-2] = ast.Return(value=expr_val)
+                func_def.body.pop()
+                ast.fix_missing_locations(tree)
+                ns = dict(fn.__globals__)
+                exec(compile(tree, inspect.getsourcefile(fn) or "<cell>", "exec"), ns)
+                return ns[fn.__name__](**kwargs), (), out_name
+            return fn(**kwargs), (), None
+
+        def _run_until(self, target_fn=None):
+            prev_marimo = sys.modules.get("marimo")
+            sys.modules["marimo"] = shim
+            try:
+                defs = {}
+                outputs = []
+                for fn in self._cells:
+                    sig = inspect.signature(fn)
+                    kwargs = {name: defs[name] for name in sig.parameters}
+                    result, names, out_name = self._exec_cell(fn, kwargs)
+                    outputs.append(result)
+                    if len(names) == 1:
+                        val = result[0] if isinstance(result, tuple) and len(result) == 1 else result
+                        defs[names[0]] = val
+                    elif len(names) > 1:
+                        for name, val in zip(names, result, strict=True):
+                            defs[name] = val
+                    elif out_name is not None:
+                        defs[out_name] = result
+                    if target_fn is not None and fn is target_fn:
+                        break
+                return outputs, defs
+            finally:
+                if prev_marimo is None:
+                    sys.modules.pop("marimo", None)
+                else:
+                    sys.modules["marimo"] = prev_marimo
 
         def run(self):
-            defs = {}
-            outputs = []
-            for fn in self._cells:
-                sig = inspect.signature(fn)
-                kwargs = {name: defs[name] for name in sig.parameters}
-                result = fn(**kwargs)
-                outputs.append(result)
-                names = _extract_return_names(fn)
-                if len(names) == 1:
-                    val = result[0] if isinstance(result, tuple) and len(result) == 1 else result
-                    defs[names[0]] = val
-                elif len(names) > 1:
-                    for name, val in zip(names, result, strict=True):
-                        defs[name] = val
-            return outputs, defs
+            return self._run_until(None)
 
     shim.App = _MiniApp
     shim.md = lambda text: text
@@ -882,3 +934,216 @@ def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_pat
     np.save(bad_dir / "dm_command_time_ticks.npy", ticks)
     with pytest.raises(ValueError, match="delay"):
         pretrain_script.exposure_readings(bad_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
+
+
+def test_pretrain_optimizer_muon_adamw_partition() -> None:
+    defs = load_dev_definitions()
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import scripts.pretrain_specula as pretrain_script
+
+    cfg = _mini_config(defs, encoder_pairs=2, dim=16, heads=2)
+    pupil = torch.ones(32, 32)
+    adapter = defs["TelemetryAdapter"](3, cfg.dim)
+    model = defs["PSFReconstructionTransformer"](
+        pupil, cfg, telemetry_adapters={"probe": adapter}
+    )
+    trainer = defs["TubeMaskPretrainer"](model)
+
+    muon_params, adamw_params = pretrain_script.partition_pretrainer_parameters(trainer)
+    muon_ids = {id(p) for p in muon_params}
+    adamw_ids = {id(p) for p in adamw_params}
+    all_trainable_ids = {id(p) for p in trainer.parameters() if p.requires_grad}
+
+    assert len(muon_params) == len(muon_ids)
+    assert len(adamw_params) == len(adamw_ids)
+    assert muon_ids.isdisjoint(adamw_ids)
+    assert (muon_ids | adamw_ids) == all_trainable_ids
+
+    for block in (
+        *trainer.encoder.frame_blocks,
+        *trainer.encoder.exchange_blocks,
+        trainer.cross,
+        trainer.source_heads["dm"].cross,
+        trainer.source_heads["probe"].cross,
+    ):
+        for mod in block.modules():
+            if isinstance(mod, torch.nn.Linear):
+                assert id(mod.weight) in muon_ids
+                if mod.bias is not None:
+                    assert id(mod.bias) in adamw_ids
+
+    for param in (
+        trainer.encoder.spatial.patch_embed.proj.weight,
+        trainer.encoder.spatial.command_proj.weight,
+        trainer.encoder.spatial.register_tokens,
+        trainer.encoder.telemetry_adapters["probe"].projection.weight,
+        trainer.encoder.norm.weight,
+        trainer.query_position.proj.weight,
+        trainer.query_position.pos_gain,
+        trainer.spot_pos_embed.proj.weight,
+        trainer.spot_pos_embed.pos_gain,
+        trainer.spot_type,
+        trainer.command_key_ids,
+        trainer.context_type,
+        trainer.readout[1].weight,
+        trainer.source_heads["dm"].query,
+        trainer.source_heads["dm"].output[1].weight,
+        trainer.source_heads["probe"].query,
+        trainer.source_heads["probe"].output[1].weight,
+    ):
+        assert id(param) in adamw_ids
+
+    if hasattr(torch.optim, "Muon"):
+        muon, adamw = pretrain_script.pretrainer_optimizers(trainer)
+        assert len(muon.param_groups[0]["params"]) == len(muon_params)
+        assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
+        assert muon.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert muon.param_groups[0]["momentum"] == pytest.approx(0.95)
+        assert muon.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+        assert muon.param_groups[0]["adjust_lr_fn"] == "match_rms_adamw"
+        assert adamw.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert adamw.param_groups[0]["betas"] == (0.9, 0.95)
+        assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+
+
+def test_scripts_pretrain_profile_and_notebook_cli_cpu_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import math
+    import numpy as np
+
+    load_dev_definitions()
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import scripts.check_exposure_notebook as check_nb
+    import scripts.pretrain_specula as pretrain_script
+    import scripts.profile_specula_exposure as prof
+
+    # 1. scripts/pretrain_specula.py: 1-epoch CPU run + --resume to epoch 2 (with 4 lit tiles for speed).
+    if hasattr(torch.optim, "Muon"):
+        exp_dir = tmp_path / "exp0"
+        exp_dir.mkdir()
+        t_steps = 4
+        step_ns = 2_000_000
+        pupil = np.zeros((256, 256), dtype=np.float32)
+        pupil[0:16, 0:16] = 1.0  # 2x2 = 4 illuminated 8x8 subapertures
+        rng = np.random.default_rng(7)
+        frames = rng.uniform(0.0, 10.0, size=(t_steps, 224, 224)).astype(np.float32)
+        commands = rng.normal(0.0, 0.5, size=(t_steps, 702)).astype(np.float32)
+        ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
+
+        np.save(exp_dir / "pupil.npy", pupil)
+        np.save(exp_dir / "shwfs_frames.npy", frames)
+        np.save(exp_dir / "dm_commands.npy", commands)
+        np.save(exp_dir / "time_ticks.npy", ticks)
+        np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
+        (exp_dir / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
+
+        manifest = tmp_path / "manifest.csv"
+        manifest.write_text("exposure_dir,max_wind_mps\nexp0,10.0\n")
+        ckpt = tmp_path / "pretrain.pt"
+
+        base_args = [
+            "pretrain_specula.py",
+            str(manifest),
+            "--checkpoint",
+            str(ckpt),
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--max-targets",
+            "4",
+            "--device",
+            "cpu",
+        ]
+        monkeypatch.setattr(sys, "argv", base_args + ["--epochs", "1"])
+        pretrain_script.main()
+        out1 = capsys.readouterr().out
+        assert "Epoch 1 masked reconstruction MSE:" in out1
+        saved1 = torch.load(ckpt, map_location="cpu", weights_only=True)
+        assert saved1["epoch"] == 1
+        assert set(saved1["optimizers"]) == {"muon", "adamw"}
+
+        monkeypatch.setattr(sys, "argv", base_args + ["--epochs", "2", "--resume"])
+        pretrain_script.main()
+        out2 = capsys.readouterr().out
+        assert "Epoch 2 masked reconstruction MSE:" in out2
+        saved2 = torch.load(ckpt, map_location="cpu", weights_only=True)
+        assert saved2["epoch"] == 2
+        assert set(saved2["optimizers"]) == {"muon", "adamw"}
+
+        # Legacy single-optimizer checkpoint must fail fast on --resume.
+        legacy_ckpt = tmp_path / "legacy.pt"
+        legacy_state = dict(saved2)
+        legacy_state.pop("optimizers")
+        legacy_state["optimizer"] = {}
+        torch.save(legacy_state, legacy_ckpt)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "pretrain_specula.py",
+                str(manifest),
+                "--checkpoint",
+                str(legacy_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--device",
+                "cpu",
+                "--epochs",
+                "3",
+                "--resume",
+            ],
+        )
+        with pytest.raises(ValueError, match="optimizers"):
+            pretrain_script.main()
+
+        # 2. scripts/profile_specula_exposure.py --cpu-smoke --steps 1 --consistency
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "profile_specula_exposure.py",
+                "--cpu-smoke",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--steps",
+                "1",
+                "--consistency",
+            ],
+        )
+        prof.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["optimizer"] == "Muon + AdamW"
+        assert report["consistency"] is True
+        assert report["steps"] == 1
+        assert math.isfinite(report["last_loss"])
+
+    # 3. scripts/check_exposure_notebook.py default smoke check
+    monkeypatch.setattr(sys, "argv", ["check_exposure_notebook.py"])
+    check_nb.main()
+    nb_out = capsys.readouterr().out
+    assert "Saved science model passed" in nb_out

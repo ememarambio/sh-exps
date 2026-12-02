@@ -138,6 +138,50 @@ def encoder_training_settings(settings):
     return {**settings, "config": config}
 
 
+def partition_pretrainer_parameters(trainer):
+    """Split hidden 2D Linear weights in encoder and pretrainer cross blocks for Muon vs AdamW."""
+    blocks = (
+        list(trainer.encoder.frame_blocks)
+        + list(trainer.encoder.exchange_blocks)
+        + [trainer.cross]
+        + [head.cross for head in trainer.source_heads.values()]
+    )
+    matrices = []
+    matrix_ids = set()
+    for block in blocks:
+        for layer in block.modules():
+            if isinstance(layer, torch.nn.Linear) and layer.weight.requires_grad and layer.weight.ndim == 2:
+                pid = id(layer.weight)
+                if pid not in matrix_ids:
+                    matrix_ids.add(pid)
+                    matrices.append(layer.weight)
+    remaining = [p for p in trainer.parameters() if p.requires_grad and id(p) not in matrix_ids]
+    return matrices, remaining
+
+
+def pretrainer_optimizers(trainer):
+    """Use Muon for hidden transformer block matrices and AdamW for the remaining parameters."""
+    if not hasattr(torch.optim, "Muon"):
+        raise RuntimeError(
+            "Pretraining requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
+        )
+    matrices, remaining = partition_pretrainer_parameters(trainer)
+    muon = torch.optim.Muon(
+        matrices,
+        lr=2e-4,
+        momentum=0.95,
+        weight_decay=0.05,
+        adjust_lr_fn="match_rms_adamw",
+    )
+    adamw = torch.optim.AdamW(
+        remaining,
+        lr=2e-4,
+        betas=(0.9, 0.95),
+        weight_decay=0.05,
+    )
+    return muon, adamw
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
@@ -190,7 +234,8 @@ def main():
     science = definitions["PSFReconstructionTransformer"](pupil, cfg, telemetry_adapters=adapters)
     trainer = definitions["TubeMaskPretrainer"](science, command_scale=scales["dm"]).to(device).train()
     del science
-    optimizer = torch.optim.AdamW(trainer.parameters(), lr=2e-4)
+    muon, adamw = pretrainer_optimizers(trainer)
+    optimizers = (muon, adamw)
     settings = dict(objective="multimae-v1", config=asdict(cfg), pitch_m=args.subaperture_pitch_m,
                     cadence_s=args.cadence_s, command_delay_steps=args.command_delay_steps,
                     source_dropout=args.source_dropout,
@@ -203,8 +248,15 @@ def main():
         if (encoder_training_settings(saved["settings"]) != encoder_training_settings(settings)
                 or not torch.equal(saved["pretrainer"]["registered_pupil"], torch.as_tensor(pupil).float())):
             raise ValueError("Checkpoint and requested training configuration or pupil differ")
+        saved_opts = saved.get("optimizers")
+        if not isinstance(saved_opts, dict) or not {"muon", "adamw"}.issubset(saved_opts):
+            raise ValueError(
+                "Checkpoint is missing hybrid Muon/AdamW 'optimizers' states; "
+                "legacy single-optimizer pretraining checkpoints are incompatible"
+            )
         trainer.load_state_dict(saved["pretrainer"])
-        optimizer.load_state_dict(saved["optimizer"])
+        muon.load_state_dict(saved_opts["muon"])
+        adamw.load_state_dict(saved_opts["adamw"])
         start_epoch = saved["epoch"]
         del saved
     args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
@@ -228,7 +280,8 @@ def main():
                 from torch.nn.attention import SDPBackend, sdpa_kernel
                 backend = sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION,
                                        SDPBackend.CUDNN_ATTENTION])
-            optimizer.zero_grad(set_to_none=True)
+            for optimizer in optimizers:
+                optimizer.zero_grad(set_to_none=True)
             with backend, torch.autocast(device.type, dtype=torch.bfloat16,
                                         enabled=device.type == "cuda" and torch.cuda.is_bf16_supported()):
                 result = trainer(frames, speed, dm_commands=commands, telemetry=telemetry,
@@ -238,12 +291,18 @@ def main():
             loss = result["loss"]
             loss.backward()
             torch.nn.utils.clip_grad_norm_(trainer.parameters(), 1., error_if_nonfinite=True)
-            optimizer.step()
+            for optimizer in optimizers:
+                optimizer.step()
             for name, value in result["losses"].items():
                 totals[name] += value.item()
                 counts[name] += 1
-        state = dict(epoch=epoch + 1, settings=settings, pretrainer=trainer.state_dict(),
-                     encoder=trainer.encoder.state_dict(), optimizer=optimizer.state_dict())
+        state = dict(
+            epoch=epoch + 1,
+            settings=settings,
+            pretrainer=trainer.state_dict(),
+            encoder=trainer.encoder.state_dict(),
+            optimizers={"muon": muon.state_dict(), "adamw": adamw.state_dict()},
+        )
         temporary = args.checkpoint.with_suffix(args.checkpoint.suffix + f".{os.getpid()}.tmp")
         torch.save(state, temporary)
         os.replace(temporary, args.checkpoint)
