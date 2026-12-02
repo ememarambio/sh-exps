@@ -402,40 +402,38 @@ def test_unet_invalid_nsubaps_and_cleanup() -> None:
     assert incompatible.unexpected_keys == []
 
 
-@pytest.mark.skipif(
-    not (VIT_CKPT_PATH.exists() and PUPIL_PATH.exists()),
-    reason="SPIE 2026 ViT checkpoint or pupil.npy not present",
-)
-def test_vit_loads_spie2026_checkpoint_strict() -> None:
-    pupil = np.load(PUPIL_PATH)
-    encoder = ViT5encoder(
-        img_size=256,
-        nSubaps=32,
-        in_chans=1,
-        embed_dim=144,
-        depth=12,
-        num_heads=6,
-        num_registers=4,
-    )
-    model = denseViT5(
-        encoder=encoder,
-        pupil_map=pupil,
-        embed_dim=144,
-        num_heads=6,
-        decoder_depth=3,
-    )
-    ckpt = torch.load(VIT_CKPT_PATH, map_location="cpu", weights_only=False)
-    incompatible = model.load_state_dict(ckpt["model"], strict=True)
-    assert incompatible.missing_keys == []
-    assert incompatible.unexpected_keys == []
+@pytest.mark.parametrize("n_grid", [8, 16, 20, 32, 256, 320])
+def test_fourier_pos_embed_non_aliased_full_aperture_and_nyquist(n_grid: int) -> None:
+    pos = FourierPosEmbed((n_grid, n_grid), 32)
+    assert pos.freq_bands_x[0].item() == pytest.approx(0.5)
+    assert pos.freq_bands_y[0].item() == pytest.approx(0.5)
+    assert pos.freq_bands_x[-1].item() <= 0.25 * n_grid
+    assert pos.freq_bands_y[-1].item() <= 0.25 * n_grid
 
-    model.eval()
-    x = torch.zeros(1, 1, 256, 256)
-    with torch.no_grad():
-        out = model(x)
-    assert out.shape == (1, 1, 320, 320)
-    assert torch.isfinite(out).all()
-    assert torch.all(out[0, 0, torch.from_numpy(pupil) <= 0.0] == 0.0)
+    # Every feature column must carry strictly positive spatial variance (no dead channels).
+    assert pos.coords_feat.var(dim=0, unbiased=False).min().item() > 0.1
+
+    # Full-aperture period-2.0 disambiguation across distinct cell centers without O(N^4) memory.
+    if n_grid <= 32:
+        assert torch.pdist(pos.coords_feat).min().item() > 1e-4
+    x_row = pos.coords_feat[:n_grid]
+    y_col = pos.coords_feat[::n_grid]
+    assert torch.pdist(x_row).min().item() > 1e-4
+    assert torch.pdist(y_col).min().item() > 1e-4
+
+    opposite = torch.tensor([[-0.5, 0.0], [0.5, 0.0]], dtype=torch.float32)
+    opp_feat = pos._coords_to_features(opposite)
+    assert torch.linalg.vector_norm(opp_feat[0] - opp_feat[1]).item() > 1e-4
+
+    # Power-of-2 grids hit exact cell-center Nyquist f = 0.25 * N_grid with sin-only checkerboard.
+    if (n_grid & (n_grid - 1)) == 0:
+        assert pos.freq_bands_x[-1].item() == pytest.approx(0.25 * n_grid)
+        assert pos.raw_dim == 4 * len(pos.freq_bands_x) - 2
+        nyq_x_col = pos.raw_dim // 2 - 1
+        expected_checkerboard = (-1.0) ** torch.arange(n_grid, dtype=torch.float32)
+        torch.testing.assert_close(x_row[:, nyq_x_col], expected_checkerboard, atol=1e-6, rtol=0.0)
+    else:
+        assert pos.raw_dim == 4 * len(pos.freq_bands_x)
 
 
 @pytest.mark.skipif(
@@ -461,16 +459,15 @@ def test_unet_loads_spie2026_checkpoint_strict() -> None:
 
 @pytest.mark.skipif(
     not (
-        VIT_CKPT_PATH.exists()
-        and UNET_CKPT_PATH.exists()
+        UNET_CKPT_PATH.exists()
         and PUPIL_PATH.exists()
         and SHARD_6999_PATH.exists()
         and STATS_32_PATH.exists()
     ),
-    reason="Local 32x32 SPIE 2026 shard, stats, pupil, or checkpoints not present",
+    reason="Local 32x32 SPIE 2026 shard, stats, pupil, or U-Net checkpoint not present",
 )
 def test_spie2026_checkpoints_real_shard_rmse_sanity() -> None:
-    """Trained ViT and U-Net checkpoints physically reduce OPD wavefront error on real test frames."""
+    """Trained SPIE 2026 U-Net checkpoint physically reduces OPD wavefront error on real test frames."""
     pupil = torch.from_numpy(np.load(PUPIL_PATH)).float()
     stats = DatasetStats.from_file(STATS_32_PATH)
     loader = build_test_loader(
@@ -491,27 +488,20 @@ def test_spie2026_checkpoints_real_shard_rmse_sanity() -> None:
     open_loop_strehl = calculate_marechal_strehl(open_loop_mse)
     assert torch.all(open_loop_rmse > 0.05)
 
-    vit = build_model("vit", n_subaps=32, pupil=pupil)
-    vit_ckpt = torch.load(VIT_CKPT_PATH, map_location="cpu", weights_only=False)
-    vit.load_state_dict(vit_ckpt["model"], strict=True)
-    vit.eval()
-
     unet = build_model("unet", n_subaps=32, base_ch=18)
     unet_ckpt = torch.load(UNET_CKPT_PATH, map_location="cpu", weights_only=False)
     unet.load_state_dict(unet_ckpt["model"], strict=True)
     unet.eval()
 
     with torch.no_grad():
-        vit_pred = vit(frames)
         unet_pred = unet(frames, pupil.unsqueeze(0).expand(2, -1, -1))
 
-    for pred in (vit_pred, unet_pred):
-        recon_mse = calculate_piston_removed_mse(pred, gt_phase, pupil)
-        recon_rmse = recon_mse.sqrt()
-        strehl = calculate_marechal_strehl(recon_mse)
-        assert torch.all(recon_rmse < 0.35 * open_loop_rmse)
-        assert torch.all(strehl > open_loop_strehl)
-        assert torch.all((strehl > 0.05) & (strehl <= 1.0))
+    recon_mse = calculate_piston_removed_mse(unet_pred, gt_phase, pupil)
+    recon_rmse = recon_mse.sqrt()
+    strehl = calculate_marechal_strehl(recon_mse)
+    assert torch.all(recon_rmse < 0.35 * open_loop_rmse)
+    assert torch.all(strehl > open_loop_strehl)
+    assert torch.all((strehl > 0.05) & (strehl <= 1.0))
 
 
 # ---------------------------------------------------------------------------

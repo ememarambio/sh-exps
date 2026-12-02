@@ -78,6 +78,15 @@ class FourierPosEmbed(nn.Module):
     Fourier positional embedding using cell-center coordinates in [-1, 1].
     """
 
+    @staticmethod
+    def _dyadic_bands(size: int) -> torch.Tensor:
+        nyq = 0.25 * size
+        if nyq < 0.5:
+            return torch.tensor([0.5], dtype=torch.float32)
+        num_bands = int(math.floor(math.log2(nyq / 0.5))) + 1
+        bands = 0.5 * (2.0 ** torch.arange(num_bands, dtype=torch.float32))
+        return bands[bands <= nyq]
+
     def __init__(self, grid_size, embed_dim):
         super().__init__()
         if isinstance(grid_size, int):
@@ -86,19 +95,9 @@ class FourierPosEmbed(nn.Module):
         self.grid_size = tuple(int(v) for v in grid_size)
         self.H, self.W = self.grid_size
         self.embed_dim = int(embed_dim)
-        # Freq cutoff tied to grid sampling
-        nyq_x = 0.5 * self.W
-        nyq_y = 0.5 * self.H
-        num_bands_x = int(math.floor(math.log2(nyq_x))) + 1 if nyq_x >= 1 else 1
-        num_bands_y = int(math.floor(math.log2(nyq_y))) + 1 if nyq_y >= 1 else 1
-        freq_bands_x = 2.0 ** torch.arange(num_bands_x, dtype=torch.float32)
-        freq_bands_y = 2.0 ** torch.arange(num_bands_y, dtype=torch.float32)
-        freq_bands_x = freq_bands_x[freq_bands_x <= nyq_x]
-        freq_bands_y = freq_bands_y[freq_bands_y <= nyq_y]
-        if len(freq_bands_x) == 0:
-            freq_bands_x = torch.tensor([1.0], dtype=torch.float32)
-        if len(freq_bands_y) == 0:
-            freq_bands_y = torch.tensor([1.0], dtype=torch.float32)
+        # Dyadic frequencies on [-1, 1] (domain width 2, cell-center Nyquist = 0.25 * N).
+        freq_bands_x = self._dyadic_bands(self.W)
+        freq_bands_y = self._dyadic_bands(self.H)
         self.register_buffer("freq_bands_x", freq_bands_x, persistent=False)
         self.register_buffer("freq_bands_y", freq_bands_y, persistent=False)
         coords = make_center_coords_2d(self.H, self.W, dtype=torch.float32)
@@ -114,17 +113,19 @@ class FourierPosEmbed(nn.Module):
     def _coords_to_features(self, coords):
         xx = coords[..., 0:1]
         yy = coords[..., 1:2]
+        nyq_x = 0.25 * self.W
+        nyq_y = 0.25 * self.H
         feats = []
         for f in self.freq_bands_x.to(device=coords.device, dtype=coords.dtype):
-            feats += [
-                torch.sin(2.0 * torch.pi * f * xx),
-                torch.cos(2.0 * torch.pi * f * xx),
-            ]
+            angle = 2.0 * torch.pi * f * xx
+            feats.append(torch.sin(angle))
+            if float(f.item()) < nyq_x:
+                feats.append(torch.cos(angle))
         for f in self.freq_bands_y.to(device=coords.device, dtype=coords.dtype):
-            feats += [
-                torch.sin(2.0 * torch.pi * f * yy),
-                torch.cos(2.0 * torch.pi * f * yy),
-            ]
+            angle = 2.0 * torch.pi * f * yy
+            feats.append(torch.sin(angle))
+            if float(f.item()) < nyq_y:
+                feats.append(torch.cos(angle))
         return torch.cat(feats, dim=-1)
 
     def get_coords(self, device=None, dtype=None):
