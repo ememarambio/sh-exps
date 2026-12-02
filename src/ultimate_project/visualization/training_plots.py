@@ -11,10 +11,7 @@ from matplotlib.figure import Figure
 import numpy as np
 import torch
 
-from ultimate_project.evaluation.metrics import calculate_piston_removed_mse
 from ultimate_project.models.unet import DensePhaseUNet
-from ultimate_project.training.distributed import make_batched_pupil, unwrap_model
-from ultimate_project.training.precision import autocast_context
 
 
 def _cfg_get(cfg: Any, name: str, default: Any = None) -> Any:
@@ -41,6 +38,8 @@ def _resolve_model_type(
         return "unet"
     if _cfg_get(cfg, "densevit", False):
         return "vit"
+
+    from ultimate_project.training.distributed import unwrap_model
 
     base = unwrap_model(model)
     if isinstance(base, DensePhaseUNet):
@@ -85,6 +84,9 @@ def show_batch_training(
     resolved_nsubaps = n_subaps
     if resolved_nsubaps is None and args is not None:
         resolved_nsubaps = _cfg_get(args, "n_subaps", _cfg_get(args, "nsubaps", None))
+
+    from ultimate_project.training.distributed import make_batched_pupil, unwrap_model
+    from ultimate_project.training.precision import autocast_context
 
     eval_model = unwrap_model(model)
     was_training = eval_model.training
@@ -131,6 +133,8 @@ def show_batch_training(
     rmax = float(np.max(np.abs(valid_res)))
     if rmax == 0.0:
         rmax = 1e-6
+
+    from ultimate_project.evaluation.metrics import calculate_piston_removed_mse
 
     mse = calculate_piston_removed_mse(pr_t, gt_t, pupil_cpu)
     rmse = float(torch.sqrt(mse)[0].item())
@@ -214,6 +218,8 @@ def log_model_histograms(writer: Any, model: torch.nn.Module, global_step: int) 
     """Log parameter and gradient histograms to TensorBoard when ``writer`` is active."""
     if writer is None:
         return
+    from ultimate_project.training.distributed import unwrap_model
+
     model_to_log = unwrap_model(model)
     for name, param in model_to_log.named_parameters():
         writer.add_histogram(f"params/{name}", param.detach().float().cpu(), global_step)

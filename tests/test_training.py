@@ -561,7 +561,7 @@ def test_single_batch_overfit_reduces_loss(tmp_path: Path, model_type: str) -> N
 
     cfg = _base_cfg(shard_path, shard_path, stats_path, pupil_path, outdir, model_type)
     cfg.epochs = 1
-    cfg.steps_per_epoch = 12
+    cfg.steps_per_epoch = 12 if model_type == "unet" else 20
     cfg.warmup_steps = 0
     cfg.cooldown_steps = 0
     cfg.lr = 5e-3 if model_type == "unet" else 2e-2

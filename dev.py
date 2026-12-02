@@ -667,7 +667,7 @@ def optics_notes(mo):
     mo.md(r"""
     ## Propagation and optional consistency loss
 
-    Use the on-axis phase to form the complex field at the query wavelength. Propagate each frame on its band's native 512 × 512 FFT grid, normalize its intensity to full-image unit flux, take the central 128 × 128 pixels, then average over the same exposure. The two bands have their own angular pixel scales. The optional loss compares the learned and propagated stamps only at $(0,0)$ and only at matching wavelengths. [SPECULA propagation implementation](https://github.com/ArcetriAdaptiveOptics/SPECULA/blob/main/specula/lib/calc_psf.py)
+    Use the on-axis phase to form the complex field at the query wavelength. Propagate each frame on its band's native 512 × 512 FFT grid, normalize its intensity to full-image unit flux, take the central 128 × 128 pixels, then average over the same exposure. The two bands have their own angular pixel scales. The optional consistency loss compares the learned and propagated stamps at $(0, 0)$ (within `atol=1e-6` arcsec) using squared Hellinger shape distance plus crop-flux MSE, detaching the propagated PSF by default (`detach_propagated=True`) so unmodeled high-frequency fitting error does not corrupt the phase decoder. [SPECULA propagation implementation](https://github.com/ArcetriAdaptiveOptics/SPECULA/blob/main/specula/lib/calc_psf.py)
     """)
     return
 
@@ -701,15 +701,79 @@ def propagation(torch):
 
 
 @app.cell
+def exposure_losses(torch):
+    import math
+
+    def normalize_psf_stamps(summed_stamps, n_frames, *, flux_atol=1e-4):
+        """Convert n_frames-summed unit-flux PSF stamps to mean flux per step in >= float32."""
+        if isinstance(n_frames, bool) or not math.isfinite(float(n_frames)) or float(n_frames) <= 0:
+            raise ValueError("n_frames must be a finite positive number")
+        dtype = torch.float64 if summed_stamps.dtype == torch.float64 else torch.float32
+        stamps = summed_stamps.to(dtype) / float(n_frames)
+        if stamps.ndim < 2 or stamps.shape[-1] != stamps.shape[-2]:
+            raise ValueError("Expected square PSF stamps [..., S, S]")
+        if not stamps.isfinite().all() or (stamps < 0).any():
+            raise ValueError("PSF stamps must be finite and nonnegative")
+        if (stamps.sum((-1, -2)) > 1.0 + flux_atol).any():
+            raise ValueError("Normalized PSF stamp flux exceeds 1.0; verify n_frames and unit-flux scaling")
+        return stamps
+
+    def psf_hellinger_flux_losses(predicted_psf, target_psf, *, flux_atol=1e-4, eps=1e-12):
+        """Dimensionless squared Hellinger shape distance and crop-flux MSE in float32."""
+        if predicted_psf.shape != target_psf.shape or predicted_psf.ndim < 2 or predicted_psf.shape[-1] != predicted_psf.shape[-2]:
+            raise ValueError("Expected matching square predicted and target PSF stamps [..., S, S]")
+        predicted = predicted_psf.float()
+        target = target_psf.float()
+        if not target.isfinite().all() or (target < 0).any():
+            raise ValueError("Target PSF stamps must be finite and nonnegative")
+        true_flux = target.sum((-1, -2), keepdim=True)
+        if (true_flux > 1.0 + flux_atol).any():
+            raise ValueError(
+                "Target PSF stamp flux exceeds 1.0 + flux_atol; divide summed SPECULA cubes by n_frames"
+            )
+        pred_flux = predicted.sum((-1, -2), keepdim=True)
+        pred_shape = predicted / pred_flux.clamp_min(eps)
+        true_shape = target / true_flux.clamp_min(eps)
+        root_error = (pred_shape + eps).sqrt() - (true_shape + eps).sqrt()
+        distance = 0.5 * root_error.square().sum((-1, -2), keepdim=True)
+        valid = true_flux > eps
+        shape = (distance * valid).sum() / valid.sum().clamp_min(1)
+        flux = (pred_flux - true_flux).square().mean()
+        return shape, flux
+
+    def supervised_losses(output, target_phase, target_stamp, pupil, phase_rms=1.0, *, flux_atol=1e-4):
+        """FP32 supervised phase MSE (auto-demeaning target piston) plus Hellinger shape and crop-flux MSE."""
+        if isinstance(phase_rms, bool) or not math.isfinite(float(phase_rms)) or float(phase_rms) <= 0:
+            raise ValueError("phase_rms must be finite and positive")
+        illuminated = pupil > 0
+        if not illuminated.any():
+            raise ValueError("Pupil mask must contain at least one illuminated pixel")
+        pred_phase = output["phase_j_rad"]
+        if pred_phase.shape != target_phase.shape or target_phase.shape[-2:] != pupil.shape:
+            raise ValueError("Predicted and target phases must match the calibrated pupil shape")
+        pred_illum = pred_phase[..., illuminated].float()
+        target_illum = target_phase[..., illuminated].float()
+        if not target_illum.isfinite().all():
+            raise ValueError("Target phase must be finite over illuminated pupil pixels")
+        # Remove per-frame spatial mean piston from targets while preserving predicted piston penalties.
+        target_zero_piston = target_illum - target_illum.mean(dim=-1, keepdim=True)
+        phase = ((pred_illum - target_zero_piston) / float(phase_rms)).square().mean()
+        shape, flux = psf_hellinger_flux_losses(output["psf"], target_stamp, flux_atol=flux_atol)
+        return phase, shape, flux
+
+    return normalize_psf_stamps, psf_hellinger_flux_losses, supervised_losses
+
+
+@app.cell
 def exposure_model(
     ExposureConfig,
-    F,
     FieldPSFDecoder,
     InterleavedExposureEncoder,
     OnAxisPhaseDecoder,
     illuminated_subapertures,
     integrated_on_axis_psf,
     nn,
+    psf_hellinger_flux_losses,
     torch,
 ):
     def calibrated_amplitude(values):
@@ -758,15 +822,20 @@ def exposure_model(
                 "phase_j_rad": self.decode_phase(memory),
             }
 
-        def on_axis_consistency(self, outputs, queries):
-            """MSE over the on-axis subset of the same queries passed to forward."""
-            batch, field = (queries[..., :2] == 0).all(dim=-1).nonzero(as_tuple=True)
+        def on_axis_consistency(self, outputs, queries, *, detach_propagated=True, atol=1e-6):
+            """Hellinger shape + crop-flux MSE over on-axis queries (within atol arcsec)."""
+            if atol < 0 or not queries.isfinite().all():
+                raise ValueError("Expected finite queries and nonnegative on-axis tolerance")
+            batch, field = (queries[..., :2].abs() <= atol).all(dim=-1).nonzero(as_tuple=True)
             if batch.numel() == 0:
                 raise ValueError("Include an on-axis query when requesting consistency loss")
             propagated = integrated_on_axis_psf(
                 outputs["phase_j_rad"][batch], self.pupil, queries[batch, field, 2], self.cfg
             )
-            return F.mse_loss(outputs["psf"][batch, field], propagated)
+            if detach_propagated:
+                propagated = propagated.detach()
+            shape, flux = psf_hellinger_flux_losses(outputs["psf"][batch, field], propagated)
+            return shape + flux
 
     return (PSFReconstructionTransformer,)
 
@@ -1077,7 +1146,14 @@ def smoke_check(
             assert memory.subapertures.shape == (1, 3, 16, 16)
             assert memory.commands.shape == (1, 3, 2, 16)
             torch.testing.assert_close(model.psf_decoder(memory, queries[:, 1:2]), psf[:, 1:2])
-        loss = model.on_axis_consistency(out, queries)
+        detached_loss = model.on_axis_consistency(out, queries)
+        detached_loss.backward(retain_graph=True)
+        assert model.phase_decoder.phase_head.weight.grad is None
+        assert model.psf_decoder.image.weight.grad is not None
+        assert model.psf_decoder.image.weight.grad.isfinite().all() and model.psf_decoder.image.weight.grad.abs().max() > 0
+        model.zero_grad(set_to_none=True)
+
+        loss = model.on_axis_consistency(out, queries, detach_propagated=False)
         loss.backward()
         for weight in (model.encoder.spatial.patch_embed.proj.weight, model.encoder.spatial.command_proj.weight,
                        model.phase_decoder.query_embed.projection.weight, model.phase_decoder.phase_head.weight,

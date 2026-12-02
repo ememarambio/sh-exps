@@ -276,3 +276,287 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
     ref = torch.softmax(logits.detach().cpu().double(), dim=-1)
     small = (ref[0, 0] * ref[0, 1]).float().to(device)
     torch.testing.assert_close(grad[0], torch.stack((small, -small)), atol=0.0, rtol=1e-5)
+
+
+def test_optics_pinhole_piston_invariance_and_wavelength_scaling() -> None:
+    defs = load_dev_definitions()
+    cfg = _mini_config(defs, stamp=128, fft_size=512, frame_chunk=2)
+    pinhole = torch.zeros(256, 256)
+    pinhole[120, 130] = 1.0
+    phase = torch.randn(2, 3, 256, 256)
+    wavelengths = torch.tensor([1250.0, 2200.0])
+
+    flat = defs["integrated_on_axis_psf"](phase, pinhole, wavelengths, cfg)
+    expected = torch.full((2, 128, 128), 1.0 / (512.0**2))
+    torch.testing.assert_close(flat, expected, atol=1e-7, rtol=0.0)
+    torch.testing.assert_close(
+        flat.sum(dim=(-1, -2)),
+        torch.full((2,), (128.0**2) / (512.0**2)),
+        atol=1e-7,
+        rtol=0.0,
+    )
+
+    # Illuminated circular pupil: verify per-frame piston invariance and 1250 / lambda scaling.
+    coords = torch.linspace(-1.0, 1.0, 256)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    pupil = (((xx**2 + yy**2) <= 0.9**2) & ((xx**2 + yy**2) >= 0.3**2)).float()
+    torch.manual_seed(31)
+    phi_j = (torch.randn(1, 3, 256, 256) * 0.4) * pupil
+    pistons = torch.tensor([[[[1.7]], [[-2.3]], [[0.9]]]])
+    phi_shifted = phi_j + pistons * pupil
+
+    psf_ref = defs["integrated_on_axis_psf"](phi_j, pupil, torch.tensor([1250.0]), cfg)
+    psf_shifted = defs["integrated_on_axis_psf"](phi_shifted, pupil, torch.tensor([1250.0]), cfg)
+    torch.testing.assert_close(psf_ref, psf_shifted, atol=1e-6, rtol=0.0)
+
+    psf_k = defs["integrated_on_axis_psf"](phi_j, pupil, torch.tensor([2200.0]), cfg)
+    psf_k_scaled_at_j = defs["integrated_on_axis_psf"](
+        phi_j * (1250.0 / 2200.0), pupil, torch.tensor([1250.0]), cfg
+    )
+    torch.testing.assert_close(psf_k, psf_k_scaled_at_j, atol=1e-6, rtol=0.0)
+
+
+def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
+    defs = load_dev_definitions()
+    supervised_losses = defs["supervised_losses"]
+    normalize_psf_stamps = defs["normalize_psf_stamps"]
+
+    pupil = torch.ones(16, 16)
+    pupil[:4, :4] = 0.0
+    illuminated = pupil > 0
+    torch.manual_seed(5)
+    target_phase = torch.randn(2, 4, 16, 16) * pupil
+    pred_phase = torch.randn(2, 4, 16, 16) * pupil
+
+    raw_stamp = torch.rand(2, 3, 8, 8)
+    raw_stamp = raw_stamp / raw_stamp.sum(dim=(-1, -2), keepdim=True) * 0.85
+    pred_psf = raw_stamp.clone()
+    output = {"phase_j_rad": pred_phase, "psf": pred_psf}
+
+    phase_rms = 2.0
+    loss_a, shape_a, flux_a = supervised_losses(output, target_phase, raw_stamp, pupil, phase_rms=phase_rms)
+    assert shape_a.item() == pytest.approx(0.0, abs=1e-6)
+    assert flux_a.item() == pytest.approx(0.0, abs=1e-6)
+
+    # Arbitrary per-frame piston added to target_phase must leave supervised phase loss unchanged.
+    piston_offsets = torch.tensor([[[[3.5]], [[-1.2]], [[0.8]], [[4.1]]], [[[-2.0]], [[1.5]], [[-0.7]], [[2.2]]]])
+    shifted_target = target_phase + piston_offsets * pupil
+    loss_b, _, _ = supervised_losses(output, shifted_target, raw_stamp, pupil, phase_rms=phase_rms)
+    torch.testing.assert_close(loss_a, loss_b, atol=1e-6, rtol=0.0)
+
+    # Adding constant delta_c to predicted phase against zero-mean target increases loss by (delta_c / phase_rms)^2.
+    zero_target = torch.zeros_like(target_phase)
+    delta_c = 1.4
+    base_pred = torch.zeros_like(pred_phase)
+    base_loss, _, _ = supervised_losses({"phase_j_rad": base_pred, "psf": pred_psf}, zero_target, raw_stamp, pupil, phase_rms=phase_rms)
+    shifted_pred = base_pred + delta_c * illuminated.float()
+    penalized_loss, _, _ = supervised_losses({"phase_j_rad": shifted_pred, "psf": pred_psf}, zero_target, raw_stamp, pupil, phase_rms=phase_rms)
+    torch.testing.assert_close(
+        penalized_loss - base_loss,
+        torch.tensor((delta_c / phase_rms) ** 2),
+        atol=1e-6,
+        rtol=0.0,
+    )
+
+    # Summed 100-frame SPECULA cubes normalize cleanly via normalize_psf_stamps, and fail fast if un-divided.
+    summed = raw_stamp * 100.0
+    normalized = normalize_psf_stamps(summed, n_frames=100)
+    torch.testing.assert_close(normalized, raw_stamp, atol=1e-6, rtol=1e-6)
+    with pytest.raises(ValueError, match="n_frames"):
+        supervised_losses(output, target_phase, summed, pupil, phase_rms=phase_rms)
+
+    neg_stamp = raw_stamp.clone()
+    neg_stamp[0, 0, 0, 0] = -1e-3
+    with pytest.raises(ValueError, match="nonnegative"):
+        supervised_losses(output, target_phase, neg_stamp, pupil, phase_rms=phase_rms)
+
+
+def test_on_axis_consistency_detached_default_and_undetached_backprop() -> None:
+    defs = load_dev_definitions()
+    torch.manual_seed(17)
+    cfg = _mini_config(defs, encoder_pairs=1, psf_depth=1, phase_depth=1, stamp=8, fft_size=64)
+    pupil = torch.ones(32, 32)
+    pupil[0, 0] = 0.0
+    model = defs["PSFReconstructionTransformer"](pupil, cfg).train()
+
+    frames = torch.rand(1, 3, 28, 28)
+    commands = torch.randn(1, 3, cfg.modes)
+    # Include tiny 1e-7 arcsec float jitter on the on-axis query (within default atol=1e-6).
+    queries = torch.tensor([[[1e-7, -1e-7, 1250.0], [6.0, -4.0, 2200.0], [0.0, 0.0, 2200.0]]])
+
+    out = model(frames, commands, queries)
+    detached_loss = model.on_axis_consistency(out, queries)
+    assert detached_loss.item() >= 0.0
+    detached_loss.backward(retain_graph=True)
+    assert model.phase_decoder.phase_head.weight.grad is None
+    assert model.psf_decoder.image.weight.grad is not None
+    assert model.psf_decoder.image.weight.grad.abs().max().item() > 0.0
+
+    model.zero_grad(set_to_none=True)
+    two_sided_loss = model.on_axis_consistency(out, queries, detach_propagated=False)
+    torch.testing.assert_close(two_sided_loss, detached_loss, atol=1e-7, rtol=0.0)
+    two_sided_loss.backward()
+    assert model.phase_decoder.phase_head.weight.grad is not None
+    assert model.phase_decoder.phase_head.weight.grad.isfinite().all()
+    assert model.phase_decoder.phase_head.weight.grad.abs().max().item() > 0.0
+    assert model.psf_decoder.image.weight.grad is not None
+    assert model.psf_decoder.image.weight.grad.abs().max().item() > 0.0
+
+
+def test_optimizer_muon_adamw_disjoint_complete_partition() -> None:
+    defs = load_dev_definitions()
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import scripts.profile_specula_exposure as prof
+
+    cfg = _mini_config(defs, encoder_pairs=2, phase_depth=2, psf_depth=2)
+    pupil = torch.ones(32, 32)
+    adapter = defs["TelemetryAdapter"](3, cfg.dim)
+    model = defs["PSFReconstructionTransformer"](
+        pupil, cfg, telemetry_adapters={"probe": adapter}
+    )
+
+    muon_params, adamw_params = prof.partition_exposure_parameters(model)
+    muon_ids = {id(p) for p in muon_params}
+    adamw_ids = {id(p) for p in adamw_params}
+    all_trainable_ids = {id(p) for p in model.parameters() if p.requires_grad}
+
+    # Strict disjointness and 100% parameter coverage.
+    assert len(muon_params) == len(muon_ids)
+    assert len(adamw_params) == len(adamw_ids)
+    assert muon_ids.isdisjoint(adamw_ids)
+    assert (muon_ids | adamw_ids) == all_trainable_ids
+
+    # Every hidden Linear weight in encoder, phase_decoder.blocks, and psf_decoder.blocks is in Muon.
+    for block in (
+        *[b for _, b in model.encoder.attention_schedule()],
+        *model.phase_decoder.blocks,
+        *model.psf_decoder.blocks,
+    ):
+        for mod in block.modules():
+            if isinstance(mod, torch.nn.Linear):
+                assert id(mod.weight) in muon_ids
+                if mod.bias is not None:
+                    assert id(mod.bias) in adamw_ids
+
+    # Embeddings, norms, LayerScale, registers, and output heads stay in AdamW.
+    for param in (
+        model.encoder.spatial.patch_embed.proj.weight,
+        model.encoder.spatial.command_proj.weight,
+        model.encoder.spatial.register_tokens,
+        model.encoder.norm.weight,
+        model.phase_decoder.query_embed.projection.weight,
+        model.phase_decoder.phase_head.weight,
+        model.psf_decoder.spot_pos_embed.proj.weight,
+        model.psf_decoder.spot_type,
+        model.psf_decoder.command_key_ids,
+        model.psf_decoder.context_type,
+        model.psf_decoder.norm.weight,
+        model.psf_decoder.image.weight,
+        model.psf_decoder.flux.weight,
+    ):
+        assert id(param) in adamw_ids
+
+    if hasattr(torch.optim, "Muon"):
+        muon, adamw = prof.exposure_optimizers(model)
+        assert len(muon.param_groups[0]["params"]) == len(muon_params)
+        assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
+
+
+def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+
+    defs = load_dev_definitions()
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import scripts.pretrain_specula as pretrain_script
+
+    # Verify frozen-flow tube scaling 2 * d / (v_max * dt) and v_max == 0 -> T.
+    cfg = _mini_config(defs, frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=2, stamp=4, fft_size=16)
+    pupil = torch.ones(16, 16)
+    pupil[:8, :8] = 0.0  # dark tile 0; tiles 1, 2, 3 lit
+    model = defs["PSFReconstructionTransformer"](
+        pupil, cfg, telemetry_adapters={"probe": defs["TelemetryAdapter"](2, cfg.dim)}
+    )
+    trainer = defs["TubeMaskPretrainer"](model)
+
+    torch.manual_seed(42)
+    frames = torch.randn(2, 6, 14, 14)
+    commands = torch.randn(2, 6, 4)
+    probe_vals = torch.randn(2, 4, 2)
+    probe_times = torch.tensor([[0.0, 1.25, 3.5, 5.0]]).expand(2, -1)
+
+    res = trainer(
+        frames,
+        [10.0, 0.0],
+        dm_commands=commands,
+        telemetry={"probe": (probe_vals, probe_times)},
+        subaperture_pitch_m=0.02,
+        cadence_s=0.002,
+        mask_fraction=0.75,
+        source_dropout=0.0,
+        generator=torch.Generator().manual_seed(2),
+    )
+    # 2 * 0.02 / (0.002 * 10.0) = 2 frames; v_max = 0 -> full exposure 6 frames.
+    assert res["mask"].tube_frames.tolist() == [2, 6]
+    assert res["hidden_rows"]["dm"].shape[1] > 0
+    assert res["hidden_rows"]["probe"].shape[1] > 0
+
+    # Perturbing hidden targets (+100) must leave predictions bitwise identical while increasing losses.
+    with torch.no_grad():
+        changed_frames = frames.clone()
+        patches = changed_frames.unfold(2, 7, 7).unfold(3, 7, 7)
+        patches[
+            torch.arange(2)[:, None],
+            res["mask"].target_frames,
+            res["mask"].target_patches // 2,
+            res["mask"].target_patches % 2,
+        ] += 100.0
+        changed_cmds = commands.clone()
+        changed_cmds[torch.arange(2)[:, None], res["hidden_rows"]["dm"]] += 100.0
+        changed_probe = probe_vals.clone()
+        changed_probe[torch.arange(2)[:, None], res["hidden_rows"]["probe"]] += 100.0
+        other = trainer(
+            changed_frames,
+            [10.0, 0.0],
+            dm_commands=changed_cmds,
+            telemetry={"probe": (changed_probe, probe_times)},
+            subaperture_pitch_m=0.02,
+            cadence_s=0.002,
+            mask_fraction=0.75,
+            source_dropout=0.0,
+            generator=torch.Generator().manual_seed(2),
+        )
+        torch.testing.assert_close(
+            other["predicted_asinh_electrons"], res["predicted_asinh_electrons"], rtol=0, atol=0
+        )
+        for name in ("dm", "probe"):
+            torch.testing.assert_close(
+                other["telemetry_predictions"][name], res["telemetry_predictions"][name], rtol=0, atol=0
+            )
+            assert other["losses"][name] > res["losses"][name]
+        assert other["losses"]["spots"] > res["losses"]["spots"]
+
+    # Verify dm_command_time_ticks.npy 1-step (2 ms) delay check in pretrain_specula.py.
+    exp_dir = tmp_path / "exp_ok"
+    exp_dir.mkdir()
+    t_steps = 5
+    step_ns = 2_000_000
+    ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
+    np.save(exp_dir / "dm_commands.npy", np.zeros((t_steps, 4), dtype=np.float32))
+    np.save(exp_dir / "time_ticks.npy", ticks)
+    np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
+    (exp_dir / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
+
+    readings = pretrain_script.exposure_readings(exp_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
+    assert readings["dm"][0].shape == (t_steps, 4)
+
+    # Zero-delay controller_commands timestamps must be rejected with ValueError.
+    bad_dir = tmp_path / "exp_zero_delay"
+    bad_dir.mkdir()
+    np.save(bad_dir / "dm_commands.npy", np.zeros((t_steps, 4), dtype=np.float32))
+    np.save(bad_dir / "time_ticks.npy", ticks)
+    np.save(bad_dir / "dm_command_time_ticks.npy", ticks)
+    with pytest.raises(ValueError, match="delay"):
+        pretrain_script.exposure_readings(bad_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
