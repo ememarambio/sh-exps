@@ -278,6 +278,150 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
     torch.testing.assert_close(grad[0], torch.stack((small, -small)), atol=0.0, rtol=1e-5)
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_psf_decoder_dm_command_sensitivity_and_key_slot_grad(device: str) -> None:
+    defs = load_dev_definitions()
+    torch.manual_seed(29)
+    cfg = _mini_config(defs, psf_depth=1, dim=16, heads=2)
+    pupil = torch.ones(32, 32)
+    model = defs["PSFReconstructionTransformer"](pupil, cfg).to(device).train()
+
+    active = defs["illuminated_subapertures"](model.query_pupil, cfg.patch_grid)
+    patch_ids = active.expand(2, 4, -1)
+    subaps = torch.randn(2, 4, active.numel(), cfg.dim, device=device)
+    cmds_a = torch.randn(2, 4, cfg.command_tokens, cfg.dim, device=device)
+    cmds_b = cmds_a + 2.5
+    empty_ctx = torch.empty(2, 0, cfg.dim, device=device)
+    queries = torch.tensor(
+        [[[0.0, 0.0, 1250.0], [7.5, -5.0, 2200.0]]],
+        device=device,
+    ).expand(2, -1, -1)
+
+    mem_a = defs["ExposureMemory"](subaps, cmds_a, patch_ids, empty_ctx)
+    mem_b = defs["ExposureMemory"](subaps, cmds_b, patch_ids, empty_ctx)
+
+    psf_a = model.psf_decoder(mem_a, queries)
+    with torch.no_grad():
+        psf_b = model.psf_decoder(mem_b, queries)
+    assert (psf_a.detach() - psf_b).abs().max().item() > 0.0
+
+    # Weighted scalar loss so spatial softmax gradient doesn't cancel over constant sum.
+    weights = torch.linspace(0.5, 1.5, cfg.stamp * cfg.stamp, device=device).view(1, 1, cfg.stamp, cfg.stamp)
+    loss = (psf_a * weights).sum()
+    loss.backward()
+    cmd_grad = model.psf_decoder.command_key_ids.grad
+    assert cmd_grad is not None
+    assert cmd_grad.isfinite().all()
+    assert cmd_grad.abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_pretrain_key_pos_k_only_unshifted_values_and_relative_time_rope(device: str) -> None:
+    defs = load_dev_definitions()
+    torch.manual_seed(43)
+    cfg = _mini_config(
+        defs, frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=1, stamp=4, fft_size=16
+    )
+    pupil = torch.ones(16, 16)
+    pupil[:8, :8] = 0.0
+
+    # DDP-safe context_type gating: None when no auxiliary adapters are registered.
+    bare_model = defs["PSFReconstructionTransformer"](pupil, cfg).to(device)
+    bare_trainer = defs["TubeMaskPretrainer"](bare_model).to(device)
+    assert bare_trainer.context_type is None
+
+    # Full pretrainer with auxiliary adapter: unit pos_gain on both query_position and spot_pos_embed.
+    model = defs["PSFReconstructionTransformer"](
+        pupil, cfg, telemetry_adapters={"probe": defs["TelemetryAdapter"](2, cfg.dim)}
+    ).to(device).eval()
+    trainer = defs["TubeMaskPretrainer"](model).to(device).eval()
+    assert trainer.context_type is not None
+    torch.testing.assert_close(
+        trainer.query_position.pos_gain, torch.ones_like(trainer.query_position.pos_gain), rtol=0.0, atol=0.0
+    )
+    torch.testing.assert_close(
+        trainer.spot_pos_embed.pos_gain, torch.ones_like(trainer.spot_pos_embed.pos_gain), rtol=0.0, atol=0.0
+    )
+
+    frames = torch.randn(2, 6, 14, 14, device=device)
+    commands = torch.randn(2, 6, 4, device=device)
+    probe_vals = torch.randn(2, 4, 2, device=device)
+    probe_times = torch.tensor([[0.0, 1.25, 3.5, 5.0]], device=device).expand(2, -1)
+
+    def _run():
+        return trainer(
+            frames,
+            [10.0, 0.0],
+            dm_commands=commands,
+            telemetry={"probe": (probe_vals, probe_times)},
+            subaperture_pitch_m=0.02,
+            cadence_s=0.002,
+            mask_fraction=0.5,
+            source_dropout=0.0,
+            generator=torch.Generator(device=device).manual_seed(9),
+        )
+
+    with torch.no_grad():
+        base = _run()
+        assert base["visible_rows"]["dm"].shape[1] > 0
+        assert base["visible_rows"]["probe"].shape[1] > 0
+
+        # Perturbing spot_type, command_key_ids, and context_type must each alter predictions under normal weights.
+        for attr in ("spot_type", "command_key_ids", "context_type"):
+            param = getattr(trainer, attr)
+            saved = param.clone()
+            param.add_(3.0)
+            pert = _run()
+            param.copy_(saved)
+            assert (pert["predicted_asinh_electrons"] - base["predicted_asinh_electrons"]).abs().max().item() > 0.0
+            for head_name in pert["telemetry_predictions"]:
+                assert (
+                    pert["telemetry_predictions"][head_name] - base["telemetry_predictions"][head_name]
+                ).abs().max().item() > 0.0
+
+        # Direct KeyPosRotaryCrossBlock checks: V unshifted at q_proj=0, and 1D relative time RoPE shift invariance.
+        block = trainer.cross
+        q = torch.randn(2, 5, cfg.dim, device=device)
+        mem = torch.randn(2, 11, cfg.dim, device=device)
+        kp_a = torch.randn(2, 11, cfg.dim, device=device)
+        kp_b = kp_a + 4.0
+        qt = torch.tensor([[0.0, 1.5, 2.0, 4.0, 5.25], [1.0, 2.0, 3.0, 4.0, 5.0]], device=device)
+        kt = torch.linspace(0.0, 5.0, 11, device=device).unsqueeze(0).expand(2, -1)
+
+        # Normal weights: key_pos alters output, and equal time shift (+17) preserves output via relative 1D RoPE.
+        out_a = block(q, mem, kp_a, query_times=qt, key_times=kt)
+        out_b = block(q, mem, kp_b, query_times=qt, key_times=kt)
+        assert (out_a - out_b).abs().max().item() > 0.0
+
+        out_shifted = block(q, mem, kp_a, query_times=qt + 17.0, key_times=kt + 17.0)
+        torch.testing.assert_close(out_a, out_shifted, atol=1e-5, rtol=1e-5)
+
+        out_rel_changed = block(q, mem, kp_a, query_times=qt + 3.0, key_times=kt)
+        assert (out_a - out_rel_changed).abs().max().item() > 0.0
+
+        # TelemetryReadout also preserves relative 1D time shift invariance.
+        readout = trainer.source_heads["dm"]
+        r_a = readout(qt, mem, kp_a, kt)
+        r_shifted = readout(qt + 17.0, mem, kp_a, kt + 17.0)
+        torch.testing.assert_close(r_a, r_shifted, atol=1e-5, rtol=1e-5)
+
+        # At q_proj.weight == 0 (uniform attention weights), changing key_pos leaves outputs invariant -> V unshifted!
+        for blk in (trainer.cross, trainer.source_heads["dm"].cross):
+            blk.cross.q_proj.weight.zero_()
+        torch.testing.assert_close(
+            block(q, mem, kp_a, query_times=qt, key_times=kt),
+            block(q, mem, kp_b, query_times=qt, key_times=kt),
+            atol=1e-6,
+            rtol=0.0,
+        )
+        torch.testing.assert_close(
+            readout(qt, mem, kp_a, kt),
+            readout(qt, mem, kp_b, kt),
+            atol=1e-6,
+            rtol=0.0,
+        )
+
+
 def test_optics_pinhole_piston_invariance_and_wavelength_scaling() -> None:
     defs = load_dev_definitions()
     cfg = _mini_config(defs, stamp=128, fft_size=512, frame_chunk=2)
