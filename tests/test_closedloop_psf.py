@@ -316,6 +316,184 @@ def test_optics_pinhole_piston_invariance_and_wavelength_scaling() -> None:
     torch.testing.assert_close(psf_k, psf_k_scaled_at_j, atol=1e-6, rtol=0.0)
 
 
+def test_phase_decoder_adapter_encoder_uniform_init_and_unit_pos_gain() -> None:
+    defs = load_dev_definitions()
+    torch.manual_seed(19)
+    cfg = _mini_config(defs, dim=64, heads=4, phase_depth=2)
+    pupil = torch.ones(32, 32)
+    adapter = defs["TelemetryAdapter"](8, cfg.dim)
+    model = defs["PSFReconstructionTransformer"](
+        pupil, cfg, telemetry_adapters={"seeing": adapter}
+    )
+
+    # Step-0 O(1) spatial gain on encoder and pupil queries.
+    torch.testing.assert_close(
+        model.encoder.spatial.pos_embed.pos_gain,
+        torch.ones_like(model.encoder.spatial.pos_embed.pos_gain),
+        rtol=0.0,
+        atol=0.0,
+    )
+    torch.testing.assert_close(
+        model.phase_decoder.query_embed.position.pos_gain,
+        torch.ones_like(model.phase_decoder.query_embed.position.pos_gain),
+        rtol=0.0,
+        atol=0.0,
+    )
+    standalone_queries = defs["PupilPatchQueries"](cfg, (32, 32))
+    torch.testing.assert_close(
+        standalone_queries.position.pos_gain,
+        torch.ones_like(standalone_queries.position.pos_gain),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    # Uniform trunc_normal_(std=0.02) weights and exact zero linear biases (no Kaiming biases).
+    for module in (model.phase_decoder, adapter):
+        for sub in module.modules():
+            if isinstance(sub, torch.nn.Linear):
+                assert sub.weight.abs().max().item() < 0.15
+                if sub.bias is not None:
+                    torch.testing.assert_close(sub.bias, torch.zeros_like(sub.bias), rtol=0.0, atol=0.0)
+
+    assert 0.015 < model.phase_decoder.phase_head.weight.std().item() < 0.025
+    assert 0.015 < adapter.projection.weight.std().item() < 0.025
+
+    # Uniform interior pupil tiles remain spatially distinct at step 0.
+    with torch.no_grad():
+        q = model.phase_decoder.query_embed(pupil)  # [1, 16, 64]
+    assert torch.pdist(q[0]).min().item() > 1e-2
+
+
+def test_optics_standalone_invalid_pupil_rejected() -> None:
+    defs = load_dev_definitions()
+    cfg = _mini_config(defs, stamp=8, fft_size=32)
+    phase = torch.zeros(1, 2, 16, 16)
+    wl = torch.tensor([1250.0])
+
+    # Non-2D pupil
+    with pytest.raises(ValueError, match="2D"):
+        defs["integrated_on_axis_psf"](phase, torch.ones(1, 16, 16), wl, cfg)
+
+    # All-zero pupil (would otherwise divide 0 / 0 -> NaN)
+    with pytest.raises(ValueError, match="illuminated"):
+        defs["integrated_on_axis_psf"](phase, torch.zeros(16, 16), wl, cfg)
+
+    # Negative pupil pixel
+    neg = torch.ones(16, 16)
+    neg[0, 0] = -0.1
+    with pytest.raises(ValueError, match="nonnegative"):
+        defs["integrated_on_axis_psf"](phase, neg, wl, cfg)
+
+    # Non-finite pupil pixel
+    for bad_val in (float("nan"), float("inf")):
+        bad = torch.ones(16, 16)
+        bad[1, 1] = bad_val
+        with pytest.raises(ValueError, match="finite"):
+            defs["integrated_on_axis_psf"](phase, bad, wl, cfg)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_optics_fraunhofer_airy_tiptilt_and_marechal_invariants(device: str) -> None:
+    import math
+
+    defs = load_dev_definitions()
+    cfg = _mini_config(defs, stamp=128, fft_size=512, frame_chunk=2)
+    integrated_psf = defs["integrated_on_axis_psf"]
+
+    n_pupil = 256
+    n_fft = 512
+    center = 64
+    idx = torch.arange(n_pupil, device=device, dtype=torch.float32)
+    yy, xx = torch.meshgrid(idx, idx, indexing="ij")
+    rr = torch.sqrt((xx - 127.5) ** 2 + (yy - 127.5) ** 2)
+    circ_pupil = (rr <= 128.0).float()
+    ann_pupil = ((rr <= 128.0) & (rr >= 0.33 * 128.0)).float()
+
+    zero_phase = torch.zeros(1, 1, n_pupil, n_pupil, device=device, dtype=torch.float32)
+    wl_j = torch.tensor([1250.0], device=device)
+    wl_k = torch.tensor([2200.0], device=device)
+
+    # B1: Flat-wavefront circular & annular Fraunhofer diffraction peak + Parseval amplitude + Airy dark ring.
+    for pupil in (circ_pupil, ann_pupil):
+        psf = integrated_psf(zero_phase, pupil, wl_j, cfg)[0]  # [128, 128]
+        peak_flat = int(psf.argmax().item())
+        peak_row, peak_col = divmod(peak_flat, 128)
+        assert (peak_row, peak_col) == (center, center)
+
+        expected_peak = (pupil.sum() ** 2) / ((n_fft**2) * pupil.square().sum())
+        torch.testing.assert_close(psf[center, center], expected_peak, rtol=1e-6, atol=0.0)
+
+    # Exact discrete lattice radii r = sqrt(dx^2 + dy^2) on filled circular aperture: first local minimum (Airy dark ring).
+    psf_circ = integrated_psf(zero_phase, circ_pupil, wl_j, cfg)[0].cpu()
+    peak_val = float(psf_circ[center, center].item())
+    s_idx = torch.arange(128) - center
+    dy_s, dx_s = torch.meshgrid(s_idx, s_idx, indexing="ij")
+    r2_s = dx_s * dx_s + dy_s * dy_s
+    ring_radii = []
+    ring_means = []
+    for r2_val in sorted(int(v) for v in torch.unique(r2_s[(r2_s > 0) & (r2_s <= 16)]).tolist()):
+        ring_radii.append(math.sqrt(r2_val))
+        ring_means.append(float(psf_circ[r2_s == r2_val].mean().item()))
+    first_min_i = next(
+        i for i in range(1, len(ring_means) - 1) if ring_means[i] < ring_means[i - 1] and ring_means[i] < ring_means[i + 1]
+    )
+    r_min = ring_radii[first_min_i]
+    assert abs(r_min - 2.44) <= 0.35
+    assert ring_means[first_min_i] < 0.01 * peak_val
+
+    # B2: Signed linear tip/tilt (+4 cycles across 256 px) at J (1250 nm) and K (2200 nm).
+    def _window_centroid(img: torch.Tensor, row0: int, col0: int, half: int = 5) -> tuple[float, float]:
+        r_slice = slice(row0 - half, row0 + half + 1)
+        c_slice = slice(col0 - half, col0 + half + 1)
+        patch = img[r_slice, c_slice].double()
+        rows = torch.arange(row0 - half, row0 + half + 1, dtype=torch.float64)[:, None]
+        cols = torch.arange(col0 - half, col0 + half + 1, dtype=torch.float64)[None, :]
+        mass = patch.sum()
+        cy = float((patch * rows).sum().item() / mass.item())
+        cx = float((patch * cols).sum().item() / mass.item())
+        return cx - center, cy - center
+
+    k0 = 4.0
+    phi_x = (2.0 * math.pi * k0 * xx / float(n_pupil))[None, None] * circ_pupil
+    phi_y = (2.0 * math.pi * k0 * yy / float(n_pupil))[None, None] * circ_pupil
+
+    # J-band: exact (+8.0, 0.0) and (0.0, +8.0) px signed peak and centroid shifts.
+    psf_jx = integrated_psf(phi_x, circ_pupil, wl_j, cfg)[0].cpu()
+    psf_jy = integrated_psf(phi_y, circ_pupil, wl_j, cfg)[0].cpu()
+    assert divmod(int(psf_jx.argmax().item()), 128) == (center, center + 8)
+    assert divmod(int(psf_jy.argmax().item()), 128) == (center + 8, center)
+    dx_jx, dy_jx = _window_centroid(psf_jx, center, center + 8)
+    dx_jy, dy_jy = _window_centroid(psf_jy, center + 8, center)
+    assert abs(dx_jx - 8.0) <= 0.05 and abs(dy_jx) <= 0.05
+    assert abs(dx_jy) <= 0.05 and abs(dy_jy - 8.0) <= 0.05
+
+    # K-band: signed window centroid scales by 1250 / 2200 (+4.545 px), nearest integer peak at +5 px (index 69).
+    k_shift = 8.0 * (1250.0 / 2200.0)
+    psf_kx = integrated_psf(phi_x, circ_pupil, wl_k, cfg)[0].cpu()
+    psf_ky = integrated_psf(phi_y, circ_pupil, wl_k, cfg)[0].cpu()
+    assert divmod(int(psf_kx.argmax().item()), 128) == (center, center + 5)
+    assert divmod(int(psf_ky.argmax().item()), 128) == (center + 5, center)
+    dx_kx, dy_kx = _window_centroid(psf_kx, center, center + 5)
+    dx_ky, dy_ky = _window_centroid(psf_ky, center + 5, center)
+    assert abs(dx_kx - k_shift) <= 0.10 and abs(dy_kx) <= 0.05
+    assert abs(dx_ky) <= 0.05 and abs(dy_ky - k_shift) <= 0.10
+
+    # B3: Coherent Fraunhofer Strehl vs Maréchal limit exp(-sigma_phi^2) at sigma_phi = 0.15 rad.
+    xn = (xx - 127.5) / 128.0
+    yn = (yy - 127.5) / 128.0
+    raw = (2.0 * (xn**2 + yn**2) - 1.0) + 0.7 * (xn**2 - yn**2) + 0.5 * (2.0 * xn * yn)
+    active = circ_pupil > 0
+    aberr = torch.zeros_like(raw)
+    vals = raw[active]
+    vals = vals - vals.mean()
+    sigma_phi = 0.15
+    vals = vals * (sigma_phi / vals.square().mean().sqrt())
+    aberr[active] = vals
+    psf_aberr = integrated_psf(aberr[None, None], circ_pupil, wl_j, cfg)[0].cpu()
+    strehl = float(psf_aberr[center, center].item()) / peak_val
+    assert abs(strehl - math.exp(-(sigma_phi**2))) <= 2e-3
+
+
 def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
     defs = load_dev_definitions()
     supervised_losses = defs["supervised_losses"]

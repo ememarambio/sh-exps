@@ -135,6 +135,8 @@ def frame_encoder(F, ViT5encoder, nn, torch):
             )
             # Encoder blocks and exit normalization live on InterleavedExposureEncoder.
             del self.blocks, self.norm
+            # Keep O(1) spatial identity across time-only exchange_global stages from step 0.
+            nn.init.ones_(self.pos_embed.pos_gain)
             self.command_count = cfg.command_tokens
             self.command_proj = nn.Linear(cfg.modes, cfg.command_tokens * cfg.dim, bias=False)
             nn.init.trunc_normal_(self.command_proj.weight, std=0.02)
@@ -164,13 +166,14 @@ def frame_encoder(F, ViT5encoder, nn, torch):
 
 
 @app.cell
-def telemetry_adapters(nn, torch):
+def telemetry_adapters(ViT5encoder, nn, torch):
     class TelemetryAdapter(nn.Module):
         """Encode one vector per timestamp. Override forward for a source-specific embedding."""
         def __init__(self, features, dim, *, target_scale=1.0):
             super().__init__()
             self.features = features
             self.projection = nn.Linear(features, dim)
+            self.apply(ViT5encoder._init_weights)
             scale = torch.as_tensor(target_scale, dtype=torch.float32).expand(features).clone()
             if not scale.isfinite().all() or (scale <= 0).any():
                 raise ValueError("Telemetry target scales must be finite and positive")
@@ -458,6 +461,7 @@ def pupil_queries(FourierPosEmbed, nn):
             self.patch_h, self.patch_w = (size // self.grid for size in self.pupil_shape)
             self.projection = nn.Linear(self.patch_h * self.patch_w, cfg.dim)
             self.position = FourierPosEmbed((self.grid, self.grid), cfg.dim)
+            nn.init.ones_(self.position.pos_gain)
 
         def forward(self, pupil):
             if pupil.shape != self.pupil_shape:
@@ -471,7 +475,7 @@ def pupil_queries(FourierPosEmbed, nn):
 
 
 @app.cell
-def phase_decoder(F, PupilPatchQueries, ViT5Block, nn, torch):
+def phase_decoder(F, PupilPatchQueries, ViT5Block, ViT5encoder, nn, torch):
     class OnAxisPhaseDecoder(nn.Module):
         def __init__(self, cfg, pupil, *, query_pupil_shape=None):
             super().__init__()
@@ -485,6 +489,8 @@ def phase_decoder(F, PupilPatchQueries, ViT5Block, nn, torch):
             self.tile_h, self.tile_w = ((side + grid - 1) // grid for side in pupil.shape)
             self.phase_head = nn.Linear(cfg.dim, self.tile_h * self.tile_w)
             self.frame_chunk = cfg.frame_chunk
+            self.apply(ViT5encoder._init_weights)
+            nn.init.ones_(self.query_embed.position.pos_gain)
 
         def forward(self, memory, patch_coords, pupil, *, query_pupil=None):
             """Decode [frames, subapertures, dim] into native pupil phase in J-band radians."""
@@ -676,6 +682,8 @@ def optics_notes(mo):
 def propagation(torch):
     def integrated_on_axis_psf(phase_j, pupil, wavelength_nm, cfg):
         """[B,T,H,W] J-band radians and [B] wavelengths → [B,S,S] mean intensities."""
+        if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > 0).any():
+            raise ValueError("Supply a finite nonnegative 2D amplitude calibration with illuminated pixels")
         if phase_j.ndim != 4 or phase_j.shape[-2:] != pupil.shape or phase_j.shape[1] == 0:
             raise ValueError("Expected a nonempty phase window on the calibrated pupil grid")
         if wavelength_nm.shape != phase_j.shape[:1] or not wavelength_nm.isfinite().all() or (wavelength_nm <= 0).any():
