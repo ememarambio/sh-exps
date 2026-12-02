@@ -4,31 +4,55 @@ context: |
   Project context: Brownfield scientific repository connected to Subaru/ULTIMATE
   adaptive optics wavefront and PSF reconstruction.
   Repository scope:
-  1. SPIE 2026 single-frame open-loop SHWFS wavefront reconstruction benchmark
-     (`ultimate_project`: custom ViT / denseViT5, Deep Residual U-Net, and MAP
-     linear reconstructors under TWCoG and CRLB noise covariances).
+  1. Based on the SPIE 2026 single-frame open-loop SHWFS wavefront reconstruction
+     benchmark (`ultimate_project`: custom ViT / denseViT5, Deep Residual U-Net, and 
+     MAP linear reconstructors under TWCoG and CRLB noise covariances).
   2. Ongoing extension toward closed-loop telemetry and wide-field PSF
      reconstruction (`PSFReconstructionTransformer`, VGGT/D4RT-inspired) given
      adaptive optics telemetry available on the Subaru Telescope.
+  3. The goal is to enable wide-field PSF reconstruction for the Subaru/ULTIMATE 
+     adaptive optics system, with a focus on enabling scientific analysis of 
+     wide-field imaging data.
 
 rules:
   proposal:
-    - Identify exact integration points with existing repository modules, classes, and saved checkpoint formats.
-    - Keep changes strictly scoped to the requested objective; explicitly document any intentional CLI, layout, or API breaking changes.
+    - Identify exact integration points with existing repository modules, classes,
+      and saved checkpoint formats.
+    - Keep changes strictly scoped to the requested objective; explicitly document 
+      any intentional CLI, layout, or API breaking changes.
   specs:
-    - Specify explicit physical units (rad, um, m, nm, arcsec, electrons, photons), reference wavelengths, coordinate conventions, and tensor shapes.
-    - Account for floating-point precision and numerical conditioning (e.g., FP32 reductions under BF16/FP16 autocast, covariance/QR stability).
+    - Specify explicit physical units (rad, um, m, nm, arcsec, electrons, photons), 
+      reference wavelengths, coordinate conventions, and tensor shapes.
+    - Verify adherence to physical laws—including exact analytical limits (e.g., Airy
+      diffraction, linear tip/tilt response, Maréchal regime),
+      parametric scaling laws (e.g., wavelength, D, r0, and field-angle scaling),
+      statistical/noise bounds (e.g., von Kármán statistics, Poisson shot noise), 
+      and conservation/symmetry invariants (e.g., Parseval/flux conservation, piston 
+      invariance)—as testable GIVEN/WHEN/THEN scenarios with numerical tolerances.
   design:
-    - Preserve model state_dict compatibility with existing trained checkpoints unless the proposal explicitly authorizes breaking checkpoint compatibility.
+    - Build with pytorch. Use accelerated versions of layers when they exist.
+    - Document floating-point precision and numerical conditioning strategy (e.g., 
+      FP32 reductions under BF16/FP16 autocast, covariance stability, eps guards).
+    - Use physical motivations to guide architecture design, including explicit 
+      references to the underlying physics and optics of the Subaru/ULTIMATE adaptive 
+      optics system.
   tasks:
-    - Break work into small, independently verifiable tasks with concrete unit or smoke checks.
-    - Ensure implementations adhere to the specified physical units, coordinate axes, tensor shapes, and device portability (cpu/cuda/mps).
+    - Break work into small, independently verifiable tasks with concrete unit or 
+      smoke checks.
+    - Include explicit pytest tasks comparing numerical outputs against analytical
+      closed-form solutions, scaling laws, statistical bounds, and physical invariants
+      across target devices (cpu/cuda/mps).
 operations:
   apply:
     guidance:
-      - Do not try to train the model on full production datasets.
-      - Follow existing repository code style, typing, device (cpu/cuda/mps), and dtype conventions.
-      - Run targeted pytest unit tests after each task before running the full test suite.
+      - Do not try to train the model on full production datasets; use 
+        synthetic/minimal fixtures for smoke tests.
+      - Follow existing repository code style, typing, device (cpu/cuda/mps), and
+        dtype conventions.
+      - Run targeted pytest unit tests after each task before running the full test
+        suite.
+      - Create atomic git commits after each logical task group in tasks.md once its
+        tests pass.
   archive:
     guidance:
       - Ensure `openspec validate` and `pytest` pass cleanly before syncing specs.
