@@ -1,0 +1,30 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Dynamic-length RMSE evaluation without sample truncation
+The `rmse` evaluation mode SHALL evaluate `vit` or `unet` across all standardized `[B, 1, 8*N_subap, 8*N_subap]` samples yielded by the test loader for any dataset length `N` and batch size `B >= 1`, saving complete per-sample piston-removed MSE (`um^2`), RMSE (`um`), and Marechal Strehl arrays at `lambda_WFS = 0.658 um` without dropping trailing batches.
+
+#### Scenario: Non-multiple-of-500 test set evaluation
+- **GIVEN** a WebDataset test shard containing `17` samples (`[8*N_subap, 8*N_subap]` detector frames and `[1, 320, 320]` phases in `rad` at `0.658 um`) evaluated with `batch_size = 4` (`partial=True`)
+- **WHEN** `eval --eval-mode rmse` runs for `vit` or `unet`
+- **THEN** all `17` per-sample piston-removed MSE (`um^2`), RMSE (`um`), and Marechal Strehl (`exp(-sigma^2 * (2*pi / 0.658)^2)`) values are recorded in `float32` within `atol=1e-5` and saved to disk with zero dropped samples
+
+### Requirement: Standard src-layout packaging and subcommand CLI
+The repository SHALL install `ultimate_project` from `src/ultimate_project` via `pyproject.toml` (with `dev = ["pytest"]` and optional `notebook = ["marimo"]` extras), expose top-level subcommands `train`, `eval` (requiring `--stats-path` and `--weights-path` for `vit`/`unet` in `{rmse, klvariance}`), `lr-range`, `sobol-sweep`, and nested `psfr {pretrain, profile}`, and omit standalone `scripts/`.
+
+#### Scenario: Subcommand CLI dispatch and untracked file preservation
+- **GIVEN** the `ultimate_project` package installed from `pyproject.toml`
+- **WHEN** CLI subcommands (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr pretrain`, and `psfr profile`) are invoked via `ultimate-project` or `python -m ultimate_project`
+- **THEN** each subcommand parses strictly its own scoped arguments, `eval` requires both `--stats-path` and `--weights-path` while rejecting `noisetest`, `map_twcog`/`map_crlb`, and MAP calibration flags (`--calib-shards`, `--map-cache`, `--signal-map-cache`, `--sigma-ron`), executes on `cpu`, `mps`, or `cuda`, and leaves untracked paths (`output/`, `__marimo__/`) unmodified
+
+#### Scenario: Optional notebook dependency isolation and legacy scripts removal
+- **GIVEN** a runtime environment without `marimo` installed
+- **WHEN** `ultimate_project`, its CLI subcommands, and `pytest` execute
+- **THEN** all package imports and tests run without requiring `marimo`, `pyproject.toml` declares `notebook = ["marimo"]` separately from `dev = ["pytest"]`, and no standalone `scripts/` directory exists in the repository
+
+## REMOVED Requirements
+
+### Requirement: Noise-decomposition evaluation across valid pupil pixels
+**Reason**: The 3-field (`frame.npy`, `signal_frame.npy`, `phase.npy`) `noisetest` noise-decomposition benchmark and MAP CRLB clean-reference pairing belong to the archived SPIE 2026 study and are removed alongside triplet shard decoding.
+**Migration**: Checkout `spie2026-refactor` (`3ae6c85`) to run `eval --eval-mode noisetest`, or use `eval --eval-mode rmse` and `eval --eval-mode klvariance` on active branches.
