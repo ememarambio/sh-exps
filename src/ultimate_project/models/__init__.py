@@ -24,6 +24,13 @@ from ultimate_project.models.linear import (
     compute_subap_mask,
     extract_subapertures,
 )
+from ultimate_project.models.psfr import (
+    ExposureConfig,
+    ExposureMemory,
+    PSFReconstructionTransformer,
+    TelemetryAdapter,
+)
+from ultimate_project.models.psfr_pretrain import TubeMaskPretrainer
 from ultimate_project.models.unet import DensePhaseUNet
 
 MODEL_CHOICES = ("vit", "unet", "map_twcog", "map_crlb")
@@ -149,9 +156,14 @@ __all__ = [
     "MODEL_CHOICES",
     "AttentionExtractor",
     "DensePhaseUNet",
+    "ExposureConfig",
+    "ExposureMemory",
     "FourierPosEmbed",
+    "PSFReconstructionTransformer",
     "SHWFSModalMAPLiveReconstructor",
     "SHWFSWeightedCentroid",
+    "TelemetryAdapter",
+    "TubeMaskPretrainer",
     "ViT5Block",
     "ViT5decoder",
     "ViT5encoder",

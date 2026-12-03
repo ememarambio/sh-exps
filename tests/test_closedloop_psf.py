@@ -1,10 +1,12 @@
-"""Unit and physics-invariant tests for the closed-loop PSF reconstruction transformer in dev.py."""
+"""Unit and physics-invariant tests for the closed-loop PSF reconstruction transformer."""
 
 from __future__ import annotations
 
 import ast
+from dataclasses import fields, replace
 import importlib.util
 import inspect
+import subprocess
 import sys
 import types
 from functools import lru_cache
@@ -21,9 +23,27 @@ from ultimate_project.data import (
     training_scales,
     validate_command_timestamps,
 )
+from ultimate_project.models import (
+    MODEL_CHOICES,
+    ExposureConfig,
+    ExposureMemory,
+    PSFReconstructionTransformer,
+    TelemetryAdapter,
+    TubeMaskPretrainer,
+    ViT5Block,
+)
+from ultimate_project.models.psfr import (
+    PupilPatchQueries,
+    illuminated_subapertures,
+    psf_spatial_softmax,
+)
 from ultimate_project.optics import calibrated_amplitude, integrated_on_axis_psf
 from ultimate_project.training import (
+    build_exposure_optimizers,
+    build_pretrainer_optimizers,
     normalize_psf_stamps,
+    partition_exposure_parameters,
+    partition_pretrainer_parameters,
     psf_hellinger_flux_losses,
     supervised_losses,
 )
@@ -167,7 +187,7 @@ def _available_devices() -> list[str]:
     return devices
 
 
-def _mini_config(defs: dict, **overrides):
+def _mini_config(**overrides) -> ExposureConfig:
     base = dict(
         frame_size=28,
         patch_grid=4,
@@ -184,18 +204,17 @@ def _mini_config(defs: dict, **overrides):
         encoder_attention="interleaved",
     )
     base.update(overrides)
-    return defs["ExposureConfig"](**base)
+    return ExposureConfig(**base)
 
 
 @pytest.mark.parametrize("device", _available_devices())
 def test_encoder_dark_subaperture_invariance_and_sparse_telemetry(device: str) -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(7)
-    cfg = _mini_config(defs)
+    cfg = _mini_config()
     pupil = torch.ones(32, 32)
     pupil[:8, :8] = 0.0  # completely dark top-left subaperture (0, 0)
-    adapter = defs["TelemetryAdapter"](3, cfg.dim, target_scale=[2.0, 4.0, 8.0])
-    model = defs["PSFReconstructionTransformer"](
+    adapter = TelemetryAdapter(3, cfg.dim, target_scale=[2.0, 4.0, 8.0])
+    model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"seeing": adapter}
     ).to(device).eval()
 
@@ -224,12 +243,11 @@ def test_encoder_dark_subaperture_invariance_and_sparse_telemetry(device: str) -
 
 @pytest.mark.parametrize("mode", ["interleaved", "omega"])
 def test_encoder_uniform_init_schedules_and_symmetric_exit_rmsnorm(mode: str) -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(11)
-    cfg = _mini_config(defs, encoder_pairs=12, encoder_attention=mode, dim=16, heads=2)
+    cfg = _mini_config(encoder_pairs=12, encoder_attention=mode, dim=16, heads=2)
     pupil = torch.ones(32, 32)
-    adapter = defs["TelemetryAdapter"](2, cfg.dim)
-    model = defs["PSFReconstructionTransformer"](
+    adapter = TelemetryAdapter(2, cfg.dim)
+    model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"probe": adapter}
     ).eval()
     encoder = model.encoder
@@ -273,11 +291,10 @@ def test_encoder_uniform_init_schedules_and_symmetric_exit_rmsnorm(mode: str) ->
 def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
     device: str, num_frames: int
 ) -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(23)
-    cfg = _mini_config(defs, psf_depth=2, dim=16, heads=2)
+    cfg = _mini_config(psf_depth=2, dim=16, heads=2)
     pupil = torch.ones(32, 32)
-    model = defs["PSFReconstructionTransformer"](pupil, cfg).to(device).eval()
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).eval()
 
     # Check ViT5Block-aligned conditioning on FieldPSFDecoder.
     assert isinstance(model.psf_decoder.norm, torch.nn.RMSNorm)
@@ -290,9 +307,9 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
         torch.testing.assert_close(block.ls1.gamma, torch.full_like(block.ls1.gamma, 1e-4), rtol=0, atol=0)
         torch.testing.assert_close(block.ls2.gamma, torch.full_like(block.ls2.gamma, 1e-4), rtol=0, atol=0)
 
-    active = defs["illuminated_subapertures"](model.query_pupil, cfg.patch_grid)
+    active = illuminated_subapertures(model.query_pupil, cfg.patch_grid)
     patch_ids = active.expand(2, num_frames, -1)
-    memory = defs["ExposureMemory"](
+    memory = ExposureMemory(
         subapertures=torch.randn(2, num_frames, active.numel(), cfg.dim, device=device),
         commands=torch.randn(2, num_frames, cfg.command_tokens, cfg.dim, device=device),
         patch_ids=patch_ids,
@@ -304,7 +321,7 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
     ).expand(2, -1, -1)
 
     perm = torch.randperm(num_frames, device=device)
-    permuted = defs["ExposureMemory"](
+    permuted = ExposureMemory(
         subapertures=memory.subapertures[:, perm],
         commands=memory.commands[:, perm],
         patch_ids=memory.patch_ids[:, perm],
@@ -319,7 +336,7 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
     # K-only positional injection: changing patch_ids alters attention logits (non-zero diff),
     # while uniform attention (q_proj=0) proves V carries pure unshifted memory content.
     swapped_ids = memory.patch_ids.flip(-1)
-    swapped = defs["ExposureMemory"](
+    swapped = ExposureMemory(
         subapertures=memory.subapertures,
         commands=memory.commands,
         patch_ids=swapped_ids,
@@ -338,7 +355,7 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
 
     # Peak-zeroed log1p softmax float32 gradient matches float64 exact derivative.
     logits = torch.tensor([[0.0, -20.0]], device=device, dtype=torch.float32, requires_grad=True)
-    weights = defs["psf_spatial_softmax"](logits)
+    weights = psf_spatial_softmax(logits)
     (grad,) = torch.autograd.grad(weights[0, 0], logits)
     ref = torch.softmax(logits.detach().cpu().double(), dim=-1)
     small = (ref[0, 0] * ref[0, 1]).float().to(device)
@@ -347,13 +364,12 @@ def test_psf_decoder_frame_permutation_symmetry_and_peak_softmax_grad(
 
 @pytest.mark.parametrize("device", _available_devices())
 def test_psf_decoder_dm_command_sensitivity_and_key_slot_grad(device: str) -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(29)
-    cfg = _mini_config(defs, psf_depth=1, dim=16, heads=2)
+    cfg = _mini_config(psf_depth=1, dim=16, heads=2)
     pupil = torch.ones(32, 32)
-    model = defs["PSFReconstructionTransformer"](pupil, cfg).to(device).train()
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
 
-    active = defs["illuminated_subapertures"](model.query_pupil, cfg.patch_grid)
+    active = illuminated_subapertures(model.query_pupil, cfg.patch_grid)
     patch_ids = active.expand(2, 4, -1)
     subaps = torch.randn(2, 4, active.numel(), cfg.dim, device=device)
     cmds_a = torch.randn(2, 4, cfg.command_tokens, cfg.dim, device=device)
@@ -364,8 +380,8 @@ def test_psf_decoder_dm_command_sensitivity_and_key_slot_grad(device: str) -> No
         device=device,
     ).expand(2, -1, -1)
 
-    mem_a = defs["ExposureMemory"](subaps, cmds_a, patch_ids, empty_ctx)
-    mem_b = defs["ExposureMemory"](subaps, cmds_b, patch_ids, empty_ctx)
+    mem_a = ExposureMemory(subaps, cmds_a, patch_ids, empty_ctx)
+    mem_b = ExposureMemory(subaps, cmds_b, patch_ids, empty_ctx)
 
     psf_a = model.psf_decoder(mem_a, queries)
     with torch.no_grad():
@@ -384,24 +400,23 @@ def test_psf_decoder_dm_command_sensitivity_and_key_slot_grad(device: str) -> No
 
 @pytest.mark.parametrize("device", _available_devices())
 def test_pretrain_key_pos_k_only_unshifted_values_and_relative_time_rope(device: str) -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(43)
     cfg = _mini_config(
-        defs, frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=1, stamp=4, fft_size=16
+        frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=1, stamp=4, fft_size=16
     )
     pupil = torch.ones(16, 16)
     pupil[:8, :8] = 0.0
 
     # DDP-safe context_type gating: None when no auxiliary adapters are registered.
-    bare_model = defs["PSFReconstructionTransformer"](pupil, cfg).to(device)
-    bare_trainer = defs["TubeMaskPretrainer"](bare_model).to(device)
+    bare_model = PSFReconstructionTransformer(pupil, cfg).to(device)
+    bare_trainer = TubeMaskPretrainer(bare_model).to(device)
     assert bare_trainer.context_type is None
 
     # Full pretrainer with auxiliary adapter: unit pos_gain on both query_position and spot_pos_embed.
-    model = defs["PSFReconstructionTransformer"](
-        pupil, cfg, telemetry_adapters={"probe": defs["TelemetryAdapter"](2, cfg.dim)}
+    model = PSFReconstructionTransformer(
+        pupil, cfg, telemetry_adapters={"probe": TelemetryAdapter(2, cfg.dim)}
     ).to(device).eval()
-    trainer = defs["TubeMaskPretrainer"](model).to(device).eval()
+    trainer = TubeMaskPretrainer(model).to(device).eval()
     assert trainer.context_type is not None
     torch.testing.assert_close(
         trainer.query_position.pos_gain, torch.ones_like(trainer.query_position.pos_gain), rtol=0.0, atol=0.0
@@ -535,12 +550,11 @@ def test_optics_pinhole_piston_invariance_and_wavelength_scaling(device: str) ->
 
 
 def test_phase_decoder_adapter_encoder_uniform_init_and_unit_pos_gain() -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(19)
-    cfg = _mini_config(defs, dim=64, heads=4, phase_depth=2)
+    cfg = _mini_config(dim=64, heads=4, phase_depth=2)
     pupil = torch.ones(32, 32)
-    adapter = defs["TelemetryAdapter"](8, cfg.dim)
-    model = defs["PSFReconstructionTransformer"](
+    adapter = TelemetryAdapter(8, cfg.dim)
+    model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"seeing": adapter}
     )
 
@@ -557,7 +571,7 @@ def test_phase_decoder_adapter_encoder_uniform_init_and_unit_pos_gain() -> None:
         rtol=0.0,
         atol=0.0,
     )
-    standalone_queries = defs["PupilPatchQueries"](cfg, (32, 32))
+    standalone_queries = PupilPatchQueries(cfg, (32, 32))
     torch.testing.assert_close(
         standalone_queries.position.pos_gain,
         torch.ones_like(standalone_queries.position.pos_gain),
@@ -813,12 +827,11 @@ def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
 
 
 def test_on_axis_consistency_detached_default_and_undetached_backprop() -> None:
-    defs = load_dev_definitions()
     torch.manual_seed(17)
-    cfg = _mini_config(defs, encoder_pairs=1, psf_depth=1, phase_depth=1, stamp=8, fft_size=64)
+    cfg = _mini_config(encoder_pairs=1, psf_depth=1, phase_depth=1, stamp=8, fft_size=64)
     pupil = torch.ones(32, 32)
     pupil[0, 0] = 0.0
-    model = defs["PSFReconstructionTransformer"](pupil, cfg).train()
+    model = PSFReconstructionTransformer(pupil, cfg).train()
 
     frames = torch.rand(1, 3, 28, 28)
     commands = torch.randn(1, 3, cfg.modes)
@@ -845,19 +858,14 @@ def test_on_axis_consistency_detached_default_and_undetached_backprop() -> None:
 
 
 def test_optimizer_muon_adamw_disjoint_complete_partition() -> None:
-    defs = load_dev_definitions()
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    import scripts.profile_specula_exposure as prof
-
-    cfg = _mini_config(defs, encoder_pairs=2, phase_depth=2, psf_depth=2)
+    cfg = _mini_config(encoder_pairs=2, phase_depth=2, psf_depth=2)
     pupil = torch.ones(32, 32)
-    adapter = defs["TelemetryAdapter"](3, cfg.dim)
-    model = defs["PSFReconstructionTransformer"](
+    adapter = TelemetryAdapter(3, cfg.dim)
+    model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"probe": adapter}
     )
 
-    muon_params, adamw_params = prof.partition_exposure_parameters(model)
+    muon_params, adamw_params = partition_exposure_parameters(model)
     muon_ids = {id(p) for p in muon_params}
     adamw_ids = {id(p) for p in adamw_params}
     all_trainable_ids = {id(p) for p in model.parameters() if p.requires_grad}
@@ -899,25 +907,30 @@ def test_optimizer_muon_adamw_disjoint_complete_partition() -> None:
         assert id(param) in adamw_ids
 
     if hasattr(torch.optim, "Muon"):
-        muon, adamw = prof.exposure_optimizers(model)
+        muon, adamw = build_exposure_optimizers(model)
         assert len(muon.param_groups[0]["params"]) == len(muon_params)
         assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
+        assert muon.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert muon.param_groups[0]["momentum"] == pytest.approx(0.95)
+        assert muon.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+        assert muon.param_groups[0]["adjust_lr_fn"] == "match_rms_adamw"
+        assert adamw.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert adamw.param_groups[0]["betas"] == (0.9, 0.95)
+        assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
 
 
 def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_path: Path) -> None:
     import json
     import numpy as np
 
-    defs = load_dev_definitions()
-
     # Verify frozen-flow tube scaling 2 * d / (v_max * dt) and v_max == 0 -> T.
-    cfg = _mini_config(defs, frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=2, stamp=4, fft_size=16)
+    cfg = _mini_config(frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=2, stamp=4, fft_size=16)
     pupil = torch.ones(16, 16)
     pupil[:8, :8] = 0.0  # dark tile 0; tiles 1, 2, 3 lit
-    model = defs["PSFReconstructionTransformer"](
-        pupil, cfg, telemetry_adapters={"probe": defs["TelemetryAdapter"](2, cfg.dim)}
+    model = PSFReconstructionTransformer(
+        pupil, cfg, telemetry_adapters={"probe": TelemetryAdapter(2, cfg.dim)}
     )
-    trainer = defs["TubeMaskPretrainer"](model)
+    trainer = TubeMaskPretrainer(model)
 
     torch.manual_seed(42)
     frames = torch.randn(2, 6, 14, 14)
@@ -1103,20 +1116,15 @@ def test_specula_data_readers_and_delay_validation(tmp_path: Path) -> None:
 
 
 def test_pretrain_optimizer_muon_adamw_partition() -> None:
-    defs = load_dev_definitions()
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    import scripts.pretrain_specula as pretrain_script
-
-    cfg = _mini_config(defs, encoder_pairs=2, dim=16, heads=2)
+    cfg = _mini_config(encoder_pairs=2, dim=16, heads=2)
     pupil = torch.ones(32, 32)
-    adapter = defs["TelemetryAdapter"](3, cfg.dim)
-    model = defs["PSFReconstructionTransformer"](
+    adapter = TelemetryAdapter(3, cfg.dim)
+    model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"probe": adapter}
     )
-    trainer = defs["TubeMaskPretrainer"](model)
+    trainer = TubeMaskPretrainer(model)
 
-    muon_params, adamw_params = pretrain_script.partition_pretrainer_parameters(trainer)
+    muon_params, adamw_params = partition_pretrainer_parameters(trainer)
     muon_ids = {id(p) for p in muon_params}
     adamw_ids = {id(p) for p in adamw_params}
     all_trainable_ids = {id(p) for p in trainer.parameters() if p.requires_grad}
@@ -1161,7 +1169,7 @@ def test_pretrain_optimizer_muon_adamw_partition() -> None:
         assert id(param) in adamw_ids
 
     if hasattr(torch.optim, "Muon"):
-        muon, adamw = pretrain_script.pretrainer_optimizers(trainer)
+        muon, adamw = build_pretrainer_optimizers(trainer)
         assert len(muon.param_groups[0]["params"]) == len(muon_params)
         assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
         assert muon.param_groups[0]["lr"] == pytest.approx(2e-4)
@@ -1171,6 +1179,197 @@ def test_pretrain_optimizer_muon_adamw_partition() -> None:
         assert adamw.param_groups[0]["lr"] == pytest.approx(2e-4)
         assert adamw.param_groups[0]["betas"] == (0.9, 0.95)
         assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize(
+    "import_order",
+    [
+        ("ultimate_project.models", "ultimate_project.optics", "ultimate_project.data", "ultimate_project.training"),
+        ("ultimate_project.training", "ultimate_project.data", "ultimate_project.optics", "ultimate_project.models"),
+    ],
+)
+def test_acyclic_zero_marimo_imports_and_single_frame_registry(import_order: tuple[str, ...]) -> None:
+    script = (
+        "import importlib, sys, torch; "
+        "sys.modules['marimo'] = None; "
+        f"mods = {import_order!r}; "
+        "[importlib.import_module(m) for m in mods]; "
+        "import ultimate_project.models as m; "
+        "expected = ('ExposureConfig', 'ExposureMemory', 'PSFReconstructionTransformer', 'TelemetryAdapter', 'TubeMaskPretrainer'); "
+        "assert all(hasattr(m, name) for name in expected), expected; "
+        "assert m.MODEL_CHOICES == ('vit', 'unet', 'map_twcog', 'map_crlb'), m.MODEL_CHOICES; "
+        "cfg = m.ExposureConfig(frame_size=14, patch_grid=2, modes=3, command_tokens=2, dim=16, heads=2, encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=4, fft_size=16); "
+        "model = m.PSFReconstructionTransformer(torch.ones(8, 8), cfg).eval(); "
+        "q = torch.tensor([[[0.0, 0.0, 1250.0]]]); "
+        "out = model(torch.rand(1, 2, 14, 14), torch.randn(1, 2, 3), q); "
+        "loss = model.on_axis_consistency(out, q); "
+        "assert torch.isfinite(loss)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_attention_schedule_traces_depths_1_3_12_interleaved_and_omega() -> None:
+    default_cfg = ExposureConfig()
+    assert (
+        default_cfg.encoder_pairs,
+        default_cfg.dim,
+        default_cfg.heads,
+        default_cfg.phase_depth,
+        default_cfg.psf_depth,
+    ) == (12, 144, 6, 3, 1)
+    assert {"spatial_depth", "temporal_depth", "pool_grid", "step_ns"}.isdisjoint(
+        f.name for f in fields(default_cfg)
+    )
+    assert MODEL_CHOICES == ("vit", "unet", "map_twcog", "map_crlb")
+
+    small = replace(
+        default_cfg,
+        frame_size=14,
+        patch_grid=2,
+        modes=3,
+        command_tokens=2,
+        dim=16,
+        heads=2,
+        phase_depth=1,
+        frame_chunk=3,
+        stamp=4,
+        fft_size=16,
+    )
+    expected_register_stages = {1: (), 3: (2,), 12: (2, 6, 10)}
+    for mode in ("interleaved", "omega"):
+        for pairs in (1, 3, 12):
+            cfg = replace(small, encoder_attention=mode, encoder_pairs=pairs)
+            model = PSFReconstructionTransformer(torch.ones(8, 8), cfg).eval()
+            calls: list[tuple[int, int]] = []
+
+            def _record(block: torch.nn.Module, inputs: tuple[torch.Tensor, ...]) -> None:
+                calls.append(tuple(inputs[0].shape[:2]))
+
+            hooks = [
+                block.register_forward_pre_hook(_record)
+                for block in model.encoder.modules()
+                if isinstance(block, ViT5Block)
+            ]
+            try:
+                with torch.no_grad():
+                    memory = model.encode(torch.zeros(1, 3, 14, 14), torch.zeros(1, 3, 3))
+            finally:
+                for hook in hooks:
+                    hook.remove()
+
+            # Four lit subapertures, two command tokens, and four registers per frame.
+            expected: list[tuple[int, int]] = []
+            for stage in range(1, pairs + 1):
+                registers_only = mode == "omega" and stage in expected_register_stages[pairs]
+                expected.extend([(3, 10), (1, 12 if registers_only else 30)])
+            assert calls == expected, (mode, pairs, calls)
+            assert memory.subapertures.shape == (1, 3, 4, 16)
+            assert memory.commands.shape == (1, 3, 2, 16)
+
+
+def test_package_vs_dev_state_dict_and_bitwise_parity() -> None:
+    defs = load_dev_definitions()
+    pupil = torch.ones(32, 32)
+    pupil[:8, :8] = 0.0
+
+    cfg_pkg = _mini_config(encoder_pairs=2, phase_depth=1, psf_depth=1, stamp=8, fft_size=64)
+    cfg_dev = defs["ExposureConfig"](
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=16,
+        heads=2,
+        encoder_pairs=2,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=4,
+        stamp=8,
+        fft_size=64,
+        encoder_attention="interleaved",
+    )
+
+    torch.manual_seed(123)
+    pkg_model = PSFReconstructionTransformer(
+        pupil, cfg_pkg, telemetry_adapters={"probe": TelemetryAdapter(3, cfg_pkg.dim, target_scale=[1.5, 2.5, 3.5])}
+    ).eval()
+    pkg_pretrainer = TubeMaskPretrainer(pkg_model, command_scale=2.0).eval()
+
+    torch.manual_seed(123)
+    dev_model = defs["PSFReconstructionTransformer"](
+        pupil, cfg_dev, telemetry_adapters={"probe": defs["TelemetryAdapter"](3, cfg_dev.dim, target_scale=[1.5, 2.5, 3.5])}
+    ).eval()
+    dev_pretrainer = defs["TubeMaskPretrainer"](dev_model, command_scale=2.0).eval()
+
+    # Exact state_dict key, shape, and bitwise value parity for both models.
+    for sd_pkg, sd_dev in (
+        (pkg_model.state_dict(), dev_model.state_dict()),
+        (pkg_pretrainer.state_dict(), dev_pretrainer.state_dict()),
+    ):
+        assert list(sd_pkg.keys()) == list(sd_dev.keys())
+        for key in sd_pkg:
+            assert sd_pkg[key].shape == sd_dev[key].shape
+            torch.testing.assert_close(sd_pkg[key], sd_dev[key], rtol=0.0, atol=0.0)
+
+    torch.manual_seed(77)
+    frames = torch.rand(2, 4, 28, 28)
+    commands = torch.randn(2, 4, cfg_pkg.modes)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [5.0, -4.0, 2200.0]]]).expand(2, -1, -1)
+    aux = {"probe": (torch.randn(2, 3, 3), torch.tensor([[0.5, 1.5, 3.0]]).expand(2, -1))}
+    target_phase = torch.randn(2, 4, 32, 32) * pupil
+    target_stamp = torch.full((2, 2, 8, 8), 0.8 / 64.0)
+
+    with torch.no_grad():
+        out_pkg = pkg_model(frames, commands, queries, telemetry=aux)
+        out_dev = dev_model(frames, commands, queries, telemetry=aux)
+        torch.testing.assert_close(out_pkg["phase_j_rad"], out_dev["phase_j_rad"], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(out_pkg["psf"], out_dev["psf"], rtol=0.0, atol=0.0)
+
+        cons_pkg = pkg_model.on_axis_consistency(out_pkg, queries)
+        cons_dev = dev_model.on_axis_consistency(out_dev, queries)
+        torch.testing.assert_close(cons_pkg, cons_dev, rtol=0.0, atol=0.0)
+
+        losses_pkg = supervised_losses(out_pkg, target_phase, target_stamp, pkg_model.pupil, phase_rms=1.5)
+        losses_dev = defs["supervised_losses"](out_dev, target_phase, target_stamp, dev_model.pupil, phase_rms=1.5)
+        for lp, ld in zip(losses_pkg, losses_dev, strict=True):
+            torch.testing.assert_close(lp, ld, rtol=0.0, atol=0.0)
+
+        pre_pkg = pkg_pretrainer(
+            frames,
+            [10.0, 0.0],
+            dm_commands=commands,
+            telemetry=aux,
+            subaperture_pitch_m=0.02,
+            cadence_s=0.002,
+            mask_fraction=0.5,
+            source_dropout=0.0,
+            generator=torch.Generator().manual_seed(17),
+        )
+        pre_dev = dev_pretrainer(
+            frames,
+            [10.0, 0.0],
+            dm_commands=commands,
+            telemetry=aux,
+            subaperture_pitch_m=0.02,
+            cadence_s=0.002,
+            mask_fraction=0.5,
+            source_dropout=0.0,
+            generator=torch.Generator().manual_seed(17),
+        )
+        torch.testing.assert_close(pre_pkg["loss"], pre_dev["loss"], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(
+            pre_pkg["predicted_asinh_electrons"], pre_dev["predicted_asinh_electrons"], rtol=0.0, atol=0.0
+        )
+        for name in pre_pkg["telemetry_predictions"]:
+            torch.testing.assert_close(
+                pre_pkg["telemetry_predictions"][name], pre_dev["telemetry_predictions"][name], rtol=0.0, atol=0.0
+            )
 
 
 def test_scripts_pretrain_profile_and_notebook_cli_cpu_smoke(

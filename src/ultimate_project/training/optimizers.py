@@ -191,14 +191,129 @@ def step_optimizers(
 step_hybrid_optimizers = step_optimizers
 
 
+def _collect_block_linear_weights(
+    blocks: list[nn.Module],
+) -> tuple[list[nn.Parameter], set[int]]:
+    """Collect unique trainable 2D nn.Linear weight matrices inside transformer blocks."""
+    matrices: list[nn.Parameter] = []
+    matrix_ids: set[int] = set()
+    for block in blocks:
+        for layer in block.modules():
+            if (
+                isinstance(layer, nn.Linear)
+                and layer.weight.requires_grad
+                and layer.weight.ndim == 2
+            ):
+                pid = id(layer.weight)
+                if pid not in matrix_ids:
+                    matrix_ids.add(pid)
+                    matrices.append(layer.weight)
+    return matrices, matrix_ids
+
+
+def partition_exposure_parameters(
+    model: nn.Module,
+) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    """Split hidden 2D Linear weights in encoder, phase, and PSF blocks for Muon vs remaining for AdamW."""
+    base = unwrap_model(model)
+    blocks = (
+        [block for _, block in base.encoder.attention_schedule()]
+        + list(base.phase_decoder.blocks)
+        + list(base.psf_decoder.blocks)
+    )
+    matrices, matrix_ids = _collect_block_linear_weights(blocks)
+    remaining = [p for p in base.parameters() if p.requires_grad and id(p) not in matrix_ids]
+    return matrices, remaining
+
+
+def build_exposure_optimizers(
+    model: nn.Module,
+    *,
+    lr: float = 2e-4,
+    momentum: float = 0.95,
+    betas: tuple[float, float] = (0.9, 0.95),
+    weight_decay: float = 0.05,
+) -> tuple[torch.optim.Optimizer, torch.optim.Optimizer]:
+    """Use Muon for hidden transformer block matrices and AdamW for the remaining exposure parameters."""
+    if not hasattr(torch.optim, "Muon"):
+        raise RuntimeError(
+            "Exposure training requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
+        )
+    matrices, remaining = partition_exposure_parameters(model)
+    muon = torch.optim.Muon(
+        matrices,
+        lr=lr,
+        momentum=momentum,
+        weight_decay=weight_decay,
+        adjust_lr_fn="match_rms_adamw",
+    )
+    adamw = torch.optim.AdamW(
+        remaining,
+        lr=lr,
+        betas=betas,
+        weight_decay=weight_decay,
+    )
+    return muon, adamw
+
+
+def partition_pretrainer_parameters(
+    trainer: nn.Module,
+) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    """Split hidden 2D Linear weights in encoder and pretrainer cross blocks for Muon vs AdamW."""
+    base = unwrap_model(trainer)
+    blocks = (
+        list(base.encoder.frame_blocks)
+        + list(base.encoder.exchange_blocks)
+        + [base.cross]
+        + [head.cross for head in base.source_heads.values()]
+    )
+    matrices, matrix_ids = _collect_block_linear_weights(blocks)
+    remaining = [p for p in base.parameters() if p.requires_grad and id(p) not in matrix_ids]
+    return matrices, remaining
+
+
+def build_pretrainer_optimizers(
+    trainer: nn.Module,
+    *,
+    lr: float = 2e-4,
+    momentum: float = 0.95,
+    betas: tuple[float, float] = (0.9, 0.95),
+    weight_decay: float = 0.05,
+) -> tuple[torch.optim.Optimizer, torch.optim.Optimizer]:
+    """Use Muon for hidden transformer block matrices and AdamW for the remaining pretrainer parameters."""
+    if not hasattr(torch.optim, "Muon"):
+        raise RuntimeError(
+            "Pretraining requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
+        )
+    matrices, remaining = partition_pretrainer_parameters(trainer)
+    muon = torch.optim.Muon(
+        matrices,
+        lr=lr,
+        momentum=momentum,
+        weight_decay=weight_decay,
+        adjust_lr_fn="match_rms_adamw",
+    )
+    adamw = torch.optim.AdamW(
+        remaining,
+        lr=lr,
+        betas=betas,
+        weight_decay=weight_decay,
+    )
+    return muon, adamw
+
+
 __all__ = [
-    "set_lr",
-    "get_lr",
-    "set_all_lrs",
-    "zero_optimizers",
-    "split_muon_adamw_params",
-    "build_optimizers",
+    "build_exposure_optimizers",
     "build_hybrid_optimizers",
-    "step_optimizers",
+    "build_optimizers",
+    "build_pretrainer_optimizers",
+    "get_lr",
+    "partition_exposure_parameters",
+    "partition_pretrainer_parameters",
+    "set_all_lrs",
+    "set_lr",
+    "split_muon_adamw_params",
     "step_hybrid_optimizers",
+    "step_optimizers",
+    "zero_optimizers",
 ]
