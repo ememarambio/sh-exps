@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Sequence
 
+import torch
 from tqdm.auto import tqdm
 
 from ultimate_project.evaluation.runners import EVAL_MODES, run_evaluation
@@ -13,6 +15,7 @@ from ultimate_project.optics.pupil import load_or_generate_pupil
 from ultimate_project.training.checkpoints import load_checkpoint
 from ultimate_project.training.distributed import resolve_device
 from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_sweep
+from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_profile
 from ultimate_project.training.trainer import run_training
 
 DL_MODEL_CHOICES = ("vit", "unet")
@@ -260,11 +263,109 @@ def _configure_sobol_sweep_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trial-seed", type=int, default=None, help="Optional per-trial seed override.")
 
 
+def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
+    psfr_sub = parser.add_subparsers(dest="psfr_command", required=True)
+
+    pretrain = psfr_sub.add_parser(
+        "pretrain",
+        help="Pretrain the shared closed-loop telemetry encoder on SPECULA exposures.",
+    )
+    pretrain.add_argument("manifest", type=Path, help="CSV manifest listing SPECULA exposure directories.")
+    pretrain.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
+    pretrain.add_argument(
+        "--encoder-attention",
+        choices=("interleaved", "omega"),
+        default="interleaved",
+        help="Cross-frame attention schedule (default: interleaved).",
+    )
+    pretrain.add_argument("--max-wind-mps", type=float, help="Fallback for rows without max_wind_mps.")
+    pretrain.add_argument(
+        "--subaperture-pitch-m",
+        type=float,
+        required=True,
+        help="Projected subaperture pitch in metres.",
+    )
+    pretrain.add_argument("--cadence-s", type=float, default=0.002, help="Frame cadence in seconds (default: 0.002).")
+    pretrain.add_argument(
+        "--command-delay-steps",
+        type=int,
+        default=1,
+        help="Expected applied DM command lag relative to SHWFS timestamps in simulation steps (default: 1).",
+    )
+    pretrain.add_argument("--mask-fraction", type=float, default=0.75, help="Fraction of tokens masked (default: 0.75).")
+    pretrain.add_argument(
+        "--source-dropout",
+        type=float,
+        default=0.15,
+        help="Probability of hiding an entire non-image source (default: 0.15).",
+    )
+    pretrain.add_argument(
+        "--telemetry-source",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Optional vector source stored as NAME.npz per exposure (repeatable).",
+    )
+    pretrain.add_argument("--max-targets", type=int, default=256, help="Maximum hidden spot targets (default: 256).")
+    pretrain.add_argument("--dim", type=int, help="Transformer hidden dimension.")
+    pretrain.add_argument("--heads", type=int, help="Attention head count.")
+    pretrain.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
+    pretrain.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+    pretrain.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
+    )
+    pretrain.add_argument("--resume", action="store_true", help="Resume at the last completed epoch.")
+
+    profile = psfr_sub.add_parser(
+        "profile",
+        help="Profile one closed-loop SPECULA exposure per device (CPU, MPS BF16, or CUDA).",
+    )
+    profile.add_argument("--dim", type=int, help="Transformer hidden dimension.")
+    profile.add_argument("--heads", type=int, help="Attention head count.")
+    profile.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    profile.add_argument(
+        "--encoder-attention",
+        choices=("interleaved", "omega"),
+        default="interleaved",
+        help="Cross-frame attention schedule (default: interleaved).",
+    )
+    profile.add_argument(
+        "--profile-frames",
+        type=int,
+        help="Frames per accelerator exposure, 1 to 100 (CUDA default 100, MPS default 2).",
+    )
+    profile.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
+    profile.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
+    profile.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
+    profile.add_argument(
+        "--steps",
+        type=int,
+        default=8,
+        help="Measured optimizer updates after two warmups (default: 8).",
+    )
+    profile.add_argument(
+        "--consistency",
+        action="store_true",
+        help="Also include the on-axis optical consistency loss.",
+    )
+    mode = profile.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--cpu-smoke", action="store_true", help="Exercise the code with miniature CPU inputs.")
+    mode.add_argument(
+        "--cluster-profile",
+        action="store_true",
+        help="Use one CUDA GPU for full 100-frame exposures.",
+    )
+    mode.add_argument("--mps-bf16", action="store_true", help="Profile on Apple MPS using bfloat16 autocast.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level subcommand CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="ultimate-project",
-        description="Single-frame Shack-Hartmann wavefront sensor reconstruction and evaluation.",
+        description="Shack-Hartmann wavefront sensor reconstruction, evaluation, and closed-loop PSFR.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -280,6 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
     _configure_sobol_sweep_parser(
         subparsers.add_parser("sobol-sweep", help="Run 3D scrambled Sobol hyperparameter sweep.")
     )
+    _configure_psfr_parser(
+        subparsers.add_parser("psfr", help="Closed-loop multi-frame PSF reconstruction workflows.")
+    )
     return parser
 
 
@@ -290,6 +394,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.command == "eval" and args.model in DL_MODEL_CHOICES and not args.stats_path:
         parser.error("--stats-path / --path-to-wds-stats is required when --model is 'vit' or 'unet'.")
+
+    if args.command == "psfr" and args.psfr_command == "pretrain":
+        if args.epochs < 1 or args.max_targets < 1:
+            parser.error("epochs and max-targets must be positive")
+        if args.command_delay_steps < 0:
+            parser.error("command-delay-steps must be nonnegative")
+        if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
+            parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+        names = sorted(args.telemetry_source)
+        if (
+            len(set(names)) != len(names)
+            or any(
+                not name.isidentifier()
+                or name in {"dm", "spots"}
+                or hasattr(torch.nn.ModuleDict(), name)
+                for name in names
+            )
+        ):
+            parser.error("Telemetry source names must be distinct identifiers available as module names")
+        if args.checkpoint.exists() and not args.resume:
+            parser.error("Checkpoint already exists. Choose a new path or use --resume.")
+    elif args.command == "psfr" and args.psfr_command == "profile":
+        if args.steps < 1:
+            parser.error("--steps must be positive")
+        if args.profile_frames is None:
+            args.profile_frames = 100 if args.cluster_profile else 2
+        if not 1 <= args.profile_frames <= 100:
+            parser.error("--profile-frames must be between 1 and 100")
 
     return args
 
@@ -389,6 +521,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "sobol-sweep":
         run_sobol_sweep(args)
         return 0
+    if args.command == "psfr":
+        if args.psfr_command == "pretrain":
+            run_psfr_pretrain(args)
+            return 0
+        if args.psfr_command == "profile":
+            run_psfr_profile(args)
+            return 0
+        raise ValueError(f"Unknown psfr subcommand: {args.psfr_command!r}")
 
     raise ValueError(f"Unknown CLI command: {args.command!r}")
 

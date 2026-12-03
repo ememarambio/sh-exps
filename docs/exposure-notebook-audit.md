@@ -5,8 +5,8 @@ Choose the check that exercises the change. For any edit to a running notebook, 
 | Change | Verification |
 |---|---|
 | Prose | Compare the intended literal with the editable source and saved cell. Render the literal and compare it with the full displayed output. |
-| Model or experiment caller | Identify the smallest input that distinguishes the requested behavior, then exercise the affected caller. Run `python -m scripts.check_exposure_notebook` from the repository root. This starts a fresh process and runs the science-model check on one three-frame CPU exposure. For pretraining or checkpoint changes, also exercise the affected training or resume path. |
-| Encoder attention schedule | Run `python -m scripts.check_exposure_notebook --attention-schedule`. This runs the notebook and traces the actual PyTorch block inputs at 1, 3 and 12 pairs for both interleaved and omega. |
+| Model or experiment caller | Identify the smallest input that distinguishes the requested behavior, then exercise the affected caller. Run `pytest -v tests/test_closedloop_psf.py` from the repository root to verify all closed-loop physics invariants, `ultimate-project psfr {pretrain, profile}` CLI smoke checks, and `dev.py` parity. For pretraining or checkpoint changes, also exercise the affected training or resume path. |
+| Encoder attention schedule | Run `pytest -v tests/test_closedloop_psf.py -k "dev_notebook or attention_schedule"`. This runs the thin `dev.py` notebook and traces the actual PyTorch block inputs at 1, 3 and 12 pairs for both interleaved and omega. |
 | Explicit whole-notebook review | Inventory the cells, execute the current live document, and inspect each source, status, and output. Compare static Markdown with its full render and displayed check results with fresh function calls. Compare the parsed saved cells and their order with the live document, then run the saved notebook in a fresh process with `python -c 'from dev import app; app.run()'`. |
 
 Trace an affected configuration setting through its callers, examples and training recipe. For instance, a change to PSF decoder depth should be visible in the number of cross-attention calls made by a field query and in the depth reported by the profiler.
@@ -27,7 +27,7 @@ Use `encoder.attention_schedule()` when a caller needs the ordered blocks. The u
 For a profiler change, the following small example uses two PSF blocks, one phase block and the optional propagation loss.
 
 ```sh
-python -m scripts.profile_specula_exposure --cpu-smoke --encoder-pairs 3 \
+python -m ultimate_project psfr profile --cpu-smoke --encoder-pairs 3 \
   --dim 16 --heads 2 --phase-depth 1 --psf-depth 2 --consistency --steps 1
 ```
 

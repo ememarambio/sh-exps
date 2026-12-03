@@ -1,122 +1,81 @@
 """Training orchestration, optimizers, schedules, checkpoints, precision, and LR sweeps."""
 
-from ultimate_project.training.checkpoints import (
-    find_latest_checkpoint,
-    load_checkpoint,
-    resolve_resume_path,
-    save_checkpoint,
-)
-from ultimate_project.training.distributed import (
-    broadcast_object,
-    cleanup_distributed,
-    get_cuda_mem_gb,
-    is_main_process,
-    make_batched_pupil,
-    optimizer_to_device,
-    resolve_device,
-    seed_everything,
-    setup_distributed,
-    unwrap_model,
-)
-from ultimate_project.training.lr_search import (
-    run_const_lr_sweep,
-    run_lr_range_test,
-    run_short_adamw_trial,
-    run_short_trial,
-    run_sobol_sweep,
-    sobol_sample_adamw,
-)
-from ultimate_project.training.optimizers import (
-    build_exposure_optimizers,
-    build_hybrid_optimizers,
-    build_optimizers,
-    build_pretrainer_optimizers,
-    get_lr,
-    partition_exposure_parameters,
-    partition_pretrainer_parameters,
-    set_all_lrs,
-    set_lr,
-    split_muon_adamw_params,
-    step_hybrid_optimizers,
-    step_optimizers,
-    zero_optimizers,
-)
-from ultimate_project.training.precision import autocast_context, make_scaler
-from ultimate_project.training.psfr_losses import (
-    normalize_psf_stamps,
-    psf_hellinger_flux_losses,
-    supervised_losses,
-)
-from ultimate_project.training.schedules import (
-    compute_update_counts,
-    exp_lr,
-    linear_cooldown_lr,
-    linear_warmup_lr,
-    load_lr_test_records,
-    resolve_qr_lr_bounds,
-    suggest_lr_window,
-)
-from ultimate_project.training.trainer import (
-    LOG_FIG_EVERY,
-    LOG_HIST_EVERY,
-    LOG_SCALARS_EVERY,
-    create_summary_writer,
-    evaluate_validation,
-    forward_dl_model,
-    run_training,
-)
+from __future__ import annotations
 
-__all__ = [
-    "LOG_FIG_EVERY",
-    "LOG_HIST_EVERY",
-    "LOG_SCALARS_EVERY",
-    "autocast_context",
-    "broadcast_object",
-    "build_exposure_optimizers",
-    "build_hybrid_optimizers",
-    "build_optimizers",
-    "build_pretrainer_optimizers",
-    "cleanup_distributed",
-    "compute_update_counts",
-    "create_summary_writer",
-    "evaluate_validation",
-    "exp_lr",
-    "find_latest_checkpoint",
-    "forward_dl_model",
-    "get_cuda_mem_gb",
-    "get_lr",
-    "is_main_process",
-    "linear_cooldown_lr",
-    "linear_warmup_lr",
-    "load_checkpoint",
-    "load_lr_test_records",
-    "make_batched_pupil",
-    "make_scaler",
-    "normalize_psf_stamps",
-    "optimizer_to_device",
-    "partition_exposure_parameters",
-    "partition_pretrainer_parameters",
-    "psf_hellinger_flux_losses",
-    "resolve_device",
-    "resolve_qr_lr_bounds",
-    "resolve_resume_path",
-    "run_const_lr_sweep",
-    "run_lr_range_test",
-    "run_short_adamw_trial",
-    "run_short_trial",
-    "run_sobol_sweep",
-    "run_training",
-    "save_checkpoint",
-    "seed_everything",
-    "set_all_lrs",
-    "set_lr",
-    "setup_distributed",
-    "sobol_sample_adamw",
-    "split_muon_adamw_params",
-    "step_hybrid_optimizers",
-    "step_optimizers",
-    "suggest_lr_window",
-    "supervised_losses",
-    "unwrap_model",
-    "zero_optimizers",
-]
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, str] = {
+    "LOG_FIG_EVERY": "ultimate_project.training.trainer",
+    "LOG_HIST_EVERY": "ultimate_project.training.trainer",
+    "LOG_SCALARS_EVERY": "ultimate_project.training.trainer",
+    "autocast_context": "ultimate_project.training.precision",
+    "broadcast_object": "ultimate_project.training.distributed",
+    "build_exposure_optimizers": "ultimate_project.training.optimizers",
+    "build_hybrid_optimizers": "ultimate_project.training.optimizers",
+    "build_optimizers": "ultimate_project.training.optimizers",
+    "build_pretrainer_optimizers": "ultimate_project.training.optimizers",
+    "check_mps_bf16": "ultimate_project.training.psfr_runners",
+    "cleanup_distributed": "ultimate_project.training.distributed",
+    "compute_update_counts": "ultimate_project.training.schedules",
+    "create_summary_writer": "ultimate_project.training.trainer",
+    "encoder_training_settings": "ultimate_project.training.psfr_runners",
+    "evaluate_validation": "ultimate_project.training.trainer",
+    "exp_lr": "ultimate_project.training.schedules",
+    "find_latest_checkpoint": "ultimate_project.training.checkpoints",
+    "forward_dl_model": "ultimate_project.training.trainer",
+    "get_cuda_mem_gb": "ultimate_project.training.distributed",
+    "get_lr": "ultimate_project.training.optimizers",
+    "is_main_process": "ultimate_project.training.distributed",
+    "linear_cooldown_lr": "ultimate_project.training.schedules",
+    "linear_warmup_lr": "ultimate_project.training.schedules",
+    "load_checkpoint": "ultimate_project.training.checkpoints",
+    "load_lr_test_records": "ultimate_project.training.schedules",
+    "make_batched_pupil": "ultimate_project.training.distributed",
+    "make_scaler": "ultimate_project.training.precision",
+    "normalize_psf_stamps": "ultimate_project.training.psfr_losses",
+    "optimizer_to_device": "ultimate_project.training.distributed",
+    "partition_exposure_parameters": "ultimate_project.training.optimizers",
+    "partition_pretrainer_parameters": "ultimate_project.training.optimizers",
+    "psf_hellinger_flux_losses": "ultimate_project.training.psfr_losses",
+    "resolve_device": "ultimate_project.training.distributed",
+    "resolve_qr_lr_bounds": "ultimate_project.training.schedules",
+    "resolve_resume_path": "ultimate_project.training.checkpoints",
+    "run_const_lr_sweep": "ultimate_project.training.lr_search",
+    "run_lr_range_test": "ultimate_project.training.lr_search",
+    "run_psfr_pretrain": "ultimate_project.training.psfr_runners",
+    "run_psfr_profile": "ultimate_project.training.psfr_runners",
+    "run_short_adamw_trial": "ultimate_project.training.lr_search",
+    "run_short_trial": "ultimate_project.training.lr_search",
+    "run_sobol_sweep": "ultimate_project.training.lr_search",
+    "run_training": "ultimate_project.training.trainer",
+    "save_checkpoint": "ultimate_project.training.checkpoints",
+    "seed_everything": "ultimate_project.training.distributed",
+    "set_all_lrs": "ultimate_project.training.optimizers",
+    "set_lr": "ultimate_project.training.optimizers",
+    "setup_distributed": "ultimate_project.training.distributed",
+    "sobol_sample_adamw": "ultimate_project.training.lr_search",
+    "split_muon_adamw_params": "ultimate_project.training.optimizers",
+    "step_hybrid_optimizers": "ultimate_project.training.optimizers",
+    "step_optimizers": "ultimate_project.training.optimizers",
+    "suggest_lr_window": "ultimate_project.training.schedules",
+    "supervised_losses": "ultimate_project.training.psfr_losses",
+    "unwrap_model": "ultimate_project.training.distributed",
+    "zero_optimizers": "ultimate_project.training.optimizers",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

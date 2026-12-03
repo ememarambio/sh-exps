@@ -251,6 +251,79 @@ def test_parse_args_validation_and_scoping() -> None:
     assert ns_map.model == "map_twcog"
 
 
+def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
+    existing_ckpt = tmp_path / "existing.pt"
+    existing_ckpt.write_bytes(b"placeholder")
+    new_ckpt = tmp_path / "new.pt"
+    manifest = tmp_path / "manifest.csv"
+
+    # Valid psfr pretrain parse with defaults (--device defaults to 'auto').
+    ns_pre = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--subaperture-pitch-m",
+            "0.24757",
+        ]
+    )
+    assert ns_pre.command == "psfr"
+    assert ns_pre.psfr_command == "pretrain"
+    assert ns_pre.device == "auto"
+    assert ns_pre.encoder_attention == "interleaved"
+    assert ns_pre.command_delay_steps == 1
+
+    # Valid psfr profile parse (CUDA default profile_frames=100, CPU/MPS default=2).
+    ns_prof_cuda = parse_args(["psfr", "profile", "--cluster-profile"])
+    assert ns_prof_cuda.command == "psfr"
+    assert ns_prof_cuda.psfr_command == "profile"
+    assert ns_prof_cuda.profile_frames == 100
+
+    ns_prof_cpu = parse_args(["psfr", "profile", "--cpu-smoke", "--steps", "1", "--consistency"])
+    assert ns_prof_cpu.profile_frames == 2
+    assert ns_prof_cpu.consistency is True
+
+    # Reject missing psfr subcommand, mutually exclusive profile modes, invalid bounds,
+    # reserved/duplicate telemetry sources, and existing checkpoint without --resume.
+    bad_psfr = (
+        ["psfr"],
+        ["psfr", "profile"],
+        ["psfr", "profile", "--cpu-smoke", "--cluster-profile"],
+        ["psfr", "profile", "--cpu-smoke", "--steps", "0"],
+        ["psfr", "profile", "--cpu-smoke", "--profile-frames", "0"],
+        ["psfr", "profile", "--cpu-smoke", "--profile-frames", "101"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--epochs", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--max-targets", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--command-delay-steps", "-1"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--mask-fraction", "1.0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--source-dropout", "1.5"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "dm"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "spots"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "a", "--telemetry-source", "a"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(existing_ckpt), "--subaperture-pitch-m", "0.24757"],
+    )
+    for cmd_args in bad_psfr:
+        with pytest.raises(SystemExit):
+            parse_args(cmd_args)
+
+    # Existing checkpoint IS accepted when --resume is passed.
+    ns_resume = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            str(manifest),
+            "--checkpoint",
+            str(existing_ckpt),
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--resume",
+        ]
+    )
+    assert ns_resume.resume is True
+
+
 def test_cli_train_and_eval_end_to_end_cpu(tmp_path: Path) -> None:
     fx = _make_cli_fixture(tmp_path)
     ckpt_dir = tmp_path / "ckpts_unet"
@@ -620,15 +693,24 @@ def test_cli_lr_range_and_sobol_sweep_cpu(tmp_path: Path) -> None:
 
 
 def test_cli_entrypoints_and_legacy_cleanup() -> None:
+    import tomllib
+
     repo_root = Path(__file__).resolve().parents[1]
 
-    # Legacy directory and deleted prototype modules must not exist.
+    # Legacy directories and deleted prototype modules must not exist.
     assert not (repo_root / "ultimate_project").exists()
+    assert not (repo_root / "scripts").exists()
     src_pkg = repo_root / "src" / "ultimate_project"
     assert src_pkg.is_dir()
     assert not list(src_pkg.rglob("shvit.py"))
     assert not list(src_pkg.rglob("flops.py"))
     assert not list(src_pkg.rglob("constants.py"))
+
+    # Verify optional-dependencies hygiene in pyproject.toml.
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    opt_deps = pyproject["project"]["optional-dependencies"]
+    assert opt_deps["dev"] == ["pytest"]
+    assert opt_deps["notebook"] == ["marimo"]
 
     expected_exports = {
         "optics",
@@ -658,6 +740,19 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     )
     assert proc_mod.returncode == 0, proc_mod.stderr
     assert "sobol-sweep" in proc_mod.stdout
+    assert "psfr" in proc_mod.stdout
+
+    proc_psfr = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr.returncode == 0, proc_psfr.stderr
+    assert "pretrain" in proc_psfr.stdout
+    assert "profile" in proc_psfr.stdout
 
     console_script = Path(sys.executable).parent / "ultimate-project"
     if console_script.exists():
@@ -671,3 +766,4 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
         )
         assert proc_bin.returncode == 0, proc_bin.stderr
         assert "eval" in proc_bin.stdout
+        assert "psfr" in proc_bin.stdout

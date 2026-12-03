@@ -36,10 +36,10 @@ Compare `omega` directly with `interleaved` from identical starting weights. The
 The all-illuminated upper bound for a 100-frame science exposure is **104,000 global tokens** and 10.816 billion query–key pairs per head per global block. An explicit BF16 score array at six heads would occupy about 121 GiB before gradients. Fused attention avoids this allocation, but the arithmetic remains quadratic in sequence length. Both alternating CUDA probes request fused SDPA and report an unsupported backend if the device or dtype is incompatible. On an allocated GPU, first measure a shorter synthetic exposure, then the full 100 frames:
 
 ```sh
-srun python -m scripts.profile_specula_exposure --cluster-profile --encoder-attention interleaved --profile-frames 10
-srun python -m scripts.profile_specula_exposure --cluster-profile --encoder-attention interleaved --profile-frames 100
-srun python -m scripts.profile_specula_exposure --cluster-profile --encoder-attention omega --profile-frames 10
-srun python -m scripts.profile_specula_exposure --cluster-profile --encoder-attention omega --profile-frames 100
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved --profile-frames 10
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved --profile-frames 100
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 10
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 100
 ```
 
 Use the same 100 frames for the science comparison. Report both error at equal updates and error at equal GPU-hours, plus peak memory and exposures per second. If full-global training exceeds the allocation, record that result for the main ablation. A short-window or sparse-global experiment addresses a different question.
@@ -49,9 +49,9 @@ Use the same 100 frames for the science comparison. Report both error at equal u
 Create a CSV manifest with an `exposure_dir` column and an optional `max_wind_mps` column. Paths are relative to the manifest. Use one row per training exposure, all with a common registered `pupil.npy`. Keep held-out atmospheric realizations out of this file. Fill in the maximum atmospheric layer speed from each run's simulation configuration, or supply a common value with `--max-wind-mps`. Each exposure must contain detector electrons in `shwfs_frames.npy` and the applied modal coefficients in `dm_commands.npy`, in matching frame order. In closed loop, the newly emitted controller command may differ from the command that shaped that image. The driver also checks `time_ticks.npy` when present. Supply the physical projected subaperture pitch in metres.
 
 ```sh
-srun python -m scripts.pretrain_specula train.csv --encoder-attention interleaved \
+srun python -m ultimate_project psfr pretrain train.csv --encoder-attention interleaved \
   --subaperture-pitch-m "$PITCH_M" --epochs 10 --checkpoint interleaved.pt
-srun python -m scripts.pretrain_specula train.csv --encoder-attention omega \
+srun python -m ultimate_project psfr pretrain train.csv --encoder-attention omega \
   --subaperture-pitch-m "$PITCH_M" --epochs 10 --checkpoint omega.pt
 ```
 
@@ -102,7 +102,7 @@ A 144/192 pair estimates a local capacity effect. If a scaling law becomes a res
 
 ## What to optimize
 
-Start with the sum of three terms, each initially weighted by one. Compute reductions in FP32. The reference implementation is `supervised_losses` in [dev.py](../dev.py) (reused directly by the [profiling script](../scripts/profile_specula_exposure.py)), which automatically demeans target piston over `pupil > 0` per frame while preserving predicted piston penalties and rejects un-divided (`sum > 1 + 1e-4`) PSF stamps.
+Start with the sum of three terms, each initially weighted by one. Compute reductions in FP32. The reference implementation is `supervised_losses` in [`ultimate_project.training.psfr_losses`](../src/ultimate_project/training/psfr_losses.py) (reused directly by [`run_psfr_profile`](../src/ultimate_project/training/psfr_runners.py)), which automatically demeans target piston over `pupil > 0` per frame while preserving predicted piston penalties and rejects un-divided (`sum > 1 + 1e-4`) PSF stamps.
 
 1. **Phase.** Average squared phase error over illuminated pixels and all frames. Divide by a fixed training-set mean-square phase in rad², estimated over the same support. This keeps the loss dimensionless and preserves the penalty on a predicted constant offset. Report the unscaled phase error in radians as well.
 2. **PSF shape.** For each predicted and target stamp, divide the pixels by that stamp's own total flux to get distributions \(p\) and \(q\). Compute \(\tfrac12\sum_i(\sqrt{p_i+\epsilon}-\sqrt{q_i+\epsilon})^2\) with \(\epsilon=10^{-12}\), then average over queries with positive target flux. This includes a halo mismatch even when the core accounts for most of the squared intensity. The normalization is local to this loss.
@@ -133,12 +133,12 @@ One exposure contributes 100 phase maps and 32 PSF labels, but it is **one** atm
 
 Let A be the number of pupil tiles with at least one positive amplitude sample. Each supervised frame has A + 16 encoder tokens. A global block reads 100 × (A + 16) tokens. The phase and PSF decoders read A and 100 × (A + 12) keys per query respectively. In pretraining, count the visible spot embeddings, all projections of the visible commands, any visible auxiliary readings and four registers per frame. Measure pretraining and full-exposure fine-tuning separately. Profile the full 12-pair encoder and three-block phase decoder before choosing a partition. The paper used an 80 GB A100 for single-frame training. That measurement does not establish the memory required by a 100-frame exposure. [PyTorch scaled dot-product attention](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
-From the project checkout **on the cluster login node**, with the project Python environment active, submit the capacity probe below. It starts the saved notebook model programmatically, outside the live editor. It performs two warmup updates and eight measured updates with 100 frames and 32 queries on a single GPU. The inputs are synthetic and already resident on the device. The reported median therefore excludes data loading. The probe measures the default objective; add `--consistency` for the notebook's two-sided FFT/MSE path. Use `--cluster-profile` for CUDA. The `--cpu-smoke` mode uses two 28 × 28 detector frames.
+From the project checkout **on the cluster login node**, with the project Python environment active, submit the capacity probe below via `ultimate-project psfr profile` (or `python -m ultimate_project psfr profile`). It instantiates `PSFReconstructionTransformer` directly from `ultimate_project.models` outside the notebook editor and performs two warmup updates and eight measured updates with 100 frames and 32 queries on a single GPU. The inputs are synthetic and already resident on the device. The reported median therefore excludes data loading. The probe measures the default objective; add `--consistency` to include `model.on_axis_consistency(...)`. Use `--cluster-profile` for CUDA. The `--cpu-smoke` mode uses two 28 × 28 detector frames.
 
 For an Apple GPU, use `--mps-bf16`. This keeps the native 224 × 224 detector and 256 × 256 phase grids and defaults to two frames to limit local memory use. Set `--profile-frames` explicitly for a longer exposure. A small local profile can be run with
 
 ```sh
-python -m scripts.profile_specula_exposure --mps-bf16 --profile-frames 2 \
+python -m ultimate_project psfr profile --mps-bf16 --profile-frames 2 \
   --dim 16 --heads 2 --encoder-pairs 1 --phase-depth 1 --steps 1
 ```
 
@@ -148,7 +148,7 @@ The MPS profiler checks that an autocast matrix multiplication produces bfloat16
 sbatch --partition=any-1gpu --nodes=1 --ntasks=1 --gres=gpu:1 \
   --cpus-per-task=4 --time=00:30:00 --chdir="$PWD" \
   --output=specula-profile-%j.log \
-  --wrap='srun python -m scripts.profile_specula_exposure --cluster-profile --dim 144 --heads 6 --encoder-pairs 12 --phase-depth 3 --psf-depth 1'
+  --wrap='srun python -m ultimate_project psfr profile --cluster-profile --dim 144 --heads 6 --encoder-pairs 12 --phase-depth 3 --psf-depth 1'
 ```
 
 Record the allocated GPU, precision, measured step time, peak allocated and reserved memory. Confirm the result with real batches, gradient accumulation, validation and the actual DDP configuration. Allow roughly 15–20% memory headroom. If one exposure fails on 40 GB, inspect SDPA kernel selection, then test a smaller `frame_chunk` and activation checkpointing of the Dense ViT blocks. Chunking limits per-call workspace, but autograd retains saved activations across chunks until backward. Activation checkpointing would require a training-path implementation. Moving one exposure to an 80 GB GPU is another option. Adding DDP replicas increases throughput once an exposure fits on each device. [PyTorch DDP](https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html)
@@ -170,4 +170,4 @@ Evaluate whole held-out exposures. Use a fixed query panel during frequent valid
 - **PSF:** stamp-flux error, errors in encircled energy at fixed angular radii inside the crop, and centroid error in milliarcseconds using each band's pixel scale. Also track core and halo residuals. Keep the physical crop normalization in the encircled-energy measurement.
 - **Selection:** compare against a training-set mean PSF per field and band. Favor a larger model only when its validation gains justify its measured GPU-hours and its phase and outer-field errors remain acceptable. Report variation across independent simulation runs, then evaluate the selected model once on the reserved test split.
 
-The [capacity probe](../scripts/profile_specula_exposure.py) exercises the exposure model, both optimizers and the reference supervised losses. Production training additionally needs an exposure-level reader and training driver. The existing `python -m ultimate_project` entry point trains single-frame models and uses a different data interface.
+The [capacity probe](../src/ultimate_project/training/psfr_runners.py) (`ultimate-project psfr profile` / `python -m ultimate_project psfr profile`) exercises the exposure model, both optimizers and the reference supervised losses. Production supervised training additionally needs an exposure-level reader and training driver; the existing `train`/`eval` subcommands of `ultimate-project` target single-frame open-loop models, while `ultimate-project psfr {pretrain, profile}` target closed-loop multi-frame SPECULA exposures.

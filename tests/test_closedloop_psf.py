@@ -67,15 +67,15 @@ def _extract_return_names(func) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=1)
-def load_dev_definitions() -> dict:
-    """Load dev.py definitions with real marimo if installed, or a lightweight shim otherwise."""
+def run_dev_notebook() -> tuple[list, dict]:
+    """Run dev.py cells with real marimo if installed, or a lightweight shim otherwise."""
     if importlib.util.find_spec("marimo") is not None:
         if str(REPO_ROOT) not in sys.path:
             sys.path.insert(0, str(REPO_ROOT))
         import dev
 
-        _, defs = dev.app.run()
-        return defs
+        outputs, defs = dev.app.run()
+        return list(outputs), defs
 
     shim = types.ModuleType("marimo")
 
@@ -169,8 +169,8 @@ def load_dev_definitions() -> dict:
         module = importlib.util.module_from_spec(spec)
         sys.modules["dev"] = module
         spec.loader.exec_module(module)
-        _, defs = module.app.run()
-        return defs
+        outputs, defs = module.app.run()
+        return list(outputs), defs
     finally:
         if prev is None:
             sys.modules.pop("marimo", None)
@@ -1273,8 +1273,26 @@ def test_attention_schedule_traces_depths_1_3_12_interleaved_and_omega() -> None
             assert memory.commands.shape == (1, 3, 2, 16)
 
 
-def test_package_vs_dev_state_dict_and_bitwise_parity() -> None:
-    defs = load_dev_definitions()
+def test_dev_notebook_cells_and_package_parity() -> None:
+    dev_source = (REPO_ROOT / "dev.py").read_text(encoding="utf-8")
+    assert "spec_from_file_location" not in dev_source
+    assert "class PSFReconstructionTransformer" not in dev_source
+    assert "class TubeMaskPretrainer" not in dev_source
+
+    outputs, defs = run_dev_notebook()
+    for name in (
+        "exposure_check",
+        "interleaved_attention_check",
+        "omega_attention_check",
+        "wind_pretraining_check",
+    ):
+        assert name in defs, f"Missing {name} from dev.py definitions"
+        assert defs[name] in outputs, f"{name} has no corresponding cell output"
+
+    science = defs["exposure_check"]
+    assert science["both heads received gradients"] is True
+    assert abs(science["pinhole stamp flux"] - 1 / 64) < 1e-7
+
     pupil = torch.ones(32, 32)
     pupil[:8, :8] = 0.0
 
@@ -1372,89 +1390,85 @@ def test_package_vs_dev_state_dict_and_bitwise_parity() -> None:
             )
 
 
-def test_scripts_pretrain_profile_and_notebook_cli_cpu_smoke(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_cli_psfr_pretrain_and_profile_cpu_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import json
     import math
     import numpy as np
 
-    load_dev_definitions()
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    import scripts.check_exposure_notebook as check_nb
-    import scripts.pretrain_specula as pretrain_script
-    import scripts.profile_specula_exposure as prof
+    from ultimate_project.cli import main as cli_main
 
-    # 1. scripts/pretrain_specula.py: 1-epoch CPU run + --resume to epoch 2 (with 4 lit tiles for speed).
-    if hasattr(torch.optim, "Muon"):
-        exp_dir = tmp_path / "exp0"
-        exp_dir.mkdir()
-        t_steps = 4
-        step_ns = 2_000_000
-        pupil = np.zeros((256, 256), dtype=np.float32)
-        pupil[0:16, 0:16] = 1.0  # 2x2 = 4 illuminated 8x8 subapertures
-        rng = np.random.default_rng(7)
-        frames = rng.uniform(0.0, 10.0, size=(t_steps, 224, 224)).astype(np.float32)
-        commands = rng.normal(0.0, 0.5, size=(t_steps, 702)).astype(np.float32)
-        ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop PSFR CLI smoke tests")
 
-        np.save(exp_dir / "pupil.npy", pupil)
-        np.save(exp_dir / "shwfs_frames.npy", frames)
-        np.save(exp_dir / "dm_commands.npy", commands)
-        np.save(exp_dir / "time_ticks.npy", ticks)
-        np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
-        (exp_dir / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
+    # 1. ultimate-project psfr pretrain: 1-epoch CPU run + --resume to epoch 2 (with 4 lit tiles for speed).
+    exp_dir = tmp_path / "exp0"
+    exp_dir.mkdir()
+    t_steps = 4
+    step_ns = 2_000_000
+    pupil = np.zeros((256, 256), dtype=np.float32)
+    pupil[0:16, 0:16] = 1.0  # 2x2 = 4 illuminated 8x8 subapertures
+    rng = np.random.default_rng(7)
+    frames = rng.uniform(0.0, 10.0, size=(t_steps, 224, 224)).astype(np.float32)
+    commands = rng.normal(0.0, 0.5, size=(t_steps, 702)).astype(np.float32)
+    ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
 
-        manifest = tmp_path / "manifest.csv"
-        manifest.write_text("exposure_dir,max_wind_mps\nexp0,10.0\n")
-        ckpt = tmp_path / "pretrain.pt"
+    np.save(exp_dir / "pupil.npy", pupil)
+    np.save(exp_dir / "shwfs_frames.npy", frames)
+    np.save(exp_dir / "dm_commands.npy", commands)
+    np.save(exp_dir / "time_ticks.npy", ticks)
+    np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
+    (exp_dir / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
 
-        base_args = [
-            "pretrain_specula.py",
-            str(manifest),
-            "--checkpoint",
-            str(ckpt),
-            "--subaperture-pitch-m",
-            "0.24757",
-            "--dim",
-            "16",
-            "--heads",
-            "2",
-            "--encoder-pairs",
-            "1",
-            "--max-targets",
-            "4",
-            "--device",
-            "cpu",
-        ]
-        monkeypatch.setattr(sys, "argv", base_args + ["--epochs", "1"])
-        pretrain_script.main()
-        out1 = capsys.readouterr().out
-        assert "Epoch 1 masked reconstruction MSE:" in out1
-        saved1 = torch.load(ckpt, map_location="cpu", weights_only=True)
-        assert saved1["epoch"] == 1
-        assert set(saved1["optimizers"]) == {"muon", "adamw"}
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("exposure_dir,max_wind_mps\nexp0,10.0\n")
+    ckpt = tmp_path / "pretrain.pt"
 
-        monkeypatch.setattr(sys, "argv", base_args + ["--epochs", "2", "--resume"])
-        pretrain_script.main()
-        out2 = capsys.readouterr().out
-        assert "Epoch 2 masked reconstruction MSE:" in out2
-        saved2 = torch.load(ckpt, map_location="cpu", weights_only=True)
-        assert saved2["epoch"] == 2
-        assert set(saved2["optimizers"]) == {"muon", "adamw"}
+    base_args = [
+        "psfr",
+        "pretrain",
+        str(manifest),
+        "--checkpoint",
+        str(ckpt),
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(base_args + ["--epochs", "1"]) == 0
+    out1 = capsys.readouterr().out
+    assert "Epoch 1 masked reconstruction MSE:" in out1
+    saved1 = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert saved1["epoch"] == 1
+    assert set(saved1["optimizers"]) == {"muon", "adamw"}
 
-        # Legacy single-optimizer checkpoint must fail fast on --resume.
-        legacy_ckpt = tmp_path / "legacy.pt"
-        legacy_state = dict(saved2)
-        legacy_state.pop("optimizers")
-        legacy_state["optimizer"] = {}
-        torch.save(legacy_state, legacy_ckpt)
-        monkeypatch.setattr(
-            sys,
-            "argv",
+    assert cli_main(base_args + ["--epochs", "2", "--resume"]) == 0
+    out2 = capsys.readouterr().out
+    assert "Epoch 2 masked reconstruction MSE:" in out2
+    saved2 = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert saved2["epoch"] == 2
+    assert set(saved2["optimizers"]) == {"muon", "adamw"}
+
+    # Legacy single-optimizer checkpoint must fail fast on --resume.
+    legacy_ckpt = tmp_path / "legacy.pt"
+    legacy_state = dict(saved2)
+    legacy_state.pop("optimizers")
+    legacy_state["optimizer"] = {}
+    torch.save(legacy_state, legacy_ckpt)
+    with pytest.raises(ValueError, match="optimizers"):
+        cli_main(
             [
-                "pretrain_specula.py",
+                "psfr",
+                "pretrain",
                 str(manifest),
                 "--checkpoint",
                 str(legacy_ckpt),
@@ -1473,17 +1487,15 @@ def test_scripts_pretrain_profile_and_notebook_cli_cpu_smoke(
                 "--epochs",
                 "3",
                 "--resume",
-            ],
+            ]
         )
-        with pytest.raises(ValueError, match="optimizers"):
-            pretrain_script.main()
 
-        # 2. scripts/profile_specula_exposure.py --cpu-smoke --steps 1 --consistency
-        monkeypatch.setattr(
-            sys,
-            "argv",
+    # 2. ultimate-project psfr profile --cpu-smoke --steps 1 --consistency
+    assert (
+        cli_main(
             [
-                "profile_specula_exposure.py",
+                "psfr",
+                "profile",
                 "--cpu-smoke",
                 "--dim",
                 "16",
@@ -1498,17 +1510,12 @@ def test_scripts_pretrain_profile_and_notebook_cli_cpu_smoke(
                 "--steps",
                 "1",
                 "--consistency",
-            ],
+            ]
         )
-        prof.main()
-        report = json.loads(capsys.readouterr().out)
-        assert report["optimizer"] == "Muon + AdamW"
-        assert report["consistency"] is True
-        assert report["steps"] == 1
-        assert math.isfinite(report["last_loss"])
-
-    # 3. scripts/check_exposure_notebook.py default smoke check
-    monkeypatch.setattr(sys, "argv", ["check_exposure_notebook.py"])
-    check_nb.main()
-    nb_out = capsys.readouterr().out
-    assert "Saved science model passed" in nb_out
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["optimizer"] == "Muon + AdamW"
+    assert report["consistency"] is True
+    assert report["steps"] == 1
+    assert math.isfinite(report["last_loss"])

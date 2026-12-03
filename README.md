@@ -1,10 +1,12 @@
-# Ultimate Project — SPIE 2026 SHWFS Wavefront Reconstruction Benchmark
+# Ultimate Project — SHWFS Wavefront & Closed-Loop PSF Reconstruction
 
-Codebase for **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention-based deep-learning models in Shack-Hartmann wavefront sensor measurements"*.
+Codebase for **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention-based deep-learning models in Shack-Hartmann wavefront sensor measurements"*, together with the Subaru/ULTIMATE closed-loop multi-frame PSF-reconstruction transformer (`PSFReconstructionTransformer`) and frozen-flow MultiMAE pretrainer (`TubeMaskPretrainer`).
 
-## Overview & Benchmarked Reconstructors
+## Overview & Architectures
 
-`ultimate_project` benchmarks single-frame Shack-Hartmann wavefront sensor (SHWFS) reconstructors on `cpu`, `mps`, and `cuda` (including multi-GPU DDP):
+`ultimate_project` supports two optical regimes on `cpu`, `mps`, and `cuda` (including multi-GPU DDP):
+
+### 1. SPIE 2026 Single-Frame Open-Loop SHWFS Benchmark
 
 | `--model` | Architecture / Method | Notes |
 | --- | --- | --- |
@@ -13,27 +15,40 @@ Codebase for **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention
 | `map_twcog` | `SHWFSModalMAPLiveReconstructor` (`CRLB=False`) | Thresholded WCoG (`threshold_sigma=3.0`, `threshold_fraction=0.05`) + regularized modal MAP |
 | `map_crlb` | `SHWFSModalMAPLiveReconstructor` (`CRLB=True`) | Thresholded WCoG + Cramér–Rao lower bound noise-covariance modal MAP |
 
+### 2. Subaru/ULTIMATE Closed-Loop Multi-Frame PSF Reconstruction (`psfr`)
+
+- **`PSFReconstructionTransformer`** (`ultimate_project.models`): Encodes `T = 100` consecutive `224 × 224` SHWFS frames (`electrons` at $700\text{ nm}$, `asinh`-compressed over illuminated subapertures of the `256 × 256` pupil) paired with `1`-step delayed applied `702`-mode DM commands (`12` command tokens/frame) and optional asynchronous `TelemetryAdapter` streams via `12` alternating frame/cross-frame pairs (`interleaved` or VGGT-$\Omega$ `omega` register attention), decoding `[B, T, 256, 256]` J-band (`1250 nm`) residual phase in radians and frame-order-invariant `[B, Q, 128, 128]` wide-field ($\pm 10.5''$, `1250/2200 nm`) PSF stamps with optional `512 × 512` Fraunhofer on-axis consistency.
+- **`TubeMaskPretrainer`** (`ultimate_project.models`): Frozen-flow wind-tube MultiMAE self-supervised pretraining masking subaperture tubes of duration $\mathrm{clamp}(\lfloor 2d/(v_{\max}\Delta t) + 0.5 \rfloor, 1, T)$ alongside Dirichlet-budgeted DM/auxiliary telemetry masking and block-scoped hybrid `Muon + AdamW`.
+- Interactive walkthrough notebook: root [`dev.py`](dev.py) (thin Marimo notebook importing directly from `ultimate_project`). See [`docs/specula-training-recipe.md`](docs/specula-training-recipe.md) and [`docs/specula-simulation.md`](docs/specula-simulation.md) for physical conventions and cluster recipes.
+
 ## Package Layout
 
 ```text
+dev.py                    # Thin Marimo walkthrough notebook for closed-loop PSFR
 src/ultimate_project/
 ├── __init__.py
 ├── __main__.py           # `python -m ultimate_project` entry point
-├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`)
-├── optics/               # Subaru AO188+IRCS pupil & Nyström+QR von Kármán KL modes
-├── data/                 # wds_stats.txt parsing, transforms, WebDataset decoding & loaders
-├── models/               # denseViT5, DensePhaseUNet, MAP/TCoG linear reconstructors
-├── training/             # Training loop, Muon+AdamW, LR schedules, checkpoints, LR/Sobol sweeps
+├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {pretrain, profile}`)
+├── optics/               # Subaru pupil, Nyström+QR von Kármán KL modes, Fraunhofer propagation (`propagation.py`)
+├── data/                 # WebDataset decoding/loaders & SPECULA exposure/timestamp readers (`specula.py`)
+├── models/               # denseViT5, DensePhaseUNet, MAP/TCoG, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
+├── training/             # Single-frame loop, block-scoped Muon+AdamW, supervised PSFR losses (`psfr_losses.py`), PSFR runners (`psfr_runners.py`)
 ├── evaluation/           # Pupil-masked/piston-removed metrics, RMSE, noisetest, klvariance
 └── visualization/        # Training progress plots & ViT attention rollout / Q2S maps
 ```
 
 ## Installation
 
-Install in editable mode from the repository root (Python `>= 3.11`; `torch.optim.Muon` in PyTorch 2.7+ is required for `vit` training/sweeps):
+Install in editable mode from the repository root (Python `>= 3.11`; `torch.optim.Muon` in PyTorch 2.7+ is required for `vit` and closed-loop `psfr` training/profiling):
 
 ```bash
 pip install -e ".[dev]"
+```
+
+To open or run the interactive Marimo walkthrough notebook [`dev.py`](dev.py), also install the optional notebook extra:
+
+```bash
+pip install -e ".[notebook]"
 ```
 
 This exposes both `ultimate-project` and `python -m ultimate_project`.
@@ -151,6 +166,25 @@ ultimate-project sobol-sweep \
   --qr-draws 25 \
   --sweep-steps 800 \
   --outdir sweeps/unet_lr
+```
+
+### 4. Closed-Loop Multi-Frame PSFR (`psfr pretrain` & `psfr profile`)
+
+MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest:
+
+```bash
+ultimate-project psfr pretrain train.csv \
+  --encoder-attention interleaved \
+  --subaperture-pitch-m 0.24757 \
+  --epochs 10 \
+  --checkpoint checkpoints/psfr_interleaved.pt
+```
+
+Exposure capacity profiling (`--cpu-smoke`, `--mps-bf16`, or `--cluster-profile` on CUDA):
+
+```bash
+ultimate-project psfr profile --cpu-smoke --dim 16 --heads 2 --encoder-pairs 1 --phase-depth 1 --psf-depth 1 --steps 1 --consistency
+python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 100
 ```
 
 ## Running Tests
