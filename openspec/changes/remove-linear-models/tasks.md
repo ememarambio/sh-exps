@@ -21,7 +21,7 @@
 
 ## 5. End-to-End Integration Verification
 
-- [ ] 5.1 Run `pytest -v`, verify zero stale references to `models.linear`, `data.decoding`, `map_twcog`, `map_crlb`, or `evaluate_noisetest` remain in `src/`, `tests/`, and `README.md`, verify untracked paths (`output/`, `__marimo__/`, `presentation/`) remain untouched, and run `openspec validate remove-linear-models --strict`
+- [x] 5.1 Run `pytest -v`, verify zero stale references to `models.linear`, `data.decoding`, `map_twcog`, `map_crlb`, or `evaluate_noisetest` remain in `src/`, `tests/`, and `README.md`, verify untracked paths (`output/`, `__marimo__/`, `presentation/`) remain untouched, and run `openspec validate remove-linear-models --strict`
 
 ## Workflow follow-up
 
