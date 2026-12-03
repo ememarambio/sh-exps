@@ -12,7 +12,7 @@
 
 ## 3. End-to-End Verification
 
-- [ ] 3.1 Run `git diff dev.py` to confirm only Markdown literals and docstrings changed, and run `pytest tests/test_closedloop_psf.py` plus `python -m scripts.check_exposure_notebook --attention-schedule` on CPU to verify all analytical Fraunhofer diffraction, tip/tilt, Maréchal, MultiMAE leakage, and encoder schedule invariants pass unchanged
+- [x] 3.1 Run `git diff dev.py` to confirm only Markdown literals and docstrings changed, and run `pytest tests/test_closedloop_psf.py` plus `python -m scripts.check_exposure_notebook --attention-schedule` on CPU to verify all analytical Fraunhofer diffraction, tip/tilt, Maréchal, MultiMAE leakage, and encoder schedule invariants pass unchanged
 
 ## Workflow follow-up
 
