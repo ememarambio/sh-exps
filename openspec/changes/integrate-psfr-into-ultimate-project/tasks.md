@@ -17,7 +17,7 @@
 
 ## 4. End-to-End Integration Verification
 
-- [ ] 4.1 Run `openspec validate integrate-psfr-into-ultimate-project --type change --strict`, `python -m ultimate_project --help`, `python -m ultimate_project psfr --help`, `python -m ultimate_project psfr profile --cpu-smoke --steps 1 --consistency`, and the full repository test suite `pytest -v`, confirming all commands exit `0` with zero regressions across both single-frame SPIE 2026 and closed-loop PSFR test suites.
+- [x] 4.1 Run `openspec validate integrate-psfr-into-ultimate-project --type change --strict`, `python -m ultimate_project --help`, `python -m ultimate_project psfr --help`, `python -m ultimate_project psfr profile --cpu-smoke --steps 1 --consistency`, and the full repository test suite `pytest -v`, confirming all commands exit `0` with zero regressions across both single-frame SPIE 2026 and closed-loop PSFR test suites.
 
 ## Workflow follow-up
 
