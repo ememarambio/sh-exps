@@ -453,7 +453,7 @@ def phase_notes(mo):
 
     For each frame, every pupil query attends to all illuminated subaperture vectors for that frame. Each query predicts an 8 × 8 tile of J-band phase values. Assembling the tiles gives one 256 × 256 phase map per frame. The same pupil calibration defines the illuminated pixels and provides the amplitude for Fourier propagation.
 
-    Supervise the illuminated pixels directly against piston-free residual phase at 1,250 nm. The decoder passes its predicted phase through on illuminated pixels, including any constant offset it predicts, and sets pixels outside the pupil to zero. A constant phase offset changes the phase loss but leaves propagated intensity unchanged, so the phase labels establish the piston reference. Check the phase convention for each dataset. The simulation notes describe both piston-free and piston-retaining exports.
+    Supervise the illuminated pixels against piston-free residual phase at 1,250 nm using `supervised_losses`. The decoder passes its predicted phase through on illuminated pixels, including any constant offset it predicts, and sets pixels outside the pupil to zero. In float32, `supervised_losses` automatically removes the per-frame mean piston from `target_phase` over `pupil > 0` while keeping any predicted piston in `outputs["phase_j_rad"]`, so predicted piston offsets are still penalized even when dataset exports retain target piston. A constant phase offset changes the phase loss but leaves propagated intensity unchanged, so zero-mean phase targets establish the piston reference.
     """)
     return
 
@@ -539,7 +539,7 @@ def psf_notes(mo):
 
     When one pixel receives nearly all the predicted light, ordinary softmax can round its fraction to one and give a zero derivative for that pixel’s own score. We use the brightest predicted pixel as a reference, sum the relative weights of the other pixels, and evaluate the logarithm of one plus that sum with `torch.log1p`. This gives the same spatial distribution in exact arithmetic and preserves the small derivative that can otherwise disappear in float32. See [A Fix for Softmax and Cross-Entropy, Section 2](https://arxiv.org/html/2610.31642v3#S2).
 
-    Output units are mean flux per exposure step, with each full focal image normalized to one. If a writer stores a sum of normalized intensities, divide that target by the frame count before computing a loss.
+    Output units are mean flux per exposure step, with each full focal image normalized to one. If a writer stores a sum of normalized intensities over `n_frames`, convert it with `normalize_psf_stamps(summed_stamps, n_frames)` before computing losses. `supervised_losses` (via `psf_hellinger_flux_losses`) compares predicted and target stamps in float32 using squared Hellinger shape distance plus crop-flux MSE, and raises `ValueError` if any target stamp is negative or has total flux exceeding `1 + 1e-4` (catching un-divided multi-frame cubes).
     """)
     return
 
@@ -882,17 +882,22 @@ def usage(mo):
     # Keep the frames and applied commands in the same chronological order.
     outputs = model(shwfs_frames, dm_commands, example_queries)
 
-    # residual_phase is a verified piston-free target in J-band radians, shaped [B,T,H,W].
-    illuminated = model.pupil > 0
-    phase_loss = F.mse_loss(outputs["phase_j_rad"][..., illuminated], residual_phase[..., illuminated])
+    # Convert n_frames-summed SPECULA cubes to step-mean unit-flux stamps [B,Q,S,S].
+    target_stamps = normalize_psf_stamps(summed_stamps, n_frames=shwfs_frames.shape[1])
+
+    # Demeans residual_phase [B,T,H,W] per frame over model.pupil > 0 while preserving
+    # predicted piston penalties, and rejects un-divided (sum > 1 + 1e-4) PSF stamps.
+    phase_loss, shape_loss, flux_loss = supervised_losses(
+        outputs, residual_phase, target_stamps, model.pupil, phase_rms=training_phase_rms
+    )
 
     # Optional once the propagated on-axis PSF agrees with the simulation.
     # consistency = model.on_axis_consistency(outputs, example_queries)
     ```
 
-    For training, sample a subset of queries and include on-axis rows when using the optional loss. Index the J/K target stamps with the same field and band indices. Use phase labels exported with the piston-free convention for the supervised loss above.
+    For training, sample a subset of queries and include on-axis rows when using the optional loss. Index the J/K target stamps with the same field and band indices and divide multi-frame summed exports with `normalize_psf_stamps` before calling `supervised_losses`. Because `supervised_losses` automatically demeans `target_phase` per frame over `pupil > 0` while preserving predicted piston penalties, returns dimensionless squared Hellinger shape distance and crop-flux MSE in float32, and raises `ValueError` on negative or un-divided (`sum > 1 + 1e-4`) PSF stamps, it guards against both piston-export mismatches and un-normalized PSF targets.
 
-    To evaluate many fields without repeating the encoder, call `memory = model.encode(shwfs_frames, dm_commands)` once. The returned object holds a compact sequence of illuminated spots per frame in `memory.subapertures` with their original detector indices in `memory.patch_ids` and the per-frame command tokens in `memory.commands`. Pass successive batches of field and wavelength queries to `model.psf_decoder(memory, query_batch)`. Call `model.decode_phase(memory)` once for the phase sequence.
+    To evaluate many fields without repeating the encoder, call `memory = model.encode(shwfs_frames, dm_commands)` once (passing `telemetry=...` if auxiliary instruments are registered). The returned `ExposureMemory` holds the compact sequence of illuminated spots per frame in `memory.subapertures`, their original detector indices in `memory.patch_ids`, the per-frame command tokens in `memory.commands`, and any normalized auxiliary instrument tokens in `memory.context`. Pass successive batches of field and wavelength queries to `model.psf_decoder(memory, query_batch)`. Call `model.decode_phase(memory)` once for the phase sequence.
     """)
     return
 
@@ -1221,9 +1226,9 @@ def pretraining_notes(mo):
 
     Each exposure supplies the detector frames and the modal command actually applied during each frame. The encoder sees a different mixture of the two sources on each draw. The default visible budget is 25% of the available measurement tokens. Each illuminated spot costs one token. Each visible command costs 12 tokens at the default configuration because the frame encoder projects the complete command vector into 12 embeddings. The sampler selects whole measurements before either projection. Four learned registers per frame are outside the budget.
 
-    **What gets hidden?** The sampler draws modality shares from a symmetric Dirichlet distribution and maps them to the feasible counts of whole measurements, retaining at least one visible and one hidden spot in every frame. Whole readings and an equal spot count per frame make the budget approximate. With probability 0.15 per additional source, it hides that source for the entire batch. Among detector spots, the chosen locations stay hidden for approximately $2d/(v_{\max}\Delta t)$ frames, where $d$ is the projected subaperture pitch and $\Delta t$ is the cadence. Halfway through this interval the fastest layer has moved about one pitch. The interval is rounded and clipped to the exposure. Zero wind gives a full-exposure tube. Dark subapertures are discarded. A hidden command removes all its projections for that frame.
+    **What gets hidden?** The sampler draws modality shares from a symmetric Dirichlet distribution and maps them to the feasible counts of whole measurements, retaining at least one visible and one hidden spot in every frame. Whole readings and an equal spot count per frame make the budget approximate. Independently for every non-image source—including applied DM commands (`"dm"`) as well as any optional auxiliary instruments—`source_dropout` (default `0.15`) hides that source for the entire batch. Among detector spots, the chosen locations stay hidden for approximately $2d/(v_{\max}\Delta t)$ frames, where $d$ is the projected subaperture pitch and $\Delta t$ is the cadence. Halfway through this interval the fastest layer has moved about one pitch. The interval is rounded and clipped to the exposure. Zero wind gives a full-exposure tube. Dark subapertures are discarded. A hidden command removes all its projections for that frame.
 
-    **What gets reconstructed?** One decoder queries up to 256 hidden spots by detector position and frame, predicting the 49 pixel values in asinh-transformed electrons. A second decoder queries the time of each hidden command and predicts its modal coefficients. Both read the same visible encoder memory. The driver scales each modal target by its RMS over the training exposures. The objective sums one mean squared error per source with hidden targets, giving each source equal weight regardless of its number of pixels or coefficients. Command predictions returned by the pretrainer are in their original units.
+    **What gets reconstructed?** The hidden-spot decoder queries up to 256 hidden spots by 2D pupil Fourier position and frame index, predicting the 49 pixel values in asinh-transformed electrons. A `TelemetryReadout` head for applied DM commands (`"dm"`)—and one for each registered auxiliary instrument—queries the acquisition frame time of every hidden reading to predict its physical vector. Both the hidden-spot decoder and every `TelemetryReadout` head read the shared visible encoder memory through a `KeyPosRotaryCrossBlock`: cross-attention keys `K` add 2D pupil Fourier embeddings on visible subapertures plus learned modality/slot embeddings (`spot`, `dm_0..11`, and auxiliary `context`), values `V` remain unshifted after `RMSNorm`, and relative 1D frame-time RoPE relates each query timestamp to every key timestamp. The driver scales each modal target by its RMS over the training exposures. The objective sums one mean squared error per source with hidden targets, giving each source equal weight regardless of its number of pixels or coefficients. Command and auxiliary predictions returned by the pretrainer are in their original units.
 
     ```python
     pretrainer = TubeMaskPretrainer(model, command_scale=training_mode_rms).to(shwfs_frames.device)
