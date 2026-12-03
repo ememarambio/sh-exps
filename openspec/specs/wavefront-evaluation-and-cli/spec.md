@@ -46,8 +46,14 @@ The package SHALL retain context-managed ViT attention weight capture, query-to-
 - **THEN** all 12 encoder self-attention maps and 3 decoder cross-attention maps are captured and rollout returns a `[320*320, N_subap^2]` row-normalized mapping tensor
 
 ### Requirement: Standard src-layout packaging and subcommand CLI
-The repository SHALL install `ultimate_project` from `src/ultimate_project` via `pyproject.toml` and expose subcommands `train`, `eval`, `lr-range`, and `sobol-sweep` via both `ultimate-project` and `python -m ultimate_project` while leaving untracked closed-loop SPECULA files untouched.
+The repository SHALL install `ultimate_project` from `src/ultimate_project` via `pyproject.toml` (with `dev = ["pytest"]` and optional `notebook = ["marimo"]` extras), expose top-level subcommands `train`, `eval`, `lr-range`, `sobol-sweep`, and nested `psfr {pretrain, profile}` via both `ultimate-project` and `python -m ultimate_project`, and remove standalone `scripts/`.
 
 #### Scenario: Subcommand CLI dispatch and untracked file preservation
-- **WHEN** the package is installed from `pyproject.toml` and CLI subcommands (`train`, `eval`, `lr-range`, `sobol-sweep`) are invoked
-- **THEN** each subcommand parses only its relevant arguments, executes on the requested device, and leaves untracked SPECULA paths (`dev.py`, `scripts/`, `docs/`, `output/`, `__marimo__/`) unmodified
+- **GIVEN** the `ultimate_project` package installed from `pyproject.toml`
+- **WHEN** CLI subcommands (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr pretrain`, and `psfr profile`) are invoked via `ultimate-project` or `python -m ultimate_project`
+- **THEN** each subcommand parses strictly its own scoped arguments, rejects cross-subcommand or legacy flags, executes on the requested device (`cpu`, `mps`, or `cuda`), and leaves untracked local workspace paths (`output/`, `__marimo__/`) unmodified
+
+#### Scenario: Optional notebook dependency isolation and legacy scripts removal
+- **GIVEN** a runtime environment without `marimo` installed
+- **WHEN** `ultimate_project`, its CLI subcommands, and `pytest` execute
+- **THEN** all package imports and tests run without requiring `marimo`, `pyproject.toml` declares `notebook = ["marimo"]` separately from `dev = ["pytest"]`, and no standalone `scripts/` directory exists in the repository
