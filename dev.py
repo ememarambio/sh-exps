@@ -117,17 +117,17 @@ def telemetry_notes(mo):
 
     Each 224 × 224 image is divided into 32 × 32 patches of 7 × 7 detector pixels, one per subaperture. A learned linear projection maps the 702 applied mirror coefficients for that frame to 12 command vectors of `dim` components each. Each vector has its own learned identity and can depend on all 702 modes. A modal coefficient describes a mirror shape across the pupil, so the command tokens have no detector coordinates.
 
-    The registered pupil divides into 32 × 32 tiles of 8 × 8 amplitude samples. A detector spot enters the encoder if any sample in its matching pupil tile has positive amplitude. Partially illuminated spots retain all 49 detector pixels. The encoder gathers the selected spots from the raw image before applying the learned projection. It preserves the original detector coordinates even when adjacent entries in the token sequence are far apart on the detector.
+    The registered pupil divides into 32 × 32 tiles of 8 × 8 amplitude samples. A detector spot enters the encoder if any sample in its matching pupil tile has positive amplitude. Partially illuminated spots retain all 49 detector pixels. The encoder gathers the selected spots from the raw image, compresses the electron counts with `asinh` in `CommandFrameEncoder.embed_visible`, and then applies the learned 7 × 7 linear projection. It preserves the original detector coordinates even when adjacent entries in the token sequence are far apart on the detector.
 
     The encoder alternates frame-local attention with cross-frame attention. In supervised operation, a frame contributes one token per illuminated spot, 12 applied-command tokens and four registers. After 24 blocks, both decoders receive the illuminated subaperture vectors in detector order. The baseline has 12 pairs, a hidden dimension of 144, and six attention heads.
 
     ### What each decoder receives
 
-    The **on-axis phase decoder** reconstructs frame 20 from the updated illuminated subaperture vectors at frame 20. The corresponding pupil patch contains 8 × 8 samples from the 256 × 256 calibration. The decoder projects those 64 samples into a vector of length `dim` and adds the Fourier encoding of the subaperture center. Each query predicts 8 × 8 phase pixels on the same pupil grid. It repeats this operation for each frame.
+    For each frame `t` across all `T` frames in an exposure, the **on-axis phase decoder** (`OnAxisPhaseDecoder`) forms 1,024 pupil-patch queries—one per 8 × 8 tile of the 256 × 256 pupil calibration—by projecting those 64 amplitude samples into a vector of length `dim` and adding the Fourier encoding of the subaperture center. At each frame `t`, every pupil query cross-attends strictly to frame `t`’s `A` illuminated subaperture vectors and predicts an 8 × 8 phase tile on the same pupil grid.
 
     The **point spread function decoder** reads the illuminated subaperture vectors from all frames and the 1,200 command vectors retained from the exposure encoder. Each field and wavelength query can therefore weight the mirror state directly as well as the detector measurements.
 
-    If an additional instrument is registered, each of its readings supplies one extra key and value to the PSF decoder at its native cadence.
+    If an additional instrument is registered, its timestamps position each native reading inside the encoder’s global cross-frame attention blocks. After encoding, `FieldPSFDecoder` receives one time-invariant key and value per native reading via `memory.context` (without frame indices or timestamps) to preserve exact frame-order permutation symmetry.
 
     The optional on-axis propagation calculation performs the physical exposure average. It propagates each frame’s predicted phase to a focal-plane intensity image, then averages the intensity at each focal-plane pixel across the 100 equally spaced frames.
     """)
@@ -194,7 +194,7 @@ def telemetry_adapters(ViT5encoder, nn, torch):
 
 
     def telemetry_times(indices):
-        """Frame-index rotary coordinates for commands and timestamped readings."""
+        """Pack 1D frame coordinates as (t, 0) for all tokens in cross-frame encoder blocks (exchange_registers and exchange_global)."""
         return torch.stack((indices, torch.zeros_like(indices)), dim=-1)
 
 
@@ -322,7 +322,7 @@ def interleaved_encoder(
     validate_readings,
 ):
     class InterleavedExposureEncoder(nn.Module):
-        """Alternate frame-local and exposure-wide self-attention, retaining per-frame registers."""
+        """Alternate frame-local and cross-frame ('interleaved' or 'omega') self-attention with per-frame registers retained across pairs and discarded at exit."""
         def __init__(self, cfg, telemetry_adapters=None):
             super().__init__()
             self.cfg = cfg
@@ -421,7 +421,7 @@ def interleaved_notes(mo):
 
     Select `ExposureConfig(encoder_attention="interleaved")` to use this version of the PSF-reconstruction transformer. The encoder starts with a frame-local block. Its next block lets every token attend directly to every patch, applied-command token and register in every frame of the same exposure. The single setting `encoder_pairs` counts complete pairs. Its default of 12 gives 12 frame-local blocks and 12 global blocks. For example, setting it to 3 gives six blocks and the last one is global.
 
-    For a 100-frame exposure, the global sequence has 100 × (illuminated subapertures + 12 + 4) tokens during supervised training with detector and mirror data. Each optional instrument reading adds one key to full global attention. Frame-local blocks use the detector coordinates. Global blocks use rotary position encoding of the frame index to preserve relative frame order. Registers participate throughout the encoder and are discarded before decoding. Both decoders receive the compact illuminated subaperture sequence. The PSF decoder also receives the command tokens, which now carry information across frames.
+    For a 100-frame exposure, the global sequence has 100 × (illuminated subapertures + 12 + 4) tokens during supervised training with detector and mirror data. Each registered auxiliary instrument reading enters full global self-attention as a complete token (query, key, and value) at its frame timestamp. Frame-local blocks use the detector coordinates. Global blocks use rotary position encoding of the frame index to preserve relative frame order. Registers participate throughout the encoder and are discarded before decoding. Both decoders receive the compact illuminated subaperture sequence. `FieldPSFDecoder` also receives the normalized command tokens (`memory.commands`) and any normalized auxiliary readings (`memory.context`), which now carry information across frames.
 
     The alternating schedule follows [VGGT’s aggregator](https://github.com/facebookresearch/vggt/blob/main/vggt/models/aggregator.py). The field-query interface follows [D4RT](https://arxiv.org/abs/2512.08924). The number of query–key pairs per head grows quadratically with the number of tokens. Use the cluster capacity probe to measure the cost before training.
     """)
@@ -433,7 +433,7 @@ def omega_notes(mo):
     mo.md(r"""
     ## VGGT-Ω register attention
 
-    Select `ExposureConfig(encoder_attention="omega")` to use register-only attention in selected stages. Frame-local blocks still mix all patches, applied-command tokens and registers within each frame. Most cross-frame blocks still attend over the full exposure. In selected cross-frame blocks, only the four registers from each frame enter the attention and feed-forward layers. Patch and command vectors bypass that block. The following frame-local block lets those vectors read the updated registers.
+    Select `ExposureConfig(encoder_attention="omega")` to use register-only attention in selected stages. Frame-local blocks still mix all patches, applied-command tokens and registers within each frame. Most cross-frame blocks still attend over the full exposure, where any registered auxiliary instrument readings participate as complete tokens (queries, keys, and values). In selected cross-frame blocks, only the four registers from each frame enter the attention and feed-forward layers; spot, command, and auxiliary context vectors bypass that block. The following frame-local block lets the spot and command vectors read the updated registers, while auxiliary readings resume mixing in the remaining full global stages before exiting normalized in `memory.context` for `FieldPSFDecoder`.
 
     The [VGGT-Ω paper, §3.1.2](https://arxiv.org/html/2605.15195) replaces about one quarter of global blocks with register attention. Its [released aggregator](https://github.com/facebookresearch/vggt-omega/blob/main/vggt_omega/models/aggregator.py) specifies the register stages explicitly and includes a camera token. For this telemetry experiment we use the existing four registers, keep frame-order rotary encoding, and retain the same learned parameters as the interleaved encoder.
 
