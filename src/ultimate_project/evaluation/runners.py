@@ -21,7 +21,6 @@ from ultimate_project.evaluation.metrics import (
     calculate_piston_removed_mse,
 )
 from ultimate_project.models import MODEL_CHOICES, build_model
-from ultimate_project.models.linear import build_map_reconstructor
 from ultimate_project.optics.kl_modes import build_kl_modes
 from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, load_or_generate_pupil
 from ultimate_project.training.checkpoints import load_checkpoint

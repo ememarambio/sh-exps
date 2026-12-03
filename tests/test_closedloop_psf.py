@@ -1197,7 +1197,7 @@ def test_acyclic_zero_marimo_imports_and_single_frame_registry(import_order: tup
         "import ultimate_project.models as m; "
         "expected = ('ExposureConfig', 'ExposureMemory', 'PSFReconstructionTransformer', 'TelemetryAdapter', 'TubeMaskPretrainer'); "
         "assert all(hasattr(m, name) for name in expected), expected; "
-        "assert m.MODEL_CHOICES == ('vit', 'unet', 'map_twcog', 'map_crlb'), m.MODEL_CHOICES; "
+        "assert m.MODEL_CHOICES == ('vit', 'unet'), m.MODEL_CHOICES; "
         "cfg = m.ExposureConfig(frame_size=14, patch_grid=2, modes=3, command_tokens=2, dim=16, heads=2, encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=4, fft_size=16); "
         "model = m.PSFReconstructionTransformer(torch.ones(8, 8), cfg).eval(); "
         "q = torch.tensor([[[0.0, 0.0, 1250.0]]]); "
@@ -1226,7 +1226,7 @@ def test_attention_schedule_traces_depths_1_3_12_interleaved_and_omega() -> None
     assert {"spatial_depth", "temporal_depth", "pool_grid", "step_ns"}.isdisjoint(
         f.name for f in fields(default_cfg)
     )
-    assert MODEL_CHOICES == ("vit", "unet", "map_twcog", "map_crlb")
+    assert MODEL_CHOICES == ("vit", "unet")
 
     small = replace(
         default_cfg,

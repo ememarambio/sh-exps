@@ -587,15 +587,9 @@ class ViT5decoder(nn.Module):
 
 
 class denseViT5(nn.Module):
-    def __init__(self, encoder, pupil_map, embed_dim, num_heads,
-                 decoder_depth=3, subap_mask=None):
+    def __init__(self, encoder, pupil_map, embed_dim, num_heads, decoder_depth=3):
         super().__init__()
         self.encoder = encoder
-        if subap_mask is not None:
-            assert subap_mask.ndim == 2
-            self.register_buffer("subap_mask", subap_mask.bool(), persistent=False)
-        else:
-            self.subap_mask = None
         self.decoder = ViT5decoder(
             pupil_map=pupil_map,
             embed_dim=embed_dim,

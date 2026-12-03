@@ -6,8 +6,8 @@
 
 ## 2. Remove Linear Reconstructors and Narrow Model Registry
 
-- [ ] 2.1 Delete `src/ultimate_project/models/linear.py`, drop `subap_mask` from `denseViT5.__init__` in `src/ultimate_project/models/densevit.py`, narrow `MODEL_CHOICES` to `("vit", "unet")`, and remove MAP/TWCoG exports and keyword arguments from `src/ultimate_project/models/__init__.py`, verifying `python -c "import ultimate_project.models as m; assert m.MODEL_CHOICES == ('vit', 'unet') and not hasattr(m, 'SHWFSModalMAPLiveReconstructor')"`
-- [ ] 2.2 Update `tests/test_models.py` and `tests/test_closedloop_psf.py` to remove MAP/TWCoG test cases, assert `MODEL_CHOICES == ("vit", "unet")`, rejection of `"map_twcog"`/`"map_crlb"`/`"shvit"`, and `TypeError` on `subap_mask`, and verify `pytest tests/test_models.py tests/test_closedloop_psf.py` passes (including strict `state_dict` round-trips, SPIE 2026 `unet` checkpoint loading, outside-pupil zero masking, and Fraunhofer Parseval/Maréchal invariants)
+- [x] 2.1 Delete `src/ultimate_project/models/linear.py`, drop `subap_mask` from `denseViT5.__init__` in `src/ultimate_project/models/densevit.py`, narrow `MODEL_CHOICES` to `("vit", "unet")`, and remove MAP/TWCoG exports and keyword arguments from `src/ultimate_project/models/__init__.py`, verifying `python -c "import ultimate_project.models as m; assert m.MODEL_CHOICES == ('vit', 'unet') and not hasattr(m, 'SHWFSModalMAPLiveReconstructor')"`
+- [x] 2.2 Update `tests/test_models.py` and `tests/test_closedloop_psf.py` to remove MAP/TWCoG test cases, assert `MODEL_CHOICES == ("vit", "unet")`, rejection of `"map_twcog"`/`"map_crlb"`/`"shvit"`, and `TypeError` on `subap_mask`, and verify `pytest tests/test_models.py tests/test_closedloop_psf.py` passes (including strict `state_dict` round-trips, SPIE 2026 `unet` checkpoint loading, outside-pupil zero masking, and Fraunhofer Parseval/Maréchal invariants)
 
 ## 3. Inline Two-Field WebDataset Loading and Remove Triplet/Linear Loaders
 
