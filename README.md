@@ -2,18 +2,18 @@
 
 Codebase for **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention-based deep-learning models in Shack-Hartmann wavefront sensor measurements"*, together with the Subaru/ULTIMATE closed-loop multi-frame PSF-reconstruction transformer (`PSFReconstructionTransformer`) and frozen-flow MultiMAE pretrainer (`TubeMaskPretrainer`).
 
+> **Note on SPIE 2026 linear baselines**: The modal MAP linear reconstructors, TWCoG slope estimator, and 3-field noise-decomposition benchmark from the SPIE 2026 study are preserved on the `spie2026-refactor` branch (with the original prototype on `spie2026`). Active branches focus exclusively on neural reconstructors.
+
 ## Overview & Architectures
 
 `ultimate_project` supports two optical regimes on `cpu`, `mps`, and `cuda` (including multi-GPU DDP):
 
-### 1. SPIE 2026 Single-Frame Open-Loop SHWFS Benchmark
+### 1. Single-Frame Open-Loop SHWFS Neural Reconstructors
 
 | `--model` | Architecture / Method | Notes |
 | --- | --- | --- |
-| `vit` | `denseViT5` (`ViT5encoder` + `ViT5decoder`) | Fourier + 2D RoPE attention with register tokens (`decoder_depth=3`, zeroed outside pupil); trained with hybrid Muon + AdamW |
-| `unet` | `DensePhaseUNet` | Residual U-Net with GroupNorm + bilinear upsampling (`base_ch=18`), output masked to valid pupil pixels; trained with AdamW |
-| `map_twcog` | `SHWFSModalMAPLiveReconstructor` (`CRLB=False`) | Thresholded WCoG (`threshold_sigma=3.0`, `threshold_fraction=0.05`) + regularized modal MAP |
-| `map_crlb` | `SHWFSModalMAPLiveReconstructor` (`CRLB=True`) | Thresholded WCoG + Cramér–Rao lower bound noise-covariance modal MAP |
+| `vit` | `denseViT5` (`ViT5encoder` + `ViT5decoder`) | Non-aliased Fourier + 2D RoPE attention with register tokens (`decoder_depth=3`, zeroed outside pupil); trained with hybrid Muon + AdamW |
+| `unet` | `DensePhaseUNet` | Residual U-Net with GroupNorm + subpixel upsampling (`base_ch=18`), output masked to valid pupil pixels; trained with AdamW |
 
 ### 2. Subaru/ULTIMATE Closed-Loop Multi-Frame PSF Reconstruction (`psfr`)
 
@@ -30,10 +30,10 @@ src/ultimate_project/
 ├── __main__.py           # `python -m ultimate_project` entry point
 ├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {pretrain, profile}`)
 ├── optics/               # Subaru pupil, Nyström+QR von Kármán KL modes, Fraunhofer propagation (`propagation.py`)
-├── data/                 # WebDataset decoding/loaders & SPECULA exposure/timestamp readers (`specula.py`)
-├── models/               # denseViT5, DensePhaseUNet, MAP/TCoG, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
+├── data/                 # Two-tuple WebDataset loaders (`loaders.py`) & SPECULA exposure/timestamp readers (`specula.py`)
+├── models/               # `denseViT5`, `DensePhaseUNet`, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
 ├── training/             # Single-frame loop, block-scoped Muon+AdamW, supervised PSFR losses (`psfr_losses.py`), PSFR runners (`psfr_runners.py`)
-├── evaluation/           # Pupil-masked/piston-removed metrics, RMSE, noisetest, klvariance
+├── evaluation/           # Pupil-masked/piston-removed metrics, `rmse` & `klvariance` runners
 └── visualization/        # Training progress plots & ViT attention rollout / Q2S maps
 ```
 
@@ -57,31 +57,24 @@ This exposes both `ultimate-project` and `python -m ultimate_project`.
 
 - **Telescope pupil**: Subaru `AO188+IRCS` analytic pupil on a `320 × 320` grid ($D = 7.92223\text{ m}$, secondary $2.59767\text{ m}$, spider offset $1.278\text{ m}$, angle $51.75^\circ$, thickness $0.224\text{ m}$), or loaded from `--pupil-path`.
 - **Turbulence prior (von Kármán KL basis)**: $r_0(500\text{ nm}) = 0.118\text{ m}$, $L_0 = 20.0\text{ m}$, 2,500 piston-free orthonormal modes synthesized via CPU `float64` `64 × 64` eigendecomposition + Nyström extension + QR orthonormalization.
-- **WFS wavelength & noise**: $\lambda_{\text{WFS}} = 0.658\ \mu\text{m}$, detector readout noise $\sigma_{\text{RON}} = 1.6\text{ e}^-/\text{pix}$.
-- **Phase & OPD units**: Stored shard targets are radians at $0.658\ \mu\text{m}$ and converted on load to optical path difference (OPD) in $\mu\text{m}$ via $\text{OPD}_{\mu\text{m}} = \phi_{\text{rad}} \cdot \frac{0.658}{2\pi}$.
+- **WFS wavelength**: $\lambda_{\text{WFS}} = 0.658\ \mu\text{m}$ for single-frame OOPAO shards ($700\text{ nm}$ for closed-loop SPECULA exposures).
+- **Phase & OPD units**: Stored single-frame shard targets are radians at $0.658\ \mu\text{m}$ and converted on load to optical path difference (OPD) in $\mu\text{m}$ via $\text{OPD}_{\mu\text{m}} = \phi_{\text{rad}} \cdot \frac{0.658}{2\pi}$.
 - **Metrics**:
   - Training/validation loss: pupil-masked MSE over valid pixels (`pupil > 0`) without piston removal.
   - Evaluation metrics: per-sample piston-removed pupil variance $\sigma^2$ ($\mu\text{m}^2$), $\text{RMSE} = \sqrt{\sigma^2}$ ($\mu\text{m}$), and Maréchal Strehl ratio $S = \exp\!\left(-\sigma^2 (2\pi / 0.658)^2\right)$.
 
 ## External OOPAO WebDataset Shard Contract
 
-Shards are standard `.tar` archives generated externally with OOPAO:
+Single-frame shards are standard `.tar` archives generated externally with OOPAO containing 2-tuple samples (any extra keys in legacy shards are ignored):
 
-- **2-field samples** (used by `train`, `lr-range`, `sobol-sweep`, and `eval --eval-mode {rmse,klvariance}`):
-  - `frame.npy`: `uint16`, shape `[8 * N_subap, 8 * N_subap]` (with `N_subap` in `{8, 16, 20, 32}`)
-  - `phase.npy`: `float32`, shape `[1, 320, 320]`, wavefront phase in radians at $0.658\ \mu\text{m}$
-- **3-field samples** (required for `eval --eval-mode noisetest`, and tolerated by 2-field loaders):
-  - `frame.npy`: noisy SHWFS detector frame (`uint16`, `[8 * N_subap, 8 * N_subap]`)
-  - `signal_frame.npy`: noise-free SHWFS reference frame (`uint16`, `[8 * N_subap, 8 * N_subap]`)
-  - `phase.npy`: ground-truth phase in radians (`float32`, `[1, 320, 320]`)
+- `frame.npy`: `uint16`, shape `[8 * N_subap, 8 * N_subap]` (with `N_subap` in `{8, 16, 20, 32}`)
+- `phase.npy`: `float32`, shape `[1, 320, 320]`, wavefront phase in radians at $0.658\ \mu\text{m}$
 
-Deep-learning models (`vit`, `unet`) standardize input frames using `wds_stats.txt`, which must start with a single line formatted as:
+Neural models (`vit`, `unet`) standardize input frames using `wds_stats.txt`, which must start with a single line formatted as:
 
 ```text
 Mean: 123.456, Std: 78.901
 ```
-
-MAP linear models (`map_twcog`, `map_crlb`) operate on unstandardized detector photon counts and do not require `--stats-path`.
 
 ## CLI Usage
 
@@ -101,9 +94,9 @@ ultimate-project train \
   --outdir checkpoints/vit_32
 ```
 
-### 2. Evaluate (`rmse`, `noisetest`, `klvariance`)
+### 2. Evaluate (`rmse`, `klvariance`)
 
-Deep-learning RMSE evaluation:
+Piston-removed RMSE and Maréchal Strehl evaluation:
 
 ```bash
 ultimate-project eval \
@@ -114,21 +107,6 @@ ultimate-project eval \
   --stats-path /data/wds_stats.txt \
   --weights-path checkpoints/vit_32/epoch-0049.pt \
   --output-dir test_results/vit_rmse
-```
-
-MAP noise decomposition (`noisetest`) with calibration & KL disk caching (pairs noisy MAP on `frame.npy` with a `signal=True` CRLB reference on `signal_frame.npy`):
-
-```bash
-ultimate-project eval \
-  --eval-mode noisetest \
-  --model map_twcog \
-  --n-subaps 32 \
-  --test-shards "/data/noisetest/shard-{000000..000009}.tar" \
-  --calib-shards "/data/calib/shard-{000000..000009}.tar" \
-  --kl-cache caches/kl_2500.pt \
-  --map-cache caches/map_twcog_32.pt \
-  --signal-map-cache caches/map_sig_crlb_32.pt \
-  --output-dir test_results/map_twcog_noisetest
 ```
 
 KL modal residual variance decomposition (`klvariance`, saving `kl_<model>.npy` and optional `kl_gt.npy`):
@@ -190,6 +168,6 @@ python -m ultimate_project psfr profile --cluster-profile --encoder-attention om
 ## Running Tests
 
 ```bash
-pytest -v           # fast default suite (~21s on CPU)
+pytest -v           # fast default suite on CPU/MPS
 pytest -v -m ""     # include @pytest.mark.slow full 320x320 CPU KL synthesis
 ```

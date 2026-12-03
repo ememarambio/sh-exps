@@ -11,7 +11,6 @@ from ultimate_project.evaluation.metrics import (
 from ultimate_project.evaluation.runners import (
     EVAL_MODES,
     evaluate_klvariance,
-    evaluate_noisetest,
     evaluate_rmse,
     predict_opd,
     run_evaluation,
@@ -23,7 +22,6 @@ __all__ = [
     "calculate_mse",
     "calculate_piston_removed_mse",
     "evaluate_klvariance",
-    "evaluate_noisetest",
     "evaluate_rmse",
     "predict_opd",
     "pupil_masked_mse",

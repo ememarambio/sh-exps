@@ -106,27 +106,22 @@ def _write_synthetic_shard(
     tar_path: Path,
     num_samples: int = 4,
     n_subap: int = 8,
-    triplet: bool = False,
 ) -> None:
     sig = _make_gaussian_spots(num_samples, n_subaps=n_subap, subap_size=8, flux=1500.0)
     torch.manual_seed(99)
     noisy = (sig + 10.0 + 1.5 * torch.randn_like(sig)).clamp_min(0.0)
     phases = 0.3 * torch.randn((num_samples, 1, 320, 320), dtype=torch.float32)
 
-    sig_u16 = sig.round().numpy().astype(np.uint16)
     noisy_u16 = noisy.round().numpy().astype(np.uint16)
     phases_f32 = phases.numpy().astype(np.float32)
 
     with tarfile.open(tar_path, "w") as tf:
         for idx in range(num_samples):
             key = f"{idx:06d}"
-            fields = [
+            for suffix, arr in (
                 ("frame.npy", noisy_u16[idx]),
                 ("phase.npy", phases_f32[idx]),
-            ]
-            if triplet:
-                fields.append(("signal_frame.npy", sig_u16[idx]))
-            for suffix, arr in fields:
+            ):
                 payload = _npy_bytes(arr)
                 info = tarfile.TarInfo(name=f"{key}.{suffix}")
                 info.size = len(payload)
@@ -136,14 +131,14 @@ def _write_synthetic_shard(
 def _make_cli_fixture(tmp_path: Path) -> dict[str, Path]:
     train_shard = tmp_path / "train.tar"
     val_shard = tmp_path / "val.tar"
-    test_triplet_shard = tmp_path / "test_triplet.tar"
+    test_shard = tmp_path / "test.tar"
     stats_path = tmp_path / "wds_stats.txt"
     pupil_path = tmp_path / "pupil.npy"
     kl_cache_path = tmp_path / "kl_cache.pt"
 
-    _write_synthetic_shard(train_shard, num_samples=4, n_subap=8, triplet=False)
-    _write_synthetic_shard(val_shard, num_samples=3, n_subap=8, triplet=False)
-    _write_synthetic_shard(test_triplet_shard, num_samples=5, n_subap=8, triplet=True)
+    _write_synthetic_shard(train_shard, num_samples=4, n_subap=8)
+    _write_synthetic_shard(val_shard, num_samples=3, n_subap=8)
+    _write_synthetic_shard(test_shard, num_samples=5, n_subap=8)
     stats_path.write_text("Mean: 25.0, Std: 40.0\n", encoding="utf-8")
 
     pupil = _make_ring_pupil(320)
@@ -153,7 +148,7 @@ def _make_cli_fixture(tmp_path: Path) -> dict[str, Path]:
     return {
         "train": train_shard,
         "val": val_shard,
-        "test": test_triplet_shard,
+        "test": test_shard,
         "stats": stats_path,
         "pupil": pupil_path,
         "kl_cache": kl_cache_path,
@@ -164,16 +159,21 @@ def test_parse_args_validation_and_scoping() -> None:
     parser = build_parser()
     assert parser is not None
 
-    # Reject deleted / unknown models.
+    # Reject deleted / unknown models and deleted eval modes.
     for cmd_args in (
         ["train", "--model", "shvit", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"],
         ["train", "--model", "map_twcog", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"],
-        ["eval", "--eval-mode", "rmse", "--model", "shvit", "--test-shards", "a.tar", "--n-subaps", "8"],
+        ["train", "--model", "map_crlb", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"],
+        ["eval", "--eval-mode", "rmse", "--model", "shvit", "--test-shards", "a.tar", "--stats-path", "s.txt", "--weights-path", "w.pt", "--n-subaps", "8"],
+        ["eval", "--eval-mode", "rmse", "--model", "map_twcog", "--test-shards", "a.tar", "--stats-path", "s.txt", "--weights-path", "w.pt", "--n-subaps", "8"],
+        ["eval", "--eval-mode", "rmse", "--model", "map_crlb", "--test-shards", "a.tar", "--stats-path", "s.txt", "--weights-path", "w.pt", "--n-subaps", "8"],
+        ["eval", "--eval-mode", "noisetest", "--model", "unet", "--test-shards", "a.tar", "--stats-path", "s.txt", "--weights-path", "w.pt", "--n-subaps", "8"],
         ["lr-range", "--model", "shvit", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"],
+        ["lr-range", "--model", "map_twcog", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"],
         [
             "sobol-sweep",
             "--model",
-            "shvit",
+            "map_crlb",
             "--shards",
             "a.tar",
             "--val-shards",
@@ -187,10 +187,25 @@ def test_parse_args_validation_and_scoping() -> None:
         with pytest.raises(SystemExit):
             parse_args(cmd_args)
 
-    # Reject subcommand-inappropriate flags.
-    inappropriate = (
+    # Reject subcommand-inappropriate and removed MAP flags.
+    base_eval = [
+        "eval",
+        "--eval-mode",
+        "rmse",
+        "--model",
+        "unet",
+        "--test-shards",
+        "a.tar",
+        "--stats-path",
+        "s.txt",
+        "--weights-path",
+        "w.pt",
+        "--n-subaps",
+        "8",
+    ]
+    inappropriate = [
         ["train", "--model", "unet", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8", "--eval-mode", "rmse"],
-        ["eval", "--eval-mode", "rmse", "--model", "map_twcog", "--test-shards", "a.tar", "--n-subaps", "8", "--epochs", "5"],
+        base_eval + ["--epochs", "5"],
         ["lr-range", "--model", "unet", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8", "--qr-draws", "4"],
         [
             "sobol-sweep",
@@ -207,16 +222,33 @@ def test_parse_args_validation_and_scoping() -> None:
             "--lr-test-steps",
             "10",
         ],
-    )
+    ]
+    for removed_map_flag in (
+        ["--calib-shards", "c.tar"],
+        ["--calib-batch-size", "16"],
+        ["--map-cache", "m.pt"],
+        ["--signal-map-cache", "sm.pt"],
+        ["--map-num-modes", "100"],
+        ["--max-calib-samples", "1000"],
+        ["--sigma-ron", "1.6"],
+        ["--threshold-sigma", "3.0"],
+        ["--threshold-fraction", "0.05"],
+    ):
+        inappropriate.append(base_eval + removed_map_flag)
+
     for cmd_args in inappropriate:
         with pytest.raises(SystemExit):
             parse_args(cmd_args)
 
-    # eval requires --stats-path for vit/unet, but allows map_twcog/map_crlb without it.
+    # eval requires BOTH --stats-path and --weights-path for vit and unet.
     for dl_model in ("vit", "unet"):
         with pytest.raises(SystemExit):
             parse_args(
-                ["eval", "--eval-mode", "rmse", "--model", dl_model, "--test-shards", "a.tar", "--n-subaps", "8"]
+                ["eval", "--eval-mode", "rmse", "--model", dl_model, "--test-shards", "a.tar", "--weights-path", "w.pt", "--n-subaps", "8"]
+            )
+        with pytest.raises(SystemExit):
+            parse_args(
+                ["eval", "--eval-mode", "rmse", "--model", dl_model, "--test-shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"]
             )
 
     ns_dl = parse_args(
@@ -244,12 +276,6 @@ def test_parse_args_validation_and_scoping() -> None:
     assert ns_dl.output_dir == "out"
     assert ns_dl.weights_path == "w.pt"
 
-    ns_map = parse_args(
-        ["eval", "--eval-mode", "rmse", "--model", "map_twcog", "--test-shards", "a.tar", "--n-subaps", "8"]
-    )
-    assert ns_map.stats_path is None
-    assert ns_map.model == "map_twcog"
-
 
 def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     existing_ckpt = tmp_path / "existing.pt"
@@ -257,7 +283,6 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     new_ckpt = tmp_path / "new.pt"
     manifest = tmp_path / "manifest.csv"
 
-    # Valid psfr pretrain parse with defaults (--device defaults to 'auto').
     ns_pre = parse_args(
         [
             "psfr",
@@ -275,7 +300,6 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre.encoder_attention == "interleaved"
     assert ns_pre.command_delay_steps == 1
 
-    # Valid psfr profile parse (CUDA default profile_frames=100, CPU/MPS default=2).
     ns_prof_cuda = parse_args(["psfr", "profile", "--cluster-profile"])
     assert ns_prof_cuda.command == "psfr"
     assert ns_prof_cuda.psfr_command == "profile"
@@ -285,8 +309,6 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_prof_cpu.profile_frames == 2
     assert ns_prof_cpu.consistency is True
 
-    # Reject missing psfr subcommand, mutually exclusive profile modes, invalid bounds,
-    # reserved/duplicate telemetry sources, and existing checkpoint without --resume.
     bad_psfr = (
         ["psfr"],
         ["psfr", "profile"],
@@ -308,7 +330,6 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         with pytest.raises(SystemExit):
             parse_args(cmd_args)
 
-    # Existing checkpoint IS accepted when --resume is passed.
     ns_resume = parse_args(
         [
             "psfr",
@@ -373,7 +394,7 @@ def test_cli_train_and_eval_end_to_end_cpu(tmp_path: Path) -> None:
     ckpt_path = ckpt_dir / "epoch-0000.pt"
     assert ckpt_path.exists()
 
-    # 2a. eval --eval-mode rmse (unet loading saved checkpoint with custom --base-ch)
+    # 2. eval --eval-mode rmse (unet loading saved checkpoint with custom --base-ch)
     rmse_unet_dir = tmp_path / "eval_rmse_unet"
     rc = main(
         [
@@ -410,138 +431,7 @@ def test_cli_train_and_eval_end_to_end_cpu(tmp_path: Path) -> None:
     assert rc == 0
     assert np.load(rmse_unet_dir / "rmse.npy").shape == (5,)
 
-    # 2b. eval --eval-mode rmse (map_twcog without --stats-path)
-    rmse_map_dir = tmp_path / "eval_rmse_map"
-    map_cache = tmp_path / "map_twcog.pt"
-    rc = main(
-        [
-            "eval",
-            "--eval-mode",
-            "rmse",
-            "--model",
-            "map_twcog",
-            "--test-shards",
-            str(fx["test"]),
-            "--calib-shards",
-            str(fx["test"]),
-            "--n-subaps",
-            "8",
-            "--pupil-path",
-            str(fx["pupil"]),
-            "--kl-cache",
-            str(fx["kl_cache"]),
-            "--map-cache",
-            str(map_cache),
-            "--map-num-modes",
-            "4",
-            "--max-calib-samples",
-            "4",
-            "--calib-batch-size",
-            "2",
-            "--batch-size",
-            "2",
-            "--num-workers",
-            "0",
-            "--output-dir",
-            str(rmse_map_dir),
-            "--device",
-            "cpu",
-            "--precision",
-            "fp32",
-            "--no-tqdm",
-        ]
-    )
-    assert rc == 0
-    assert map_cache.exists()
-    assert np.load(rmse_map_dir / "rmse.npy").shape == (5,)
-
-    # 3a. eval --eval-mode noisetest (unet)
-    noise_unet_dir = tmp_path / "eval_noise_unet"
-    rc = main(
-        [
-            "eval",
-            "--eval-mode",
-            "noisetest",
-            "--model",
-            "unet",
-            "--test-shards",
-            str(fx["test"]),
-            "--stats-path",
-            str(fx["stats"]),
-            "--weights-path",
-            str(ckpt_path),
-            "--n-subaps",
-            "8",
-            "--pupil-path",
-            str(fx["pupil"]),
-            "--base-ch",
-            "4",
-            "--batch-size",
-            "2",
-            "--num-workers",
-            "0",
-            "--output-dir",
-            str(noise_unet_dir),
-            "--device",
-            "cpu",
-            "--precision",
-            "fp32",
-            "--no-tqdm",
-        ]
-    )
-    assert rc == 0
-    for sub in ("full", "signal", "meas"):
-        assert np.load(noise_unet_dir / sub / "mse.npy").shape == (5,)
-
-    # 3b. eval --eval-mode noisetest (map_twcog)
-    noise_map_dir = tmp_path / "eval_noise_map"
-    sig_map_cache = tmp_path / "map_sig_crlb.pt"
-    rc = main(
-        [
-            "eval",
-            "--eval-mode",
-            "noisetest",
-            "--model",
-            "map_twcog",
-            "--test-shards",
-            str(fx["test"]),
-            "--calib-shards",
-            str(fx["test"]),
-            "--n-subaps",
-            "8",
-            "--pupil-path",
-            str(fx["pupil"]),
-            "--kl-cache",
-            str(fx["kl_cache"]),
-            "--map-cache",
-            str(map_cache),
-            "--signal-map-cache",
-            str(sig_map_cache),
-            "--map-num-modes",
-            "4",
-            "--max-calib-samples",
-            "4",
-            "--calib-batch-size",
-            "2",
-            "--batch-size",
-            "2",
-            "--num-workers",
-            "0",
-            "--output-dir",
-            str(noise_map_dir),
-            "--device",
-            "cpu",
-            "--precision",
-            "fp32",
-            "--no-tqdm",
-        ]
-    )
-    assert rc == 0
-    assert sig_map_cache.exists()
-    for sub in ("full", "signal", "meas"):
-        assert np.load(noise_map_dir / sub / "mse.npy").shape == (5,)
-
-    # 4. eval --eval-mode klvariance (pre-cached miniature KL .pt file)
+    # 3. eval --eval-mode klvariance (pre-cached miniature KL .pt file)
     kl_dir = tmp_path / "eval_kl"
     rc = main(
         [
@@ -589,7 +479,7 @@ def test_cli_lr_range_and_sobol_sweep_cpu(tmp_path: Path) -> None:
     fx = _make_cli_fixture(tmp_path)
     sweep_dir = tmp_path / "sweeps"
 
-    # 5a. lr-range
+    # 1. lr-range
     rc = main(
         [
             "lr-range",
@@ -639,7 +529,7 @@ def test_cli_lr_range_and_sobol_sweep_cpu(tmp_path: Path) -> None:
     assert rc == 0
     assert (sweep_dir / "lr_range_test.csv").exists()
 
-    # 5b. sobol-sweep
+    # 2. sobol-sweep
     rc = main(
         [
             "sobol-sweep",
@@ -697,16 +587,14 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
 
     repo_root = Path(__file__).resolve().parents[1]
 
-    # Legacy directories and deleted prototype modules must not exist.
+    # Legacy directories and deleted modules must not exist.
     assert not (repo_root / "ultimate_project").exists()
     assert not (repo_root / "scripts").exists()
     src_pkg = repo_root / "src" / "ultimate_project"
     assert src_pkg.is_dir()
-    assert not list(src_pkg.rglob("shvit.py"))
-    assert not list(src_pkg.rglob("flops.py"))
-    assert not list(src_pkg.rglob("constants.py"))
+    for deleted_file in ("shvit.py", "linear.py", "decoding.py", "flops.py", "constants.py"):
+        assert not list(src_pkg.rglob(deleted_file))
 
-    # Verify optional-dependencies hygiene in pyproject.toml.
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     opt_deps = pyproject["project"]["optional-dependencies"]
     assert opt_deps["dev"] == ["pytest"]

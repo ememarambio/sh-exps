@@ -1,4 +1,4 @@
-"""Scoped subcommand CLI for training, sweeps, and wavefront evaluation."""
+"""Scoped subcommand CLI for training, sweeps, wavefront evaluation, and closed-loop PSFR."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_swe
 from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_profile
 from ultimate_project.training.trainer import run_training
 
-DL_MODEL_CHOICES = ("vit", "unet")
 NSUBAP_CHOICES = (8, 16, 20, 32)
 PRECISION_CHOICES = ("fp32", "fp16", "bf16")
 
@@ -56,8 +55,8 @@ def _add_train_common_args(parser: argparse.ArgumentParser) -> None:
         "--model",
         type=str,
         required=True,
-        choices=DL_MODEL_CHOICES,
-        help="Deep-learning wavefront reconstructor architecture.",
+        choices=MODEL_CHOICES,
+        help="Neural wavefront reconstructor architecture.",
     )
     parser.add_argument("--shards", type=str, required=True, help="WebDataset training shards path or brace pattern.")
     parser.add_argument(
@@ -135,14 +134,14 @@ def _configure_eval_parser(parser: argparse.ArgumentParser) -> None:
         type=str,
         required=True,
         choices=EVAL_MODES,
-        help="Evaluation benchmark mode.",
+        help="Evaluation benchmark mode (rmse or klvariance).",
     )
     parser.add_argument(
         "--model",
         type=str,
         required=True,
         choices=MODEL_CHOICES,
-        help="Wavefront reconstructor model to evaluate.",
+        help="Neural wavefront reconstructor model to evaluate.",
     )
     parser.add_argument(
         "--test-shards",
@@ -174,16 +173,16 @@ def _configure_eval_parser(parser: argparse.ArgumentParser) -> None:
         "--path-to-wds-stats",
         dest="stats_path",
         type=str,
-        default=None,
-        help="Path to wds_stats.txt (required for vit and unet).",
+        required=True,
+        help="Path to wds_stats.txt containing training Mean and Std.",
     )
     parser.add_argument(
         "--weights-path",
         "--testing-weights-path",
         dest="weights_path",
         type=str,
-        default=None,
-        help="Checkpoint path for vit or unet evaluation.",
+        required=True,
+        help="Checkpoint path (.pt) for vit or unet evaluation.",
     )
     parser.add_argument(
         "--pupil-path",
@@ -191,22 +190,8 @@ def _configure_eval_parser(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional .npy pupil mask path; defaults to analytic Subaru AO188+IRCS pupil.",
     )
-    parser.add_argument("--calib-shards", type=str, default=None, help="Calibration shards for MAP interaction matrix.")
-    parser.add_argument("--calib-batch-size", type=int, default=32, help="MAP calibration batch size (default: 32).")
-    parser.add_argument("--map-cache", type=str, default=None, help="Optional .pt cache path for MAP calibration.")
-    parser.add_argument(
-        "--signal-map-cache",
-        type=str,
-        default=None,
-        help="Optional .pt cache path for signal=True CRLB reference MAP calibration in noisetest.",
-    )
     parser.add_argument("--kl-cache", type=str, default=None, help="Optional .pt cache path for KL modal basis.")
     parser.add_argument("--kl-num-modes", type=int, default=None, help="Number of KL modes for klvariance (default: 2500).")
-    parser.add_argument("--map-num-modes", type=int, default=1000, help="Number of KL modes for MAP control (default: 1000).")
-    parser.add_argument("--max-calib-samples", type=int, default=20000, help="Max MAP calibration samples (default: 20000).")
-    parser.add_argument("--sigma-ron", type=float, default=1.6, help="Readout noise std in e-/pix (default: 1.6).")
-    parser.add_argument("--threshold-sigma", type=float, default=3.0, help="TCoG threshold sigma factor (default: 3.0).")
-    parser.add_argument("--threshold-fraction", type=float, default=0.05, help="TCoG peak fraction threshold (default: 0.05).")
     parser.add_argument("--save-gt", action="store_true", help="Also project and save kl_gt.npy in klvariance mode.")
     parser.add_argument("--batch-size", type=int, default=32, help="Evaluation batch size (default: 32).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (default: 2).")
@@ -373,7 +358,7 @@ def build_parser() -> argparse.ArgumentParser:
         subparsers.add_parser("train", help="Train a ViT or U-Net wavefront reconstructor.")
     )
     _configure_eval_parser(
-        subparsers.add_parser("eval", help="Evaluate ViT, U-Net, or MAP linear reconstructors.")
+        subparsers.add_parser("eval", help="Evaluate a ViT or U-Net wavefront reconstructor.")
     )
     _configure_lr_range_parser(
         subparsers.add_parser("lr-range", help="Run exponential learning-rate range finder.")
@@ -388,12 +373,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments and enforce model-specific validation rules."""
+    """Parse CLI arguments and enforce subcommand validation rules."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-
-    if args.command == "eval" and args.model in DL_MODEL_CHOICES and not args.stats_path:
-        parser.error("--stats-path / --path-to-wds-stats is required when --model is 'vit' or 'unet'.")
 
     if args.command == "psfr" and args.psfr_command == "pretrain":
         if args.epochs < 1 or args.max_targets < 1:
@@ -435,9 +417,7 @@ def _has_custom_arch_overrides(args: argparse.Namespace) -> bool:
             or args.num_heads != 6
             or args.num_registers != 4
         )
-    if args.model == "unet":
-        return args.base_ch != 18
-    return False
+    return args.base_ch != 18
 
 
 def _run_eval_cli(args: argparse.Namespace) -> dict:
@@ -458,16 +438,15 @@ def _run_eval_cli(args: argparse.Namespace) -> dict:
             base_ch=args.base_ch,
             device=dev,
         )
-        if args.weights_path is not None:
-            load_checkpoint(
-                args.weights_path,
-                model=model,
-                device=dev,
-                load_optimizer=False,
-                load_scheduler=False,
-                load_scaler=False,
-                strict=True,
-            )
+        load_checkpoint(
+            args.weights_path,
+            model=model,
+            device=dev,
+            load_optimizer=False,
+            load_scheduler=False,
+            load_scaler=False,
+            strict=True,
+        )
 
     pbar = None if args.no_tqdm else tqdm(desc=f"eval {args.eval_mode} ({args.model})", dynamic_ncols=True)
     try:
@@ -487,15 +466,6 @@ def _run_eval_cli(args: argparse.Namespace) -> dict:
             precision=args.precision,
             kl_cache=args.kl_cache,
             kl_num_modes=args.kl_num_modes,
-            calib_shards=args.calib_shards,
-            calib_batch_size=args.calib_batch_size,
-            map_cache=args.map_cache,
-            signal_map_cache=args.signal_map_cache,
-            map_num_modes=args.map_num_modes,
-            max_calib_samples=args.max_calib_samples,
-            sigma_ron=args.sigma_ron,
-            threshold_sigma=args.threshold_sigma,
-            threshold_fraction=args.threshold_fraction,
             save_gt=args.save_gt,
             pbar=pbar,
             model=model,
@@ -534,7 +504,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
-    "DL_MODEL_CHOICES",
     "NSUBAP_CHOICES",
     "PRECISION_CHOICES",
     "build_parser",
