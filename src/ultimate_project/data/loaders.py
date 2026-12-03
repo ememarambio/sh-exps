@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from functools import partial
+import io
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import Any, Mapping, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 import webdataset as wds
 
-from ultimate_project.data.decoding import decode_pair, decode_triplet
-from ultimate_project.data.stats import WAVELENGTH_UM, DatasetStats
+from ultimate_project.data.stats import DatasetStats
 from ultimate_project.data.transforms import (
     PhaseRadToMicrons,
     StandardizeFrame,
@@ -26,17 +27,36 @@ def _normalize_shards(shards: ShardInput) -> Union[str, list[str]]:
     return [str(item) for item in shards]
 
 
-def _make_decoder(
-    input_transform: Optional[StandardizeFrame],
-    wavelength_um: float,
-    triplet: bool = False,
-):
+def _decode_npy_field(raw_bytes: bytes) -> torch.Tensor:
+    """Decode a serialized ``.npy`` payload to a contiguous ``float32`` ``[1, H, W]`` tensor."""
+    arr = np.load(io.BytesIO(raw_bytes), allow_pickle=False).astype(np.float32, copy=False)
+    tensor = torch.from_numpy(arr)
+    if tensor.ndim == 2:
+        tensor = tensor.unsqueeze(0)
+    return tensor.contiguous()
+
+
+def _decode_pair(
+    sample: Mapping[str, Any],
+    transform: TupleTransform,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Decode ``(frame, phase)`` from a WebDataset sample, ignoring extra shard keys."""
+    if "frame.npy" not in sample:
+        raise ValueError("Sample is missing required 'frame.npy' field.")
+    if "phase.npy" not in sample:
+        raise ValueError("Sample is missing required 'phase.npy' field.")
+
+    frame = _decode_npy_field(sample["frame.npy"])
+    phase = _decode_npy_field(sample["phase.npy"])
+    return transform((frame, phase))
+
+
+def _make_decoder(stats: DatasetStats):
     transform = TupleTransform(
-        input_transform=input_transform,
-        target_transform=PhaseRadToMicrons(wavelength_um),
+        input_transform=StandardizeFrame(stats.mean, stats.std),
+        target_transform=PhaseRadToMicrons(stats.wavelength_um),
     )
-    decoder_fn = decode_triplet if triplet else decode_pair
-    return partial(decoder_fn, transform=transform)
+    return partial(_decode_pair, transform=transform)
 
 
 def _build_webloader(
@@ -96,11 +116,8 @@ def build_epoch_train_loader(
     pin_memory: Optional[bool] = None,
 ) -> wds.WebLoader:
     """Build a resampled training loader bounded to ``steps_per_epoch`` batches."""
-    decoder = _make_decoder(
-        input_transform=StandardizeFrame(stats.mean, stats.std),
-        wavelength_um=stats.wavelength_um,
-        triplet=False,
-    )
+    del shardshuffle, distributed  # Preserved in signature for trainer caller compatibility.
+    decoder = _make_decoder(stats)
     dataset_kwargs: dict = {
         "urls": _normalize_shards(shards),
         "resampled": True,
@@ -129,11 +146,8 @@ def build_train_loader(
     pin_memory: Optional[bool] = None,
 ) -> wds.WebLoader:
     """Build an infinite resampled training stream (used for LR-range / Sobol sweeps)."""
-    decoder = _make_decoder(
-        input_transform=StandardizeFrame(stats.mean, stats.std),
-        wavelength_um=stats.wavelength_um,
-        triplet=False,
-    )
+    del shardshuffle
+    decoder = _make_decoder(stats)
     dataset_kwargs: dict = {
         "urls": _normalize_shards(shards),
         "resampled": True,
@@ -162,11 +176,7 @@ def build_val_loader(
     """Build a non-resampled standardized validation loader."""
     if shards is None:
         return None
-    decoder = _make_decoder(
-        input_transform=StandardizeFrame(stats.mean, stats.std),
-        wavelength_um=stats.wavelength_um,
-        triplet=False,
-    )
+    decoder = _make_decoder(stats)
     dataset = _build_eval_dataset(
         shards=shards,
         decoder=decoder,
@@ -183,74 +193,13 @@ def build_test_loader(
     batch_size: int = 32,
     num_workers: int = 2,
     distributed: bool = False,
-    triplet: bool = False,
     partial: bool = True,
     pin_memory: Optional[bool] = None,
 ) -> Optional[wds.WebLoader]:
-    """Build a standardized evaluation loader supporting pair or triplet schemas."""
+    """Build a standardized two-tuple ``(frame, phase)`` evaluation loader."""
     if shards is None:
         return None
-    decoder = _make_decoder(
-        input_transform=StandardizeFrame(stats.mean, stats.std),
-        wavelength_um=stats.wavelength_um,
-        triplet=triplet,
-    )
-    dataset = _build_eval_dataset(
-        shards=shards,
-        decoder=decoder,
-        batch_size=batch_size,
-        distributed=distributed,
-        partial_batches=partial,
-    )
-    return _build_webloader(dataset, num_workers=num_workers, pin_memory=pin_memory)
-
-
-def build_linear_calib_loader(
-    shards: Optional[ShardInput],
-    batch_size: int = 32,
-    wavelength_um: float = WAVELENGTH_UM,
-    num_workers: int = 2,
-    distributed: bool = False,
-    triplet: bool = False,
-    partial: bool = True,
-    pin_memory: Optional[bool] = None,
-) -> Optional[wds.WebLoader]:
-    """Build an unstandardized calibration loader for linear MAP reconstructors."""
-    if shards is None:
-        return None
-    decoder = _make_decoder(
-        input_transform=None,
-        wavelength_um=wavelength_um,
-        triplet=triplet,
-    )
-    dataset = _build_eval_dataset(
-        shards=shards,
-        decoder=decoder,
-        batch_size=batch_size,
-        distributed=distributed,
-        partial_batches=partial,
-    )
-    return _build_webloader(dataset, num_workers=num_workers, pin_memory=pin_memory)
-
-
-def build_linear_test_loader(
-    shards: Optional[ShardInput],
-    batch_size: int = 32,
-    wavelength_um: float = WAVELENGTH_UM,
-    num_workers: int = 2,
-    distributed: bool = False,
-    triplet: bool = False,
-    partial: bool = True,
-    pin_memory: Optional[bool] = None,
-) -> Optional[wds.WebLoader]:
-    """Build an unstandardized evaluation loader for linear MAP reconstructors."""
-    if shards is None:
-        return None
-    decoder = _make_decoder(
-        input_transform=None,
-        wavelength_um=wavelength_um,
-        triplet=triplet,
-    )
+    decoder = _make_decoder(stats)
     dataset = _build_eval_dataset(
         shards=shards,
         decoder=decoder,

@@ -55,7 +55,7 @@ class StandardizeFrame:
 
 
 class TupleTransform:
-    """Apply input/target transforms to 2-tuple or 3-tuple decoded samples."""
+    """Apply input/target transforms to a 2-tuple ``(frame, phase)`` sample."""
 
     def __init__(
         self,
@@ -65,22 +65,13 @@ class TupleTransform:
         self.input_transform = input_transform
         self.target_transform = target_transform
 
-    def __call__(self, sample: Tuple[torch.Tensor, ...]) -> Tuple[torch.Tensor, ...]:
-        if len(sample) == 2:
-            frame, phase = sample
-            if self.input_transform is not None:
-                frame = self.input_transform(frame)
-            if self.target_transform is not None:
-                phase = self.target_transform(phase)
-            return frame, phase
+    def __call__(self, sample: Tuple[torch.Tensor, ...]) -> Tuple[torch.Tensor, torch.Tensor]:
+        if len(sample) != 2:
+            raise ValueError(f"Expected a 2-tuple sample, got length {len(sample)}.")
 
-        if len(sample) == 3:
-            frame, signal_frame, phase = sample
-            if self.input_transform is not None:
-                frame = self.input_transform(frame)
-                signal_frame = self.input_transform(signal_frame)
-            if self.target_transform is not None:
-                phase = self.target_transform(phase)
-            return frame, signal_frame, phase
-
-        raise ValueError(f"Expected a 2-tuple or 3-tuple sample, got length {len(sample)}.")
+        frame, phase = sample
+        if self.input_transform is not None:
+            frame = self.input_transform(frame)
+        if self.target_transform is not None:
+            phase = self.target_transform(phase)
+        return frame, phase

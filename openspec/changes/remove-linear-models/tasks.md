@@ -11,8 +11,8 @@
 
 ## 3. Inline Two-Field WebDataset Loading and Remove Triplet/Linear Loaders
 
-- [ ] 3.1 Delete `src/ultimate_project/data/decoding.py`, inline 2-field `(frame.npy, phase.npy)` `.npy` decoding into `src/ultimate_project/data/loaders.py` (ignoring extra shard keys such as `signal_frame.npy`), remove `build_linear_calib_loader`, `build_linear_test_loader`, and `triplet` arguments from `loaders.py` and `src/ultimate_project/data/__init__.py`, and restrict `TupleTransform` in `src/ultimate_project/data/transforms.py` to 2-tuples, verifying `python -c "import ultimate_project.data as d; assert not hasattr(d, 'decode_pair') and not hasattr(d, 'build_linear_test_loader')"`
-- [ ] 3.2 Update `tests/test_data.py` to verify standardized 2-tuple `(frame, phase)` loading across both 2-field and legacy 3-field `.tar` shards, `ValueError` on non-2-tuple `TupleTransform` inputs, independent `wds_stats.txt` `(frame - mean) / std` normalization, and `2*pi rad -> 0.658 um` OPD conversion via `pytest tests/test_data.py`
+- [x] 3.1 Delete `src/ultimate_project/data/decoding.py`, inline 2-field `(frame.npy, phase.npy)` `.npy` decoding into `src/ultimate_project/data/loaders.py` (ignoring extra shard keys such as `signal_frame.npy`), remove `build_linear_calib_loader`, `build_linear_test_loader`, and `triplet` arguments from `loaders.py` and `src/ultimate_project/data/__init__.py`, and restrict `TupleTransform` in `src/ultimate_project/data/transforms.py` to 2-tuples, verifying `python -c "import ultimate_project.data as d; assert not hasattr(d, 'decode_pair') and not hasattr(d, 'build_linear_test_loader')"`
+- [x] 3.2 Update `tests/test_data.py` to verify standardized 2-tuple `(frame, phase)` loading across both 2-field and legacy 3-field `.tar` shards, `ValueError` on non-2-tuple `TupleTransform` inputs, independent `wds_stats.txt` `(frame - mean) / std` normalization, and `2*pi rad -> 0.658 um` OPD conversion via `pytest tests/test_data.py`
 
 ## 4. Remove Noisetest Evaluation, Tighten CLI Eval, and Update Docs
 
