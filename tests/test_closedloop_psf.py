@@ -13,6 +13,21 @@ from pathlib import Path
 import pytest
 import torch
 
+from ultimate_project.data import (
+    batch_tensor,
+    exposure_frames,
+    exposure_readings,
+    read_exposures,
+    training_scales,
+    validate_command_timestamps,
+)
+from ultimate_project.optics import calibrated_amplitude, integrated_on_axis_psf
+from ultimate_project.training import (
+    normalize_psf_stamps,
+    psf_hellinger_flux_losses,
+    supervised_losses,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -474,42 +489,49 @@ def test_pretrain_key_pos_k_only_unshifted_values_and_relative_time_rope(device:
         )
 
 
-def test_optics_pinhole_piston_invariance_and_wavelength_scaling() -> None:
-    defs = load_dev_definitions()
-    cfg = _mini_config(defs, stamp=128, fft_size=512, frame_chunk=2)
-    pinhole = torch.zeros(256, 256)
+@pytest.mark.parametrize("device", _available_devices())
+def test_optics_pinhole_piston_invariance_and_wavelength_scaling(device: str) -> None:
+    cfg = types.SimpleNamespace(stamp=128, fft_size=512, frame_chunk=2, ref_nm=1250.0)
+    pinhole = torch.zeros(256, 256, device=device)
     pinhole[120, 130] = 1.0
-    phase = torch.randn(2, 3, 256, 256)
-    wavelengths = torch.tensor([1250.0, 2200.0])
+    phase = torch.randn(2, 3, 256, 256, device=device)
+    wavelengths = torch.tensor([1250.0, 2200.0], device=device)
 
-    flat = defs["integrated_on_axis_psf"](phase, pinhole, wavelengths, cfg)
-    expected = torch.full((2, 128, 128), 1.0 / (512.0**2))
+    flat = integrated_on_axis_psf(phase, pinhole, wavelengths, cfg)
+    expected = torch.full((2, 128, 128), 1.0 / (512.0**2), device=device)
     torch.testing.assert_close(flat, expected, atol=1e-7, rtol=0.0)
     torch.testing.assert_close(
         flat.sum(dim=(-1, -2)),
-        torch.full((2,), (128.0**2) / (512.0**2)),
+        torch.full((2,), (128.0**2) / (512.0**2), device=device),
         atol=1e-7,
         rtol=0.0,
     )
 
     # Illuminated circular pupil: verify per-frame piston invariance and 1250 / lambda scaling.
-    coords = torch.linspace(-1.0, 1.0, 256)
+    coords = torch.linspace(-1.0, 1.0, 256, device=device)
     yy, xx = torch.meshgrid(coords, coords, indexing="ij")
     pupil = (((xx**2 + yy**2) <= 0.9**2) & ((xx**2 + yy**2) >= 0.3**2)).float()
     torch.manual_seed(31)
-    phi_j = (torch.randn(1, 3, 256, 256) * 0.4) * pupil
-    pistons = torch.tensor([[[[1.7]], [[-2.3]], [[0.9]]]])
+    phi_j = (torch.randn(1, 3, 256, 256, device=device) * 0.4) * pupil
+    pistons = torch.tensor([[[[1.7]], [[-2.3]], [[0.9]]]], device=device)
     phi_shifted = phi_j + pistons * pupil
 
-    psf_ref = defs["integrated_on_axis_psf"](phi_j, pupil, torch.tensor([1250.0]), cfg)
-    psf_shifted = defs["integrated_on_axis_psf"](phi_shifted, pupil, torch.tensor([1250.0]), cfg)
+    psf_ref = integrated_on_axis_psf(phi_j, pupil, torch.tensor([1250.0], device=device), cfg)
+    psf_shifted = integrated_on_axis_psf(phi_shifted, pupil, torch.tensor([1250.0], device=device), cfg)
     torch.testing.assert_close(psf_ref, psf_shifted, atol=1e-6, rtol=0.0)
 
-    psf_k = defs["integrated_on_axis_psf"](phi_j, pupil, torch.tensor([2200.0]), cfg)
-    psf_k_scaled_at_j = defs["integrated_on_axis_psf"](
-        phi_j * (1250.0 / 2200.0), pupil, torch.tensor([1250.0]), cfg
+    psf_k = integrated_on_axis_psf(phi_j, pupil, torch.tensor([2200.0], device=device), cfg)
+    psf_k_scaled_at_j = integrated_on_axis_psf(
+        phi_j * (1250.0 / 2200.0), pupil, torch.tensor([1250.0], device=device), cfg
     )
     torch.testing.assert_close(psf_k, psf_k_scaled_at_j, atol=1e-6, rtol=0.0)
+
+    if device == "cpu":
+        psf_f64 = integrated_on_axis_psf(
+            phi_j.double(), pupil, torch.tensor([1250.0]), cfg
+        )
+        assert psf_f64.dtype == torch.float64
+        torch.testing.assert_close(psf_f64.float(), psf_ref, atol=1e-6, rtol=0.0)
 
 
 def test_phase_decoder_adapter_encoder_uniform_init_and_unit_pos_gain() -> None:
@@ -561,40 +583,67 @@ def test_phase_decoder_adapter_encoder_uniform_init_and_unit_pos_gain() -> None:
 
 
 def test_optics_standalone_invalid_pupil_rejected() -> None:
-    defs = load_dev_definitions()
-    cfg = _mini_config(defs, stamp=8, fft_size=32)
+    cfg = types.SimpleNamespace(stamp=8, fft_size=32, frame_chunk=4, ref_nm=1250.0)
     phase = torch.zeros(1, 2, 16, 16)
     wl = torch.tensor([1250.0])
 
+    # Valid calibrated_amplitude returns detached float32 clone.
+    src = torch.ones(16, 16, dtype=torch.float64, requires_grad=True)
+    cal = calibrated_amplitude(src)
+    assert cal.dtype == torch.float32
+    assert not cal.requires_grad
+    assert cal.data_ptr() != src.data_ptr()
+
     # Non-2D pupil
     with pytest.raises(ValueError, match="2D"):
-        defs["integrated_on_axis_psf"](phase, torch.ones(1, 16, 16), wl, cfg)
+        calibrated_amplitude(torch.ones(1, 16, 16))
+    with pytest.raises(ValueError, match="2D"):
+        integrated_on_axis_psf(phase, torch.ones(1, 16, 16), wl, cfg)
 
     # All-zero pupil (would otherwise divide 0 / 0 -> NaN)
     with pytest.raises(ValueError, match="illuminated"):
-        defs["integrated_on_axis_psf"](phase, torch.zeros(16, 16), wl, cfg)
+        calibrated_amplitude(torch.zeros(16, 16))
+    with pytest.raises(ValueError, match="illuminated"):
+        integrated_on_axis_psf(phase, torch.zeros(16, 16), wl, cfg)
 
     # Negative pupil pixel
     neg = torch.ones(16, 16)
     neg[0, 0] = -0.1
     with pytest.raises(ValueError, match="nonnegative"):
-        defs["integrated_on_axis_psf"](phase, neg, wl, cfg)
+        calibrated_amplitude(neg)
+    with pytest.raises(ValueError, match="nonnegative"):
+        integrated_on_axis_psf(phase, neg, wl, cfg)
 
     # Non-finite pupil pixel
     for bad_val in (float("nan"), float("inf")):
         bad = torch.ones(16, 16)
         bad[1, 1] = bad_val
         with pytest.raises(ValueError, match="finite"):
-            defs["integrated_on_axis_psf"](phase, bad, wl, cfg)
+            calibrated_amplitude(bad)
+        with pytest.raises(ValueError, match="finite"):
+            integrated_on_axis_psf(phase, bad, wl, cfg)
+
+    # Invalid phase shape/empty time, invalid wavelength, and undersized FFT grid
+    valid_pupil = torch.ones(16, 16)
+    with pytest.raises(ValueError, match="nonempty phase window"):
+        integrated_on_axis_psf(torch.zeros(1, 0, 16, 16), valid_pupil, wl, cfg)
+    with pytest.raises(ValueError, match="wavelength"):
+        integrated_on_axis_psf(phase, valid_pupil, torch.tensor([0.0]), cfg)
+    with pytest.raises(ValueError, match="FFT grid"):
+        integrated_on_axis_psf(
+            phase,
+            valid_pupil,
+            wl,
+            types.SimpleNamespace(stamp=8, fft_size=8, frame_chunk=4, ref_nm=1250.0),
+        )
 
 
 @pytest.mark.parametrize("device", _available_devices())
 def test_optics_fraunhofer_airy_tiptilt_and_marechal_invariants(device: str) -> None:
     import math
 
-    defs = load_dev_definitions()
-    cfg = _mini_config(defs, stamp=128, fft_size=512, frame_chunk=2)
-    integrated_psf = defs["integrated_on_axis_psf"]
+    cfg = types.SimpleNamespace(stamp=128, fft_size=512, frame_chunk=2, ref_nm=1250.0)
+    integrated_psf = integrated_on_axis_psf
 
     n_pupil = 256
     n_fft = 512
@@ -691,10 +740,6 @@ def test_optics_fraunhofer_airy_tiptilt_and_marechal_invariants(device: str) -> 
 
 
 def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
-    defs = load_dev_definitions()
-    supervised_losses = defs["supervised_losses"]
-    normalize_psf_stamps = defs["normalize_psf_stamps"]
-
     pupil = torch.ones(16, 16)
     pupil[:4, :4] = 0.0
     illuminated = pupil > 0
@@ -709,8 +754,16 @@ def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
 
     phase_rms = 2.0
     loss_a, shape_a, flux_a = supervised_losses(output, target_phase, raw_stamp, pupil, phase_rms=phase_rms)
+    assert loss_a.dtype == torch.float32
+    assert shape_a.dtype == torch.float32
+    assert flux_a.dtype == torch.float32
     assert shape_a.item() == pytest.approx(0.0, abs=1e-6)
     assert flux_a.item() == pytest.approx(0.0, abs=1e-6)
+
+    # Direct psf_hellinger_flux_losses matches supervised_losses shape/flux components.
+    shape_direct, flux_direct = psf_hellinger_flux_losses(pred_psf, raw_stamp)
+    torch.testing.assert_close(shape_direct, shape_a, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(flux_direct, flux_a, rtol=0.0, atol=0.0)
 
     # Arbitrary per-frame piston added to target_phase must leave supervised phase loss unchanged.
     piston_offsets = torch.tensor([[[[3.5]], [[-1.2]], [[0.8]], [[4.1]]], [[[-2.0]], [[1.5]], [[-0.7]], [[2.2]]]])
@@ -732,10 +785,24 @@ def test_supervised_losses_piston_guard_and_stamp_flux_validation() -> None:
         rtol=0.0,
     )
 
-    # Summed 100-frame SPECULA cubes normalize cleanly via normalize_psf_stamps, and fail fast if un-divided.
+    # Summed 100-frame SPECULA cubes normalize cleanly via normalize_psf_stamps (preserving float64),
+    # and fail fast if un-divided or given invalid n_frames / phase_rms.
     summed = raw_stamp * 100.0
     normalized = normalize_psf_stamps(summed, n_frames=100)
+    assert normalized.dtype == torch.float32
     torch.testing.assert_close(normalized, raw_stamp, atol=1e-6, rtol=1e-6)
+    normalized_f64 = normalize_psf_stamps(summed.double(), n_frames=100)
+    assert normalized_f64.dtype == torch.float64
+    torch.testing.assert_close(normalized_f64.float(), raw_stamp, atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="n_frames"):
+        normalize_psf_stamps(summed, n_frames=0)
+    with pytest.raises(ValueError, match="n_frames"):
+        normalize_psf_stamps(summed, n_frames=True)
+    with pytest.raises(ValueError, match="phase_rms"):
+        supervised_losses(output, target_phase, raw_stamp, pupil, phase_rms=0.0)
+    with pytest.raises(ValueError, match="phase_rms"):
+        supervised_losses(output, target_phase, raw_stamp, pupil, phase_rms=True)
     with pytest.raises(ValueError, match="n_frames"):
         supervised_losses(output, target_phase, summed, pupil, phase_rms=phase_rms)
 
@@ -842,9 +909,6 @@ def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_pat
     import numpy as np
 
     defs = load_dev_definitions()
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
-    import scripts.pretrain_specula as pretrain_script
 
     # Verify frozen-flow tube scaling 2 * d / (v_max * dt) and v_max == 0 -> T.
     cfg = _mini_config(defs, frame_size=14, patch_grid=2, modes=4, command_tokens=2, dim=16, heads=2, encoder_pairs=2, stamp=4, fft_size=16)
@@ -912,7 +976,7 @@ def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_pat
             assert other["losses"][name] > res["losses"][name]
         assert other["losses"]["spots"] > res["losses"]["spots"]
 
-    # Verify dm_command_time_ticks.npy 1-step (2 ms) delay check in pretrain_specula.py.
+    # Verify dm_command_time_ticks.npy 1-step (2 ms) delay check in ultimate_project.data.specula.
     exp_dir = tmp_path / "exp_ok"
     exp_dir.mkdir()
     t_steps = 5
@@ -923,7 +987,8 @@ def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_pat
     np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
     (exp_dir / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
 
-    readings = pretrain_script.exposure_readings(exp_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
+    validate_command_timestamps(exp_dir, t_steps, 0.002, delay_steps=1)
+    readings = exposure_readings(exp_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
     assert readings["dm"][0].shape == (t_steps, 4)
 
     # Zero-delay controller_commands timestamps must be rejected with ValueError.
@@ -933,7 +998,108 @@ def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_pat
     np.save(bad_dir / "time_ticks.npy", ticks)
     np.save(bad_dir / "dm_command_time_ticks.npy", ticks)
     with pytest.raises(ValueError, match="delay"):
-        pretrain_script.exposure_readings(bad_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
+        validate_command_timestamps(bad_dir, t_steps, 0.002, delay_steps=1)
+    with pytest.raises(ValueError, match="delay"):
+        exposure_readings(bad_dir, [], 4, t_steps, cadence_s=0.002, delay_steps=1)
+
+
+def test_specula_data_readers_and_delay_validation(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+
+    step_ns = 2_000_000
+    pupil = np.ones((16, 16), dtype=np.float32)
+    pupil[:4, :4] = 0.0
+
+    # Create two synthetic exposure directories (one with auxiliary telemetry, one without).
+    exp0 = tmp_path / "exp0"
+    exp1 = tmp_path / "exp1"
+    exp0.mkdir()
+    exp1.mkdir()
+
+    ticks0 = np.arange(4, dtype=np.int64) * step_ns + 10 * step_ns
+    frames0 = np.arange(4 * 14 * 14, dtype=np.float32).reshape(4, 14, 14)
+    dm0 = np.array(
+        [[3.0, 0.0, 4.0], [3.0, 0.0, 4.0], [3.0, 0.0, 4.0], [3.0, 0.0, 4.0]],
+        dtype=np.float32,
+    )
+    probe0_vals = np.array([[2.0, 0.0], [2.0, 0.0]], dtype=np.float32)
+    probe0_times = np.array([0.5, 2.5], dtype=np.float32)
+
+    np.save(exp0 / "pupil.npy", pupil)
+    np.save(exp0 / "shwfs_frames.npy", frames0)
+    np.save(exp0 / "dm_commands.npy", dm0)
+    np.save(exp0 / "time_ticks.npy", ticks0)
+    np.save(exp0 / "dm_command_time_ticks.npy", ticks0 - step_ns)
+    (exp0 / "meta.json").write_text(json.dumps({"applied_command_delay_steps": 1}))
+    np.savez(exp0 / "probe.npz", values=probe0_vals, frame_positions=probe0_times)
+
+    ticks1 = np.arange(3, dtype=np.int64) * step_ns + 20 * step_ns
+    frames1 = np.ones((3, 14, 14), dtype=np.float32)
+    dm1 = np.array([[3.0, 0.0, 4.0], [3.0, 0.0, 4.0], [3.0, 0.0, 4.0]], dtype=np.float32)
+    np.save(exp1 / "pupil.npy", pupil)
+    np.save(exp1 / "shwfs_frames.npy", frames1)
+    np.save(exp1 / "dm_commands.npy", dm1)
+    np.save(exp1 / "time_ticks.npy", ticks1)
+    np.save(exp1 / "dm_command_time_ticks.npy", ticks1 - step_ns)
+
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("exposure_dir,max_wind_mps\nexp0,12.5\nexp1,\n")
+
+    # Accepts both str and Path; falls back to default_wind when row value is blank.
+    records = read_exposures(str(manifest), default_wind=8.0)
+    assert records == [(exp0.resolve(), 12.5), (exp1.resolve(), 8.0)]
+
+    # exposure_frames returns [1, T, H, W] float32 and rejects mismatched pupils / cadence.
+    loaded_frames = exposure_frames(str(exp0), pupil, cadence_s=0.002)
+    assert loaded_frames.shape == (1, 4, 14, 14)
+    assert loaded_frames.dtype == torch.float32
+    torch.testing.assert_close(loaded_frames[0], torch.from_numpy(frames0), rtol=0.0, atol=0.0)
+
+    with pytest.raises(ValueError, match="pupil"):
+        exposure_frames(exp0, np.ones((16, 16), dtype=np.float32), cadence_s=0.002)
+    with pytest.raises(ValueError, match="cadence"):
+        exposure_frames(exp0, pupil, cadence_s=0.004)
+
+    # exposure_readings loads DM + optional auxiliary npz and checks meta.json / delay.
+    readings0 = exposure_readings(str(exp0), ["probe"], modes=3, frames=4, cadence_s=0.002, delay_steps=1)
+    assert set(readings0) == {"dm", "probe"}
+    assert readings0["dm"][1] is None
+    np.testing.assert_allclose(readings0["probe"][0], probe0_vals)
+    np.testing.assert_allclose(readings0["probe"][1], probe0_times)
+
+    with pytest.raises(ValueError, match="applied_command_delay_steps"):
+        validate_command_timestamps(exp0, 4, 0.002, delay_steps=2)
+    with pytest.raises(ValueError, match="nonnegative"):
+        validate_command_timestamps(exp0, 4, 0.002, delay_steps=-1)
+
+    # training_scales computes per-feature float32 RMS with 1.0 fallback for zero columns.
+    scales = training_scales(records, ["probe"], modes=3, cadence_s=0.002, delay_steps=1)
+    assert scales["dm"].dtype == np.float32
+    assert scales["probe"].dtype == np.float32
+    np.testing.assert_allclose(scales["dm"], np.array([3.0, 1.0, 4.0], dtype=np.float32))
+    np.testing.assert_allclose(scales["probe"], np.array([2.0, 1.0], dtype=np.float32))
+
+    with pytest.raises(ValueError, match="No training readings"):
+        training_scales(records, ["missing_sensor"], modes=3, cadence_s=0.002, delay_steps=1)
+
+    # batch_tensor adds leading batch dimension in float32 on requested device.
+    for dev in _available_devices():
+        batched = batch_tensor(dm0, dev)
+        assert batched.shape == (1, 4, 3)
+        assert batched.dtype == torch.float32
+        assert batched.device.type == torch.device(dev).type
+        torch.testing.assert_close(batched.cpu()[0], torch.from_numpy(dm0), rtol=0.0, atol=0.0)
+
+    # Manifest validation guards.
+    bad_manifest = tmp_path / "bad_manifest.csv"
+    bad_manifest.write_text("wrong_col,max_wind_mps\nexp0,5.0\n")
+    with pytest.raises(ValueError, match="exposure_dir"):
+        read_exposures(bad_manifest, default_wind=5.0)
+    empty_manifest = tmp_path / "empty_manifest.csv"
+    empty_manifest.write_text("exposure_dir,max_wind_mps\n")
+    with pytest.raises(ValueError, match="Empty"):
+        read_exposures(empty_manifest, default_wind=5.0)
 
 
 def test_pretrain_optimizer_muon_adamw_partition() -> None:

@@ -38,6 +38,11 @@ from ultimate_project.training.optimizers import (
     zero_optimizers,
 )
 from ultimate_project.training.precision import autocast_context, make_scaler
+from ultimate_project.training.psfr_losses import (
+    normalize_psf_stamps,
+    psf_hellinger_flux_losses,
+    supervised_losses,
+)
 from ultimate_project.training.schedules import (
     compute_update_counts,
     exp_lr,
@@ -81,7 +86,9 @@ __all__ = [
     "load_lr_test_records",
     "make_batched_pupil",
     "make_scaler",
+    "normalize_psf_stamps",
     "optimizer_to_device",
+    "psf_hellinger_flux_losses",
     "resolve_device",
     "resolve_qr_lr_bounds",
     "resolve_resume_path",
@@ -101,6 +108,7 @@ __all__ = [
     "step_hybrid_optimizers",
     "step_optimizers",
     "suggest_lr_window",
+    "supervised_losses",
     "unwrap_model",
     "zero_optimizers",
 ]
