@@ -1,6 +1,6 @@
 # Ultimate Project — SHWFS Wavefront & Closed-Loop PSF Reconstruction
 
-Codebase for **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention-based deep-learning models in Shack-Hartmann wavefront sensor measurements"*, together with the Subaru/ULTIMATE closed-loop multi-frame PSF-reconstruction transformer (`PSFReconstructionTransformer`) and frozen-flow MultiMAE pretrainer (`TubeMaskPretrainer`).
+Research codebase for the PhD project of **Matias Marambio-Jimenez** ([more info on the PhD program](https://guas-astronomy.jp/Students/index.html)) on new methods of PSF reconstruction for wide-field adaptive optics on [ULTIMATE-Subaru](https://sites.google.com/naoj.org/ultimate-subaru/home), building on **Marambio-Jimenez et al. (SPIE 2026)**, *"Performance of attention-based deep-learning models in Shack-Hartmann wavefront sensor measurements"*, together with the closed-loop multi-frame PSF-reconstruction transformer (`PSFReconstructionTransformer`) and frozen-flow MultiMAE pretrainer (`TubeMaskPretrainer`).
 
 > **Note on SPIE 2026 linear baselines**: The modal MAP linear reconstructors, TWCoG slope estimator, and 3-field noise-decomposition benchmark from the SPIE 2026 study are preserved on the `spie2026-refactor` branch (with the original prototype on `spie2026`). Active branches focus exclusively on neural reconstructors.
 
