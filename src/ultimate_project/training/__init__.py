@@ -9,6 +9,7 @@ _EXPORTS: dict[str, str] = {
     "LOG_FIG_EVERY": "ultimate_project.training.trainer",
     "LOG_HIST_EVERY": "ultimate_project.training.trainer",
     "LOG_SCALARS_EVERY": "ultimate_project.training.trainer",
+    "PSFR_SCHEDULE_CHOICES": "ultimate_project.training.schedules",
     "autocast_context": "ultimate_project.training.precision",
     "broadcast_object": "ultimate_project.training.distributed",
     "build_exposure_optimizers": "ultimate_project.training.optimizers",
@@ -39,6 +40,8 @@ _EXPORTS: dict[str, str] = {
     "partition_exposure_parameters": "ultimate_project.training.optimizers",
     "partition_pretrainer_parameters": "ultimate_project.training.optimizers",
     "psf_hellinger_flux_losses": "ultimate_project.training.psfr_losses",
+    "psfr_schedule_bounds": "ultimate_project.training.schedules",
+    "psfr_schedule_lr": "ultimate_project.training.schedules",
     "resolve_device": "ultimate_project.training.distributed",
     "resolve_qr_lr_bounds": "ultimate_project.training.schedules",
     "resolve_resume_path": "ultimate_project.training.checkpoints",
@@ -62,6 +65,7 @@ _EXPORTS: dict[str, str] = {
     "suggest_lr_window": "ultimate_project.training.schedules",
     "supervised_losses": "ultimate_project.training.psfr_losses",
     "unwrap_model": "ultimate_project.training.distributed",
+    "validate_psfr_schedule": "ultimate_project.training.schedules",
     "zero_optimizers": "ultimate_project.training.optimizers",
 }
 

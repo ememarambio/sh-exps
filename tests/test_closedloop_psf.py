@@ -19,9 +19,11 @@ from ultimate_project.data import (
     batch_tensor,
     exposure_frames,
     exposure_readings,
+    exposure_run_id,
     read_exposures,
     training_scales,
     validate_command_timestamps,
+    validate_disjoint_exposure_splits,
 )
 from ultimate_project.models import (
     MODEL_CHOICES,
@@ -39,6 +41,7 @@ from ultimate_project.models.psfr import (
 )
 from ultimate_project.optics import calibrated_amplitude, integrated_on_axis_psf
 from ultimate_project.training import (
+    PSFR_SCHEDULE_CHOICES,
     build_exposure_optimizers,
     build_pretrainer_optimizers,
     clip_psfr_grad_norms,
@@ -46,7 +49,11 @@ from ultimate_project.training import (
     partition_exposure_parameters,
     partition_pretrainer_parameters,
     psf_hellinger_flux_losses,
+    psfr_schedule_bounds,
+    psfr_schedule_lr,
+    set_all_lrs,
     supervised_losses,
+    validate_psfr_schedule,
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1038,6 +1045,79 @@ def test_clip_psfr_grad_norms_independent_pools_and_nonfinite_guard(device: str)
         clip_psfr_grad_norms(muon_params, adamw_params, max_norm=0.0)
 
 
+def test_psfr_wsd_and_cosine_schedule_closed_form_and_warning() -> None:
+    import math
+
+    assert PSFR_SCHEDULE_CHOICES == ("wsd", "cosine")
+    lr = 2e-4
+    lr_min = 2e-5
+    total = 100
+
+    warmup_steps, cooldown_start = psfr_schedule_bounds(
+        total, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20
+    )
+    assert (warmup_steps, cooldown_start) == (5, 80)
+
+    # 1. Warmup: steps 0..4 ramp linearly as lr * (s + 1) / 5 reaching 2e-4 at step 4.
+    for s in range(5):
+        val = psfr_schedule_lr(
+            s, total, lr=lr, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20, min_lr_ratio=0.1
+        )
+        assert val == pytest.approx(lr * (s + 1) / 5.0, abs=1e-12, rel=0.0)
+
+    # 2. Stable plateau: steps 5..79 (75 updates) hold exact peak lr = 2e-4 (atol=0).
+    for s in range(5, 80):
+        val = psfr_schedule_lr(
+            s, total, lr=lr, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20, min_lr_ratio=0.1
+        )
+        assert val == lr
+
+    # 3. WSD 1 - sqrt(tau) cooldown: steps 80..99 follow exact analytical formula ending at 2e-5.
+    for s in range(80, 100):
+        tau = (s - 80 + 1) / 20.0
+        expected = lr_min + (lr - lr_min) * (1.0 - math.sqrt(tau))
+        val = psfr_schedule_lr(
+            s, total, lr=lr, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20, min_lr_ratio=0.1
+        )
+        assert abs(val - expected) <= 1e-10
+    assert psfr_schedule_lr(99, total, lr=lr, schedule="wsd") == pytest.approx(lr_min, abs=1e-12, rel=0.0)
+
+    # 4. Selecting cosine emits UserWarning and decays from warmup peak down to lr_min.
+    with pytest.warns(UserWarning, match="wsd"):
+        mode = validate_psfr_schedule("cosine", lr=lr)
+    assert mode == "cosine"
+
+    with pytest.warns(UserWarning, match="wsd"):
+        c_end = psfr_schedule_lr(99, total, lr=lr, schedule="cosine")
+    assert c_end == pytest.approx(lr_min, abs=1e-12, rel=0.0)
+    c_warm = psfr_schedule_lr(4, total, lr=lr, schedule="cosine", warn_on_cosine=False)
+    c_post = psfr_schedule_lr(5, total, lr=lr, schedule="cosine", warn_on_cosine=False)
+    assert c_warm == pytest.approx(lr, abs=1e-12, rel=0.0)
+    assert lr_min < c_post < lr
+
+    # 5. set_all_lrs synchronizes Muon and both AdamW groups while preserving weight_decay == 0.0 on group 1.
+    if hasattr(torch.optim, "Muon"):
+        cfg = _mini_config(encoder_pairs=1, phase_depth=1, psf_depth=1)
+        model = PSFReconstructionTransformer(torch.ones(32, 32), cfg)
+        muon, adamw = build_exposure_optimizers(model, lr=lr, weight_decay=0.05)
+        for s in (0, 25, 85, 99):
+            step_lr = psfr_schedule_lr(s, total, lr=lr, schedule="wsd")
+            set_all_lrs(step_lr, muon, adamw)
+            assert muon.param_groups[0]["lr"] == pytest.approx(step_lr, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[0]["lr"] == pytest.approx(step_lr, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[1]["lr"] == pytest.approx(step_lr, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+            assert adamw.param_groups[1]["weight_decay"] == 0.0
+
+    # 6. Validation guards on invalid fractions, schedule names, and nonpositive total_updates.
+    with pytest.raises(ValueError, match="schedule"):
+        validate_psfr_schedule("linear")
+    with pytest.raises(ValueError, match="warmup_fraction \\+ cooldown_fraction"):
+        validate_psfr_schedule("wsd", warmup_fraction=0.6, cooldown_fraction=0.5)
+    with pytest.raises(ValueError, match="total_updates"):
+        psfr_schedule_lr(0, 0)
+
+
 def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_path: Path) -> None:
     import json
     import numpy as np
@@ -1232,6 +1312,54 @@ def test_specula_data_readers_and_delay_validation(tmp_path: Path) -> None:
     empty_manifest.write_text("exposure_dir,max_wind_mps\n")
     with pytest.raises(ValueError, match="Empty"):
         read_exposures(empty_manifest, default_wind=5.0)
+
+
+def test_specula_disjoint_run_id_and_directory_split_validation(tmp_path: Path) -> None:
+    import json
+
+    win_a = tmp_path / "run42_w00"
+    win_b = tmp_path / "run42_w01"
+    win_c = tmp_path / "run99_w00"
+    win_no_meta = tmp_path / "legacy_exp"
+    for d in (win_a, win_b, win_c, win_no_meta):
+        d.mkdir()
+
+    (win_a / "meta.json").write_text(json.dumps({"run_id": "sim_0042", "window_index": 0}), encoding="utf-8")
+    (win_b / "meta.json").write_text(json.dumps({"run_id": "sim_0042", "window_index": 1}), encoding="utf-8")
+    (win_c / "meta.json").write_text(json.dumps({"run_id": "sim_0099", "window_index": 0}), encoding="utf-8")
+
+    assert exposure_run_id(win_a) == "sim_0042"
+    assert exposure_run_id(win_c) == "sim_0099"
+    assert exposure_run_id(win_no_meta) is None
+
+    train_manifest = tmp_path / "train.csv"
+    val_bad_manifest = tmp_path / "val_bad.csv"
+    val_ok_manifest = tmp_path / "val_ok.csv"
+    train_manifest.write_text("exposure_dir,max_wind_mps\nrun42_w00,10.0\n", encoding="utf-8")
+    val_bad_manifest.write_text("exposure_dir,max_wind_mps\nrun42_w01,10.0\n", encoding="utf-8")
+    val_ok_manifest.write_text("exposure_dir,max_wind_mps\nrun99_w00,8.5\nlegacy_exp,8.5\n", encoding="utf-8")
+
+    train_records = read_exposures(train_manifest)
+    val_bad_records = read_exposures(val_bad_manifest)
+    val_ok_records = read_exposures(val_ok_manifest)
+
+    # Distinct 0.2 s directories sharing run_id == "sim_0042" fail fast with ValueError.
+    with pytest.raises(ValueError, match="sim_0042"):
+        validate_disjoint_exposure_splits(train_records, val_bad_records)
+
+    # Duplicate directory path across manifests also fails fast with ValueError.
+    with pytest.raises(ValueError, match="directory"):
+        validate_disjoint_exposure_splits([(win_no_meta, 5.0)], [(win_no_meta, 5.0)])
+
+    # Disjoint run_id manifests validate cleanly.
+    validate_disjoint_exposure_splits(train_records, val_ok_records)
+
+    # Invalid boolean/blank run_id rejected.
+    bad_meta = tmp_path / "bad_meta"
+    bad_meta.mkdir()
+    (bad_meta / "meta.json").write_text(json.dumps({"run_id": "   "}), encoding="utf-8")
+    with pytest.raises(ValueError, match="run_id"):
+        exposure_run_id(bad_meta)
 
 
 @pytest.mark.parametrize("device", _available_devices())

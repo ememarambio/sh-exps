@@ -6,6 +6,9 @@ import csv
 import math
 import os
 from typing import Any
+import warnings
+
+PSFR_SCHEDULE_CHOICES: tuple[str, str] = ("wsd", "cosine")
 
 
 def compute_update_counts(steps_per_epoch: int, epochs: int, grad_accum: int) -> tuple[int, int]:
@@ -150,12 +153,143 @@ def resolve_qr_lr_bounds(
     return lr_low, lr_high
 
 
+def validate_psfr_schedule(
+    schedule: str = "wsd",
+    *,
+    lr: float = 2e-4,
+    warmup_fraction: float = 0.05,
+    cooldown_fraction: float = 0.20,
+    min_lr_ratio: float = 0.1,
+    warn_on_cosine: bool = True,
+) -> str:
+    """Validate closed-loop schedule settings and warn when fixed-horizon ``cosine`` is selected."""
+    mode = str(schedule).strip().lower()
+    if mode not in PSFR_SCHEDULE_CHOICES:
+        raise ValueError(f"Unsupported schedule {schedule!r}; expected one of {PSFR_SCHEDULE_CHOICES}")
+    if isinstance(lr, bool) or not math.isfinite(float(lr)) or float(lr) <= 0.0:
+        raise ValueError("lr must be a finite positive float")
+    if (
+        isinstance(warmup_fraction, bool)
+        or not math.isfinite(float(warmup_fraction))
+        or not (0.0 <= float(warmup_fraction) <= 1.0)
+    ):
+        raise ValueError("warmup_fraction must be in [0.0, 1.0]")
+    if (
+        isinstance(cooldown_fraction, bool)
+        or not math.isfinite(float(cooldown_fraction))
+        or not (0.0 <= float(cooldown_fraction) <= 1.0)
+    ):
+        raise ValueError("cooldown_fraction must be in [0.0, 1.0]")
+    if (
+        isinstance(min_lr_ratio, bool)
+        or not math.isfinite(float(min_lr_ratio))
+        or not (0.0 <= float(min_lr_ratio) <= 1.0)
+    ):
+        raise ValueError("min_lr_ratio must be in [0.0, 1.0]")
+    if mode == "wsd" and float(warmup_fraction) + float(cooldown_fraction) > 1.0 + 1e-12:
+        raise ValueError("warmup_fraction + cooldown_fraction must not exceed 1.0 for 'wsd' schedule")
+    if mode == "cosine" and warn_on_cosine:
+        warnings.warn(
+            "schedule='cosine' couples learning-rate decay to a fixed total update horizon and "
+            "prevents seamless --resume horizon extension; prefer schedule='wsd'.",
+            UserWarning,
+            stacklevel=2,
+        )
+    return mode
+
+
+def psfr_schedule_bounds(
+    total_updates: int,
+    *,
+    schedule: str = "wsd",
+    warmup_fraction: float = 0.05,
+    cooldown_fraction: float = 0.20,
+) -> tuple[int, int]:
+    """Return ``(warmup_steps, cooldown_start)`` update indices for closed-loop PSFR scheduling."""
+    if isinstance(total_updates, bool) or int(total_updates) < 1:
+        raise ValueError(f"total_updates must be a positive integer, got {total_updates!r}")
+    mode = validate_psfr_schedule(
+        schedule,
+        warmup_fraction=warmup_fraction,
+        cooldown_fraction=cooldown_fraction,
+        warn_on_cosine=False,
+    )
+    n_total = int(total_updates)
+    warmup_steps = min(n_total, max(0, round(float(warmup_fraction) * n_total)))
+    if mode == "wsd":
+        cooldown_steps = min(n_total - warmup_steps, max(0, round(float(cooldown_fraction) * n_total)))
+        cooldown_start = n_total - cooldown_steps
+    else:
+        cooldown_start = n_total
+    return warmup_steps, cooldown_start
+
+
+def psfr_schedule_lr(
+    step_idx: int,
+    total_updates: int,
+    *,
+    lr: float = 2e-4,
+    schedule: str = "wsd",
+    warmup_fraction: float = 0.05,
+    cooldown_fraction: float = 0.20,
+    min_lr_ratio: float = 0.1,
+    warn_on_cosine: bool = True,
+) -> float:
+    """Evaluate closed-loop ``wsd`` (``1 - sqrt(tau)`` cooldown) or ``cosine`` learning rate at ``step_idx``."""
+    mode = validate_psfr_schedule(
+        schedule,
+        lr=lr,
+        warmup_fraction=warmup_fraction,
+        cooldown_fraction=cooldown_fraction,
+        min_lr_ratio=min_lr_ratio,
+        warn_on_cosine=warn_on_cosine,
+    )
+    if isinstance(total_updates, bool) or int(total_updates) < 1:
+        raise ValueError(f"total_updates must be a positive integer, got {total_updates!r}")
+    n_total = int(total_updates)
+    step = min(max(int(step_idx), 0), n_total - 1)
+    lr_peak = float(lr)
+    lr_min = lr_peak * float(min_lr_ratio)
+
+    warmup_steps, cooldown_start = psfr_schedule_bounds(
+        n_total,
+        schedule=mode,
+        warmup_fraction=warmup_fraction,
+        cooldown_fraction=cooldown_fraction,
+    )
+
+    if step < warmup_steps:
+        return float(lr_peak * float(step + 1) / float(warmup_steps))
+
+    if mode == "wsd":
+        if step < cooldown_start:
+            return lr_peak
+        cooldown_steps = n_total - cooldown_start
+        tau = float(step - cooldown_start + 1) / float(cooldown_steps)
+        return float(lr_min + (lr_peak - lr_min) * (1.0 - math.sqrt(tau)))
+
+    # mode == "cosine"
+    if n_total == 1:
+        return lr_peak
+    decay_steps = n_total - warmup_steps
+    if warmup_steps > 0:
+        progress = float(step - warmup_steps + 1) / float(decay_steps)
+    else:
+        progress = float(step) / float(n_total - 1)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(lr_min + (lr_peak - lr_min) * cosine)
+
+
 __all__ = [
+    "PSFR_SCHEDULE_CHOICES",
     "compute_update_counts",
     "linear_warmup_lr",
     "linear_cooldown_lr",
     "exp_lr",
     "load_lr_test_records",
+    "psfr_schedule_bounds",
+    "psfr_schedule_lr",
     "suggest_lr_window",
     "resolve_qr_lr_bounds",
+    "validate_psfr_schedule",
 ]

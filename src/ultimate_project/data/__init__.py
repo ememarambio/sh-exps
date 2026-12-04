@@ -10,9 +10,11 @@ from ultimate_project.data.specula import (
     batch_tensor,
     exposure_frames,
     exposure_readings,
+    exposure_run_id,
     read_exposures,
     training_scales,
     validate_command_timestamps,
+    validate_disjoint_exposure_splits,
 )
 from ultimate_project.data.stats import WAVELENGTH_UM, DatasetStats
 from ultimate_project.data.transforms import (
@@ -34,7 +36,9 @@ __all__ = [
     "build_val_loader",
     "exposure_frames",
     "exposure_readings",
+    "exposure_run_id",
     "read_exposures",
     "training_scales",
     "validate_command_timestamps",
+    "validate_disjoint_exposure_splits",
 ]

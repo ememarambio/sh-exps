@@ -157,11 +157,56 @@ def batch_tensor(array: np.ndarray, device: torch.device | str) -> torch.Tensor:
     return torch.from_numpy(np.array(array, copy=True, dtype=np.float32)).unsqueeze(0).to(device)
 
 
+def exposure_run_id(directory: Path | str) -> str | None:
+    """Return the normalized ``meta.json['run_id']`` string for an exposure directory, or ``None`` if absent."""
+    exp_dir = Path(directory)
+    meta_path = exp_dir / "meta.json"
+    if not meta_path.exists():
+        return None
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if "run_id" not in meta or meta["run_id"] is None:
+        return None
+    raw = meta["run_id"]
+    if isinstance(raw, bool) or not str(raw).strip():
+        raise ValueError(f"Invalid meta.json run_id={raw!r} in {exp_dir}")
+    return str(raw).strip()
+
+
+def _record_dir(entry: tuple[Path | str, float] | Path | str) -> Path:
+    if isinstance(entry, tuple):
+        return Path(entry[0]).resolve()
+    return Path(entry).resolve()
+
+
+def validate_disjoint_exposure_splits(
+    train_records: Sequence[tuple[Path | str, float] | Path | str],
+    val_records: Sequence[tuple[Path | str, float] | Path | str],
+) -> None:
+    """Verify training and validation exposure splits share neither resolved directories nor ``meta.json['run_id']``."""
+    train_dirs = {_record_dir(item) for item in train_records}
+    val_dirs = {_record_dir(item) for item in val_records}
+    shared_dirs = sorted(str(p) for p in train_dirs.intersection(val_dirs))
+    if shared_dirs:
+        raise ValueError(
+            f"Training and validation manifests share exposure directory path(s): {shared_dirs}"
+        )
+
+    train_run_ids = {rid for d in train_dirs if (rid := exposure_run_id(d)) is not None}
+    val_run_ids = {rid for d in val_dirs if (rid := exposure_run_id(d)) is not None}
+    shared_run_ids = sorted(train_run_ids.intersection(val_run_ids))
+    if shared_run_ids:
+        raise ValueError(
+            f"Training and validation manifests share SPECULA meta.json run_id(s): {shared_run_ids}"
+        )
+
+
 __all__ = [
     "batch_tensor",
     "exposure_frames",
     "exposure_readings",
+    "exposure_run_id",
     "read_exposures",
     "training_scales",
     "validate_command_timestamps",
+    "validate_disjoint_exposure_splits",
 ]
