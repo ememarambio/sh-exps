@@ -16,6 +16,7 @@ from ultimate_project.training.checkpoints import load_checkpoint
 from ultimate_project.training.distributed import resolve_device
 from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_sweep
 from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_profile
+from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_psfr_schedule
 from ultimate_project.training.trainer import run_training
 
 NSUBAP_CHOICES = (8, 16, 20, 32)
@@ -256,6 +257,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Pretrain the shared closed-loop telemetry encoder on SPECULA exposures.",
     )
     pretrain.add_argument("manifest", type=Path, help="CSV manifest listing SPECULA exposure directories.")
+    pretrain.add_argument(
+        "--val-manifest",
+        type=Path,
+        default=None,
+        help="Optional held-out CSV manifest (must not share exposure directories or meta.json run_id with manifest).",
+    )
     pretrain.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
     pretrain.add_argument(
         "--encoder-attention",
@@ -296,6 +303,49 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument("--heads", type=int, help="Attention head count.")
     pretrain.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
     pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
+    pretrain.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
+    pretrain.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.05,
+        help="Decoupled weight decay for Muon and AdamW decay group (default: 0.05).",
+    )
+    pretrain.add_argument(
+        "--clip-grad",
+        type=float,
+        default=1.0,
+        help="Independent per-pool gradient norm clip bound; 0 disables clipping while checking finiteness (default: 1.0).",
+    )
+    pretrain.add_argument(
+        "--grad-accum",
+        type=int,
+        default=None,
+        help="Microsteps per optimizer update per rank (default: ceil(16 / world_size)).",
+    )
+    pretrain.add_argument(
+        "--schedule",
+        choices=PSFR_SCHEDULE_CHOICES,
+        default="wsd",
+        help="Learning-rate schedule: wsd (default) or cosine (emits UserWarning).",
+    )
+    pretrain.add_argument(
+        "--warmup-fraction",
+        type=float,
+        default=0.05,
+        help="Fraction of total updates used for linear warmup (default: 0.05).",
+    )
+    pretrain.add_argument(
+        "--cooldown-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of total updates used for WSD 1 - sqrt(t) cooldown (default: 0.20).",
+    )
+    pretrain.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=0.1,
+        help="Final learning-rate ratio relative to --lr (default: 0.1).",
+    )
     pretrain.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
     pretrain.add_argument(
         "--device",
@@ -384,6 +434,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("command-delay-steps must be nonnegative")
         if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
             parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+        if args.grad_accum is not None and args.grad_accum < 1:
+            parser.error("grad-accum must be positive")
+        if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
+            parser.error("weight-decay and clip-grad must be nonnegative")
+        try:
+            validate_psfr_schedule(
+                args.schedule,
+                lr=args.lr,
+                warmup_fraction=args.warmup_fraction,
+                cooldown_fraction=args.cooldown_fraction,
+                min_lr_ratio=args.min_lr_ratio,
+                warn_on_cosine=False,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
         names = sorted(args.telemetry_source)
         if (
             len(set(names)) != len(names)

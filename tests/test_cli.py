@@ -299,6 +299,15 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre.device == "auto"
     assert ns_pre.encoder_attention == "interleaved"
     assert ns_pre.command_delay_steps == 1
+    assert ns_pre.val_manifest is None
+    assert ns_pre.lr == pytest.approx(2e-4)
+    assert ns_pre.weight_decay == pytest.approx(0.05)
+    assert ns_pre.clip_grad == pytest.approx(1.0)
+    assert ns_pre.grad_accum is None
+    assert ns_pre.schedule == "wsd"
+    assert ns_pre.warmup_fraction == pytest.approx(0.05)
+    assert ns_pre.cooldown_fraction == pytest.approx(0.20)
+    assert ns_pre.min_lr_ratio == pytest.approx(0.1)
 
     ns_prof_cuda = parse_args(["psfr", "profile", "--cluster-profile"])
     assert ns_prof_cuda.command == "psfr"
@@ -324,6 +333,12 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "dm"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "spots"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--telemetry-source", "a", "--telemetry-source", "a"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--grad-accum", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--lr", "0.0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--weight-decay", "-0.01"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--clip-grad", "-0.5"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--schedule", "linear"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--warmup-fraction", "0.7", "--cooldown-fraction", "0.5"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(existing_ckpt), "--subaperture-pitch-m", "0.24757"],
     )
     for cmd_args in bad_psfr:

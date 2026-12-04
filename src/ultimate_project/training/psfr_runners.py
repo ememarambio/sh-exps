@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import asdict
 import json
 import math
 import os
+from pathlib import Path
 import statistics
 import time
-from collections import Counter
-from contextlib import nullcontext
-from dataclasses import asdict
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ultimate_project.data.specula import (
     batch_tensor,
@@ -22,6 +24,7 @@ from ultimate_project.data.specula import (
     exposure_readings,
     read_exposures,
     training_scales,
+    validate_disjoint_exposure_splits,
 )
 from ultimate_project.models import (
     ExposureConfig,
@@ -29,12 +32,25 @@ from ultimate_project.models import (
     TelemetryAdapter,
     TubeMaskPretrainer,
 )
-from ultimate_project.training.distributed import resolve_device
+from ultimate_project.training.distributed import (
+    cleanup_distributed,
+    is_main_process,
+    optimizer_to_device,
+    setup_distributed,
+)
 from ultimate_project.training.optimizers import (
     build_exposure_optimizers,
     build_pretrainer_optimizers,
+    clip_psfr_grad_norms,
+    set_all_lrs,
+    zero_optimizers,
 )
 from ultimate_project.training.psfr_losses import supervised_losses
+from ultimate_project.training.schedules import (
+    psfr_schedule_bounds,
+    psfr_schedule_lr,
+    validate_psfr_schedule,
+)
 
 
 def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -44,6 +60,20 @@ def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
     config.pop("phase_depth", None)
     config.pop("psf_depth", None)
     return {**settings, "config": config}
+
+
+def companion_checkpoint_path(checkpoint_path: Path, role: str) -> Path:
+    """Return a sibling ``<stem>.<role><suffix>`` path (e.g. ``model.stable.pt`` or ``model.best.pt``)."""
+    suffix = checkpoint_path.suffix or ".pt"
+    stem = checkpoint_path.stem if checkpoint_path.suffix else checkpoint_path.name
+    return checkpoint_path.with_name(f"{stem}.{role}{suffix}")
+
+
+def _atomic_save_checkpoint(state: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    torch.save(state, temporary)
+    os.replace(temporary, path)
 
 
 def check_mps_bf16() -> None:
@@ -59,6 +89,140 @@ def check_mps_bf16() -> None:
         raise RuntimeError(f"Expected bfloat16 from MPS autocast, received {result.dtype}")
 
 
+def _sdpa_backend_context(device: torch.device) -> AbstractContextManager[Any]:
+    if device.type != "cuda":
+        return nullcontext()
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    return sdpa_kernel([
+        SDPBackend.FLASH_ATTENTION,
+        SDPBackend.EFFICIENT_ATTENTION,
+        SDPBackend.CUDNN_ATTENTION,
+    ])
+
+
+def _load_exposure_inputs(
+    path: Path,
+    pupil: np.ndarray,
+    names: list[str],
+    modes: int,
+    cadence_s: float,
+    delay_steps: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, tuple[torch.Tensor, torch.Tensor]]]:
+    frames = exposure_frames(path, pupil, cadence_s).to(device)
+    readings = exposure_readings(
+        path,
+        names,
+        modes,
+        frames.shape[1],
+        cadence_s=cadence_s,
+        delay_steps=delay_steps,
+    )
+    commands = batch_tensor(readings.pop("dm")[0], device)
+    telemetry = {
+        name: (batch_tensor(values, device), batch_tensor(times, device))
+        for name, (values, times) in readings.items()
+    }
+    return frames, commands, telemetry
+
+
+def _reduce_source_counters(
+    totals: Counter[str],
+    counts: Counter[str],
+    source_keys: list[str],
+    device: torch.device,
+    distributed: bool,
+) -> dict[str, tuple[float, int]]:
+    if not distributed or not dist.is_available() or not dist.is_initialized():
+        return {
+            key: (float(totals[key]), int(counts[key]))
+            for key in source_keys
+            if counts[key] > 0
+        }
+    reduce_device = device if device.type == "cuda" else torch.device("cpu")
+    vec = torch.zeros((len(source_keys), 2), dtype=torch.float64, device=reduce_device)
+    for idx, key in enumerate(source_keys):
+        vec[idx, 0] = float(totals[key])
+        vec[idx, 1] = float(counts[key])
+    dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    reduced: dict[str, tuple[float, int]] = {}
+    for idx, key in enumerate(source_keys):
+        cnt = int(round(float(vec[idx, 1].item())))
+        if cnt > 0:
+            reduced[key] = (float(vec[idx, 0].item()), cnt)
+    return reduced
+
+
+@torch.no_grad()
+def _evaluate_pretrain_validation(
+    base_trainer: TubeMaskPretrainer,
+    val_records: list[tuple[Path, float]],
+    pupil: np.ndarray,
+    names: list[str],
+    modes: int,
+    *,
+    subaperture_pitch_m: float,
+    cadence_s: float,
+    command_delay_steps: int,
+    mask_fraction: float,
+    source_dropout: float,
+    max_targets: int,
+    seed: int,
+    device: torch.device,
+    use_bf16: bool,
+    rank: int,
+    world_size: int,
+    distributed: bool,
+) -> tuple[dict[str, tuple[float, int]], float]:
+    was_training = base_trainer.training
+    base_trainer.eval()
+    totals: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    try:
+        for val_idx in range(rank, len(val_records), world_size):
+            path, speed = val_records[val_idx]
+            frames, commands, telemetry = _load_exposure_inputs(
+                path,
+                pupil,
+                names,
+                modes,
+                cadence_s,
+                command_delay_steps,
+                device,
+            )
+            generator = torch.Generator(device=device).manual_seed(seed + 1_000_003 + val_idx)
+            with _sdpa_backend_context(device), torch.autocast(
+                device.type,
+                dtype=torch.bfloat16,
+                enabled=use_bf16,
+            ):
+                result = base_trainer(
+                    frames,
+                    speed,
+                    dm_commands=commands,
+                    telemetry=telemetry,
+                    source_dropout=source_dropout,
+                    subaperture_pitch_m=subaperture_pitch_m,
+                    cadence_s=cadence_s,
+                    mask_fraction=mask_fraction,
+                    max_targets=max_targets,
+                    generator=generator,
+                )
+            for name, value in result["losses"].items():
+                totals[name] += float(value.item())
+                counts[name] += 1
+    finally:
+        if was_training:
+            base_trainer.train()
+
+    source_keys = sorted({"spots", "dm", *names})
+    reduced = _reduce_source_counters(totals, counts, source_keys, device, distributed)
+    means = [loss_sum / cnt for loss_sum, cnt in reduced.values()]
+    mean_val_loss = float(sum(means) / len(means)) if means else math.nan
+    return reduced, mean_val_loss
+
+
 def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
     if args.epochs < 1 or args.max_targets < 1:
@@ -67,6 +231,32 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         raise ValueError("command-delay-steps must be nonnegative")
     if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
         raise ValueError("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+
+    lr = float(getattr(args, "lr", 2e-4))
+    weight_decay = float(getattr(args, "weight_decay", 0.05))
+    clip_grad = float(getattr(args, "clip_grad", 1.0))
+    raw_grad_accum = getattr(args, "grad_accum", None)
+    schedule_raw = getattr(args, "schedule", "wsd")
+    warmup_fraction = float(getattr(args, "warmup_fraction", 0.05))
+    cooldown_fraction = float(getattr(args, "cooldown_fraction", 0.20))
+    min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.1))
+    val_manifest_arg = getattr(args, "val_manifest", None)
+
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError("weight-decay must be finite and nonnegative")
+    if not math.isfinite(clip_grad) or clip_grad < 0.0:
+        raise ValueError("clip-grad must be finite and nonnegative")
+    if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
+        raise ValueError("grad-accum must be a positive integer")
+    schedule_mode = validate_psfr_schedule(
+        schedule_raw,
+        lr=lr,
+        warmup_fraction=warmup_fraction,
+        cooldown_fraction=cooldown_fraction,
+        min_lr_ratio=min_lr_ratio,
+        warn_on_cosine=True,
+    )
+
     names = sorted(args.telemetry_source)
     if (
         len(set(names)) != len(names)
@@ -85,152 +275,336 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         raise ValueError("Checkpoint already exists. Choose a new path or use --resume.")
 
     records = read_exposures(manifest_path, args.max_wind_mps)
+    val_records: list[tuple[Path, float]] | None = None
+    if val_manifest_arg is not None:
+        val_records = read_exposures(Path(val_manifest_arg), args.max_wind_mps)
+        validate_disjoint_exposure_splits(records, val_records)
+
     pupil = np.load(records[0][0] / "pupil.npy")
-    device = resolve_device(args.device)
-    torch.manual_seed(args.seed)
-
-    overrides = {
-        k: v
-        for k, v in vars(args).items()
-        if k in ("dim", "heads", "encoder_pairs") and v is not None
-    }
-    cfg = ExposureConfig(**overrides, encoder_attention=args.encoder_attention)
-    scales = training_scales(
-        records,
-        names,
-        cfg.modes,
-        cadence_s=args.cadence_s,
-        delay_steps=args.command_delay_steps,
-    )
-    adapters = {
-        name: TelemetryAdapter(len(scales[name]), cfg.dim, target_scale=scales[name])
-        for name in names
-    }
-    science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
-    trainer = TubeMaskPretrainer(science, command_scale=scales["dm"]).to(device).train()
-    del science
-
-    muon, adamw = build_pretrainer_optimizers(trainer)
-    optimizers = (muon, adamw)
-    settings = dict(
-        objective="multimae-v1",
-        config=asdict(cfg),
-        pitch_m=args.subaperture_pitch_m,
-        cadence_s=args.cadence_s,
-        command_delay_steps=args.command_delay_steps,
-        source_dropout=args.source_dropout,
-        telemetry_features={name: len(scales[name]) for name in names},
-        mask_fraction=args.mask_fraction,
-        max_targets=args.max_targets,
-        seed=args.seed,
-        exposures=[(str(path), wind) for path, wind in records],
-    )
-
-    start_epoch = 0
-    if args.resume:
-        saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        if (
-            encoder_training_settings(saved["settings"]) != encoder_training_settings(settings)
-            or not torch.equal(
-                saved["pretrainer"]["registered_pupil"],
-                torch.as_tensor(pupil).float(),
-            )
-        ):
-            raise ValueError("Checkpoint and requested training configuration or pupil differ")
-        saved_opts = saved.get("optimizers")
-        if not isinstance(saved_opts, dict) or not {"muon", "adamw"}.issubset(saved_opts):
-            raise ValueError(
-                "Checkpoint is missing hybrid Muon/AdamW 'optimizers' states; "
-                "legacy single-optimizer pretraining checkpoints are incompatible"
-            )
-        trainer.load_state_dict(saved["pretrainer"])
-        muon.load_state_dict(saved_opts["muon"])
-        adamw.load_state_dict(saved_opts["adamw"])
-        start_epoch = saved["epoch"]
-        del saved
-
-    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    last_state: dict[str, Any] = dict(epoch=start_epoch, settings=settings)
-    for epoch in range(start_epoch, args.epochs):
-        order = torch.randperm(
-            len(records),
-            generator=torch.Generator().manual_seed(args.seed + epoch),
+    distributed, rank, local_rank, world_size, device = setup_distributed(args.device)
+    main_process = is_main_process(rank)
+    try:
+        if device.type == "mps":
+            check_mps_bf16()
+        use_bf16 = device.type == "mps" or (
+            device.type == "cuda" and torch.cuda.is_bf16_supported()
         )
-        totals: Counter[str] = Counter()
-        counts: Counter[str] = Counter()
-        for index in order.tolist():
-            path, speed = records[index]
-            frames = exposure_frames(path, pupil, args.cadence_s).to(device)
-            readings = exposure_readings(
-                path,
-                names,
-                cfg.modes,
-                frames.shape[1],
-                cadence_s=args.cadence_s,
-                delay_steps=args.command_delay_steps,
-            )
-            commands = batch_tensor(readings.pop("dm")[0], device)
-            telemetry = {
-                name: (batch_tensor(values, device), batch_tensor(times, device))
-                for name, (values, times) in readings.items()
-            }
-            seed = args.seed + epoch * len(records) + index
-            generator = torch.Generator(device=device).manual_seed(seed)
-            backend = nullcontext()
-            if device.type == "cuda":
-                from torch.nn.attention import SDPBackend, sdpa_kernel
+        grad_accum = (
+            int(raw_grad_accum)
+            if raw_grad_accum is not None
+            else max(1, math.ceil(16 / world_size))
+        )
 
-                backend = sdpa_kernel([
-                    SDPBackend.FLASH_ATTENTION,
-                    SDPBackend.EFFICIENT_ATTENTION,
-                    SDPBackend.CUDNN_ATTENTION,
-                ])
-            for optimizer in optimizers:
-                optimizer.zero_grad(set_to_none=True)
-            with backend, torch.autocast(
-                device.type,
-                dtype=torch.bfloat16,
-                enabled=device.type == "cuda" and torch.cuda.is_bf16_supported(),
+        torch.manual_seed(args.seed)
+        overrides = {
+            k: v
+            for k, v in vars(args).items()
+            if k in ("dim", "heads", "encoder_pairs") and v is not None
+        }
+        cfg = ExposureConfig(**overrides, encoder_attention=args.encoder_attention)
+        scales = training_scales(
+            records,
+            names,
+            cfg.modes,
+            cadence_s=args.cadence_s,
+            delay_steps=args.command_delay_steps,
+        )
+        adapters = {
+            name: TelemetryAdapter(len(scales[name]), cfg.dim, target_scale=scales[name])
+            for name in names
+        }
+        science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+        base_trainer = TubeMaskPretrainer(science, command_scale=scales["dm"]).to(device).train()
+        del science
+
+        forward_model: torch.nn.Module = base_trainer
+        if distributed:
+            if device.type == "cuda":
+                forward_model = DDP(
+                    base_trainer,
+                    device_ids=[local_rank],
+                    output_device=local_rank,
+                    find_unused_parameters=True,
+                )
+            else:
+                forward_model = DDP(base_trainer, find_unused_parameters=True)
+
+        muon, adamw = build_pretrainer_optimizers(
+            base_trainer,
+            lr=lr,
+            weight_decay=weight_decay,
+        )
+        settings = dict(
+            objective="multimae-v1",
+            config=asdict(cfg),
+            pitch_m=args.subaperture_pitch_m,
+            cadence_s=args.cadence_s,
+            command_delay_steps=args.command_delay_steps,
+            source_dropout=args.source_dropout,
+            telemetry_features={name: len(scales[name]) for name in names},
+            mask_fraction=args.mask_fraction,
+            max_targets=args.max_targets,
+            seed=args.seed,
+            exposures=[(str(path), wind) for path, wind in records],
+        )
+
+        steps_per_epoch = math.ceil(len(records) / world_size)
+        updates_per_epoch = math.ceil(steps_per_epoch / grad_accum)
+        total_updates = updates_per_epoch * int(args.epochs)
+        _, cooldown_start = psfr_schedule_bounds(
+            total_updates,
+            schedule=schedule_mode,
+            warmup_fraction=warmup_fraction,
+            cooldown_fraction=cooldown_fraction,
+        )
+
+        stable_path = companion_checkpoint_path(checkpoint_path, "stable")
+        best_path = companion_checkpoint_path(checkpoint_path, "best")
+
+        start_epoch = 0
+        global_step = 0
+        best_val_loss = math.inf
+        saved_stable = False
+
+        if args.resume:
+            saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if (
+                encoder_training_settings(saved["settings"]) != encoder_training_settings(settings)
+                or not torch.equal(
+                    saved["pretrainer"]["registered_pupil"],
+                    torch.as_tensor(pupil).float(),
+                )
             ):
-                result = trainer(
-                    frames,
-                    speed,
-                    dm_commands=commands,
-                    telemetry=telemetry,
-                    source_dropout=args.source_dropout,
+                raise ValueError("Checkpoint and requested training configuration or pupil differ")
+            saved_opts = saved.get("optimizers")
+            if not isinstance(saved_opts, dict) or not {"muon", "adamw"}.issubset(saved_opts):
+                raise ValueError(
+                    "Checkpoint is missing hybrid Muon/AdamW 'optimizers' states; "
+                    "legacy single-optimizer pretraining checkpoints are incompatible"
+                )
+            adamw_state = saved_opts["adamw"]
+            adamw_groups = adamw_state.get("param_groups") if isinstance(adamw_state, dict) else None
+            if not isinstance(adamw_groups, list) or len(adamw_groups) != 2:
+                raise ValueError(
+                    "Checkpoint 'adamw' state must contain 2 parameter groups (decay and no_decay); "
+                    "legacy single-group AdamW pretraining checkpoints are incompatible"
+                )
+            base_trainer.load_state_dict(saved["pretrainer"])
+            muon.load_state_dict(saved_opts["muon"])
+            adamw.load_state_dict(adamw_state)
+            optimizer_to_device(muon, device)
+            optimizer_to_device(adamw, device)
+            start_epoch = int(saved["epoch"])
+            global_step = int(saved.get("global_step", start_epoch * updates_per_epoch))
+            best_val_loss = float(saved.get("best_val_loss", math.inf))
+            saved_stable = bool(saved.get("saved_stable", False)) and (
+                global_step >= cooldown_start
+            )
+            del saved
+
+        if distributed:
+            dist.barrier()
+
+        def _make_state(epoch_value: int) -> dict[str, Any]:
+            return dict(
+                epoch=epoch_value,
+                global_step=global_step,
+                best_val_loss=best_val_loss,
+                saved_stable=saved_stable,
+                schedule=dict(
+                    mode=schedule_mode,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    clip_grad=clip_grad,
+                    grad_accum=grad_accum,
+                    warmup_fraction=warmup_fraction,
+                    cooldown_fraction=cooldown_fraction,
+                    min_lr_ratio=min_lr_ratio,
+                    total_updates=total_updates,
+                ),
+                settings=settings,
+                pretrainer=base_trainer.state_dict(),
+                encoder=base_trainer.encoder.state_dict(),
+                optimizers={"muon": muon.state_dict(), "adamw": adamw.state_dict()},
+            )
+
+        last_state: dict[str, Any] = dict(
+            epoch=start_epoch,
+            global_step=global_step,
+            best_val_loss=best_val_loss,
+            settings=settings,
+        )
+        source_keys = sorted({"spots", "dm", *names})
+
+        for epoch in range(start_epoch, args.epochs):
+            forward_model.train()
+            order = torch.randperm(
+                len(records),
+                generator=torch.Generator().manual_seed(args.seed + epoch),
+            ).tolist()
+            if world_size > 1:
+                padded_len = steps_per_epoch * world_size
+                padded_order = (order * math.ceil(padded_len / len(order)))[:padded_len]
+                rank_indices = padded_order[rank::world_size]
+            else:
+                rank_indices = order
+
+            totals: Counter[str] = Counter()
+            counts: Counter[str] = Counter()
+            last_muon_norm = 0.0
+            last_adamw_norm = 0.0
+            last_lr = lr
+
+            for window_start in range(0, len(rank_indices), grad_accum):
+                if (
+                    schedule_mode == "wsd"
+                    and not saved_stable
+                    and 0 < cooldown_start < total_updates
+                    and global_step >= cooldown_start
+                ):
+                    saved_stable = True
+                    if main_process:
+                        _atomic_save_checkpoint(_make_state(epoch), stable_path)
+                    if distributed:
+                        dist.barrier()
+
+                window = rank_indices[window_start : window_start + grad_accum]
+                k_window = len(window)
+                zero_optimizers(muon, adamw)
+
+                for micro_idx, index in enumerate(window):
+                    is_last_micro = micro_idx == k_window - 1
+                    sync_ctx = (
+                        forward_model.no_sync()
+                        if (isinstance(forward_model, DDP) and not is_last_micro)
+                        else nullcontext()
+                    )
+                    path, speed = records[index]
+                    frames, commands, telemetry = _load_exposure_inputs(
+                        path,
+                        pupil,
+                        names,
+                        cfg.modes,
+                        args.cadence_s,
+                        args.command_delay_steps,
+                        device,
+                    )
+                    step_seed = (
+                        args.seed
+                        + epoch * (steps_per_epoch * world_size)
+                        + (window_start + micro_idx) * world_size
+                        + rank
+                    )
+                    generator = torch.Generator(device=device).manual_seed(step_seed)
+                    with sync_ctx:
+                        with _sdpa_backend_context(device), torch.autocast(
+                            device.type,
+                            dtype=torch.bfloat16,
+                            enabled=use_bf16,
+                        ):
+                            result = forward_model(
+                                frames,
+                                speed,
+                                dm_commands=commands,
+                                telemetry=telemetry,
+                                source_dropout=args.source_dropout,
+                                subaperture_pitch_m=args.subaperture_pitch_m,
+                                cadence_s=args.cadence_s,
+                                mask_fraction=args.mask_fraction,
+                                max_targets=args.max_targets,
+                                generator=generator,
+                            )
+                        scaled_loss = result["loss"] / float(k_window)
+                        scaled_loss.backward()
+
+                    for name, value in result["losses"].items():
+                        totals[name] += float(value.item())
+                        counts[name] += 1
+
+                last_lr = psfr_schedule_lr(
+                    global_step,
+                    total_updates,
+                    lr=lr,
+                    schedule=schedule_mode,
+                    warmup_fraction=warmup_fraction,
+                    cooldown_fraction=cooldown_fraction,
+                    min_lr_ratio=min_lr_ratio,
+                    warn_on_cosine=False,
+                )
+                set_all_lrs(last_lr, muon, adamw)
+                last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
+                    muon,
+                    adamw,
+                    max_norm=clip_grad,
+                )
+                muon.step()
+                adamw.step()
+                global_step += 1
+
+            reduced_train = _reduce_source_counters(totals, counts, source_keys, device, distributed)
+
+            val_summary = ""
+            improved_best = False
+            if val_records is not None:
+                reduced_val, mean_val_loss = _evaluate_pretrain_validation(
+                    base_trainer,
+                    val_records,
+                    pupil,
+                    names,
+                    cfg.modes,
                     subaperture_pitch_m=args.subaperture_pitch_m,
                     cadence_s=args.cadence_s,
+                    command_delay_steps=args.command_delay_steps,
                     mask_fraction=args.mask_fraction,
+                    source_dropout=args.source_dropout,
                     max_targets=args.max_targets,
-                    generator=generator,
+                    seed=args.seed,
+                    device=device,
+                    use_bf16=use_bf16,
+                    rank=rank,
+                    world_size=world_size,
+                    distributed=distributed,
                 )
-            loss = result["loss"]
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainer.parameters(), 1.0, error_if_nonfinite=True)
-            for optimizer in optimizers:
-                optimizer.step()
-            for name, value in result["losses"].items():
-                totals[name] += value.item()
-                counts[name] += 1
+                if math.isfinite(mean_val_loss) and mean_val_loss < best_val_loss:
+                    best_val_loss = mean_val_loss
+                    improved_best = True
+                val_parts = ", ".join(
+                    f"{name}={loss_sum / cnt:.6g} ({cnt} exposures)"
+                    for name, (loss_sum, cnt) in sorted(reduced_val.items())
+                )
+                val_summary = f" | val MSE: {val_parts} (mean={mean_val_loss:.6g})"
 
-        state = dict(
-            epoch=epoch + 1,
-            settings=settings,
-            pretrainer=trainer.state_dict(),
-            encoder=trainer.encoder.state_dict(),
-            optimizers={"muon": muon.state_dict(), "adamw": adamw.state_dict()},
-        )
-        temporary = checkpoint_path.with_suffix(checkpoint_path.suffix + f".{os.getpid()}.tmp")
-        torch.save(state, temporary)
-        os.replace(temporary, checkpoint_path)
-        last_state = state
-        metrics = ", ".join(
-            f"{name}={totals[name] / counts[name]:.6g} ({counts[name]} exposures)"
-            for name in sorted(counts)
-        )
-        print(f"Epoch {epoch + 1} masked reconstruction MSE: {metrics}", flush=True)
+            if (
+                schedule_mode == "wsd"
+                and not saved_stable
+                and 0 < cooldown_start < total_updates
+                and global_step == cooldown_start
+            ):
+                saved_stable = True
+                if main_process:
+                    _atomic_save_checkpoint(_make_state(epoch + 1), stable_path)
 
-    return last_state
+            state = _make_state(epoch + 1)
+            if main_process:
+                _atomic_save_checkpoint(state, checkpoint_path)
+                if improved_best:
+                    _atomic_save_checkpoint(state, best_path)
+                metrics = ", ".join(
+                    f"{name}={loss_sum / cnt:.6g} ({cnt} exposures)"
+                    for name, (loss_sum, cnt) in sorted(reduced_train.items())
+                )
+                print(
+                    f"Epoch {epoch + 1} masked reconstruction MSE: {metrics}{val_summary} "
+                    f"[lr={last_lr:.3e}, muon_grad={last_muon_norm:.3g}, adamw_grad={last_adamw_norm:.3g}]",
+                    flush=True,
+                )
+            if distributed:
+                dist.barrier()
+            last_state = state
+
+        return last_state
+    finally:
+        cleanup_distributed(distributed)
 
 
 def run_psfr_profile(args: Any) -> dict[str, Any]:
@@ -272,7 +646,8 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     pupil = torch.ones(side, side)
     pupil[0, 0] = 0
     model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
-    optimizers = build_exposure_optimizers(model)
+    muon, adamw = build_exposure_optimizers(model)
+    optimizers = (muon, adamw)
     use_bf16 = args.mps_bf16 or (args.cluster_profile and torch.cuda.is_bf16_supported())
 
     frames = torch.rand(1, t, cfg.frame_size, cfg.frame_size, device=device)
@@ -288,30 +663,24 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     if args.cluster_profile:
         torch.cuda.reset_peak_memory_stats()
     last_loss = math.nan
-    norm = torch.tensor(0.0)
+    last_muon_norm = 0.0
+    last_adamw_norm = 0.0
     for step in range(args.steps + 2):
         if synchronize is not None:
             synchronize()
         start = time.perf_counter()
-        for optimizer in optimizers:
-            optimizer.zero_grad(set_to_none=True)
+        zero_optimizers(muon, adamw)
         backend = nullcontext()
         if args.cluster_profile:
             # A dense 104,000-token score matrix can exceed the memory of an entire GPU.
-            from torch.nn.attention import SDPBackend, sdpa_kernel
-
-            backend = sdpa_kernel([
-                SDPBackend.FLASH_ATTENTION,
-                SDPBackend.EFFICIENT_ATTENTION,
-                SDPBackend.CUDNN_ATTENTION,
-            ])
+            backend = _sdpa_backend_context(device)
         with backend, torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
             output = model(frames, commands, queries)
         loss = sum(supervised_losses(output, phase, stamp, model.pupil, phase_rms=1.0))
         if args.consistency:
             loss = loss + 0.1 * model.on_axis_consistency(output, queries)
         loss.backward()
-        norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
         for optimizer in optimizers:
             optimizer.step()
         if synchronize is not None:
@@ -343,7 +712,9 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         parameters=sum(p.numel() for p in model.parameters()),
         median_seconds=statistics.median(seconds),
         last_loss=last_loss,
-        last_grad_norm=norm.item(),
+        last_grad_norm=math.hypot(last_muon_norm, last_adamw_norm),
+        last_muon_grad_norm=last_muon_norm,
+        last_adamw_grad_norm=last_adamw_norm,
     )
     if args.encoder_attention == "omega":
         report["register_only_stages_one_based"] = [i + 1 for i in model.encoder.register_stages]
@@ -364,6 +735,7 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
 
 __all__ = [
     "check_mps_bf16",
+    "companion_checkpoint_path",
     "encoder_training_settings",
     "run_psfr_pretrain",
     "run_psfr_profile",
