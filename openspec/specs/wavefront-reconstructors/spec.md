@@ -40,27 +40,10 @@ Both `vit` and `unet` models MUST preserve exact parameter and persistent-buffer
 - **WHEN** `load_state_dict(..., strict=True)` is called on a `unet` model using a `model` state dictionary saved by the SPIE 2026 training pipeline
 - **THEN** all parameters and persistent buffers load with zero missing or unexpected keys
 
-### Requirement: Thresholded weighted center-of-gravity slope estimation
-The MAP slope estimator SHALL subtract per-subaperture border-pixel mean background, apply threshold `T_k = 3 * sigma_RON + 0.05 * max(I_sub)` with default `sigma_RON = 1.6 e-/pix`, weight intensities by a unit-flux multi-frame reference template `I_ref`, and output active-subaperture local centroid shifts `[B, N_valid, 2]` in pixels with default slope response `gamma_s = 1`.
-
-#### Scenario: Active-subaperture slope extraction
-- **WHEN** unstandardized detector frames of shape `[B, 8*N_subap, 8*N_subap]` or `[B, 1, 8*N_subap, 8*N_subap]` are passed to the calibrated TWCoG estimator
-- **THEN** it returns finite `(dx, dy)` pixel displacements of shape `[B, N_valid, 2]` restricted to active subapertures without duplicate buffer registrations
-
-### Requirement: Modal MAP linear reconstruction with TWCoG and CRLB covariances
-The `map_twcog` and `map_crlb` reconstructors SHALL calibrate a `[2*N_valid, 1000]` interaction matrix `D` over up to 20,000 samples via chunked Weighted Least Squares and solve `(D^T C_eta^-1 D + C_a^-1) a = D^T C_eta^-1 s` per batch to output `[B, 1, 320, 320]` OPD maps in `um` on `cpu`, `mps`, or `cuda`, using analytical TWCoG covariance for `map_twcog` and Fisher CRLB covariance for `map_crlb`, with optional calibration caching.
-
-#### Scenario: Batched MAP phase reconstruction on any supported device
-- **WHEN** `map_twcog` or `map_crlb` evaluates a batch of detector frames on `cpu`, `mps`, or `cuda`
-- **THEN** it returns modal coefficients `[B, 1000]` and reconstructed OPD maps `[B, 1, 320, 320]` in micrometers with outside-pupil pixels equal to `0.0`
-
-#### Scenario: Cached MAP calibration reload
-- **WHEN** a MAP calibration cache file containing the reference template and interaction matrix `D` is provided and exists on disk
-- **THEN** `map_twcog` or `map_crlb` initializes directly from the cached tensors without iterating through the 20,000 calibration samples
-
-### Requirement: Unified four-model selection and removal of legacy sparse prototype
-The model registry SHALL expose exactly four single-frame reconstructor identifiers (`vit`, `unet`, `map_twcog`, `map_crlb`) and MUST NOT include the legacy sparse-query `SHViT` prototype or sparse-query fallback paths.
+### Requirement: Deep-learning single-frame model registry
+The single-frame model registry SHALL expose strictly the two neural reconstructor identifiers `("vit", "unet")` mapping `[B, 1, 8*N_subap, 8*N_subap]` standardized SHWFS frames (`N_subap` in `{8, 16, 20, 32}`) to `[B, 1, 320, 320]` OPD maps in `um` at `lambda_WFS = 0.658 um`, and MUST reject linear (`map_twcog`, `map_crlb`), legacy (`shvit`), or unused `subap_mask` arguments.
 
 #### Scenario: Constructing each supported reconstructor by identifier
-- **WHEN** a caller requests a model with identifier in `{vit, unet, map_twcog, map_crlb}`
-- **THEN** the factory constructs the corresponding reconstructor with consistent `[B, 1, 320, 320]` OPD output semantics, and rejects unsupported model identifiers with a validation error
+- **GIVEN** a `320 x 320` Subaru pupil amplitude map (`D = 7.92223 m`) and standardized input frames `[B, 1, 8*N_subap, 8*N_subap]`
+- **WHEN** a caller requests a model in `("vit", "unet")` versus a removed identifier in `("map_twcog", "map_crlb", "shvit")` or passes `subap_mask`
+- **THEN** `"vit"` and `"unet"` return finite `[B, 1, 320, 320]` OPD predictions in `um` masked to `0.0` outside the pupil (`atol=0`), while removed model names raise `ValueError` and `subap_mask` raises `TypeError`

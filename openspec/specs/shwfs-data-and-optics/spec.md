@@ -6,31 +6,21 @@ Defines WebDataset shard decoding, dynamic detector-frame standardization, optic
 
 ## Requirements
 
-### Requirement: Dual-schema WebDataset sample decoding
-The data pipeline SHALL decode single-frame Shack-Hartmann WebDataset samples containing `uint16` detector frames of shape `[8*N_subap, 8*N_subap]` for `N_subap` in `{8, 16, 20, 32}` and `float32` ground-truth phase maps of shape `[1, 320, 320]`, returning `float32` tensors shaped `[1, 8*N_subap, 8*N_subap]` and `[1, 320, 320]` for both 2-field (`frame.npy`, `phase.npy`) and 3-field (`frame.npy`, `signal_frame.npy`, `phase.npy`) shards.
+### Requirement: Standardized two-tuple WebDataset sample loading
+Single-frame WebDataset loaders SHALL decode `frame.npy` (`uint16`, `[8*N_subap, 8*N_subap]` for `N_subap` in `{8, 16, 20, 32}`) and `phase.npy` (`float32`, `[1, 320, 320]` in `rad` at `lambda_WFS = 0.658 um`) directly inside the loader pipeline into `float32` 2-tuples `(frame, phase)` shaped `[B, 1, 8*N_subap, 8*N_subap]` and `[B, 1, 320, 320]`, ignoring extra shard keys and omitting standalone `decoding` or 3-tuple triplet interfaces.
 
-#### Scenario: Standard pair decoding on 2-field and 3-field shards
-- **WHEN** a training, validation, or RMSE/KL-variance loader reads either a 2-field shard (`frame.npy`, `phase.npy`) or a 3-field shard (`frame.npy`, `signal_frame.npy`, `phase.npy`)
-- **THEN** the decoder yields a 2-tuple `(frame, phase)` of `float32` tensors shaped `[B, 1, 8*N_subap, 8*N_subap]` and `[B, 1, 320, 320]` without unpacking errors
+#### Scenario: Pair loading across 2-field and legacy 3-field shards and rejection of 3-tuple transforms
+- **GIVEN** WebDataset `.tar` shards containing `(frame.npy, phase.npy)` with or without an extra `signal_frame.npy` entry
+- **WHEN** a training, validation, or evaluation loader reads the shard or `TupleTransform` is called on a non-2-tuple sample
+- **THEN** the loader yields standardized `float32` 2-tuples `(frame, phase)` shaped `[B, 1, 8*N_subap, 8*N_subap]` and `[B, 1, 320, 320]` in `um` (`atol=1e-6`), `TupleTransform` raises `ValueError` on non-2-tuple inputs, and `ultimate_project.data` exposes no `decoding`, `decode_pair`, `decode_triplet`, or `build_linear_*` symbols
 
-#### Scenario: Triplet decoding for noise-decomposition evaluation
-- **WHEN** the noise-test loader reads a 3-field shard containing `frame.npy`, `signal_frame.npy`, and `phase.npy`
-- **THEN** the decoder yields a 3-tuple `(frame, signal_frame, phase)` with matching spatial shapes and preprocessing applied to both `frame` and `signal_frame`
-
-#### Scenario: Missing signal-only frame during noise-test decoding
-- **WHEN** the noise-test triplet decoder is invoked on a 2-field shard that lacks `signal_frame.npy`
-- **THEN** the loader raises a descriptive error identifying that `signal_frame.npy` is required for `noisetest` evaluation
-
-### Requirement: Dynamic detector-frame standardization
-Deep-learning data loaders MUST parse training-split mean and standard deviation values dynamically at loader construction time from a specified statistics file rather than binding module-import-time global constants, while linear reconstructor loaders MUST preserve unstandardized detector counts in ADU/electrons.
+### Requirement: Per-loader detector-frame standardization
+Single-frame WebDataset loaders MUST parse training-split mean and standard deviation (`std > 0`, in detector ADU/electrons) dynamically at loader construction time from a specified `wds_stats.txt` file and normalize detector frames via `(frame - mean) / std` in `float32` (`zero mean, unit variance` within `atol=1e-6` on matching statistics) without module-import-time global constants.
 
 #### Scenario: Distinct dataset statistics across subaperture configurations
-- **WHEN** two deep-learning loaders are constructed in the same Python process with different `wds_stats.txt` files (`Mean: <m1>, Std: <s1>` and `Mean: <m2>, Std: <s2>`)
-- **THEN** each loader normalizes its detector frames (`(frame - mean) / std`) using its own parsed `(mean, std)` values without cross-contamination
-
-#### Scenario: Unstandardized frames for MAP linear calibration and inference
-- **WHEN** a calibration or evaluation loader is constructed for `map_twcog` or `map_crlb`
-- **THEN** detector frames (`frame` and `signal_frame`) are converted to `float32` without mean/std standardization while ground-truth phases are converted to OPD in micrometers
+- **GIVEN** two `wds_stats.txt` files `Mean: <m1>, Std: <s1>` and `Mean: <m2>, Std: <s2>` with `(m1, s1) != (m2, s2)`
+- **WHEN** two single-frame WebDataset loaders are constructed in the same Python process
+- **THEN** each loader normalizes its detector frames via `(frame - mean) / std` in `float32` (`atol=1e-6`) using strictly its own `(mean, std)` values without cross-contamination
 
 ### Requirement: Radian-to-micron OPD target conversion
 Sample target transforms MUST convert stored ground-truth phase values from radians at the effective Shack-Hartmann wavelength (`lambda_WFS = 0.658 um`) to optical path difference (OPD) in micrometers via `OPD_um = phase_rad * (0.658 / (2 * pi))` in `float32` precision.
