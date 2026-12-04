@@ -68,15 +68,22 @@ The PSF decoder SHALL map `[B, Q, 3]` `(x_arcsec, y_arcsec, wavelength_nm)` quer
 - **THEN** predicted `[B, Q, 128, 128]` PSF stamps strictly change (`max abs diff > 0`) and the learned DM command key-slot embeddings receive finite non-zero gradients (`abs().max() > 0`)
 
 ### Requirement: Hybrid Muon and AdamW optimizer partitioning
-Optimizer group construction SHALL assign hidden 2D `Linear` weight matrices inside all exposure-encoder blocks, phase-decoder blocks, PSF-decoder cross-attention blocks, and MultiMAE pretraining cross-attention blocks (spot and telemetry source heads) to `Muon` (`match_rms_adamw`), and SHALL assign input/key/query embeddings, norms, LayerScale, registers, and phase/PSF/pretraining readout heads to `AdamW` without overlap or omission, persisting both optimizer states on resume.
+Closed-loop optimizer setup SHALL route hidden 2D linear weights inside encoder, phase, PSF, and MultiMAE cross-attention blocks to `Muon` (`match_rms_adamw`), split remaining parameters into two `AdamW` groups—decayed non-block linear/conv weights versus zero-decay norms, `LayerScale`, positional gains, biases, and register/slot/type/query tokens—without overlap or omission, clip `Muon` and `AdamW` gradient norms independently, and persist both states.
 
 #### Scenario: Disjoint and complete parameter partitioning across encoder and both decoders
-- **WHEN** optimizer parameter groups are constructed for the full exposure transformer
-- **THEN** hidden 2D `Linear` weight matrices inside all encoder blocks, phase-decoder blocks, and PSF-decoder cross-attention blocks are assigned to `Muon`, while input/key/query embeddings, norms, LayerScale, registers, and phase/PSF output heads are assigned to `AdamW` with zero parameter overlap or omission
+- **GIVEN** a closed-loop exposure transformer (`[B, T, 224, 224]` SHWFS frames in `electrons` at `700 nm`, `[B, T, 702]` DM commands, `[B, Q, 3]` queries in `arcsec, arcsec, nm`) with optional auxiliary telemetry streams
+- **WHEN** exposure optimizer parameter groups are constructed with learning rate `lr` (`2e-4` default) and weight decay `wd` (`0.05` default)
+- **THEN** hidden 2D linear weights inside all encoder, phase-decoder, and PSF-decoder transformer blocks belong to `Muon` (`lr=lr, momentum=0.95, nesterov=True, weight_decay=wd, adjust_lr_fn="match_rms_adamw"`), non-block `2D` linear and `4D` `7 x 7` patch-convolution weights belong to `AdamW` group `0` (`lr=lr, betas=(0.9, 0.95), weight_decay=wd`), all `RMSNorm` gains, `LayerScale` gates, `0D` spatial positional gains (`1.0`), biases, and `3D`/`4D` broadcast register/slot/modality tokens belong to `AdamW` group `1` (`lr=lr, betas=(0.9, 0.95), weight_decay=0.0`), and the three sets partition all trainable parameters with zero overlap or omission
+
+#### Scenario: Independent per-pool gradient norm clipping isolates readout spikes from encoder momentum
+- **GIVEN** finite gradients on both `Muon` block matrices and `AdamW` readout parameters where `AdamW` readout gradients have Euclidean norm `50.0` and `Muon` block gradients have Euclidean norm `0.5`
+- **WHEN** closed-loop gradient norm clipping executes with maximum norm `1.0` (`error_if_nonfinite=True`)
+- **THEN** `AdamW` gradients are scaled to Euclidean norm `1.0` (`atol=1e-5`), `Muon` gradients remain un-attenuated at Euclidean norm `0.5` (`rtol=1e-6, atol=1e-6`), both pre-clip norms `(0.5, 50.0)` are returned, and any `NaN`/`Inf` gradient in either pool raises `RuntimeError` before stepping
 
 #### Scenario: Disjoint and complete hybrid optimizer partitioning and resume state in MultiMAE pretraining
-- **WHEN** pretraining optimizer parameter groups are constructed for a MultiMAE pretrainer (including DM and optional auxiliary source heads) and saved across a `--resume` checkpoint boundary
-- **THEN** hidden 2D `Linear` weight matrices inside encoder frame/exchange blocks, the spot cross-attention block, and every telemetry source head cross-attention block are assigned to `Muon` (`lr=2e-4, momentum=0.95, weight_decay=0.05, adjust_lr_fn="match_rms_adamw"`), all remaining trainable parameters are assigned to `AdamW` (`lr=2e-4, betas=(0.9, 0.95), weight_decay=0.05`) with zero overlap or omission, and checkpoint save/resume restores both optimizer states cleanly
+- **GIVEN** a MultiMAE pretrainer (including `702`-mode DM and optional auxiliary source heads) saved at an epoch boundary and resumed via `--resume`
+- **WHEN** `--resume` loads a valid `2`-group `AdamW` + `Muon` checkpoint versus a legacy `1`-group `AdamW` checkpoint
+- **THEN** valid checkpoints restore `Muon` and both `AdamW` (`decay` and `no_decay`) states cleanly with bitwise-continuous updates (`rtol=0, atol=0`), whereas checkpoints with missing hybrid keys or a `1`-group `AdamW` state raise `ValueError` before training starts
 
 ### Requirement: Fraunhofer on-axis propagation and physical conservation laws
 The optical propagator SHALL reject non-2D, non-finite, negative, or all-zero `pupil` arrays and map `[B, T, 256, 256]` J-band phase (`1250 nm` `rad`) and `[B]` `wavelength_nm` (`>= float32`) to `[B, 128, 128]` step-mean stamps by scaling phase by `1250.0 / wavelength_nm`, evaluating a `512 x 512` 2D FFT of `pupil * exp(+i * angle)` (`0.5 * lambda / D`), `fftshift`-centering, normalizing full-grid intensity to unit sum before cropping `[192:320, 192:320]`, and averaging over `T`.
@@ -162,3 +169,28 @@ The closed-loop exposure transformer (`[B, T, 224, 224]` `electrons` at `700 nm`
 - **GIVEN** a fixed RNG seed and synthetic `[B, T, 28, 28]` `electrons`, `[B, T, M]` applied DM commands, `[32, 32]` calibrated pupil amplitude, and `[B, Q, 3]` `1250/2200 nm` field queries
 - **WHEN** `PSFReconstructionTransformer` and `TubeMaskPretrainer` are instantiated via `ultimate_project.models` versus via the thin root `dev.py` notebook and evaluated on identical inputs
 - **THEN** `state_dict()` key sets and tensor shapes match exactly, encoded memories, `phase_j_rad`, `psf` stamps, `512 x 512` Fraunhofer propagation outputs (preserving Parseval unit-flux conservation and piston invariance), and supervised/pretraining losses match bitwise (`rtol=0, atol=0`), and all four `dev.py` smoke checks plus `1, 3, 12`-pair `interleaved` and `omega` attention schedule traces pass under `pytest`
+
+### Requirement: Warmup-stable-decay scheduling and pre-cooldown checkpoint branching
+Closed-loop learning-rate scheduling SHALL default to warmup-stable-decay (`wsd`: `5%` linear warmup, `75%` constant peak plateau, and `20%` `1 - sqrt(t)` cooldown to `0.1 * lr`), emit a `UserWarning` when `cosine` decay is selected, apply identical scheduled rates across `Muon` and both `AdamW` groups, and atomically save a pre-cooldown `.stable.pt` checkpoint before entering `wsd` cooldown.
+
+#### Scenario: Analytical WSD warmup, stable plateau, and 1-minus-sqrt cooldown trajectory
+- **GIVEN** peak learning rate `lr = 2e-4`, `warmup_fraction = 0.05`, `cooldown_fraction = 0.20`, and `min_lr_ratio = 0.1` (`lr_min = 2e-5`) over `100` total optimizer updates
+- **WHEN** the `wsd` schedule is evaluated across updates `0..99`
+- **THEN** learning rates ramp linearly over the `5`-step warmup to `2e-4`, hold exactly `2e-4` (`atol=0`) across the `75`-step stable plateau while preserving `weight_decay = 0.0` on `AdamW` group `1`, follow `2e-5 + (2e-4 - 2e-5) * (1 - sqrt(tau))` (`atol=1e-10`) across the `20`-step cooldown ending at `2e-5`, and write an atomic `<checkpoint>.stable.pt` snapshot prior to the first cooldown step
+
+#### Scenario: Explicit UserWarning on cosine schedule selection
+- **WHEN** closed-loop schedule configuration or `psfr pretrain --schedule cosine` is invoked
+- **THEN** a `UserWarning` is emitted explaining fixed-horizon coupling relative to `wsd`, and learning rates follow `5%` linear warmup followed by cosine annealing down to `min_lr_ratio * lr`
+
+### Requirement: Multi-exposure accumulation, distributed pretraining, and realization-disjoint validation
+Closed-loop MultiMAE pretraining SHALL accumulate exposures across `--grad-accum` microsteps (scaling partial tail windows by their exact microstep count) across `cpu`, validated `mps` `bfloat16`, and single- or multi-GPU `cuda` DDP, reject `--val-manifest` splits sharing any exposure path or `meta.json` `run_id` with training, and save `.best.pt` on deterministic held-out masked MSE improvement.
+
+#### Scenario: Exact gradient scaling on non-divisible partial accumulation tail windows
+- **GIVEN** `5` miniature SPECULA exposures (`2 ms` cadence, `0.24757 m` pitch, `electrons` and `1`-step delayed DM modes) trained with `--grad-accum 2` (`2` full windows of `2` exposures and `1` tail window of `1` exposure)
+- **WHEN** accumulated gradients on the `1`-exposure tail window are compared against a standalone `1`-exposure `--grad-accum 1` backward pass from identical weights and RNG seed
+- **THEN** parameter gradients across both `Muon` and `AdamW` pools match within `float32` tolerance (`rtol=1e-6, atol=1e-6`) without `1 / 2` under-scaling, and sparse/dropped optional telemetry sources complete backward synchronization without deadlock
+
+#### Scenario: Fail-fast rejection of shared SPECULA run_id across train and validation manifests
+- **GIVEN** two `0.2 s` (`100`-frame) exposure directories exported from the same `10 s` atmospheric simulation (`meta.json` `run_id == "sim_0042"` in both directories) placed in `train.csv` and `val.csv` respectively
+- **WHEN** `psfr pretrain train.csv --val-manifest val.csv` initializes
+- **THEN** split validation raises `ValueError` naming the overlapping `run_id` before allocating optimizer updates, whereas disjoint `run_id` manifests evaluate deterministic held-out per-source masked MSE each epoch and atomically write `<checkpoint>.best.pt` whenever mean validation MSE improves
