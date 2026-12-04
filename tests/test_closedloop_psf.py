@@ -41,6 +41,7 @@ from ultimate_project.optics import calibrated_amplitude, integrated_on_axis_psf
 from ultimate_project.training import (
     build_exposure_optimizers,
     build_pretrainer_optimizers,
+    clip_psfr_grad_norms,
     normalize_psf_stamps,
     partition_exposure_parameters,
     partition_pretrainer_parameters,
@@ -857,26 +858,33 @@ def test_on_axis_consistency_detached_default_and_undetached_backprop() -> None:
     assert model.psf_decoder.image.weight.grad.abs().max().item() > 0.0
 
 
-def test_optimizer_muon_adamw_disjoint_complete_partition() -> None:
+@pytest.mark.parametrize("device", _available_devices())
+def test_optimizer_muon_adamw_disjoint_complete_partition(device: str) -> None:
+    torch.manual_seed(11)
     cfg = _mini_config(encoder_pairs=2, phase_depth=2, psf_depth=2)
     pupil = torch.ones(32, 32)
     adapter = TelemetryAdapter(3, cfg.dim)
     model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"probe": adapter}
-    )
+    ).to(device)
 
-    muon_params, adamw_params = partition_exposure_parameters(model)
+    muon_params, decay_params, no_decay_params = partition_exposure_parameters(model)
     muon_ids = {id(p) for p in muon_params}
-    adamw_ids = {id(p) for p in adamw_params}
+    decay_ids = {id(p) for p in decay_params}
+    no_decay_ids = {id(p) for p in no_decay_params}
     all_trainable_ids = {id(p) for p in model.parameters() if p.requires_grad}
 
-    # Strict disjointness and 100% parameter coverage.
+    # Strict 3-way disjointness and 100% parameter coverage.
     assert len(muon_params) == len(muon_ids)
-    assert len(adamw_params) == len(adamw_ids)
-    assert muon_ids.isdisjoint(adamw_ids)
-    assert (muon_ids | adamw_ids) == all_trainable_ids
+    assert len(decay_params) == len(decay_ids)
+    assert len(no_decay_params) == len(no_decay_ids)
+    assert muon_ids.isdisjoint(decay_ids)
+    assert muon_ids.isdisjoint(no_decay_ids)
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert (muon_ids | decay_ids | no_decay_ids) == all_trainable_ids
 
-    # Every hidden Linear weight in encoder, phase_decoder.blocks, and psf_decoder.blocks is in Muon.
+    # Every hidden Linear weight in encoder, phase_decoder.blocks, and psf_decoder.blocks is in Muon,
+    # while block biases, RMSNorm weights, and LayerScale gammas are in AdamW no_decay.
     for block in (
         *[b for _, b in model.encoder.attention_schedule()],
         *model.phase_decoder.blocks,
@@ -886,37 +894,148 @@ def test_optimizer_muon_adamw_disjoint_complete_partition() -> None:
             if isinstance(mod, torch.nn.Linear):
                 assert id(mod.weight) in muon_ids
                 if mod.bias is not None:
-                    assert id(mod.bias) in adamw_ids
+                    assert id(mod.bias) in no_decay_ids
+            elif isinstance(mod, torch.nn.RMSNorm):
+                assert id(mod.weight) in no_decay_ids
 
-    # Embeddings, norms, LayerScale, registers, and output heads stay in AdamW.
+    # Non-block Linear & Conv2d weights stay in AdamW group 0 (decay).
     for param in (
         model.encoder.spatial.patch_embed.proj.weight,
+        model.encoder.spatial.pos_embed.proj.weight,
         model.encoder.spatial.command_proj.weight,
+        model.encoder.telemetry_adapters["probe"].projection.weight,
+        model.phase_decoder.query_embed.projection.weight,
+        model.phase_decoder.query_embed.position.proj.weight,
+        model.phase_decoder.phase_head.weight,
+        model.psf_decoder.embed[0].weight,
+        model.psf_decoder.embed[2].weight,
+        model.psf_decoder.spot_pos_embed.proj.weight,
+        model.psf_decoder.image.weight,
+        model.psf_decoder.flux.weight,
+    ):
+        assert id(param) in decay_ids
+
+    # RMSNorm, LayerScale, 0D pos_gain, biases, and 3D/4D register/slot/modality tokens stay in AdamW group 1 (no_decay).
+    for param in (
+        model.encoder.spatial.patch_embed.proj.bias,
+        model.encoder.spatial.pos_embed.pos_gain,
+        model.encoder.spatial.command_ids,
         model.encoder.spatial.register_tokens,
         model.encoder.norm.weight,
-        model.phase_decoder.query_embed.projection.weight,
-        model.phase_decoder.phase_head.weight,
-        model.psf_decoder.spot_pos_embed.proj.weight,
+        model.encoder.frame_blocks[0].ls1.gamma,
+        model.phase_decoder.query_embed.position.pos_gain,
+        model.phase_decoder.norm.weight,
+        model.phase_decoder.phase_head.bias,
+        model.psf_decoder.spot_pos_embed.pos_gain,
         model.psf_decoder.spot_type,
         model.psf_decoder.command_key_ids,
         model.psf_decoder.context_type,
         model.psf_decoder.norm.weight,
-        model.psf_decoder.image.weight,
-        model.psf_decoder.flux.weight,
+        model.psf_decoder.image.bias,
+        model.psf_decoder.flux.bias,
     ):
-        assert id(param) in adamw_ids
+        assert id(param) in no_decay_ids
 
     if hasattr(torch.optim, "Muon"):
         muon, adamw = build_exposure_optimizers(model)
+        assert len(muon.param_groups) == 1
         assert len(muon.param_groups[0]["params"]) == len(muon_params)
-        assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
         assert muon.param_groups[0]["lr"] == pytest.approx(2e-4)
         assert muon.param_groups[0]["momentum"] == pytest.approx(0.95)
+        assert muon.param_groups[0]["nesterov"] is True
         assert muon.param_groups[0]["weight_decay"] == pytest.approx(0.05)
         assert muon.param_groups[0]["adjust_lr_fn"] == "match_rms_adamw"
+
+        assert len(adamw.param_groups) == 2
+        assert len(adamw.param_groups[0]["params"]) == len(decay_params)
+        assert len(adamw.param_groups[1]["params"]) == len(no_decay_params)
         assert adamw.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert adamw.param_groups[1]["lr"] == pytest.approx(2e-4)
         assert adamw.param_groups[0]["betas"] == (0.9, 0.95)
+        assert adamw.param_groups[1]["betas"] == (0.9, 0.95)
         assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+        assert adamw.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+
+        # With exact zero gradients, AdamW group 1 (no_decay) experiences bitwise zero shrinkage,
+        # while non-zero weights in group 0 (decay) shrink by (1 - lr * weight_decay).
+        with torch.no_grad():
+            model.psf_decoder.flux.bias.fill_(1.25)
+        before_no_decay = [p.detach().clone() for p in no_decay_params]
+        before_cmd_proj = model.encoder.spatial.command_proj.weight.detach().clone()
+        for p in decay_params + no_decay_params:
+            p.grad = torch.zeros_like(p)
+        adamw.step()
+        for p, orig in zip(no_decay_params, before_no_decay, strict=True):
+            torch.testing.assert_close(p, orig, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(
+            model.encoder.spatial.command_proj.weight,
+            before_cmd_proj * (1.0 - 2e-4 * 0.05),
+            rtol=1e-6,
+            atol=1e-7,
+        )
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_clip_psfr_grad_norms_independent_pools_and_nonfinite_guard(device: str) -> None:
+    torch.manual_seed(23)
+    cfg = _mini_config(encoder_pairs=1, phase_depth=1, psf_depth=1)
+    model = PSFReconstructionTransformer(torch.ones(32, 32), cfg).to(device)
+    muon_params, decay_params, no_decay_params = partition_exposure_parameters(model)
+    adamw_params = decay_params + no_decay_params
+
+    for p in muon_params + adamw_params:
+        p.grad = torch.zeros_like(p)
+
+    # Give Muon pool exact Euclidean norm 0.5 across two block matrices (0.3, 0.4)
+    # and AdamW readout pool exact Euclidean norm 50.0 across image weight & bias (30.0, 40.0).
+    m0 = muon_params[0].grad.view(-1)
+    m1 = muon_params[1].grad.view(-1)
+    m0[0] = 0.3
+    m1[0] = 0.4
+    orig_m0 = muon_params[0].grad.clone()
+    orig_m1 = muon_params[1].grad.clone()
+
+    img_w = model.psf_decoder.image.weight.grad.view(-1)
+    img_b = model.psf_decoder.image.bias.grad.view(-1)
+    img_w[0] = 30.0
+    img_b[0] = 40.0
+
+    muon_norm, adamw_norm = clip_psfr_grad_norms(muon_params, adamw_params, max_norm=1.0)
+    assert muon_norm == pytest.approx(0.5, rel=1e-6, abs=1e-6)
+    assert adamw_norm == pytest.approx(50.0, rel=1e-5, abs=1e-5)
+
+    # Muon gradients remain completely un-attenuated at norm 0.5; AdamW gradients clip to norm 1.0.
+    torch.testing.assert_close(muon_params[0].grad, orig_m0, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(muon_params[1].grad, orig_m1, rtol=1e-6, atol=1e-6)
+    post_muon_sq = sum(float(p.grad.float().square().sum().item()) for p in muon_params if p.grad is not None)
+    post_adamw_sq = sum(float(p.grad.float().square().sum().item()) for p in adamw_params if p.grad is not None)
+    assert post_muon_sq**0.5 == pytest.approx(0.5, rel=1e-6, abs=1e-6)
+    assert post_adamw_sq**0.5 == pytest.approx(1.0, abs=1e-5)
+    assert float(img_w[0].item()) == pytest.approx(0.6, abs=1e-5)
+    assert float(img_b[0].item()) == pytest.approx(0.8, abs=1e-5)
+
+    # Also accepts torch.optim.Optimizer instances directly when Muon is available.
+    if hasattr(torch.optim, "Muon"):
+        muon_opt, adamw_opt = build_exposure_optimizers(model)
+        img_w[0] = 30.0
+        img_b[0] = 40.0
+        mn2, an2 = clip_psfr_grad_norms(muon_opt, adamw_opt, max_norm=1.0)
+        assert mn2 == pytest.approx(0.5, rel=1e-6, abs=1e-6)
+        assert an2 == pytest.approx(50.0, rel=1e-5, abs=1e-5)
+
+    # Invalid max_norm rejected.
+    for bad_max in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="max_norm"):
+            clip_psfr_grad_norms(muon_params, adamw_params, max_norm=bad_max)  # type: ignore[arg-type]
+
+    # NaN or Inf in either pool raises RuntimeError even when max_norm == 0.0 (unbounded finite check).
+    m0[0] = float("nan")
+    with pytest.raises(RuntimeError):
+        clip_psfr_grad_norms(muon_params, adamw_params, max_norm=1.0)
+    m0[0] = 0.3
+    img_w[0] = float("inf")
+    with pytest.raises(RuntimeError):
+        clip_psfr_grad_norms(muon_params, adamw_params, max_norm=0.0)
 
 
 def test_pretrain_wind_tube_scaling_zero_leakage_and_command_delay_guard(tmp_path: Path) -> None:
@@ -1115,24 +1234,30 @@ def test_specula_data_readers_and_delay_validation(tmp_path: Path) -> None:
         read_exposures(empty_manifest, default_wind=5.0)
 
 
-def test_pretrain_optimizer_muon_adamw_partition() -> None:
+@pytest.mark.parametrize("device", _available_devices())
+def test_pretrain_optimizer_muon_adamw_partition(device: str) -> None:
+    torch.manual_seed(13)
     cfg = _mini_config(encoder_pairs=2, dim=16, heads=2)
     pupil = torch.ones(32, 32)
     adapter = TelemetryAdapter(3, cfg.dim)
     model = PSFReconstructionTransformer(
         pupil, cfg, telemetry_adapters={"probe": adapter}
     )
-    trainer = TubeMaskPretrainer(model)
+    trainer = TubeMaskPretrainer(model).to(device)
 
-    muon_params, adamw_params = partition_pretrainer_parameters(trainer)
+    muon_params, decay_params, no_decay_params = partition_pretrainer_parameters(trainer)
     muon_ids = {id(p) for p in muon_params}
-    adamw_ids = {id(p) for p in adamw_params}
+    decay_ids = {id(p) for p in decay_params}
+    no_decay_ids = {id(p) for p in no_decay_params}
     all_trainable_ids = {id(p) for p in trainer.parameters() if p.requires_grad}
 
     assert len(muon_params) == len(muon_ids)
-    assert len(adamw_params) == len(adamw_ids)
-    assert muon_ids.isdisjoint(adamw_ids)
-    assert (muon_ids | adamw_ids) == all_trainable_ids
+    assert len(decay_params) == len(decay_ids)
+    assert len(no_decay_params) == len(no_decay_ids)
+    assert muon_ids.isdisjoint(decay_ids)
+    assert muon_ids.isdisjoint(no_decay_ids)
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert (muon_ids | decay_ids | no_decay_ids) == all_trainable_ids
 
     for block in (
         *trainer.encoder.frame_blocks,
@@ -1145,40 +1270,68 @@ def test_pretrain_optimizer_muon_adamw_partition() -> None:
             if isinstance(mod, torch.nn.Linear):
                 assert id(mod.weight) in muon_ids
                 if mod.bias is not None:
-                    assert id(mod.bias) in adamw_ids
+                    assert id(mod.bias) in no_decay_ids
+            elif isinstance(mod, torch.nn.RMSNorm):
+                assert id(mod.weight) in no_decay_ids
 
     for param in (
         trainer.encoder.spatial.patch_embed.proj.weight,
+        trainer.encoder.spatial.pos_embed.proj.weight,
         trainer.encoder.spatial.command_proj.weight,
-        trainer.encoder.spatial.register_tokens,
         trainer.encoder.telemetry_adapters["probe"].projection.weight,
-        trainer.encoder.norm.weight,
         trainer.query_position.proj.weight,
-        trainer.query_position.pos_gain,
         trainer.spot_pos_embed.proj.weight,
+        trainer.readout[1].weight,
+        trainer.source_heads["dm"].output[1].weight,
+        trainer.source_heads["probe"].output[1].weight,
+    ):
+        assert id(param) in decay_ids
+
+    for param in (
+        trainer.encoder.spatial.pos_embed.pos_gain,
+        trainer.encoder.spatial.command_ids,
+        trainer.encoder.spatial.register_tokens,
+        trainer.encoder.norm.weight,
+        trainer.query_position.pos_gain,
         trainer.spot_pos_embed.pos_gain,
         trainer.spot_type,
         trainer.command_key_ids,
         trainer.context_type,
-        trainer.readout[1].weight,
+        trainer.readout[0].weight,
+        trainer.readout[1].bias,
         trainer.source_heads["dm"].query,
-        trainer.source_heads["dm"].output[1].weight,
+        trainer.source_heads["dm"].output[0].weight,
+        trainer.source_heads["dm"].output[1].bias,
         trainer.source_heads["probe"].query,
-        trainer.source_heads["probe"].output[1].weight,
+        trainer.source_heads["probe"].output[0].weight,
+        trainer.source_heads["probe"].output[1].bias,
     ):
-        assert id(param) in adamw_ids
+        assert id(param) in no_decay_ids
 
     if hasattr(torch.optim, "Muon"):
         muon, adamw = build_pretrainer_optimizers(trainer)
         assert len(muon.param_groups[0]["params"]) == len(muon_params)
-        assert len(adamw.param_groups[0]["params"]) == len(adamw_params)
+        assert len(adamw.param_groups) == 2
+        assert len(adamw.param_groups[0]["params"]) == len(decay_params)
+        assert len(adamw.param_groups[1]["params"]) == len(no_decay_params)
         assert muon.param_groups[0]["lr"] == pytest.approx(2e-4)
         assert muon.param_groups[0]["momentum"] == pytest.approx(0.95)
+        assert muon.param_groups[0]["nesterov"] is True
         assert muon.param_groups[0]["weight_decay"] == pytest.approx(0.05)
         assert muon.param_groups[0]["adjust_lr_fn"] == "match_rms_adamw"
         assert adamw.param_groups[0]["lr"] == pytest.approx(2e-4)
+        assert adamw.param_groups[1]["lr"] == pytest.approx(2e-4)
         assert adamw.param_groups[0]["betas"] == (0.9, 0.95)
+        assert adamw.param_groups[1]["betas"] == (0.9, 0.95)
         assert adamw.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+        assert adamw.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+
+        before_no_decay = [p.detach().clone() for p in no_decay_params]
+        for p in decay_params + no_decay_params:
+            p.grad = torch.zeros_like(p)
+        adamw.step()
+        for p, orig in zip(no_decay_params, before_no_decay, strict=True):
+            torch.testing.assert_close(p, orig, rtol=0.0, atol=0.0)
 
 
 @pytest.mark.parametrize(

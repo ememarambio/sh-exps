@@ -17,6 +17,7 @@ _EXPORTS: dict[str, str] = {
     "build_pretrainer_optimizers": "ultimate_project.training.optimizers",
     "check_mps_bf16": "ultimate_project.training.psfr_runners",
     "cleanup_distributed": "ultimate_project.training.distributed",
+    "clip_psfr_grad_norms": "ultimate_project.training.optimizers",
     "compute_update_counts": "ultimate_project.training.schedules",
     "create_summary_writer": "ultimate_project.training.trainer",
     "encoder_training_settings": "ultimate_project.training.psfr_runners",

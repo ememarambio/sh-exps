@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+import math
+
 import torch
 import torch.nn as nn
 
@@ -211,19 +214,45 @@ def _collect_block_linear_weights(
     return matrices, matrix_ids
 
 
+def _partition_psfr_parameters(
+    base: nn.Module,
+    blocks: list[nn.Module],
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    """Split closed-loop trainable parameters into Muon 2D block weights, AdamW decay weights, and AdamW no-decay parameters."""
+    muon_params, muon_ids = _collect_block_linear_weights(blocks)
+
+    adamw_decay_params: list[nn.Parameter] = []
+    decay_ids: set[int] = set()
+    for module in base.modules():
+        if isinstance(module, (nn.Linear, nn.Conv2d)):
+            weight = module.weight
+            wid = id(weight)
+            if weight.requires_grad and wid not in muon_ids and wid not in decay_ids:
+                decay_ids.add(wid)
+                adamw_decay_params.append(weight)
+
+    adamw_no_decay_params: list[nn.Parameter] = []
+    no_decay_ids: set[int] = set()
+    for param in base.parameters():
+        pid = id(param)
+        if param.requires_grad and pid not in muon_ids and pid not in decay_ids and pid not in no_decay_ids:
+            no_decay_ids.add(pid)
+            adamw_no_decay_params.append(param)
+
+    return muon_params, adamw_decay_params, adamw_no_decay_params
+
+
 def partition_exposure_parameters(
     model: nn.Module,
-) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    """Split hidden 2D Linear weights in encoder, phase, and PSF blocks for Muon vs remaining for AdamW."""
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    """Split exposure model parameters into Muon block matrices, AdamW decay weights, and AdamW zero-decay parameters."""
     base = unwrap_model(model)
     blocks = (
         [block for _, block in base.encoder.attention_schedule()]
         + list(base.phase_decoder.blocks)
         + list(base.psf_decoder.blocks)
     )
-    matrices, matrix_ids = _collect_block_linear_weights(blocks)
-    remaining = [p for p in base.parameters() if p.requires_grad and id(p) not in matrix_ids]
-    return matrices, remaining
+    return _partition_psfr_parameters(base, blocks)
 
 
 def build_exposure_optimizers(
@@ -234,32 +263,35 @@ def build_exposure_optimizers(
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.05,
 ) -> tuple[torch.optim.Optimizer, torch.optim.Optimizer]:
-    """Use Muon for hidden transformer block matrices and AdamW for the remaining exposure parameters."""
+    """Use Muon for hidden transformer block matrices and 2-group AdamW (decay / no_decay) for remaining exposure parameters."""
     if not hasattr(torch.optim, "Muon"):
         raise RuntimeError(
             "Exposure training requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
         )
-    matrices, remaining = partition_exposure_parameters(model)
+    matrices, decay_params, no_decay_params = partition_exposure_parameters(model)
     muon = torch.optim.Muon(
         matrices,
         lr=lr,
         momentum=momentum,
+        nesterov=True,
         weight_decay=weight_decay,
         adjust_lr_fn="match_rms_adamw",
     )
     adamw = torch.optim.AdamW(
-        remaining,
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=lr,
         betas=betas,
-        weight_decay=weight_decay,
     )
     return muon, adamw
 
 
 def partition_pretrainer_parameters(
     trainer: nn.Module,
-) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    """Split hidden 2D Linear weights in encoder and pretrainer cross blocks for Muon vs AdamW."""
+) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
+    """Split pretrainer parameters into Muon block matrices, AdamW decay weights, and AdamW zero-decay parameters."""
     base = unwrap_model(trainer)
     blocks = (
         list(base.encoder.frame_blocks)
@@ -267,9 +299,7 @@ def partition_pretrainer_parameters(
         + [base.cross]
         + [head.cross for head in base.source_heads.values()]
     )
-    matrices, matrix_ids = _collect_block_linear_weights(blocks)
-    remaining = [p for p in base.parameters() if p.requires_grad and id(p) not in matrix_ids]
-    return matrices, remaining
+    return _partition_psfr_parameters(base, blocks)
 
 
 def build_pretrainer_optimizers(
@@ -280,26 +310,61 @@ def build_pretrainer_optimizers(
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.05,
 ) -> tuple[torch.optim.Optimizer, torch.optim.Optimizer]:
-    """Use Muon for hidden transformer block matrices and AdamW for the remaining pretrainer parameters."""
+    """Use Muon for hidden transformer block matrices and 2-group AdamW (decay / no_decay) for remaining pretrainer parameters."""
     if not hasattr(torch.optim, "Muon"):
         raise RuntimeError(
             "Pretraining requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
         )
-    matrices, remaining = partition_pretrainer_parameters(trainer)
+    matrices, decay_params, no_decay_params = partition_pretrainer_parameters(trainer)
     muon = torch.optim.Muon(
         matrices,
         lr=lr,
         momentum=momentum,
+        nesterov=True,
         weight_decay=weight_decay,
         adjust_lr_fn="match_rms_adamw",
     )
     adamw = torch.optim.AdamW(
-        remaining,
+        [
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=lr,
         betas=betas,
-        weight_decay=weight_decay,
     )
     return muon, adamw
+
+
+def _resolve_param_list(
+    pool: torch.optim.Optimizer | Iterable[nn.Parameter],
+) -> list[nn.Parameter]:
+    if isinstance(pool, torch.optim.Optimizer):
+        return [p for pg in pool.param_groups for p in pg["params"]]
+    return list(pool)
+
+
+def clip_psfr_grad_norms(
+    muon_pool: torch.optim.Optimizer | Iterable[nn.Parameter],
+    adamw_pool: torch.optim.Optimizer | Iterable[nn.Parameter],
+    max_norm: float = 1.0,
+) -> tuple[float, float]:
+    """Clip Muon and AdamW gradient Euclidean norms independently (raising on NaN/Inf) and return pre-clip norms."""
+    if isinstance(max_norm, bool) or not math.isfinite(float(max_norm)) or float(max_norm) < 0.0:
+        raise ValueError("max_norm must be a finite nonnegative float")
+    bound = float(max_norm) if float(max_norm) > 0.0 else math.inf
+    m_params = _resolve_param_list(muon_pool)
+    a_params = _resolve_param_list(adamw_pool)
+    muon_norm = (
+        float(torch.nn.utils.clip_grad_norm_(m_params, bound, error_if_nonfinite=True).item())
+        if m_params
+        else 0.0
+    )
+    adamw_norm = (
+        float(torch.nn.utils.clip_grad_norm_(a_params, bound, error_if_nonfinite=True).item())
+        if a_params
+        else 0.0
+    )
+    return muon_norm, adamw_norm
 
 
 __all__ = [
@@ -307,6 +372,7 @@ __all__ = [
     "build_hybrid_optimizers",
     "build_optimizers",
     "build_pretrainer_optimizers",
+    "clip_psfr_grad_norms",
     "get_lr",
     "partition_exposure_parameters",
     "partition_pretrainer_parameters",
