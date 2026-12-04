@@ -17,7 +17,7 @@
 
 ## 4. End-to-End Validation
 
-- [ ] 4.1 Run `openspec validate "upgrade-psfr-optimizer-and-pretrain" --type change --strict`, `python -m ultimate_project psfr profile --cpu-smoke --steps 1 --consistency`, and the full repository test suite `pytest -v`, confirming zero warnings/errors in strict OpenSpec validation and zero regressions across both single-frame SPIE 2026 and closed-loop PSFR tests.
+- [x] 4.1 Run `openspec validate "upgrade-psfr-optimizer-and-pretrain" --type change --strict`, `python -m ultimate_project psfr profile --cpu-smoke --steps 1 --consistency`, and the full repository test suite `pytest -v`, confirming zero warnings/errors in strict OpenSpec validation and zero regressions across both single-frame SPIE 2026 and closed-loop PSFR tests.
 
 ## Workflow follow-up
 
