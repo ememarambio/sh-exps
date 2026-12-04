@@ -2190,3 +2190,632 @@ def test_pretrain_two_rank_gloo_ddp_with_sparse_optional_telemetry(tmp_path: Pat
     saved = torch.load(ckpt, map_location="cpu", weights_only=True)
     assert saved["epoch"] == 2
     assert len(saved["optimizers"]["adamw"]["param_groups"]) == 2
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_asymmetric_decoder_dim_and_psf_use_commands_ablation(device: str) -> None:
+    from ultimate_project.models.psfr import AsymmetricPhaseCrossBlock
+
+    # 1. Config validation guards.
+    assert ExposureConfig().effective_decoder_dim == 144
+    assert ExposureConfig().psf_use_commands is True
+    for bad_kwargs in (
+        {"decoder_dim": 0},
+        {"decoder_dim": -16},
+        {"decoder_dim": True},
+        {"decoder_dim": 18, "heads": 2, "dim": 24},  # 18 not divisible by 4 * 2 == 8
+        {"psf_use_commands": 1},  # type: ignore[dict-item]
+    ):
+        with pytest.raises(ValueError):
+            _mini_config(**bad_kwargs)
+
+    # 2. Explicit decoder_dim == dim matches default decoder_dim=None bitwise (state_dict & outputs).
+    pupil = torch.ones(32, 32)
+    pupil[:8, :8] = 0.0
+    cfg_default = _mini_config(dim=24, heads=2, encoder_pairs=1, phase_depth=2, psf_depth=2)
+    cfg_same = _mini_config(dim=24, decoder_dim=24, heads=2, encoder_pairs=1, phase_depth=2, psf_depth=2)
+    torch.manual_seed(71)
+    model_default = PSFReconstructionTransformer(pupil, cfg_default).to(device).eval()
+    torch.manual_seed(71)
+    model_same = PSFReconstructionTransformer(pupil, cfg_same).to(device).eval()
+    assert all(isinstance(blk, ViT5Block) for blk in model_same.phase_decoder.blocks)
+    assert list(model_default.state_dict().keys()) == list(model_same.state_dict().keys())
+    for key, val in model_default.state_dict().items():
+        torch.testing.assert_close(val, model_same.state_dict()[key], rtol=0.0, atol=0.0)
+
+    # 3. Asymmetric encoder dim=24 -> decoder_dim=16 with rectangular Muon K/V projections.
+    cfg_asym = _mini_config(dim=24, decoder_dim=16, heads=2, encoder_pairs=1, phase_depth=2, psf_depth=2)
+    torch.manual_seed(73)
+    adapter = TelemetryAdapter(3, cfg_asym.dim)
+    model_asym = PSFReconstructionTransformer(
+        pupil, cfg_asym, telemetry_adapters={"probe": adapter}
+    ).to(device).train()
+
+    for blk in model_asym.phase_decoder.blocks:
+        assert isinstance(blk, AsymmetricPhaseCrossBlock)
+        assert blk.norm_kv.weight.shape == (24,)
+        assert blk.norm1.weight.shape == (16,)
+        assert blk.attn.q_proj.weight.shape == (16, 16)
+        assert blk.attn.k_proj.weight.shape == (16, 24)
+        assert blk.attn.v_proj.weight.shape == (16, 24)
+        assert blk.attn.proj.weight.shape == (16, 16)
+    for blk in model_asym.psf_decoder.blocks:
+        assert blk.norm_kv.weight.shape == (24,)
+        assert blk.norm_q.weight.shape == (16,)
+        assert blk.cross.q_proj.weight.shape == (16, 16)
+        assert blk.cross.k_proj.weight.shape == (16, 24)
+        assert blk.cross.v_proj.weight.shape == (16, 24)
+        assert blk.cross.proj.weight.shape == (16, 16)
+
+    muon_params, decay_params, no_decay_params = partition_exposure_parameters(model_asym)
+    muon_ids = {id(p) for p in muon_params}
+    decay_ids = {id(p) for p in decay_params}
+    no_decay_ids = {id(p) for p in no_decay_params}
+    trainable_ids = {id(p) for p in model_asym.parameters() if p.requires_grad}
+    assert (muon_ids | decay_ids | no_decay_ids) == trainable_ids
+    assert muon_ids.isdisjoint(decay_ids) and muon_ids.isdisjoint(no_decay_ids) and decay_ids.isdisjoint(no_decay_ids)
+    for blk in (*model_asym.phase_decoder.blocks, *model_asym.psf_decoder.blocks):
+        attn = blk.attn if hasattr(blk, "attn") else blk.cross
+        assert id(attn.k_proj.weight) in muon_ids
+        assert id(attn.v_proj.weight) in muon_ids
+
+    frames = torch.rand(2, 3, 28, 28, device=device)
+    commands = torch.randn(2, 3, cfg_asym.modes, device=device)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [5.0, -4.0, 2200.0]]], device=device).expand(2, -1, -1)
+    aux = {"probe": (torch.randn(2, 2, 3, device=device), torch.tensor([[0.5, 2.0]], device=device).expand(2, -1))}
+    target_phase = torch.randn(2, 3, 32, 32, device=device) * model_asym.pupil
+    target_stamp = torch.full((2, 2, 8, 8), 0.75 / 64.0, device=device)
+
+    use_bf16 = device == "mps"
+    with torch.autocast(device, dtype=torch.bfloat16, enabled=use_bf16):
+        mem_asym = model_asym.encode(frames, commands, telemetry=aux)
+        assert mem_asym.subapertures.shape == (2, 3, 15, 24)
+        assert mem_asym.commands.shape == (2, 3, cfg_asym.command_tokens, 24)
+        assert mem_asym.context is not None and mem_asym.context.shape == (2, 2, 24)
+        out_asym = {
+            "psf": model_asym.psf_decoder(mem_asym, queries),
+            "phase_j_rad": model_asym.decode_phase(mem_asym),
+        }
+    loss_asym = sum(supervised_losses(out_asym, target_phase, target_stamp, model_asym.pupil))
+    loss_asym.backward()
+    for name, p in model_asym.named_parameters():
+        assert p.grad is not None and p.grad.isfinite().all(), f"Missing/nonfinite grad on {name}"
+
+    if hasattr(torch.optim, "Muon"):
+        muon_opt, adamw_opt = build_exposure_optimizers(model_asym)
+        clip_psfr_grad_norms(muon_opt, adamw_opt, max_norm=1.0)
+        muon_opt.step()
+        adamw_opt.step()
+
+    # 4. psf_use_commands=False omits command_key_ids with zero unused parameters, while
+    #    zeroed-command mode (psf_use_commands=True) keeps all command slots active.
+    cfg_no_cmd = _mini_config(
+        dim=24, decoder_dim=16, heads=2, encoder_pairs=1, phase_depth=1, psf_depth=1, psf_use_commands=False
+    )
+    model_no_cmd = PSFReconstructionTransformer(pupil, cfg_no_cmd).to(device).train()
+    assert model_no_cmd.psf_decoder.command_key_ids is None
+    assert "psf_decoder.command_key_ids" not in model_no_cmd.state_dict()
+
+    with torch.no_grad():
+        mem_nc = model_no_cmd.encode(frames, commands)
+        psf_nc_a = model_no_cmd.psf_decoder(mem_nc, queries)
+        mem_nc_pert = ExposureMemory(
+            mem_nc.subapertures,
+            mem_nc.commands + 10.0,
+            mem_nc.patch_ids,
+            mem_nc.context,
+        )
+        psf_nc_b = model_no_cmd.psf_decoder(mem_nc_pert, queries)
+        torch.testing.assert_close(psf_nc_a, psf_nc_b, rtol=0.0, atol=0.0)
+
+    out_nc = model_no_cmd(frames, commands, queries)
+    sum(supervised_losses(out_nc, target_phase, target_stamp, model_no_cmd.pupil)).backward()
+    for name, p in model_no_cmd.named_parameters():
+        assert p.grad is not None and p.grad.isfinite().all(), f"Unused parameter {name} under psf_use_commands=False"
+
+    # Zeroed-command mode retains [B, T, command_tokens, dim] slots and learned key-slot gradients.
+    model_zero_mode = PSFReconstructionTransformer(pupil, cfg_default).to(device).train()
+    zero_cmds = torch.zeros_like(commands)
+    mem_zero = model_zero_mode.encode(frames, zero_cmds)
+    assert mem_zero.commands.shape == (2, 3, cfg_default.command_tokens, cfg_default.dim)
+    out_zero = {
+        "psf": model_zero_mode.psf_decoder(mem_zero, queries),
+        "phase_j_rad": model_zero_mode.decode_phase(mem_zero),
+    }
+    sum(supervised_losses(out_zero, target_phase, target_stamp, model_zero_mode.pupil)).backward()
+    assert model_zero_mode.psf_decoder.command_key_ids is not None
+    assert model_zero_mode.psf_decoder.command_key_ids.grad is not None
+    assert model_zero_mode.psf_decoder.command_key_ids.grad.abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psf_mse_shape_loss_and_flux_head_isolation(device: str) -> None:
+    b, q, s = 2, 4, 128
+    coords_1d = torch.linspace(-63.5, 63.5, s, device=device, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords_1d, coords_1d, indexing="ij")
+    gaussian_core = (12.0 * torch.exp(-(xx.square() + yy.square()) / (2.0 * 2.2**2))).reshape(1, 1, s * s)
+    targ_core = torch.exp(-(xx.square() + yy.square()) / (2.0 * 2.8**2))
+
+    last_pred_psf: torch.Tensor | None = None
+    last_target_psf: torch.Tensor | None = None
+    last_shape_mse: torch.Tensor | None = None
+    last_flux_mse: torch.Tensor | None = None
+
+    # Verify across multiple seeds of realistic peaked (Gaussian core + halo noise) 128x128 logits.
+    for seed in (1, 17, 42, 83, 199):
+        torch.manual_seed(seed)
+        image_logits = (
+            gaussian_core + 1.5 * torch.randn(b, q, s * s, device=device, dtype=torch.float32)
+        ).detach().requires_grad_(True)
+        flux_logit = torch.randn(b, q, 1, device=device, dtype=torch.float32, requires_grad=True)
+
+        p_unit = psf_spatial_softmax(image_logits).unflatten(-1, (s, s))
+        pred_psf = p_unit * torch.sigmoid(flux_logit).unsqueeze(-1)
+
+        raw_target = (targ_core + 0.02 * torch.rand(b, q, s, s, device=device, dtype=torch.float32))
+        target_psf = raw_target / raw_target.sum((-1, -2), keepdim=True) * 0.82
+        target_psf[1, 3].zero_()  # include one zero-flux target stamp to verify valid = true_flux > eps masking
+
+        shape_mse, flux_mse = psf_hellinger_flux_losses(pred_psf, target_psf, shape_loss="mse")
+        assert shape_mse.dtype == torch.float32
+        assert flux_mse.dtype == torch.float32
+
+        with torch.no_grad():
+            true_flux = target_psf.sum((-1, -2), keepdim=True)
+            valid = true_flux > 1e-12
+            q_unit = torch.where(valid, target_psf / true_flux.clamp_min(1e-12), torch.zeros_like(target_psf))
+            expected_dists = (p_unit.detach() - q_unit).square().sum((-1, -2), keepdim=True)
+            expected_mse = (expected_dists * valid).sum() / valid.sum()
+        torch.testing.assert_close(shape_mse, expected_mse, rtol=1e-6, atol=1e-7)
+
+        shape_mse.backward()
+        assert image_logits.grad is not None and image_logits.grad.isfinite().all()
+        max_img_grad = image_logits.grad.abs().max().item()
+        assert max_img_grad > 0.0
+        assert flux_logit.grad is not None and flux_logit.grad.isfinite().all()
+        # Because flux enters through external float32 `softmax * sigmoid`, MulBackward0 cancels
+        # to O(eps_fp32) (~2e-7 relative to max|dL/d(image_logits)|); verify <= 1e-6 relative bound.
+        max_flux_grad = flux_logit.grad.abs().max().item()
+        assert max_flux_grad <= 1e-6 * max_img_grad, (seed, max_flux_grad, max_img_grad)
+
+        last_pred_psf = pred_psf.detach()
+        last_target_psf = target_psf
+        last_shape_mse = shape_mse.detach()
+        last_flux_mse = flux_mse.detach()
+
+    # Exact bitwise 0.0 (atol=0) when spatial fractions and flux (sigmoid(0) = 0.5) are exact dyadic rationals.
+    dyadic_p = torch.tensor([[[[0.25, 0.25], [0.25, 0.25]]]], device=device, dtype=torch.float32, requires_grad=True)
+    dyadic_flux = torch.zeros(1, 1, 1, 1, device=device, dtype=torch.float32, requires_grad=True)
+    dyadic_pred = dyadic_p * dyadic_flux.sigmoid()
+    dyadic_targ = torch.tensor([[[[0.5, 0.125], [0.125, 0.25]]]], device=device, dtype=torch.float32)
+    dyadic_shape, _ = psf_hellinger_flux_losses(dyadic_pred, dyadic_targ, shape_loss="mse")
+    dyadic_shape.backward()
+    torch.testing.assert_close(dyadic_flux.grad, torch.zeros_like(dyadic_flux.grad), rtol=0.0, atol=0.0)
+
+    # Zero-flux predicted stamps remain well-conditioned with zero gradient (no 1/eps explosion).
+    zero_pred = torch.zeros((1, 1, 8, 8), device=device, dtype=torch.float32, requires_grad=True)
+    valid_targ = torch.full((1, 1, 8, 8), 0.5 / 64.0, device=device, dtype=torch.float32)
+    z_shape, _ = psf_hellinger_flux_losses(zero_pred, valid_targ, shape_loss="mse")
+    z_shape.backward()
+    assert zero_pred.grad is not None and torch.all(zero_pred.grad == 0)
+
+    # supervised_losses forwards shape_loss="mse" and rejects invalid shape_loss names.
+    assert last_pred_psf is not None and last_target_psf is not None
+    assert last_shape_mse is not None and last_flux_mse is not None
+    pupil = torch.ones(16, 16, device=device)
+    phase_pred = torch.zeros(b, 2, 16, 16, device=device)
+    _, sup_shape, sup_flux = supervised_losses(
+        {"phase_j_rad": phase_pred, "psf": last_pred_psf},
+        phase_pred,
+        last_target_psf,
+        pupil,
+        shape_loss="mse",
+    )
+    torch.testing.assert_close(sup_shape, last_shape_mse, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(sup_flux, last_flux_mse, rtol=0.0, atol=0.0)
+    with pytest.raises(ValueError, match="shape_loss"):
+        psf_hellinger_flux_losses(last_pred_psf, last_target_psf, shape_loss="l1")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_encoder_lr_scale_and_ddp_safe_encoder_freeze(device: str) -> None:
+    from ultimate_project.training import (
+        freeze_encoder_for_step,
+        get_lr,
+        partition_exposure_encoder_decoder_parameters,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for exposure optimizer tests")
+
+    cfg = _mini_config(dim=24, decoder_dim=16, heads=2, encoder_pairs=1, phase_depth=1, psf_depth=1)
+    pupil = torch.ones(32, 32)
+    pupil[0, 0] = 0.0
+
+    # 1. Invalid encoder_lr_scale rejected; encoder_lr_scale == 1.0 preserves 1-group Muon + 2-group AdamW.
+    torch.manual_seed(91)
+    model_one = PSFReconstructionTransformer(pupil, cfg).to(device)
+    muon_one, adamw_one = build_exposure_optimizers(model_one, lr=2e-4, weight_decay=0.05, encoder_lr_scale=1.0)
+    assert len(muon_one.param_groups) == 1
+    assert len(adamw_one.param_groups) == 2
+    for bad_scale in (-0.1, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="encoder_lr_scale"):
+            build_exposure_optimizers(model_one, encoder_lr_scale=bad_scale)  # type: ignore[arg-type]
+
+    # 2. encoder_lr_scale = 0.25 and freeze_encoder_epochs = 1 under non-zero weight_decay = 0.05.
+    torch.manual_seed(97)
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
+    split = partition_exposure_encoder_decoder_parameters(model)
+    muon, adamw = build_exposure_optimizers(model, lr=2e-4, weight_decay=0.05, encoder_lr_scale=0.25)
+    assert len(muon.param_groups) == 2
+    assert len(adamw.param_groups) == 4
+    assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+
+    frames = torch.rand(1, 3, 28, 28, device=device)
+    commands = torch.randn(1, 3, cfg.modes, device=device)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [4.0, -3.0, 2200.0]]], device=device)
+    target_phase = torch.randn(1, 3, 32, 32, device=device) * model.pupil
+    target_stamp = torch.full((1, 2, 8, 8), 0.8 / 64.0, device=device)
+
+    enc_before = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
+    dec_before = {
+        name: p.detach().clone()
+        for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+    }
+
+    # Epoch 0: full forward/backward/step with frozen encoder; requires_grad stays True on all encoder params.
+    muon.zero_grad(set_to_none=True)
+    adamw.zero_grad(set_to_none=True)
+    out0 = model(frames, commands, queries)
+    loss0 = sum(supervised_losses(out0, target_phase, target_stamp, model.pupil))
+    loss0.backward()
+    assert all(p.requires_grad for p in model.encoder.parameters())
+
+    set_all_lrs(2e-4, muon, adamw)
+    freeze_encoder_for_step(model, muon, adamw)
+    assert muon.param_groups[0]["lr"] == 0.0
+    assert adamw.param_groups[0]["lr"] == 0.0
+    assert adamw.param_groups[1]["lr"] == 0.0
+    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert get_lr(muon) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert get_lr(adamw) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
+    muon.step()
+    adamw.step()
+
+    # All encoder weights and momentum states are bitwise untouched (including zero weight decay!).
+    for name, p in model.encoder.named_parameters():
+        assert p.requires_grad is True
+        torch.testing.assert_close(p, enc_before[name], rtol=0.0, atol=0.0)
+        assert p not in muon.state
+        assert p not in adamw.state
+    dec_changed = sum(
+        int((p - dec_before[name]).abs().max().item() > 0.0)
+        for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+    )
+    assert dec_changed > 0
+
+    # Epoch 1: unfreeze and step at scheduled base lr = 2e-4 -> encoder at 5e-5, decoder at 2e-4.
+    # Compare encoder step delta against an unscaled reference model stepped at base lr = 5e-5!
+    ref_model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
+    ref_model.load_state_dict(model.state_dict())
+    ref_muon, ref_adamw = build_exposure_optimizers(ref_model, lr=5e-5, weight_decay=0.05, encoder_lr_scale=1.0)
+
+    for mdl, m_opt, a_opt, base_rate in (
+        (model, muon, adamw, 2e-4),
+        (ref_model, ref_muon, ref_adamw, 5e-5),
+    ):
+        m_opt.zero_grad(set_to_none=True)
+        a_opt.zero_grad(set_to_none=True)
+        out1 = mdl(frames, commands, queries)
+        sum(supervised_losses(out1, target_phase, target_stamp, mdl.pupil)).backward()
+        set_all_lrs(base_rate, m_opt, a_opt)
+        # Disable grad clipping so Muon/AdamW step sizes reflect exact group LRs without pool-size norm differences.
+        clip_psfr_grad_norms(m_opt, a_opt, max_norm=0.0)
+        m_opt.step()
+        a_opt.step()
+
+    assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+    assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+
+    active_enc_ids = {id(p) for p in split["enc_muon"] + split["enc_decay"]}
+    for (name, p_scaled), (_, p_ref) in zip(
+        model.encoder.named_parameters(), ref_model.encoder.named_parameters(), strict=True
+    ):
+        if id(p_scaled) in active_enc_ids:
+            assert (p_scaled - enc_before[name]).abs().max().item() > 0.0, name
+        torch.testing.assert_close(p_scaled, p_ref, rtol=1e-6, atol=1e-7)
+
+    # Also verify pre-existing encoder momentum buffers remain bitwise unchanged if frozen on a later step.
+    enc_step1 = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
+    muon_buf_step1 = {
+        id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in muon.state[p].items()}
+        for p in split["enc_muon"]
+    }
+    adamw_buf_step1 = {
+        id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in adamw.state[p].items()}
+        for p in split["enc_decay"] + split["enc_no_decay"]
+    }
+    muon.zero_grad(set_to_none=True)
+    adamw.zero_grad(set_to_none=True)
+    out2 = model(frames, commands, queries)
+    sum(supervised_losses(out2, target_phase, target_stamp, model.pupil)).backward()
+    set_all_lrs(2e-4, muon, adamw)
+    freeze_encoder_for_step(model, muon, adamw)
+    clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
+    muon.step()
+    adamw.step()
+    for name, p in model.encoder.named_parameters():
+        torch.testing.assert_close(p, enc_step1[name], rtol=0.0, atol=0.0)
+    for p in split["enc_muon"]:
+        for k, v in muon_buf_step1[id(p)].items():
+            if torch.is_tensor(v):
+                torch.testing.assert_close(muon.state[p][k], v, rtol=0.0, atol=0.0)
+            else:
+                assert muon.state[p][k] == v
+    for p in split["enc_decay"] + split["enc_no_decay"]:
+        for k, v in adamw_buf_step1[id(p)].items():
+            if torch.is_tensor(v):
+                torch.testing.assert_close(adamw.state[p][k], v, rtol=0.0, atol=0.0)
+            else:
+                assert adamw.state[p][k] == v
+
+
+def test_specula_supervised_readers_phase_rms_query_panels_and_baseline(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+
+    from ultimate_project.data import (
+        exposure_phase_and_psf_queries,
+        read_supervised_exposures,
+        select_stratified_field_indices,
+        streaming_mean_psf_baseline,
+        training_phase_rms,
+    )
+
+    rng = np.random.default_rng(123)
+    pupil = np.ones((16, 16), dtype=np.float32)
+    pupil[:4, :4] = 0.0
+    illuminated = pupil > 0
+
+    # Build full 1,025-field catalog (1 on-axis at -1 + 32x32 grid spanning [-10.5", +10.5"]^2).
+    grid_1d = np.linspace(-10.5, 10.5, 32, dtype=np.float32)
+    gy, gx = np.meshgrid(grid_1d, grid_1d, indexing="ij")
+    field_xy = np.vstack((np.zeros((1, 2), dtype=np.float32), np.stack((gx.ravel(), gy.ravel()), axis=-1)))
+    field_ids = np.concatenate((np.array([-1], dtype=np.int64), np.arange(1024, dtype=np.int64)))
+    assert field_xy.shape == (1025, 2) and field_ids.shape == (1025,)
+
+    def _write_supervised_exp(
+        exp_dir: Path,
+        *,
+        n_frames: int,
+        sample_kind: str = "training",
+        run_id: str = "run_0",
+        piston_shift: np.ndarray | None = None,
+        outside_junk: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        np.save(exp_dir / "pupil.npy", pupil)
+        np.save(exp_dir / "field_ids.npy", field_ids)
+        np.save(exp_dir / "field_xy_arcsec.npy", field_xy)
+
+        base_phase = rng.normal(0.0, 0.6, size=(n_frames, 16, 16)).astype(np.float32) * pupil
+        if piston_shift is not None:
+            base_phase = base_phase + piston_shift[:, None, None].astype(np.float32) * (pupil > 0)
+        if outside_junk != 0.0:
+            base_phase[:, ~illuminated] = outside_junk
+        np.save(exp_dir / "residual_phase.npy", base_phase)
+
+        # Step-mean J and K stamps in (0, 1] scaled by n_frames as exported by SPECULA.
+        j_step = rng.uniform(0.1, 1.0, size=(1025, 8, 8)).astype(np.float32)
+        j_step = j_step / j_step.sum(axis=(-1, -2), keepdims=True) * 0.78
+        k_step = rng.uniform(0.1, 1.0, size=(1025, 8, 8)).astype(np.float32)
+        k_step = k_step / k_step.sum(axis=(-1, -2), keepdims=True) * 0.86
+        np.save(exp_dir / "psf_j.npy", (j_step * n_frames).astype(np.float32))
+        np.save(exp_dir / "psf_k.npy", (k_step * n_frames).astype(np.float32))
+
+        meta = {
+            "run_id": run_id,
+            "sample_kind": sample_kind,
+            "n_frames": n_frames,
+            "bands_nm": [1250.0, 2200.0],
+            "phase_wavelength_nm": 1250.0,
+            "phase_unit": "rad",
+        }
+        (exp_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return base_phase, j_step, k_step
+
+    exp0_phase, exp0_j, exp0_k = _write_supervised_exp(tmp_path / "exp0", n_frames=4, run_id="sim_a")
+    exp1_phase, exp1_j, exp1_k = _write_supervised_exp(tmp_path / "exp1", n_frames=6, run_id="sim_b")
+    _write_supervised_exp(tmp_path / "exp_long", n_frames=10, sample_kind="long_psf", run_id="sim_long")
+
+    # 1. read_supervised_exposures omits max_wind_mps requirement and rejects sample_kind == "long_psf".
+    sup_csv = tmp_path / "train_sup.csv"
+    sup_csv.write_text("exposure_dir\nexp0\nexp1\n", encoding="utf-8")
+    loaded_dirs = read_supervised_exposures(sup_csv)
+    assert loaded_dirs == [(tmp_path / "exp0").resolve(), (tmp_path / "exp1").resolve()]
+
+    long_csv = tmp_path / "long.csv"
+    long_csv.write_text("exposure_dir\nexp0\nexp_long\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="long_psf"):
+        read_supervised_exposures(long_csv)
+    assert len(read_supervised_exposures(long_csv, reject_long_psf=False)) == 2
+
+    # 2. training_phase_rms matches exact float64 piston-removed illuminated RMS and is piston-invariant.
+    rms_clean = training_phase_rms(loaded_dirs, pupil)
+    p0 = exp0_phase[:, illuminated].astype(np.float64)
+    p1 = exp1_phase[:, illuminated].astype(np.float64)
+    p0 = p0 - p0.mean(axis=-1, keepdims=True)
+    p1 = p1 - p1.mean(axis=-1, keepdims=True)
+    expected_rms = math.sqrt((np.sum(p0**2) + np.sum(p1**2)) / (p0.size + p1.size))
+    assert rms_clean == pytest.approx(expected_rms, rel=0.0, abs=1e-12)
+
+    # Write shifted copy of exp0/exp1 with arbitrary per-frame piston + outside-pupil junk.
+    exp0_piston = tmp_path / "exp0_piston"
+    exp1_piston = tmp_path / "exp1_piston"
+    for src, dst, pistons in (
+        (tmp_path / "exp0", exp0_piston, np.array([3.5, -2.1, 8.4, -0.7], dtype=np.float32)),
+        (tmp_path / "exp1", exp1_piston, np.array([-4.0, 1.2, 0.0, 6.3, -1.9, 2.8], dtype=np.float32)),
+    ):
+        dst.mkdir()
+        np.save(dst / "pupil.npy", pupil)
+        ph = np.load(src / "residual_phase.npy") + pistons[:, None, None] * (pupil > 0)
+        ph[:, ~illuminated] = 999.0
+        np.save(dst / "residual_phase.npy", ph.astype(np.float32))
+        (dst / "meta.json").write_text((src / "meta.json").read_text(encoding="utf-8"), encoding="utf-8")
+    rms_shifted = training_phase_rms([exp0_piston, exp1_piston], pupil)
+    assert rms_shifted == pytest.approx(rms_clean, rel=0.0, abs=1e-6)
+
+    # 3. exposure_phase_and_psf_queries: 1 on-axis + 15 distinct off-axis training draws & stratified val panels.
+    for dev in _available_devices():
+        gen_a = torch.Generator(device=dev).manual_seed(11)
+        gen_b = torch.Generator(device=dev).manual_seed(29)
+        ph_a, q_a, st_a = exposure_phase_and_psf_queries(
+            tmp_path / "exp0", pupil, mode="train", generator=gen_a, device=dev, frames_expected=4
+        )
+        _, q_b, _ = exposure_phase_and_psf_queries(
+            tmp_path / "exp0", pupil, mode="train", generator=gen_b, device=dev, frames_expected=4
+        )
+        assert ph_a.shape == (1, 4, 16, 16)
+        assert q_a.shape == (1, 32, 3)
+        assert st_a.shape == (1, 32, 8, 8)
+        # First pair is always on-axis (0, 0) at 1250 nm and 2200 nm, normalized by n_frames=4.
+        torch.testing.assert_close(
+            q_a[0, :2].cpu(),
+            torch.tensor([[0.0, 0.0, 1250.0], [0.0, 0.0, 2200.0]]),
+            rtol=0.0,
+            atol=0.0,
+        )
+        torch.testing.assert_close(st_a[0, 0].cpu(), torch.from_numpy(exp0_j[0]), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(st_a[0, 1].cpu(), torch.from_numpy(exp0_k[0]), rtol=1e-6, atol=1e-6)
+        # All 16 sampled field (x, y) pairs are distinct and redraw across seeds.
+        xy_pairs_a = {tuple(row.tolist()) for row in q_a[0, 0::2, :2].cpu()}
+        xy_pairs_b = {tuple(row.tolist()) for row in q_b[0, 0::2, :2].cpu()}
+        assert len(xy_pairs_a) == 16
+        assert xy_pairs_a != xy_pairs_b
+
+    # Deterministic 64-field and 'all'-field validation panels cover inner & outer corners up to 14.85".
+    idx_64_first = select_stratified_field_indices(field_ids, field_xy, 64)
+    idx_64_second = select_stratified_field_indices(field_ids, field_xy, "64")
+    np.testing.assert_array_equal(idx_64_first, idx_64_second)
+    assert len(idx_64_first) == 64 and len(np.unique(idx_64_first)) == 64
+    assert field_ids[idx_64_first[0]] == -1
+    radii_64 = np.hypot(field_xy[idx_64_first[1:], 0], field_xy[idx_64_first[1:], 1])
+    assert np.any((radii_64 > 0.0) & (radii_64 <= 7.5))
+    assert np.any(radii_64 > 7.5)
+    assert np.max(radii_64) == pytest.approx(math.hypot(10.5, 10.5), abs=1e-4)
+
+    _, q_val64, st_val64 = exposure_phase_and_psf_queries(tmp_path / "exp0", pupil, mode="val", num_fields=64)
+    _, q_val_all, st_val_all = exposure_phase_and_psf_queries(tmp_path / "exp0", pupil, mode="val", num_fields="all")
+    assert q_val64.shape == (1, 128, 3) and st_val64.shape == (1, 128, 8, 8)
+    assert q_val_all.shape == (1, 2050, 3) and st_val_all.shape == (1, 2050, 8, 8)
+
+    # Un-normalized (> n_frames) PSF cubes fail fast on load.
+    bad_psf_dir = tmp_path / "exp_bad_flux"
+    _write_supervised_exp(bad_psf_dir, n_frames=4, run_id="sim_bad")
+    np.save(bad_psf_dir / "psf_j.npy", (exp0_j * 40.0).astype(np.float32))  # 10x too bright!
+    with pytest.raises(ValueError, match="flux"):
+        exposure_phase_and_psf_queries(bad_psf_dir, pupil, mode="val", num_fields=4)
+
+    # 4. streaming_mean_psf_baseline streams [1025, 2, S, S] step-mean stamps in float64 across exposures.
+    baseline = streaming_mean_psf_baseline(loaded_dirs, field_chunk=128)
+    assert baseline.shape == (1025, 2, 8, 8)
+    assert baseline.dtype == np.float64
+    expected_j = 0.5 * (exp0_j.astype(np.float64) + exp1_j.astype(np.float64))
+    expected_k = 0.5 * (exp0_k.astype(np.float64) + exp1_k.astype(np.float64))
+    np.testing.assert_allclose(baseline[:, 0], expected_j, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(baseline[:, 1], expected_k, rtol=1e-6, atol=1e-7)
+
+    # 5. On-axis tolerance matches on_axis_consistency (<= 1e-6 arcsec accepted; > 1e-6 arcsec rejected).
+    bad_on_axis_xy = field_xy.copy()
+    bad_on_axis_xy[0] = np.array([5e-6, 0.0], dtype=np.float32)
+    with pytest.raises(ValueError, match="1e-6"):
+        select_stratified_field_indices(field_ids, bad_on_axis_xy, 4)
+
+    bad_xy_dir = tmp_path / "exp_bad_on_axis"
+    _write_supervised_exp(bad_xy_dir, n_frames=4, run_id="sim_bad_xy")
+    np.save(bad_xy_dir / "field_xy_arcsec.npy", bad_on_axis_xy)
+    with pytest.raises(ValueError, match="1e-6"):
+        exposure_phase_and_psf_queries(bad_xy_dir, pupil, mode="train")
+
+    ok_on_axis_xy = field_xy.copy()
+    ok_on_axis_xy[0] = np.array([5e-7, -5e-7], dtype=np.float32)
+    ok_xy_dir = tmp_path / "exp_jitter_on_axis"
+    _write_supervised_exp(ok_xy_dir, n_frames=4, run_id="sim_jitter_xy")
+    np.save(ok_xy_dir / "field_xy_arcsec.npy", ok_on_axis_xy)
+    _, q_jit, _ = exposure_phase_and_psf_queries(ok_xy_dir, pupil, mode="val", num_fields=4)
+    mini_mdl = PSFReconstructionTransformer(
+        pupil,
+        _mini_config(frame_size=14, patch_grid=2, dim=16, heads=2, encoder_pairs=1, stamp=8, fft_size=32),
+    ).eval()
+    with torch.no_grad():
+        out_jit = mini_mdl(torch.rand(1, 4, 14, 14), torch.randn(1, 4, 6), q_jit)
+        cons_jit = mini_mdl.on_axis_consistency(out_jit, q_jit)
+    assert torch.isfinite(cons_jit)
+
+
+def test_pre_ablation_pretrain_checkpoint_resume_compatibility(tmp_path: Path) -> None:
+    from dataclasses import asdict
+    from ultimate_project.cli import parse_args
+    from ultimate_project.training import encoder_training_settings
+
+    # Unit check: encoder_training_settings strips decoder-only keys added in Change 2.
+    new_cfg_dict = asdict(ExposureConfig())
+    old_cfg_dict = {
+        k: v
+        for k, v in new_cfg_dict.items()
+        if k not in ("decoder_dim", "psf_use_commands")
+    }
+    assert "decoder_dim" not in old_cfg_dict and "psf_use_commands" not in old_cfg_dict
+    assert encoder_training_settings({"config": old_cfg_dict}) == encoder_training_settings(
+        {"config": new_cfg_dict}
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for pretrain resume regression test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    _write_mini_specula_exposure(tmp_path / "exp0", pupil, seed=77, run_id="legacy_resume_0")
+    manifest = tmp_path / "train.csv"
+    manifest.write_text("exposure_dir,max_wind_mps\nexp0,10.0\n", encoding="utf-8")
+    ckpt = tmp_path / "legacy_pretrain.pt"
+
+    base_cli = [
+        "psfr",
+        "pretrain",
+        str(manifest),
+        "--checkpoint",
+        str(ckpt),
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--device",
+        "cpu",
+    ]
+    run_psfr_pretrain(parse_args(base_cli + ["--epochs", "1"]))
+
+    # Simulate a pre-change checkpoint whose saved["settings"]["config"] lacked decoder_dim & psf_use_commands.
+    saved = torch.load(ckpt, map_location="cpu", weights_only=True)
+    saved["settings"]["config"].pop("decoder_dim", None)
+    saved["settings"]["config"].pop("psf_use_commands", None)
+    torch.save(saved, ckpt)
+
+    resumed = run_psfr_pretrain(parse_args(base_cli + ["--epochs", "2", "--resume"]))
+    assert resumed["epoch"] == 2

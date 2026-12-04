@@ -56,9 +56,10 @@ from ultimate_project.training.schedules import (
 def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Compare the parameters used by the pretrainer across checkpoint formats."""
     config = settings["config"].copy()
-    # MultiMAE checkpoints contain the encoder and telemetry reconstruction heads.
-    config.pop("phase_depth", None)
-    config.pop("psf_depth", None)
+    # MultiMAE checkpoints contain the encoder and telemetry reconstruction heads;
+    # ignore decoder-only keys so pre-ablation checkpoints resume and transfer cleanly.
+    for key in ("phase_depth", "psf_depth", "decoder_dim", "psf_use_commands"):
+        config.pop(key, None)
     return {**settings, "config": config}
 
 

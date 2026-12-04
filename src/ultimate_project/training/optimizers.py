@@ -12,13 +12,17 @@ from ultimate_project.training.distributed import unwrap_model
 
 
 def set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
-    """Set the learning rate across all parameter groups of ``optimizer``."""
+    """Set the learning rate across all parameter groups of ``optimizer``, respecting ``lr_scale``."""
+    base_lr = float(lr)
     for pg in optimizer.param_groups:
-        pg["lr"] = lr
+        pg["lr"] = base_lr * float(pg["lr_scale"]) if "lr_scale" in pg else base_lr
 
 
 def get_lr(optimizer: torch.optim.Optimizer) -> float:
-    """Return the learning rate of the first parameter group."""
+    """Return the unscaled base/decoder learning rate (falling back to group 0)."""
+    for pg in optimizer.param_groups:
+        if pg.get("role") == "decoder":
+            return float(pg["lr"])
     return float(optimizer.param_groups[0]["lr"])
 
 
@@ -255,6 +259,48 @@ def partition_exposure_parameters(
     return _partition_psfr_parameters(base, blocks)
 
 
+def partition_exposure_encoder_decoder_parameters(
+    model: nn.Module,
+) -> dict[str, list[nn.Parameter]]:
+    """Split exposure model parameters into encoder/decoder Muon, AdamW-decay, and AdamW-no-decay lists."""
+    base = unwrap_model(model)
+    muon_params, decay_params, no_decay_params = partition_exposure_parameters(base)
+    encoder_ids = {id(p) for p in base.encoder.parameters() if p.requires_grad}
+    return {
+        "enc_muon": [p for p in muon_params if id(p) in encoder_ids],
+        "dec_muon": [p for p in muon_params if id(p) not in encoder_ids],
+        "enc_decay": [p for p in decay_params if id(p) in encoder_ids],
+        "dec_decay": [p for p in decay_params if id(p) not in encoder_ids],
+        "enc_no_decay": [p for p in no_decay_params if id(p) in encoder_ids],
+        "dec_no_decay": [p for p in no_decay_params if id(p) not in encoder_ids],
+    }
+
+
+def clear_encoder_grads(model: nn.Module) -> None:
+    """Clear ``.grad = None`` on ``model.encoder`` parameters while keeping ``requires_grad=True`` for DDP."""
+    base = unwrap_model(model)
+    for param in base.encoder.parameters():
+        param.grad = None
+
+
+def freeze_encoder_for_step(
+    model: nn.Module,
+    *optimizers: torch.optim.Optimizer | None,
+) -> None:
+    """Zero encoder group LRs and set encoder ``.grad = None`` before stepping so weights/moments/WD stay untouched."""
+    base = unwrap_model(model)
+    encoder_ids = {id(p) for p in base.encoder.parameters()}
+    for param in base.encoder.parameters():
+        param.grad = None
+    for opt in optimizers:
+        if opt is None:
+            continue
+        for pg in opt.param_groups:
+            params = pg.get("params", ())
+            if pg.get("role") == "encoder" or (params and all(id(p) in encoder_ids for p in params)):
+                pg["lr"] = 0.0
+
+
 def build_exposure_optimizers(
     model: nn.Module,
     *,
@@ -262,16 +308,55 @@ def build_exposure_optimizers(
     momentum: float = 0.95,
     betas: tuple[float, float] = (0.9, 0.95),
     weight_decay: float = 0.05,
+    encoder_lr_scale: float = 1.0,
 ) -> tuple[torch.optim.Optimizer, torch.optim.Optimizer]:
-    """Use Muon for hidden transformer block matrices and 2-group AdamW (decay / no_decay) for remaining exposure parameters."""
+    """Use Muon for hidden transformer block matrices and AdamW (decay / no_decay) for remaining exposure parameters."""
     if not hasattr(torch.optim, "Muon"):
         raise RuntimeError(
             "Exposure training requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
         )
-    matrices, decay_params, no_decay_params = partition_exposure_parameters(model)
+    if (
+        isinstance(encoder_lr_scale, bool)
+        or not math.isfinite(float(encoder_lr_scale))
+        or float(encoder_lr_scale) < 0.0
+    ):
+        raise ValueError("encoder_lr_scale must be a finite nonnegative float")
+    scale = float(encoder_lr_scale)
+    base_lr = float(lr)
+
+    if scale == 1.0:
+        matrices, decay_params, no_decay_params = partition_exposure_parameters(model)
+        muon = torch.optim.Muon(
+            matrices,
+            lr=base_lr,
+            momentum=momentum,
+            nesterov=True,
+            weight_decay=weight_decay,
+            adjust_lr_fn="match_rms_adamw",
+        )
+        adamw = torch.optim.AdamW(
+            [
+                {"params": decay_params, "weight_decay": weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
+            lr=base_lr,
+            betas=betas,
+        )
+        return muon, adamw
+
+    split = partition_exposure_encoder_decoder_parameters(model)
+    enc_lr = base_lr * scale
+    muon_groups = [
+        group
+        for group in (
+            {"params": split["enc_muon"], "lr": enc_lr, "lr_scale": scale, "role": "encoder"},
+            {"params": split["dec_muon"], "lr": base_lr, "lr_scale": 1.0, "role": "decoder"},
+        )
+        if group["params"]
+    ]
     muon = torch.optim.Muon(
-        matrices,
-        lr=lr,
+        muon_groups,
+        lr=base_lr,
         momentum=momentum,
         nesterov=True,
         weight_decay=weight_decay,
@@ -279,10 +364,12 @@ def build_exposure_optimizers(
     )
     adamw = torch.optim.AdamW(
         [
-            {"params": decay_params, "weight_decay": weight_decay},
-            {"params": no_decay_params, "weight_decay": 0.0},
+            {"params": split["enc_decay"], "lr": enc_lr, "weight_decay": weight_decay, "lr_scale": scale, "role": "encoder"},
+            {"params": split["enc_no_decay"], "lr": enc_lr, "weight_decay": 0.0, "lr_scale": scale, "role": "encoder"},
+            {"params": split["dec_decay"], "lr": base_lr, "weight_decay": weight_decay, "lr_scale": 1.0, "role": "decoder"},
+            {"params": split["dec_no_decay"], "lr": base_lr, "weight_decay": 0.0, "lr_scale": 1.0, "role": "decoder"},
         ],
-        lr=lr,
+        lr=base_lr,
         betas=betas,
     )
     return muon, adamw
@@ -372,8 +459,11 @@ __all__ = [
     "build_hybrid_optimizers",
     "build_optimizers",
     "build_pretrainer_optimizers",
+    "clear_encoder_grads",
     "clip_psfr_grad_norms",
+    "freeze_encoder_for_step",
     "get_lr",
+    "partition_exposure_encoder_decoder_parameters",
     "partition_exposure_parameters",
     "partition_pretrainer_parameters",
     "set_all_lrs",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Iterator, Mapping
 
 import torch
@@ -13,6 +14,8 @@ from ultimate_project.models.densevit import (
     FourierPosEmbed,
     LayerScale,
     MLP,
+    RotaryEmbedding,
+    ViT5Attention,
     ViT5Block,
     ViT5encoder,
 )
@@ -40,20 +43,48 @@ class ExposureConfig:
 
     encoder_attention: str = "interleaved"
     psf_depth: int = 1
+    decoder_dim: int | None = None
+    psf_use_commands: bool = True
+
+    @property
+    def effective_decoder_dim(self) -> int:
+        return self.dim if self.decoder_dim is None else self.decoder_dim
 
     def __post_init__(self) -> None:
         for name in ("encoder_pairs", "phase_depth", "psf_depth"):
             depth = getattr(self, name)
             if type(depth) is not int or depth < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        if type(self.psf_use_commands) is not bool:
+            raise ValueError("psf_use_commands must be a boolean")
         if self.encoder_attention not in ("interleaved", "omega"):
             raise ValueError("encoder_attention must be 'interleaved' or 'omega'")
-        if any(value <= 0 for name, value in vars(self).items() if name != "encoder_attention"):
-            raise ValueError("Model dimensions and physical scales must be positive")
+        if self.decoder_dim is not None and (type(self.decoder_dim) is not int or self.decoder_dim <= 0):
+            raise ValueError("decoder_dim must be a positive integer")
+        for name in (
+            "frame_size",
+            "patch_grid",
+            "modes",
+            "command_tokens",
+            "dim",
+            "heads",
+            "frame_chunk",
+            "stamp",
+            "fft_size",
+        ):
+            val = getattr(self, name)
+            if type(val) is not int or val <= 0:
+                raise ValueError("Model dimensions and physical scales must be positive")
+        for name in ("ref_nm", "field_radius_arcsec"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0:
+                raise ValueError("Model dimensions and physical scales must be positive")
         if self.frame_size % self.patch_grid:
             raise ValueError("Subaperture patches must tile the detector")
         if self.dim % (4 * self.heads):
             raise ValueError("dim must be divisible by 4 * heads for Dense ViT 2D RoPE")
+        if self.effective_decoder_dim % (4 * self.heads):
+            raise ValueError("decoder_dim must be divisible by 4 * heads for Dense ViT 2D RoPE")
         if self.fft_size < self.stamp or (self.fft_size - self.stamp) % 2:
             raise ValueError("The PSF stamp must crop symmetrically from the FFT grid")
 
@@ -363,9 +394,10 @@ class PupilPatchQueries(nn.Module):
         self.pupil_shape = tuple(pupil_shape)
         if len(self.pupil_shape) != 2 or any(size <= 0 or size % self.grid for size in self.pupil_shape):
             raise ValueError("Each pupil dimension must divide evenly into the subaperture grid")
+        dec_dim = cfg.effective_decoder_dim
         self.patch_h, self.patch_w = (size // self.grid for size in self.pupil_shape)
-        self.projection = nn.Linear(self.patch_h * self.patch_w, cfg.dim)
-        self.position = FourierPosEmbed((self.grid, self.grid), cfg.dim)
+        self.projection = nn.Linear(self.patch_h * self.patch_w, dec_dim)
+        self.position = FourierPosEmbed((self.grid, self.grid), dec_dim)
         nn.init.ones_(self.position.pos_gain)
 
     def forward(self, pupil: torch.Tensor) -> torch.Tensor:
@@ -374,7 +406,168 @@ class PupilPatchQueries(nn.Module):
         patches = pupil.unfold(0, self.patch_h, self.patch_h).unfold(1, self.patch_w, self.patch_w)
         # Row-major order for both subapertures and samples within each subaperture.
         samples = patches.reshape(1, self.grid**2, self.patch_h * self.patch_w)
-        return self.position(self.projection(samples))  # [1, grid_y * grid_x, dim]
+        return self.position(self.projection(samples))  # [1, grid_y * grid_x, dec_dim]
+
+
+class AsymmetricPhaseCrossAttention(ViT5Attention):
+    """2D-RoPE cross-attention projecting kv_dim encoder memory into dim decoder heads."""
+
+    def __init__(
+        self,
+        dim: int,
+        kv_dim: int,
+        num_heads: int,
+        attn_drop: float = 0.0,
+        proj_drop: float = 0.0,
+        rope_base: float = 1e-4,
+        reg_rope_base: float = 1e-3,
+    ) -> None:
+        nn.Module.__init__(self)
+        if dim <= 0 or kv_dim <= 0 or dim % num_heads != 0:
+            raise ValueError("decoder dim must be positive and divisible by num_heads")
+        self.dim = dim
+        self.kv_dim = kv_dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        if self.head_dim % 4 != 0:
+            raise ValueError("head_dim must be divisible by 4 for 2D RoPE")
+
+        self.q_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(kv_dim, dim, bias=False)
+        self.v_proj = nn.Linear(kv_dim, dim, bias=False)
+
+        self.q_norm = nn.RMSNorm(normalized_shape=self.head_dim)
+        self.k_norm = nn.RMSNorm(normalized_shape=self.head_dim)
+
+        self.proj = nn.Linear(dim, dim, bias=True)
+        self.attn_drop = attn_drop
+        self.proj_drop = nn.Dropout(proj_drop)
+
+        half = self.head_dim // 2
+        self.patch_rope_x = RotaryEmbedding(half, base=rope_base)
+        self.patch_rope_y = RotaryEmbedding(half, base=rope_base)
+        self.reg_rope_x = RotaryEmbedding(half, base=reg_rope_base)
+        self.reg_rope_y = RotaryEmbedding(half, base=reg_rope_base)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        hw: tuple[int, int] | None = None,
+        num_registers: int = 4,
+        query: torch.Tensor | None = None,
+        query_hw: tuple[int, int] | None = None,
+        query_num_registers: int = 4,
+        memory_coords: torch.Tensor | None = None,
+        query_coords: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        memory = x
+        if query is None:
+            raise ValueError("query must be provided for AsymmetricPhaseCrossAttention")
+        b, _n_mem, c_mem = memory.shape
+        bq, nq, cq = query.shape
+        if bq != b or c_mem != self.kv_dim or cq != self.dim:
+            raise ValueError(
+                f"Expected query [B, Nq, {self.dim}] and memory [B, Nm, {self.kv_dim}], "
+                f"got {tuple(query.shape)} and {tuple(memory.shape)}"
+            )
+
+        q = self._reshape_heads(self.q_proj(query))
+        k = self._reshape_heads(self.k_proj(memory))
+        v = self._reshape_heads(self.v_proj(memory))
+
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+
+        k = self._apply_rope_to_token_set(
+            k,
+            hw=hw,
+            num_registers=num_registers,
+            coords=memory_coords,
+            device=memory.device,
+            dtype=memory.dtype,
+        )
+        q = self._apply_rope_to_token_set(
+            q,
+            hw=query_hw,
+            num_registers=query_num_registers,
+            coords=query_coords,
+            device=query.device,
+            dtype=query.dtype,
+        )
+
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            dropout_p=self.attn_drop if self.training else 0.0,
+        )
+        out = out.transpose(1, 2).reshape(b, nq, self.dim)
+        out = self.proj(out)
+        return self.proj_drop(out)
+
+
+class AsymmetricPhaseCrossBlock(nn.Module):
+    """Phase-decoder 2D-RoPE cross-attention block with asymmetric memory width kv_dim -> dim."""
+
+    def __init__(
+        self,
+        dim: int,
+        kv_dim: int,
+        num_heads: int,
+        mlp_ratio: float = 4.0,
+        drop: float = 0.0,
+        attn_drop: float = 0.0,
+        layerscale_init: float = 1e-4,
+        rope_base: float = 1e-4,
+        reg_rope_base: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.norm_kv = nn.RMSNorm(normalized_shape=kv_dim)
+        self.norm1 = nn.RMSNorm(normalized_shape=dim)
+        self.attn = AsymmetricPhaseCrossAttention(
+            dim=dim,
+            kv_dim=kv_dim,
+            num_heads=num_heads,
+            attn_drop=attn_drop,
+            proj_drop=drop,
+            rope_base=rope_base,
+            reg_rope_base=reg_rope_base,
+        )
+        self.ls1 = LayerScale(dim, init_value=layerscale_init)
+        self.norm2 = nn.RMSNorm(normalized_shape=dim)
+        self.mlp = MLP(dim, mlp_ratio, drop)
+        self.ls2 = LayerScale(dim, init_value=layerscale_init)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        hw: tuple[int, int] | None = None,
+        num_registers: int = 4,
+        coords: torch.Tensor | None = None,
+        memory: torch.Tensor | None = None,
+        memory_hw: tuple[int, int] | None = None,
+        memory_num_registers: int = 0,
+        memory_coords: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if memory is None:
+            raise ValueError("memory must be provided for AsymmetricPhaseCrossBlock")
+        if memory_hw is None and memory_coords is None:
+            raise ValueError("memory_hw or memory_coords must be provided for cross-attention")
+        q = self.norm1(x)
+        m = self.norm_kv(memory)
+        attn_out = self.attn(
+            x=m,
+            hw=memory_hw,
+            num_registers=memory_num_registers,
+            memory_coords=memory_coords,
+            query=q,
+            query_hw=hw,
+            query_num_registers=num_registers,
+            query_coords=coords,
+        )
+        x = x + self.ls1(attn_out)
+        x = x + self.ls2(self.mlp(self.norm2(x)))
+        return x
 
 
 class OnAxisPhaseDecoder(nn.Module):
@@ -387,14 +580,18 @@ class OnAxisPhaseDecoder(nn.Module):
     ) -> None:
         super().__init__()
         shape = pupil.shape if query_pupil_shape is None else query_pupil_shape
+        dec_dim = cfg.effective_decoder_dim
         self.query_embed = PupilPatchQueries(cfg, shape)
         self.blocks = nn.ModuleList([
-            ViT5Block(cfg.dim, cfg.heads, decoder=True) for _ in range(cfg.phase_depth)
+            ViT5Block(dec_dim, cfg.heads, decoder=True)
+            if dec_dim == cfg.dim
+            else AsymmetricPhaseCrossBlock(dec_dim, cfg.dim, cfg.heads)
+            for _ in range(cfg.phase_depth)
         ])
-        self.norm = nn.RMSNorm(cfg.dim)
+        self.norm = nn.RMSNorm(dec_dim)
         grid = cfg.patch_grid
         self.tile_h, self.tile_w = ((side + grid - 1) // grid for side in pupil.shape)
-        self.phase_head = nn.Linear(cfg.dim, self.tile_h * self.tile_w)
+        self.phase_head = nn.Linear(dec_dim, self.tile_h * self.tile_w)
         self.frame_chunk = cfg.frame_chunk
         self.apply(ViT5encoder._init_weights)
         nn.init.ones_(self.query_embed.position.pos_gain)
@@ -446,15 +643,16 @@ def psf_spatial_softmax(pixel_logits: torch.Tensor) -> torch.Tensor:
 
 
 class PSFCrossAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int) -> None:
+    def __init__(self, dim: int, num_heads: int, *, kv_dim: int | None = None) -> None:
         super().__init__()
-        if dim % num_heads:
+        kv_width = dim if kv_dim is None else kv_dim
+        if dim <= 0 or kv_width <= 0 or dim % num_heads:
             raise ValueError("dim must be divisible by heads")
         self.num_heads = num_heads
         self.head_dim = dim // num_heads
         self.q_proj = nn.Linear(dim, dim, bias=False)
-        self.k_proj = nn.Linear(dim, dim, bias=False)
-        self.v_proj = nn.Linear(dim, dim, bias=False)
+        self.k_proj = nn.Linear(kv_width, dim, bias=False)
+        self.v_proj = nn.Linear(kv_width, dim, bias=False)
         self.q_norm = nn.RMSNorm(self.head_dim)
         self.k_norm = nn.RMSNorm(self.head_dim)
         self.proj = nn.Linear(dim, dim, bias=True)
@@ -486,13 +684,14 @@ class PSFQueryBlock(nn.Module):
         layerscale_init: float = 1e-4,
     ) -> None:
         super().__init__()
-        self.norm_q = nn.RMSNorm(cfg.dim)
+        dec_dim = cfg.effective_decoder_dim
+        self.norm_q = nn.RMSNorm(dec_dim)
         self.norm_kv = nn.RMSNorm(cfg.dim)
-        self.cross = PSFCrossAttention(cfg.dim, cfg.heads)
-        self.ls1 = LayerScale(cfg.dim, init_value=layerscale_init)
-        self.norm2 = nn.RMSNorm(cfg.dim)
-        self.mlp = MLP(cfg.dim, mlp_ratio=mlp_ratio)
-        self.ls2 = LayerScale(cfg.dim, init_value=layerscale_init)
+        self.cross = PSFCrossAttention(dec_dim, cfg.heads, kv_dim=cfg.dim)
+        self.ls1 = LayerScale(dec_dim, init_value=layerscale_init)
+        self.norm2 = nn.RMSNorm(dec_dim)
+        self.mlp = MLP(dec_dim, mlp_ratio=mlp_ratio)
+        self.ls2 = LayerScale(dec_dim, init_value=layerscale_init)
 
     def forward(
         self,
@@ -510,20 +709,26 @@ class FieldPSFDecoder(nn.Module):
     def __init__(self, cfg: ExposureConfig, *, has_context: bool = False) -> None:
         super().__init__()
         self.cfg = cfg
-        self.embed = nn.Sequential(nn.Linear(3, cfg.dim), nn.GELU(), nn.Linear(cfg.dim, cfg.dim))
+        dec_dim = cfg.effective_decoder_dim
+        self.embed = nn.Sequential(nn.Linear(3, dec_dim), nn.GELU(), nn.Linear(dec_dim, dec_dim))
         self.spot_pos_embed = FourierPosEmbed((cfg.patch_grid, cfg.patch_grid), cfg.dim)
         self.spot_type = nn.Parameter(torch.empty(1, 1, 1, cfg.dim))
-        self.command_key_ids = nn.Parameter(torch.empty(1, 1, cfg.command_tokens, cfg.dim))
+        self.command_key_ids = (
+            nn.Parameter(torch.empty(1, 1, cfg.command_tokens, cfg.dim))
+            if cfg.psf_use_commands
+            else None
+        )
         self.context_type = nn.Parameter(torch.empty(1, 1, cfg.dim)) if has_context else None
         self.blocks = nn.ModuleList(PSFQueryBlock(cfg) for _ in range(cfg.psf_depth))
-        self.norm = nn.RMSNorm(cfg.dim)
-        self.image = nn.Linear(cfg.dim, cfg.stamp**2)
-        self.flux = nn.Linear(cfg.dim, 1)
+        self.norm = nn.RMSNorm(dec_dim)
+        self.image = nn.Linear(dec_dim, cfg.stamp**2)
+        self.flux = nn.Linear(dec_dim, 1)
         self.apply(ViT5encoder._init_weights)
         # Keep O(1) spatial visibility on single-layer cross-attention keys from step 0.
         nn.init.ones_(self.spot_pos_embed.pos_gain)
         nn.init.trunc_normal_(self.spot_type, std=0.02)
-        nn.init.trunc_normal_(self.command_key_ids, std=0.02)
+        if self.command_key_ids is not None:
+            nn.init.trunc_normal_(self.command_key_ids, std=0.02)
         if self.context_type is not None:
             nn.init.trunc_normal_(self.context_type, std=0.02)
 
@@ -535,7 +740,7 @@ class FieldPSFDecoder(nn.Module):
         spot_pos = (spot_table[memory.patch_ids] + self.spot_type.to(dtype)).flatten(1, 2)
         mem_parts = [spots]
         pos_parts = [spot_pos]
-        if memory.commands.shape[1]:
+        if self.command_key_ids is not None and memory.commands.shape[1]:
             mem_parts.append(memory.commands.flatten(1, 2))
             cmd_pos = self.command_key_ids.to(dtype).expand(batch, memory.commands.shape[1], -1, -1).flatten(1, 2)
             pos_parts.append(cmd_pos)
@@ -652,6 +857,8 @@ class PSFReconstructionTransformer(nn.Module):
 
 
 __all__ = [
+    "AsymmetricPhaseCrossAttention",
+    "AsymmetricPhaseCrossBlock",
     "CommandFrameEncoder",
     "ExposureConfig",
     "ExposureMemory",
