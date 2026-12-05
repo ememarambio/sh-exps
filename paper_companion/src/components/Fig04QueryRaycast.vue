@@ -75,13 +75,13 @@ const curvesSvg = computed(() => {
   const radY = raycast.value.radialLog10;
   const mtfY = raycast.value.mtfPred;
   const w = 340;
-  const h = 150;
-  const padL = 36;
+  const h = 156;
+  const padL = 40;
   const padR = 12;
   const padT = 12;
-  const padB = 24;
+  const padB = 26;
   const sxR = (r) => padL + (Math.min(32, r) / 32) * (w - padL - padR);
-  const syR = (v) => padT + ((-0.2 - Math.max(-5.5, Math.min(-0.2, v))) / 5.3) * (h - padT - padB);
+  const syR = (v) => padT + ((-1.0 - Math.max(-5.6, Math.min(-1.0, v))) / 4.6) * (h - padT - padB);
   const radPath = rArr
     .map((r, i) => (r <= 32 ? `${i === 0 ? "M" : "L"}${sxR(r).toFixed(1)},${syR(radY[i]).toFixed(1)}` : ""))
     .filter(Boolean)
@@ -89,13 +89,29 @@ const curvesSvg = computed(() => {
 
   const uMax = 1.3;
   const sxU = (u) => padL + (Math.min(uMax, u) / uMax) * (w - padL - padR);
-  const syU = (v) => padT + ((1.0 - Math.max(0, Math.min(1, v))) / 1.0) * (h - padT - padB);
+  const syU = (v) => padT + ((0.5 - Math.max(0, Math.min(0.5, v))) / 0.5) * (h - padT - padB);
   const mtfPath = uArr
     .map((u, i) => (u <= uMax ? `${i === 0 ? "M" : "L"}${sxU(u).toFixed(1)},${syU(mtfY[i]).toFixed(1)}` : ""))
     .filter(Boolean)
     .join(" ");
 
-  return { w, h, radPath, mtfPath, xCutoff: sxU(1.0), xNyq: sxR(16.0), padT, plotH: h - padT - padB };
+  return {
+    w,
+    h,
+    radPath,
+    mtfPath,
+    xCutoff: sxU(1.0),
+    xCore: sxR(2.44),
+    xNyq: sxR(16.0),
+    yR1: syR(-1.5),
+    yR3: syR(-3.5),
+    yR5: syR(-5.2),
+    yMTop: syU(0.45),
+    yMMid: syU(0.25),
+    yMBot: syU(0.0),
+    padT,
+    plotH: h - padT - padB,
+  };
 });
 </script>
 
@@ -196,6 +212,14 @@ const curvesSvg = computed(() => {
           <span class="unit-tag">±{{ ((32 * masPerPx) / 1000).toFixed(2) }}″</span>
         </div>
         <canvas ref="psfCanvasRef" class="square-img" aria-label="Continuous query PSF stamp (+y up)" />
+        <div style="margin-top: 0.4rem">
+          <div style="height: 8px; border-radius: 4px; background: linear-gradient(90deg, #000004, #320a5e, #781c6d, #bc3754, #f3761b, #fcffa4)" />
+          <div style="display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); margin-top: 0.12rem">
+            <span>−4.0</span>
+            <span>log₁₀(I / I_max)</span>
+            <span>0.0</span>
+          </div>
+        </div>
       </div>
 
       <div class="panel-box">
@@ -204,6 +228,14 @@ const curvesSvg = computed(() => {
           <span class="unit-tag">32×32 Subaps</span>
         </div>
         <canvas ref="attnCanvasRef" class="square-img" aria-label="Query-sliced pupil attention (+y up)" />
+        <div style="margin-top: 0.4rem">
+          <div style="height: 8px; border-radius: 4px; background: linear-gradient(90deg, #ffffd9, #c7e9b4, #41b6c4, #1d91c0, #081d58)" />
+          <div style="display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); margin-top: 0.12rem">
+            <span>0.0</span>
+            <span>Peak-Normalized Attn</span>
+            <span>1.0</span>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -231,13 +263,17 @@ const curvesSvg = computed(() => {
 
       <div class="panel-box">
         <div class="panel-label">
-          <span>Radial Profile I(r)</span>
+          <span>Radial Profile log₁₀ I(r)</span>
           <span class="unit-tag">r in λ/D</span>
         </div>
         <svg :viewBox="`0 0 ${curvesSvg.w} ${curvesSvg.h}`" class="svg-chart" role="img" aria-label="Query radial profile">
+          <line :x1="curvesSvg.xCore" :x2="curvesSvg.xCore" :y1="curvesSvg.padT" :y2="curvesSvg.padT + curvesSvg.plotH" stroke="var(--muted)" stroke-dasharray="2,2" />
           <line :x1="curvesSvg.xNyq" :x2="curvesSvg.xNyq" :y1="curvesSvg.padT" :y2="curvesSvg.padT + curvesSvg.plotH" stroke="var(--navy)" stroke-dasharray="4,3" />
           <path :d="curvesSvg.radPath" fill="none" stroke="var(--spot)" stroke-width="2.1" />
-          <text x="38" :y="curvesSvg.h - 6" font-size="10" fill="var(--muted)">Focal Radius r (0 → 32 λ/D)</text>
+          <text x="6" :y="curvesSvg.yR1 + 3" font-size="10" fill="var(--muted)">−1.5</text>
+          <text x="6" :y="curvesSvg.yR3 + 3" font-size="10" fill="var(--muted)">−3.5</text>
+          <text x="6" :y="curvesSvg.yR5 + 3" font-size="10" fill="var(--muted)">−5.2</text>
+          <text x="40" :y="curvesSvg.h - 6" font-size="10" fill="var(--muted)">Radius r (2.44 Core · 16.0 Nyq · 32 λ/D)</text>
         </svg>
       </div>
 
@@ -249,7 +285,10 @@ const curvesSvg = computed(() => {
         <svg :viewBox="`0 0 ${curvesSvg.w} ${curvesSvg.h}`" class="svg-chart" role="img" aria-label="Query optical MTF">
           <line :x1="curvesSvg.xCutoff" :x2="curvesSvg.xCutoff" :y1="curvesSvg.padT" :y2="curvesSvg.padT + curvesSvg.plotH" stroke="var(--navy)" stroke-dasharray="3,2" />
           <path :d="curvesSvg.mtfPath" fill="none" stroke="var(--dm)" stroke-width="2.1" />
-          <text x="38" :y="curvesSvg.h - 6" font-size="10" fill="var(--muted)">Spatial Freq u / (D/λ) · Cutoff at 1.0</text>
+          <text x="8" :y="curvesSvg.yMTop + 3" font-size="10" fill="var(--muted)">0.45</text>
+          <text x="8" :y="curvesSvg.yMMid + 3" font-size="10" fill="var(--muted)">0.25</text>
+          <text x="8" :y="curvesSvg.yMBot + 3" font-size="10" fill="var(--muted)">0.00</text>
+          <text x="40" :y="curvesSvg.h - 6" font-size="10" fill="var(--muted)">Spatial Freq u / (D/λ) · Cutoff at 1.0</text>
         </svg>
       </div>
     </div>

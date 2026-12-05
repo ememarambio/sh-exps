@@ -84,8 +84,8 @@ const companionScreenPct = computed(() => {
 
     <div class="grid-2">
       <div class="panel-box">
-        <div class="panel-label">
-          <span>Curtain Wipe: Observed (log₁₀ e⁻) ↔ {{ activeMethod.name }} (±5σ)</span>
+        <div class="panel-label" style="white-space: nowrap">
+          <span>Curtain Wipe: Observed (log₁₀ e⁻) ↔ Residual (±5σ)</span>
           <span class="unit-tag">{{ data.pixel_scale_mas.toFixed(1) }} mas/px</span>
         </div>
         <div style="position: relative; width: 100%; aspect-ratio: 1 / 1; overflow: hidden; border-radius: 6px; border: 1px solid var(--divider)">

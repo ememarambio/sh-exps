@@ -31,14 +31,13 @@ onMounted(async () => {
     }
     const man = await res.json();
     manifest.value = man;
-    const entries = await Promise.all(
-      Object.entries(man.sections).map(async ([key, relFile]) => {
-        const secRes = await fetch(`${bundleBase}${relFile}`);
-        if (!secRes.ok) throw new Error(`Failed loading ${relFile} (HTTP ${secRes.status})`);
-        return [key, await secRes.json()];
-      })
-    );
-    sections.value = Object.fromEntries(entries);
+    const loaded = {};
+    for (const [key, relFile] of Object.entries(man.sections)) {
+      const secRes = await fetch(`${bundleBase}${relFile}`);
+      if (!secRes.ok) throw new Error(`Failed loading ${relFile} (HTTP ${secRes.status})`);
+      loaded[key] = await secRes.json();
+    }
+    sections.value = loaded;
   } catch (err) {
     loadError.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -119,7 +118,7 @@ onMounted(async () => {
             <div class="spec-card">
               <div class="spec-label">Science FoV &amp; Nyquist</div>
               <div class="spec-val">
-                21″ × 21″ · r_Nyq = {{ manifest.optical_geometry.ao_nyquist_lam_d.toFixed(0) }} λ/D
+                21″ × 21″ · r_Nyq = {{ (manifest.optical_geometry.ao_nyquist_radius_lam_d ?? 16).toFixed(0) }} λ/D
               </div>
             </div>
           </div>

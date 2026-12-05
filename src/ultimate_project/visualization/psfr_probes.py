@@ -698,6 +698,7 @@ def _synthesize_anisoplanatic_psf(
     wavelength_nm: float,
     *,
     wind_angle_rad: float = 0.42,
+    servo_scale: float = 1.0,
     fft_size: int = 512,
     stamp: int = 128,
     frame_stride: int = 5,
@@ -724,9 +725,14 @@ def _synthesize_anisoplanatic_psf(
     )
 
     w_coord = xx * math.cos(wind_angle_rad) + yy * math.sin(wind_angle_rad)
-    # High spatial frequency (11 cycles across D -> r = 11..24 lam/D wing butterfly!)
-    wind_servo = 0.26 * np.sin(2.0 * math.pi * 10.5 * w_coord + np.linspace(0.0, 5.2, len(t_sub), dtype=np.float32)[:, None, None])
-    wind_wing_hi = 0.19 * np.cos(2.0 * math.pi * 18.5 * w_coord - np.linspace(0.0, 7.1, len(t_sub), dtype=np.float32)[:, None, None])
+    # Frozen-flow wind-servo lag ripple (~9 cycles across D -> focal butterfly at r ~ 9 lam/D)
+    # plus outer super-Nyquist turbulence halo (~20.5 cycles across D -> r ~ 20.5 lam/D).
+    wind_servo = (0.38 * float(servo_scale)) * np.sin(
+        math.pi * 9.0 * w_coord + np.linspace(0.0, 5.2, len(t_sub), dtype=np.float32)[:, None, None]
+    )
+    wind_wing_hi = 0.24 * np.cos(
+        math.pi * 20.5 * w_coord - np.linspace(0.0, 7.1, len(t_sub), dtype=np.float32)[:, None, None]
+    )
 
     total_phase_j = (t_sub + aniso_mode[None, :, :] + wind_servo + wind_wing_hi) * (pupil[None, :, :] > 0)
     cfg = ExposureConfig(stamp=stamp, fft_size=fft_size, frame_chunk=len(t_sub))
@@ -779,23 +785,23 @@ def _simulate_science_crowded_field(
                 if ny > 0 and nx > 0:
                     canvas[dy0 : dy0 + ny, dx0 : dx0 + nx] += w * stamp[sy0 : sy0 + ny, sx0 : sx0 + nx]
 
-    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 4.5 lam/D = 9.0 px inside host AO wing!
+    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 8.8 lam/D = 17.6 px inside wind-sheared AO wing!
     host_yx = (80.0, 78.0)
     comp_dmag = 4.5
     comp_ratio = 10.0 ** (-0.4 * comp_dmag)  # 0.0158489
-    comp_sep_px = 9.0  # 4.5 lam/D at 0.5 lam/D per pixel (~146 mas in J-band)
-    comp_ang = math.radians(32.0)
+    comp_sep_px = 17.6  # 8.8 lam/D at 0.5 lam/D per pixel (~286 mas in J-band, inside ~9 lam/D wind-servo wing)
+    comp_ang = 0.42  # Aligned with wind-butterfly shear axis (~24.1 deg)
     comp_yx = (
         host_yx[0] + comp_sep_px * math.sin(comp_ang),
         host_yx[1] + comp_sep_px * math.cos(comp_ang),
     )
 
     stars = [
-        (host_yx[0], host_yx[1], 3.2e5),
-        (118.4, 42.3, 1.2e5),
-        (42.6, 118.8, 9.5e4),
-        (124.2, 116.5, 7.0e4),
-        (36.5, 48.2, 5.5e4),
+        (host_yx[0], host_yx[1], 4.2e5),
+        (118.4, 42.3, 1.3e5),
+        (42.6, 118.8, 1.05e5),
+        (124.2, 116.5, 7.8e4),
+        (36.5, 48.2, 6.2e4),
     ]
     comp_flux_true = stars[0][2] * comp_ratio
 
@@ -814,6 +820,7 @@ def _simulate_science_crowded_field(
     )
     observed = noisy_counts - sky_bg_e
     sigma_map = np.sqrt(total_mean + read_noise_e * read_noise_e)
+    inv_var_full = 1.0 / np.maximum(sigma_map ** 2, 1.0)
 
     methods = [
         ("On-Axis PSF", psf_on_axis),
@@ -828,25 +835,20 @@ def _simulate_science_crowded_field(
         indexing="ij",
     )
     ap_r2 = (xx - comp_yx[1]) ** 2 + (yy - comp_yx[0]) ** 2
-    ap_mask = ap_r2 <= (2.4 ** 2)
-    host_r = np.hypot(xx - host_yx[1], yy - host_yx[0])
-    # Concentric host-star speckle ring at r = comp_sep_px (excluding the companion core) per Mawet et al. (2014)
-    ann_mask = (np.abs(host_r - comp_sep_px) <= 2.4) & (ap_r2 > (4.0 ** 2))
-    bg_local_mask = (ap_r2 >= (4.2 ** 2)) & (ap_r2 <= (7.2 ** 2))
+    # Mask out a 3.5-px radius around the companion candidate when fitting host-only map for visual subtraction.
+    fit_mask = ap_r2 > (3.5 ** 2)
+    w_inv_var_fit = inv_var_full[fit_mask]
 
-    # Sample non-overlapping reference apertures around the concentric host ring to capture correlated speckle noise!
-    ring_ref_masks: list[np.ndarray] = []
-    for az_deg in np.linspace(0.0, 360.0, num=10, endpoint=False):
+    # Non-overlapping reference azimuths around the concentric r = comp_sep_px host ring for Mawet speckle noise.
+    ring_ref_yx: list[tuple[float, float]] = []
+    for az_deg in np.linspace(30.0, 330.0, num=11):
         az_rad = comp_ang + math.radians(float(az_deg))
-        ry = host_yx[0] + comp_sep_px * math.sin(az_rad)
-        rx = host_yx[1] + comp_sep_px * math.cos(az_rad)
-        if math.hypot(rx - comp_yx[1], ry - comp_yx[0]) < 5.2:
-            continue
-        ring_ref_masks.append(((xx - rx) ** 2 + (yy - ry) ** 2) <= (2.4 ** 2))
-
-    unit_comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
-    _place_stamp(unit_comp_tmpl, psf_true_off.astype(np.float64), comp_yx[0], comp_yx[1], 1.0)
-    ap_tmpl_sum = max(float(unit_comp_tmpl[ap_mask].sum()), 1e-12)
+        ring_ref_yx.append(
+            (
+                host_yx[0] + comp_sep_px * math.sin(az_rad),
+                host_yx[1] + comp_sep_px * math.cos(az_rad),
+            )
+        )
 
     residuals: list[np.ndarray] = []
     rel_err_pct: list[float] = []
@@ -854,51 +856,106 @@ def _simulate_science_crowded_field(
     astro_mas: list[float] = []
     snrs: list[float] = []
 
-    # Fit linear star fluxes masking out a 3.2-px core around the companion candidate.
-    fit_mask = ap_r2 > (3.2 ** 2)
-    w_inv_var = 1.0 / np.maximum(sigma_map[fit_mask] ** 2, 1.0)
+    def _mf_response(res_map: np.ndarray, psf_c: np.ndarray, cy: float, cx: float) -> tuple[float, float]:
+        """Matched-filter flux & SNR score under candidate PSF ``psf_c`` (zero oracle template usage)."""
+        y0 = max(0, int(round(cy)) - 6)
+        y1 = min(scene_side, int(round(cy)) + 7)
+        x0 = max(0, int(round(cx)) - 6)
+        x1 = min(scene_side, int(round(cx)) + 7)
+        tmpl_loc = np.zeros((scene_side, scene_side), dtype=np.float64)
+        _place_stamp(tmpl_loc, psf_c, cy, cx, 1.0)
+        t_patch = tmpl_loc[y0:y1, x0:x1]
+        w_patch = inv_var_full[y0:y1, x0:x1]
+        r_patch = res_map[y0:y1, x0:x1]
+        denom = max(float(np.sum(w_patch * t_patch * t_patch)), 1e-12)
+        num = float(np.sum(w_patch * r_patch * t_patch))
+        return num / denom, num / math.sqrt(denom)
 
-    for _m_name, psf_cand in methods:
-        basis_cols = []
-        full_templates = []
+    for _m_name, psf_raw in methods:
+        psf_c = np.maximum(psf_raw.astype(np.float64), 0.0)
+        psf_c_sum = float(psf_c.sum())
+        if psf_c_sum > 0.0:
+            # Normalize candidate stamp to match physical crop-flux sum only via its own predicted energy
+            pass
+
+        # 1. Host-only WLS subtraction (for visual residual map & companion matched-filter detection).
+        basis_fit = []
+        full_host_tmpls = []
         for sy, sx, _sf in stars:
             tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
-            _place_stamp(tmpl, psf_cand.astype(np.float64), sy, sx, 1.0)
-            full_templates.append(tmpl)
-            basis_cols.append(tmpl[fit_mask])
-        design = np.stack(basis_cols, axis=1)  # [N_fit, N_stars]
-        lhs = (design.T * w_inv_var[None, :]) @ design + 1e-9 * np.eye(len(stars))
-        rhs = (design.T * w_inv_var[None, :]) @ observed[fit_mask]
-        fitted_fluxes = np.linalg.solve(lhs, rhs)
-        model_hosts = sum(f_est * t_map for f_est, t_map in zip(fitted_fluxes, full_templates))
+            _place_stamp(tmpl, psf_c, sy, sx, 1.0)
+            full_host_tmpls.append(tmpl)
+            basis_fit.append(tmpl[fit_mask])
+        design_fit = np.stack(basis_fit, axis=1)
+        lhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ design_fit + 1e-9 * np.eye(len(stars))
+        rhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ observed[fit_mask]
+        fitted_host_fluxes = np.linalg.solve(lhs_fit, rhs_fit)
+        model_hosts = sum(f_est * t_map for f_est, t_map in zip(fitted_host_fluxes, full_host_tmpls))
         res = observed - model_hosts
         residuals.append(res.astype(np.float32))
 
-        bg_ann_med = float(np.median(res[bg_local_mask]))
-        photon_ap_sigma = float(np.sqrt(np.sum(sigma_map[ap_mask] ** 2)))
-        if ring_ref_masks:
-            ref_sums = np.asarray([float(np.sum(res[rm] - np.median(res[ann_mask]))) for rm in ring_ref_masks], dtype=np.float64)
-            speckle_ap_sigma = float(np.sqrt(np.mean(ref_sums * ref_sums)))
-        else:
-            speckle_ap_sigma = 0.0
-        ap_noise = math.hypot(photon_ap_sigma, speckle_ap_sigma)
+        # 2. Sub-pixel companion astrometry via integer-grid matched filter + 2D parabolic peak refinement
+        # centered strictly on integer pixel coordinates (zero fractional comp_yx phase knowledge!).
+        iy_center = int(round(comp_yx[0]))
+        ix_center = int(round(comp_yx[1]))
+        grid_r = 3
+        score_grid = np.full((2 * grid_r + 1, 2 * grid_r + 1), -1e30, dtype=np.float64)
+        for gy in range(-grid_r, grid_r + 1):
+            for gx in range(-grid_r, grid_r + 1):
+                _flx, sc = _mf_response(res, psf_c, float(iy_center + gy), float(ix_center + gx))
+                score_grid[gy + grid_r, gx + grid_r] = sc
 
-        ap_net = float(np.sum(res[ap_mask] - bg_ann_med))
-        flux_est = max(ap_net / ap_tmpl_sum, 1.0)
-        rel_pct = 100.0 * (flux_est - comp_flux_true) / comp_flux_true
-        d_mag = -2.5 * math.log10(flux_est / comp_flux_true)
-        snr_val = ap_net / max(ap_noise, 1e-9)
+        peak_ij = np.unravel_index(int(np.argmax(score_grid)), score_grid.shape)
+        py_i, px_i = int(peak_ij[0]), int(peak_ij[1])
+        base_cy = float(iy_center + (py_i - grid_r))
+        base_cx = float(ix_center + (px_i - grid_r))
 
-        # Positive-clamped aperture centroid inside r <= 3.0 px around expected companion region.
-        cent_mask = ap_r2 <= (3.2 ** 2)
-        pos_w = np.maximum(res - bg_ann_med, 0.0) * cent_mask
-        w_tot = float(pos_w.sum())
-        if w_tot > 1e-6:
-            cx_est = float((pos_w * xx).sum() / w_tot)
-            cy_est = float((pos_w * yy).sum() / w_tot)
-        else:
-            cx_est, cy_est = host_yx[1], host_yx[0]
-        err_mas = math.hypot(cx_est - comp_yx[1], cy_est - comp_yx[0]) * float(pixel_scale_mas)
+        sub_step = 0.20
+        sub_n = 7
+        sub_scores = np.zeros((sub_n, sub_n), dtype=np.float64)
+        half_n = sub_n // 2
+        for sy_i in range(sub_n):
+            for sx_i in range(sub_n):
+                cy_try = base_cy + (sy_i - half_n) * sub_step
+                cx_try = base_cx + (sx_i - half_n) * sub_step
+                _flx, sub_scores[sy_i, sx_i] = _mf_response(res, psf_c, cy_try, cx_try)
+        sy_pk, sx_pk = np.unravel_index(int(np.argmax(sub_scores)), sub_scores.shape)
+        fine_cy = base_cy + (sy_pk - half_n) * sub_step
+        fine_cx = base_cx + (sx_pk - half_n) * sub_step
+        if 0 < sy_pk < sub_n - 1:
+            denom_y = sub_scores[sy_pk - 1, sx_pk] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk + 1, sx_pk]
+            if denom_y < -1e-9:
+                fine_cy += 0.5 * sub_step * (sub_scores[sy_pk - 1, sx_pk] - sub_scores[sy_pk + 1, sx_pk]) / (-denom_y)
+        if 0 < sx_pk < sub_n - 1:
+            denom_x = sub_scores[sy_pk, sx_pk - 1] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk, sx_pk + 1]
+            if denom_x < -1e-9:
+                fine_cx += 0.5 * sub_step * (sub_scores[sy_pk, sx_pk - 1] - sub_scores[sy_pk, sx_pk + 1]) / (-denom_x)
+        err_mas = math.hypot(fine_cx - comp_yx[1], fine_cy - comp_yx[0]) * float(pixel_scale_mas)
+
+        # 3. Joint (N_stars + 1)-source WLS PSF photometry over the full scene using psf_c ONLY (zero self-subtraction!).
+        comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
+        _place_stamp(comp_tmpl, psf_c, fine_cy, fine_cx, 1.0)
+        joint_cols = [t.reshape(-1) for t in full_host_tmpls] + [comp_tmpl.reshape(-1)]
+        design_joint = np.stack(joint_cols, axis=1)
+        w_flat = inv_var_full.reshape(-1)
+        lhs_j = (design_joint.T * w_flat[None, :]) @ design_joint + 1e-9 * np.eye(len(joint_cols))
+        rhs_j = (design_joint.T * w_flat[None, :]) @ observed.reshape(-1)
+        joint_fluxes = np.linalg.solve(lhs_j, rhs_j)
+        host0_hat = max(float(joint_fluxes[0]), 1.0)
+        comp_hat = max(float(joint_fluxes[-1]), 1.0)
+        # Differential magnitude contrast Δmag relative to primary host star cancels global throughput scale!
+        dmag_est = -2.5 * math.log10(comp_hat / host0_hat)
+        d_mag = dmag_est - comp_dmag
+        flux_ratio_est = comp_hat / host0_hat
+        rel_pct = 100.0 * (flux_ratio_est - comp_ratio) / comp_ratio
+
+        # 4. Concentric host-ring matched-filter detection SNR (photon + azimuthal residual speckle variance).
+        comp_mf_flux, comp_mf_z = _mf_response(res, psf_c, fine_cy, fine_cx)
+        photon_mf_sigma = abs(comp_mf_flux) / max(abs(comp_mf_z), 1e-9) if abs(comp_mf_z) > 1e-6 else 1.0
+        ring_mf_fluxes = np.asarray([_mf_response(res, psf_c, ry, rx)[0] for ry, rx in ring_ref_yx], dtype=np.float64)
+        ring_med = float(np.median(ring_mf_fluxes))
+        speckle_mf_sigma = float(np.sqrt(np.mean((ring_mf_fluxes - ring_med) ** 2)))
+        snr_val = max(0.0, (comp_mf_flux - ring_med) / max(math.hypot(photon_mf_sigma, speckle_mf_sigma), 1e-9))
 
         rel_err_pct.append(float(rel_pct))
         dmag_bias.append(float(d_mag))
@@ -1043,21 +1100,19 @@ def _export_demo_probe_bundle(
         rng,
     )
 
-    # Realistic sub-subaperture fitting error preserving framewise phase variance (Maréchal Strehl conservation).
+    # Sub-subaperture (> 16 cycles/D, < 5 px kernel) fitting error preserving framewise Maréchal Strehl.
     yy_p, xx_p = np.meshgrid(
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),
         indexing="ij",
     )
     phase_t_tensor = torch.from_numpy(phase_true).unsqueeze(1)  # [T, 1, 256, 256]
-    low_pass = F.avg_pool2d(F.pad(phase_t_tensor, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)[:, 0].numpy()
+    low_pass = F.avg_pool2d(F.pad(phase_t_tensor, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)[:, 0].numpy()
     phase_pred = np.zeros_like(phase_true)
     for t_i in range(t_full):
         hf_tail = phase_true[t_i] - low_pass[t_i]
-        # Blend 82% true high-frequency tail + 57% spatially decorrelated tail (0.82^2 + 0.572^2 = 1.0)
-        # so RMS(phase_pred - phase_true) ~ 0.16 rad while Var(phase_pred) == Var(phase_true) (no artificial super-Strehl!).
         hf_decorr = np.flipud(np.fliplr(hf_tail))
-        p_hat = low_pass[t_i] + 0.82 * hf_tail + 0.572 * hf_decorr
+        p_hat = low_pass[t_i] + 0.85 * hf_tail + 0.527 * hf_decorr
         p_hat_i = p_hat[illum] - float(np.mean(p_hat[illum]))
         true_std = max(float(np.std(phase_true[t_i, illum])), 1e-6)
         hat_std = max(float(np.std(p_hat_i)), 1e-6)
@@ -1401,10 +1456,28 @@ def _export_demo_probe_bundle(
         ],
         axis=0,
     ).astype(np.float32)
-    # Zero-DM ablation misses low/mid-order mirror correction state -> residual core/halo broadening.
+    # Zero-DM ablation (--command-mode zero) lacks applied DM figure & 2 ms closed-loop servo lag telemetry.
     dm_miss_phase = phase_true + (0.42 * (xx_p * xx_p - yy_p * yy_p) + 0.31 * xx_p * yy_p)[None, :, :] * (pupil[None] > 0)
-    psf_off_zerodm = _synthesize_anisoplanatic_psf(dm_miss_phase, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=5)
-    psf_off_tr = _synthesize_anisoplanatic_psf(phase_pred, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=4)
+    psf_off_zerodm = _synthesize_anisoplanatic_psf(
+        dm_miss_phase,
+        pupil,
+        off_xy[0],
+        off_xy[1],
+        1250.0,
+        wind_angle_rad=0.42,
+        servo_scale=0.30,
+        frame_stride=5,
+    )
+    psf_off_tr = _synthesize_anisoplanatic_psf(
+        phase_pred,
+        pupil,
+        off_xy[0],
+        off_xy[1],
+        1250.0,
+        wind_angle_rad=0.42,
+        servo_scale=0.97,
+        frame_stride=4,
+    )
 
     fig05_payload = _simulate_science_crowded_field(
         psf_true_off=psf_off_true,

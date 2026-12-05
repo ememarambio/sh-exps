@@ -7,7 +7,7 @@ const props = defineProps({
   baseUrl: { type: String, default: "./bundle/" },
 });
 
-const dropoutMode = ref("dmdrop");
+const dropoutMode = ref("dirichlet");
 const frameSlot = ref(Math.floor(props.data.frames.length / 2));
 
 const curFrame = computed(() => props.data.frames[frameSlot.value]);
@@ -15,30 +15,57 @@ const reconImg = computed(() =>
   dropoutMode.value === "dmdrop" ? curFrame.value.recon_dmdrop_img : curFrame.value.recon_dirichlet_img
 );
 
+const kymoCursorPct = computed(() => {
+  const tArr = props.data.full_time_ms;
+  const tMin = tArr[0];
+  const tMax = Math.max(tMin + 1, tArr[tArr.length - 1]);
+  return ((curFrame.value.time_ms - tMin) / (tMax - tMin)) * 100;
+});
+
 const dmChart = computed(() => {
   const tArr = props.data.full_time_ms;
   const gt = props.data.dm_true_mode0_opd_nm;
   const rec =
     dropoutMode.value === "dmdrop" ? props.data.dm_dmdrop_mode0_opd_nm : props.data.dm_dirichlet_mode0_opd_nm;
+  const visMask = props.data.dm_visible_mask_dirichlet || [];
   const all = [...gt, ...rec];
-  const vMin = Math.min(...all) - 2;
-  const vMax = Math.max(...all) + 2;
+  const vMin = Math.min(...all) - 4;
+  const vMax = Math.max(...all) + 4;
   const tMin = tArr[0];
   const tMax = Math.max(tMin + 1, tArr[tArr.length - 1]);
   const w = 680;
-  const h = 155;
+  const h = 158;
   const padL = 44;
   const padR = 14;
   const padT = 14;
   const padB = 26;
-  const sx = (t) => padL + ((t - tMin) / (tMax - tMin)) * (w - padL - padR);
-  const sy = (v) => padT + ((vMax - v) / Math.max(1e-6, vMax - vMin)) * (h - padT - padB);
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const sx = (t) => padL + ((t - tMin) / (tMax - tMin)) * plotW;
+  const sy = (v) => padT + ((vMax - v) / Math.max(1e-6, vMax - vMin)) * plotH;
   const mk = (ys) => ys.map((v, i) => `${i === 0 ? "M" : "L"}${sx(tArr[i]).toFixed(1)},${sy(v).toFixed(1)}`).join(" ");
+
+  const stepW = Math.max(2.5, plotW / Math.max(1, tArr.length));
+  const visBands = [];
+  if (dropoutMode.value === "dirichlet") {
+    for (let i = 0; i < tArr.length; i++) {
+      if (visMask[i]) {
+        visBands.push({ x: sx(tArr[i]) - 0.5 * stepW, w: stepW });
+      }
+    }
+  }
+  const visCount = dropoutMode.value === "dirichlet" ? visBands.length : 0;
+
   return {
     w,
     h,
+    padT,
+    plotH,
     gtPath: mk(gt),
     recPath: mk(rec),
+    visBands,
+    visCount,
+    totalFrames: tArr.length,
     cursorX: sx(curFrame.value.time_ms),
     vMin: vMin.toFixed(0),
     vMax: vMax.toFixed(0),
@@ -91,7 +118,27 @@ const dmChart = computed(() => {
       </div>
     </div>
 
-    <div class="grid-3" style="margin-bottom: 0.9rem">
+    <div class="grid-4" style="margin-bottom: 0.9rem">
+      <div v-if="data.kymograph_img" class="panel-box">
+        <div class="panel-label" style="white-space: nowrap">
+          <span>Wind Tubes (K = {{ data.tube_frames }})</span>
+          <span class="unit-tag">Teal / Coral</span>
+        </div>
+        <div style="position: relative">
+          <img class="square-img" :src="baseUrl + data.kymograph_img" style="object-fit: fill" alt="Wind-tube mask kymograph" />
+          <div
+            :style="{
+              position: 'absolute',
+              left: `${kymoCursorPct}%`,
+              top: 0,
+              bottom: 0,
+              width: '2px',
+              background: 'var(--ink)',
+              pointerEvents: 'none',
+            }"
+          />
+        </div>
+      </div>
       <div class="panel-box">
         <div class="panel-label">
           <span>True SHWFS (700 nm)</span>
@@ -101,14 +148,14 @@ const dmChart = computed(() => {
       </div>
       <div class="panel-box">
         <div class="panel-label">
-          <span>75% Wind-Tube Masked Input</span>
-          <span class="unit-tag">K = {{ data.tube_frames }} frames</span>
+          <span>75% Tube Mask</span>
+          <span class="unit-tag" style="color: var(--dm-text)">Coral = Masked</span>
         </div>
         <img class="square-img" :src="baseUrl + curFrame.masked_img" alt="Wind-tube masked SHWFS frame (+y up)" />
       </div>
       <div class="panel-box">
         <div class="panel-label">
-          <span>{{ dropoutMode === "dmdrop" ? "100% DM-Drop Spot Recon" : "Dirichlet Spot Recon" }}</span>
+          <span>{{ dropoutMode === "dmdrop" ? "100% DM-Drop Recon" : "Dirichlet Recon" }}</span>
           <span class="unit-tag">
             MSE {{ (dropoutMode === "dmdrop" ? data.metrics.spots_mse_dmdrop : data.metrics.spots_mse_dirichlet).toFixed(4) }}
           </span>
@@ -120,14 +167,27 @@ const dmChart = computed(() => {
     <div class="panel-box">
       <div class="panel-label">
         <span>
-          Applied DM Mode 1 Reconstruction —
-          {{ dropoutMode === "dmdrop" ? "0% DM Visible (Inferred Purely from 25% Spots)" : "Symmetric Dirichlet Budget" }}
+          Applied DM Mode 1 —
+          {{
+            dropoutMode === "dmdrop"
+              ? `0 / ${dmChart.totalFrames} DM Frames Visible (100% Modality Dropout)`
+              : `${dmChart.visCount} / ${dmChart.totalFrames} DM Frames Visible (Teal Bands)`
+          }}
         </span>
         <span class="unit-tag">
           nm RMS OPD · Scaled MSE {{ (dropoutMode === "dmdrop" ? data.metrics.dm_mse_dmdrop : data.metrics.dm_mse_dirichlet).toFixed(4) }}
         </span>
       </div>
       <svg :viewBox="`0 0 ${dmChart.w} ${dmChart.h}`" class="svg-chart" role="img" aria-label="MultiMAE DM reconstruction">
+        <rect
+          v-for="(band, bi) in dmChart.visBands"
+          :key="bi"
+          :x="band.x"
+          :y="dmChart.padT"
+          :width="band.w"
+          :height="dmChart.plotH"
+          fill="var(--spot-soft)"
+        />
         <path :d="dmChart.gtPath" fill="none" stroke="var(--ink)" stroke-width="2.0" />
         <path :d="dmChart.recPath" fill="none" stroke="var(--omega)" stroke-width="2.0" stroke-dasharray="5,3" />
         <line :x1="dmChart.cursorX" :x2="dmChart.cursorX" y1="14" :y2="dmChart.h - 26" stroke="var(--navy)" stroke-width="1.5" />

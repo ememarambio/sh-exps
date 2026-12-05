@@ -346,8 +346,14 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         np.testing.assert_allclose(f03["omega_register_attn"].astype(np.float64).sum(axis=-1), 1.0, atol=2e-3)
     with np.load(demo_dir / "fig05_subtraction.npz") as f05:
         assert float(f05["companion_dmag"]) == pytest.approx(4.5)
+        assert float(f05["companion_sep_lam_d"]) == pytest.approx(8.8, abs=0.5)
         snrs = f05["companion_snr"]
-        assert snrs[-1] > snrs[0]  # PSF-Reconstruction Transformer strictly beats On-Axis subtraction!
+        dmags = np.abs(f05["photometry_dmag_bias"])
+        astros = f05["astrometry_error_mas"]
+        # PSF-Reconstruction Transformer strictly beats On-Axis, Mean Off-Axis, and Zero-DM!
+        assert snrs[3] > max(float(snrs[0]), float(snrs[1]), float(snrs[2]))
+        assert dmags[3] < min(float(dmags[0]), float(dmags[1]), float(dmags[2]))
+        assert astros[3] < min(float(astros[0]), float(astros[1]))
     with np.load(demo_dir / "fig06_multimae.npz") as f06:
         assert int(f06["tube_frames"]) == 13
 
@@ -878,3 +884,75 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
         referenced_props = set(re.findall(r"\bdata\.([a-zA-Z_][a-zA-Z0-9_]*)", vue_src))
         missing = referenced_props - set(sec_json.keys())
         assert not missing, f"{comp_vue.name} references missing JSON keys: {sorted(missing)}"
+
+    # Verify every nested optical_geometry.<prop> accessed in App.vue and Fig04QueryRaycast.vue exists!
+    comp_man = json.loads((comp_out / "companion_manifest.json").read_text(encoding="utf-8"))
+    geom_props = set(re.findall(r"optical_geometry\.([a-zA-Z_][a-zA-Z0-9_]*)", combined_text)) | set(
+        re.findall(r"opticalGeometry\.([a-zA-Z_][a-zA-Z0-9_]*)", combined_text)
+    )
+    missing_geom = geom_props - set(comp_man["optical_geometry"].keys())
+    assert not missing_geom, f"Missing optical_geometry keys: {sorted(missing_geom)}"
+    assert "drawWaterfallKymograph" in (comp_root / "src" / "components" / "Fig07WsdWaterfall.vue").read_text(encoding="utf-8")
+
+    # 4. Real headless Chromium DOM + runtime JS error check when built dist/ and browser are available!
+    dist_dir = comp_root / "dist"
+    chrome_candidates = [
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+        *sorted(Path.home().glob("Library/Caches/ms-playwright/chromium*/chrome-mac*/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")),
+        *sorted(Path.home().glob("Library/Caches/ms-playwright/chromium_headless_shell*/chrome-headless-shell-mac*/chrome-headless-shell")),
+    ]
+    chrome_bin = next((p for p in chrome_candidates if p.is_file()), None)
+    if dist_dir.is_dir() and (dist_dir / "index.html").is_file() and chrome_bin is not None:
+        from functools import partial
+        from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+        import shutil
+        import subprocess
+        import threading
+
+        serve_root = tmp_path / "web_serve"
+        shutil.copytree(dist_dir, serve_root)
+        bundle_dst = serve_root / "bundle"
+        if bundle_dst.exists():
+            shutil.rmtree(bundle_dst)
+        shutil.copytree(comp_out, bundle_dst)
+
+        class _QuietHandler(SimpleHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+        class _FastHTTPServer(ThreadingHTTPServer):
+            request_queue_size = 32
+
+        handler = partial(_QuietHandler, directory=str(serve_root))
+        httpd = _FastHTTPServer(("127.0.0.1", 0), handler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            proc = subprocess.run(
+                [
+                    str(chrome_bin),
+                    "--headless",
+                    "--disable-gpu",
+                    "--no-sandbox",
+                    "--virtual-time-budget=3500",
+                    "--dump-dom",
+                    f"http://127.0.0.1:{port}/index.html",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        assert proc.returncode == 0, proc.stderr
+        dom_html = proc.stdout
+        assert "TypeError" not in proc.stderr and "ReferenceError" not in proc.stderr
+        assert "Companion bundle not yet populated" not in dom_html
+        for sec_id in ("fig01", "fig02", "fig03", "fig04", "fig05", "fig06", "fig07"):
+            assert f'id="{sec_id}"' in dom_html, f"Section #{sec_id} failed to mount in headless browser!"
+        assert "PREVIEW DATA" in dom_html
+        assert "2D Waterfall" in dom_html

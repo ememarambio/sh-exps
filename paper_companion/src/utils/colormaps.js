@@ -17,6 +17,15 @@ const YLGNBU_STOPS = [
   [1.0, [8, 29, 88]],
 ];
 
+const MAGMA_R_STOPS = [
+  [0.0, [252, 253, 191]],
+  [0.25, [254, 159, 109]],
+  [0.5, [222, 73, 104]],
+  [0.75, [140, 41, 129]],
+  [0.9, [59, 15, 112]],
+  [1.0, [0, 0, 4]],
+];
+
 function evalStops(stops, t) {
   const c = Math.max(0, Math.min(1, t));
   for (let i = 0; i < stops.length - 1; i++) {
@@ -40,6 +49,50 @@ export function infernoRgb(normVal) {
 
 export function ylgnbuRgb(normVal) {
   return evalStops(YLGNBU_STOPS, normVal);
+}
+
+export function magmaReverseRgb(normVal) {
+  return evalStops(MAGMA_R_STOPS, normVal);
+}
+
+/**
+ * Render a [nSteps, nRadii] waterfall matrix onto an HTML5 Canvas with x = step (0..nSteps-1)
+ * and +y pointing UP (row 0 = top = rMax, bottom = r = 0), matching Matplotlib origin="lower".
+ */
+export function drawWaterfallKymograph(canvas, stepByRadius, radialCenters, rMax, vmin, vmax) {
+  if (!canvas || !stepByRadius || !stepByRadius.length) return;
+  const nSteps = stepByRadius.length;
+  const rIndices = [];
+  for (let ir = 0; ir < radialCenters.length; ir++) {
+    if (radialCenters[ir] <= rMax) rIndices.push(ir);
+  }
+  const nR = Math.max(1, rIndices.length);
+  if (canvas.width !== nSteps) canvas.width = nSteps;
+  if (canvas.height !== nR) canvas.height = nR;
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(nSteps, nR);
+  const span = Math.max(1e-9, vmax - vmin);
+  for (let irSlot = 0; irSlot < nR; irSlot++) {
+    const rIdx = rIndices[irSlot];
+    const screenRow = nR - 1 - irSlot;
+    for (let s = 0; s < nSteps; s++) {
+      const raw = stepByRadius[s] ? stepByRadius[s][rIdx] : null;
+      const off = (screenRow * nSteps + s) * 4;
+      if (raw === null || raw === undefined || Number.isNaN(raw)) {
+        img.data[off] = 190;
+        img.data[off + 1] = 198;
+        img.data[off + 2] = 204;
+        img.data[off + 3] = 255;
+      } else {
+        const [cr, cg, cb] = magmaReverseRgb((raw - vmin) / span);
+        img.data[off] = cr;
+        img.data[off + 1] = cg;
+        img.data[off + 2] = cb;
+        img.data[off + 3] = 255;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
 }
 
 /**

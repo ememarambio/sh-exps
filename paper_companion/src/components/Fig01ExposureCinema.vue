@@ -46,7 +46,7 @@ const dmChart = computed(() => {
   const tMin = tArr[0];
   const tMax = Math.max(tMin + 1, tArr[tArr.length - 1]);
   const w = 360;
-  const h = 155;
+  const h = 158;
   const padL = 42;
   const padR = 12;
   const padT = 12;
@@ -74,10 +74,10 @@ const radChart = computed(() => {
   const yPred = props.data.radial_pred_log10;
   const yRun = curFrame.value.radial_running_log10;
   const rMax = Math.min(32, rArr[rArr.length - 1]);
-  const yMin = -5.5;
-  const yMax = -0.2;
+  const yMin = -5.6;
+  const yMax = -1.0;
   const w = 360;
-  const h = 155;
+  const h = 158;
   const padL = 42;
   const padR = 12;
   const padT = 12;
@@ -97,6 +97,9 @@ const radChart = computed(() => {
     runPath: mkPath(yRun),
     xCore: sx(2.44),
     xNyq: sx(16.0),
+    yNeg1: sy(-1.5),
+    yNeg3: sy(-3.5),
+    yNeg5: sy(-5.2),
     padL,
     padT,
     plotH: h - padT - padB,
@@ -188,7 +191,7 @@ const radChart = computed(() => {
       <div class="panel-box">
         <div class="panel-label">
           <span>Running Fraunhofer Ī₁:ₜ vs 0.2 s PSF</span>
-          <span class="unit-tag">log₁₀ I/I_max</span>
+          <span class="unit-tag">log₁₀(I / I_max)</span>
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.45rem">
           <div>
@@ -219,15 +222,16 @@ const radChart = computed(() => {
           <path :d="dmChart.appPath" fill="none" stroke="var(--dm)" stroke-width="2.0" />
           <line :x1="dmChart.cursorX" :x2="dmChart.cursorX" y1="12" :y2="dmChart.h - 26" stroke="var(--navy)" stroke-width="1.4" />
           <text x="6" y="22" font-size="10" fill="var(--muted)">{{ dmChart.vMax }}</text>
+          <text x="6" :y="dmChart.yZero + 3" font-size="10" fill="var(--muted)">0</text>
           <text x="6" :y="dmChart.h - 28" font-size="10" fill="var(--muted)">{{ dmChart.vMin }}</text>
-          <text x="44" :y="dmChart.h - 8" font-size="10" fill="var(--muted)">Time (ms) · Solid: Applied u_{t-1} · Dashed: Ctrl c_t</text>
+          <text x="42" :y="dmChart.h - 8" font-size="10" fill="var(--muted)">Time (ms) · Solid: Applied DM uₜ₋₁ · Dashed: Ctrl cₜ</text>
         </svg>
       </div>
 
       <div class="panel-box">
         <div class="panel-label">
           <span>3-Zone Radial Intensity Profile</span>
-          <span class="unit-tag">Core | AO | Wings</span>
+          <span class="unit-tag">log₁₀ I(r)</span>
         </div>
         <svg :viewBox="`0 0 ${radChart.w} ${radChart.h}`" class="svg-chart" role="img" aria-label="Radial profile">
           <rect :x="radChart.padL" :y="radChart.padT" :width="radChart.xCore - radChart.padL" :height="radChart.plotH" fill="var(--query-soft)" />
@@ -238,7 +242,10 @@ const radChart = computed(() => {
           <path :d="radChart.truePath" fill="none" stroke="var(--ink)" stroke-width="2.0" />
           <path :d="radChart.runPath" fill="none" stroke="var(--dm)" stroke-width="1.6" stroke-dasharray="4,2" />
           <path :d="radChart.predPath" fill="none" stroke="var(--spot)" stroke-width="1.8" />
-          <text x="44" :y="radChart.h - 8" font-size="10" fill="var(--muted)">Radius r (λ/D): 2.44 Core · 16.0 SHWFS Nyquist</text>
+          <text x="8" :y="radChart.yNeg1 + 3" font-size="10" fill="var(--muted)">-1.5</text>
+          <text x="8" :y="radChart.yNeg3 + 3" font-size="10" fill="var(--muted)">-3.5</text>
+          <text x="8" :y="radChart.yNeg5 + 3" font-size="10" fill="var(--muted)">-5.2</text>
+          <text x="42" :y="radChart.h - 8" font-size="10" fill="var(--muted)">Radius r (λ/D): 2.44 Core · 16.0 SHWFS Nyquist</text>
         </svg>
       </div>
     </div>
