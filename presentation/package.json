@@ -1,0 +1,19 @@
+{
+  "name": "psfr-transformer-presentation",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "slidev slides.md --open",
+    "build": "slidev build slides.md",
+    "export": "slidev export slides.md --output psfr-transformer-seminar.pdf",
+    "export:clicks": "slidev export slides.md --with-clicks --output psfr-transformer-seminar-clicks.pdf",
+    "export:png": "slidev export slides.md --format png --output slide-audit"
+  },
+  "dependencies": {
+    "@slidev/cli": "^51.0.0",
+    "@slidev/theme-default": "^0.25.0"
+  },
+  "devDependencies": {
+    "playwright-chromium": "^1.50.0"
+  }
+}

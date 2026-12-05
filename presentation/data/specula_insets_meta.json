@@ -1,0 +1,65 @@
+{
+  "source": "SPECULA",
+  "specula_branch": "main",
+  "specula_commit": "d6d7419752178c8dadb65246d628865179ac8879",
+  "telescope_diameter_m": 7.92223,
+  "pixel_pupil": 256,
+  "pixel_pitch_m": 0.0309462109375,
+  "subaperture_pitch_m": 0.2475696875,
+  "illuminated_subapertures": 788,
+  "recmat_shape": [
+    100,
+    1364
+  ],
+  "dm_command_units": "nm RMS wavefront OPD per zero-mean orthonormal mode over pupil",
+  "mean_total_dm_rms_opd_nm": 826.2,
+  "time_step_s": 0.002,
+  "settle_steps": 50,
+  "n_frames": 100,
+  "sim_nmodes": 100,
+  "production_model_modes": 702,
+  "seeing_arcsec": 0.8529640040275215,
+  "r0_500nm_m": 0.118,
+  "L0_m": 20.0,
+  "max_wind_mps": 19.06,
+  "fov_arcsec": 21.0,
+  "field_xy_arcsec": [
+    [
+      0.0,
+      0.0
+    ],
+    [
+      3.5,
+      0.0
+    ],
+    [
+      5.25,
+      5.25
+    ],
+    [
+      10.5,
+      0.0
+    ],
+    [
+      10.5,
+      10.5
+    ]
+  ],
+  "closed_loop_phase_rms_j_rad": 1.2055,
+  "open_loop_phase_rms_j_rad": 4.5239,
+  "psf_j_crop_flux": [
+    0.954,
+    0.9548,
+    0.9554,
+    0.9546,
+    0.952
+  ],
+  "psf_k_crop_flux": [
+    0.9774,
+    0.9777,
+    0.9779,
+    0.9776,
+    0.9766
+  ],
+  "seed": 1
+}
