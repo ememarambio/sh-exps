@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 import os
@@ -354,15 +354,71 @@ def evaluate_phase_window(
     }
 
 
+def _inscribed_wing_r2_max(
+    cx_px: np.ndarray,
+    cy_px: np.ndarray,
+    geom: StampGridGeometry,
+) -> np.ndarray:
+    """Compute squared border-safe inscribed outer-wing radius (in (lam/D)^2) around (cx_px, cy_px)."""
+    center = float(geom.stamp // 2)
+    margin_px = (
+        np.minimum(
+            np.minimum(center + cx_px, (geom.stamp - 1 - center) - cx_px),
+            np.minimum(center + cy_px, (geom.stamp - 1 - center) - cy_px),
+        )
+        + 1.0
+    )
+    return (np.maximum(margin_px, 0.0) * geom.scale_lam_d_per_px) ** 2 * (1.0 - 1e-12)
+
+
+def _adaptive_gaussian_centroids_batch(
+    shapes: np.ndarray,
+    flux: np.ndarray,
+    cx0_px: np.ndarray,
+    cy0_px: np.ndarray,
+    geom: StampGridGeometry,
+    *,
+    eps: float = 1e-12,
+    max_iters: int = 64,
+    tol_px: float = 1e-13,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Iteratively refine core-Gaussian-weighted centroids (sigma = core_radius_lam_d) to eliminate border-truncation bias."""
+    cx = cx0_px.copy()
+    cy = cy0_px.copy()
+    active = flux > eps
+    if not active.any():
+        return cx, cy
+    sig2_px = (geom.core_radius_lam_d / geom.scale_lam_d_per_px) ** 2
+    xs = geom.xs_px[None, None, :]
+    ys = geom.ys_px[None, :, None]
+    for _ in range(max_iters):
+        dx = xs - cx[:, None, None]
+        dy = ys - cy[:, None, None]
+        w = np.exp(-0.5 * (dx * dx + dy * dy) / sig2_px) * shapes
+        w_sum = w.sum(axis=(-2, -1))
+        valid = active & (w_sum > eps)
+        if not valid.any():
+            break
+        denom = np.maximum(w_sum, eps)
+        next_cx = np.where(valid, (w * xs).sum(axis=(-2, -1)) / denom, cx)
+        next_cy = np.where(valid, (w * ys).sum(axis=(-2, -1)) / denom, cy)
+        delta = float(np.max(np.maximum(np.abs(next_cx - cx), np.abs(next_cy - cy))))
+        cx, cy = next_cx, next_cy
+        if delta < tol_px:
+            break
+    return cx, cy
+
+
 def _quadrupole_moments_batch(
     shapes: np.ndarray,
     cx_px: np.ndarray,
     cy_px: np.ndarray,
     geom: StampGridGeometry,
     *,
+    r2_max: np.ndarray | None = None,
     eps: float = 1e-12,
 ) -> dict[str, np.ndarray]:
-    """Compute core-Gaussian (sigma=2.44 lam/D) and outer-wing (r > 2.44 lam/D) quadrupole moments."""
+    """Compute core-Gaussian (sigma=2.44 lam/D) and inscribed circular outer-wing quadrupole moments."""
     dx = (geom.xs_px[None, None, :] - cx_px[:, None, None]) * geom.scale_lam_d_per_px
     dy = (geom.ys_px[None, :, None] - cy_px[:, None, None]) * geom.scale_lam_d_per_px
     dx2 = dx * dx
@@ -371,8 +427,13 @@ def _quadrupole_moments_batch(
     r2 = dx2 + dy2
 
     core_r2_thresh = geom.core_radius_lam_d ** 2
+    r2_bound = _inscribed_wing_r2_max(cx_px, cy_px, geom) if r2_max is None else r2_max
     w_core = np.exp(-0.5 * r2 / core_r2_thresh)
-    w_wing = (r2 > core_r2_thresh).astype(np.float64)
+    w_wing = np.where(
+        r2_bound[:, None, None] > core_r2_thresh,
+        (r2 > core_r2_thresh) & (r2 < r2_bound[:, None, None]),
+        r2 > core_r2_thresh,
+    ).astype(np.float64)
 
     out: dict[str, np.ndarray] = {}
     for prefix, weight in (("core", w_core), ("wing", w_wing)):
@@ -566,8 +627,14 @@ def evaluate_psf_stamp_batch(
         scalars["hellinger_super_nyquist_wings"][sl] = np.sqrt(h_sq_wings)
         scalars["hellinger"][sl] = np.sqrt(h_sq_tot)
 
-        qm_pred = _quadrupole_moments_batch(p, px_c, py_c, geom, eps=eps)
-        qm_true = _quadrupole_moments_batch(q, qx_c, qy_c, geom, eps=eps)
+        qm_px_c, qm_py_c = _adaptive_gaussian_centroids_batch(p, f_pred, px_c, py_c, geom, eps=eps)
+        qm_qx_c, qm_qy_c = _adaptive_gaussian_centroids_batch(q, f_true, qx_c, qy_c, geom, eps=eps)
+        r2_max_pred = _inscribed_wing_r2_max(qm_px_c, qm_py_c, geom)
+        r2_max_true = _inscribed_wing_r2_max(qm_qx_c, qm_qy_c, geom)
+        shared_r2_max = np.where(f_pred > eps, np.minimum(r2_max_pred, r2_max_true), r2_max_true)
+
+        qm_pred = _quadrupole_moments_batch(p, qm_px_c, qm_py_c, geom, r2_max=shared_r2_max, eps=eps)
+        qm_true = _quadrupole_moments_batch(q, qm_qx_c, qm_qy_c, geom, r2_max=shared_r2_max, eps=eps)
         for prefix in ("core", "wing"):
             scalars[f"{prefix}_e1_pred"][sl] = qm_pred[f"{prefix}_e1"]
             scalars[f"{prefix}_e2_pred"][sl] = qm_pred[f"{prefix}_e2"]
@@ -904,6 +971,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         raise ValueError("query-chunk must be a positive integer")
     query_chunk = int(raw_query_chunk)
 
+    raw_frame_chunk = getattr(args, "frame_chunk", None)
+    frame_chunk_override: int | None = None
+    if raw_frame_chunk is not None:
+        if isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1:
+            raise ValueError("frame-chunk must be a positive integer")
+        frame_chunk_override = int(raw_frame_chunk)
+
     cadence_s_arg = float(getattr(args, "cadence_s", 0.002))
     if isinstance(getattr(args, "cadence_s", 0.002), bool) or not math.isfinite(cadence_s_arg) or cadence_s_arg <= 0.0:
         raise ValueError("cadence-s must be finite and positive")
@@ -928,7 +1002,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     train_manifest_arg = getattr(args, "train_manifest", None)
     train_manifest_path = Path(train_manifest_arg) if train_manifest_arg is not None else None
 
-    eval_records = read_supervised_exposures(manifest_path, reject_long_psf=False)
+    eval_records = read_supervised_exposures(manifest_path, reject_long_psf=(checkpoint_path is not None))
     pupil_np = calibrated_amplitude(np.load(eval_records[0] / "pupil.npy")).numpy()
 
     baseline_stamps: np.ndarray | None = None
@@ -962,6 +1036,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 raise ValueError("Evaluation manifest pupil differs from checkpoint pupil")
             saved_settings = dict(saved["settings"])
             cfg = ExposureConfig(**saved_settings["config"])
+            if frame_chunk_override is not None:
+                cfg = replace(cfg, frame_chunk=frame_chunk_override)
             command_mode = str(saved_settings.get("command_mode", "real"))
             cadence_s = float(saved_settings.get("cadence_s", cadence_s_arg))
             command_delay_steps = int(saved_settings.get("command_delay_steps", delay_steps_arg))
@@ -993,6 +1069,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 stamp=stamp_side,
                 fft_size=fft_side,
             )
+            if frame_chunk_override is not None:
+                cfg = replace(cfg, frame_chunk=frame_chunk_override)
 
         geom = build_stamp_grid_geometry(
             cfg.stamp,

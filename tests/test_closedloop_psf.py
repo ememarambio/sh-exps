@@ -2442,132 +2442,153 @@ def test_encoder_lr_scale_and_ddp_safe_encoder_freeze(device: str) -> None:
         with pytest.raises(ValueError, match="encoder_lr_scale"):
             build_exposure_optimizers(model_one, encoder_lr_scale=bad_scale)  # type: ignore[arg-type]
 
-    # 2. encoder_lr_scale = 0.25 and freeze_encoder_epochs = 1 under non-zero weight_decay = 0.05.
-    torch.manual_seed(97)
-    model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
-    split = partition_exposure_encoder_decoder_parameters(model)
-    muon, adamw = build_exposure_optimizers(model, lr=2e-4, weight_decay=0.05, encoder_lr_scale=0.25)
-    assert len(muon.param_groups) == 2
-    assert len(adamw.param_groups) == 4
-    assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-
+    # 2. Verify DDP-safe encoder freeze at BOTH encoder_lr_scale = 1.0 and encoder_lr_scale = 0.25
+    #    under weight_decay = 0.05 (on step 0 AND when Muon/AdamW states are already populated),
+    #    plus scheduled unfreeze stepping at encoder_lr_scale = 0.25!
     frames = torch.rand(1, 3, 28, 28, device=device)
     commands = torch.randn(1, 3, cfg.modes, device=device)
     queries = torch.tensor([[[0.0, 0.0, 1250.0], [4.0, -3.0, 2200.0]]], device=device)
-    target_phase = torch.randn(1, 3, 32, 32, device=device) * model.pupil
+    target_phase = torch.randn(1, 3, 32, 32, device=device) * model_one.pupil
     target_stamp = torch.full((1, 2, 8, 8), 0.8 / 64.0, device=device)
 
-    enc_before = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
-    dec_before = {
-        name: p.detach().clone()
-        for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
-    }
+    for scale_val in (1.0, 0.25):
+        torch.manual_seed(97)
+        model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
+        split = partition_exposure_encoder_decoder_parameters(model)
+        muon, adamw = build_exposure_optimizers(model, lr=2e-4, weight_decay=0.05, encoder_lr_scale=scale_val)
+        if scale_val == 1.0:
+            assert len(muon.param_groups) == 1
+            assert len(adamw.param_groups) == 2
+        else:
+            assert len(muon.param_groups) == 2
+            assert len(adamw.param_groups) == 4
+            assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
 
-    # Epoch 0: full forward/backward/step with frozen encoder; requires_grad stays True on all encoder params.
-    muon.zero_grad(set_to_none=True)
-    adamw.zero_grad(set_to_none=True)
-    out0 = model(frames, commands, queries)
-    loss0 = sum(supervised_losses(out0, target_phase, target_stamp, model.pupil))
-    loss0.backward()
-    assert all(p.requires_grad for p in model.encoder.parameters())
+        enc_before = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
+        dec_before = {
+            name: p.detach().clone()
+            for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+        }
 
-    set_all_lrs(2e-4, muon, adamw)
-    freeze_encoder_for_step(model, muon, adamw)
-    assert muon.param_groups[0]["lr"] == 0.0
-    assert adamw.param_groups[0]["lr"] == 0.0
-    assert adamw.param_groups[1]["lr"] == 0.0
-    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert get_lr(muon) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert get_lr(adamw) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
-    muon.step()
-    adamw.step()
+        # Step 0: full forward/backward/step with frozen encoder; requires_grad stays True and group LRs stay unmutated.
+        muon.zero_grad(set_to_none=True)
+        adamw.zero_grad(set_to_none=True)
+        out0 = model(frames, commands, queries)
+        loss0 = sum(supervised_losses(out0, target_phase, target_stamp, model.pupil))
+        loss0.backward()
+        assert all(p.requires_grad for p in model.encoder.parameters())
 
-    # All encoder weights and momentum states are bitwise untouched (including zero weight decay!).
-    for name, p in model.encoder.named_parameters():
-        assert p.requires_grad is True
-        torch.testing.assert_close(p, enc_before[name], rtol=0.0, atol=0.0)
-        assert p not in muon.state
-        assert p not in adamw.state
-    dec_changed = sum(
-        int((p - dec_before[name]).abs().max().item() > 0.0)
-        for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
-    )
-    assert dec_changed > 0
+        set_all_lrs(2e-4, muon, adamw)
+        freeze_encoder_for_step(model)
+        assert all(p.grad is None for p in model.encoder.parameters())
+        expected_enc_lr = 2e-4 * scale_val
+        assert muon.param_groups[0]["lr"] == pytest.approx(expected_enc_lr, abs=1e-12, rel=0.0)
+        assert adamw.param_groups[0]["lr"] == pytest.approx(expected_enc_lr, abs=1e-12, rel=0.0)
+        assert get_lr(muon) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+        assert get_lr(adamw) == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+        clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
+        muon.step()
+        adamw.step()
 
-    # Epoch 1: unfreeze and step at scheduled base lr = 2e-4 -> encoder at 5e-5, decoder at 2e-4.
-    # Compare encoder step delta against an unscaled reference model stepped at base lr = 5e-5!
-    ref_model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
-    ref_model.load_state_dict(model.state_dict())
-    ref_muon, ref_adamw = build_exposure_optimizers(ref_model, lr=5e-5, weight_decay=0.05, encoder_lr_scale=1.0)
+        # All encoder weights and momentum states are bitwise untouched (including zero weight decay!).
+        for name, p in model.encoder.named_parameters():
+            assert p.requires_grad is True
+            torch.testing.assert_close(p, enc_before[name], rtol=0.0, atol=0.0)
+            assert p not in muon.state
+            assert p not in adamw.state
+        dec_changed = sum(
+            int((p - dec_before[name]).abs().max().item() > 0.0)
+            for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+        )
+        assert dec_changed > 0
 
-    for mdl, m_opt, a_opt, base_rate in (
-        (model, muon, adamw, 2e-4),
-        (ref_model, ref_muon, ref_adamw, 5e-5),
-    ):
-        m_opt.zero_grad(set_to_none=True)
-        a_opt.zero_grad(set_to_none=True)
-        out1 = mdl(frames, commands, queries)
-        sum(supervised_losses(out1, target_phase, target_stamp, mdl.pupil)).backward()
-        set_all_lrs(base_rate, m_opt, a_opt)
-        # Disable grad clipping so Muon/AdamW step sizes reflect exact group LRs without pool-size norm differences.
-        clip_psfr_grad_norms(m_opt, a_opt, max_norm=0.0)
-        m_opt.step()
-        a_opt.step()
+        # Step 1: unfreeze and step at scheduled base lr = 2e-4.
+        if scale_val == 0.25:
+            ref_model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
+            ref_model.load_state_dict(model.state_dict())
+            ref_muon, ref_adamw = build_exposure_optimizers(
+                ref_model, lr=5e-5, weight_decay=0.05, encoder_lr_scale=1.0
+            )
+            step1_pairs = [(model, muon, adamw, 2e-4), (ref_model, ref_muon, ref_adamw, 5e-5)]
+        else:
+            ref_model = None
+            step1_pairs = [(model, muon, adamw, 2e-4)]
 
-    assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
-    assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+        for mdl, m_opt, a_opt, base_rate in step1_pairs:
+            m_opt.zero_grad(set_to_none=True)
+            a_opt.zero_grad(set_to_none=True)
+            out1 = mdl(frames, commands, queries)
+            sum(supervised_losses(out1, target_phase, target_stamp, mdl.pupil)).backward()
+            set_all_lrs(base_rate, m_opt, a_opt)
+            clip_psfr_grad_norms(m_opt, a_opt, max_norm=0.0)
+            m_opt.step()
+            a_opt.step()
 
-    active_enc_ids = {id(p) for p in split["enc_muon"] + split["enc_decay"]}
-    for (name, p_scaled), (_, p_ref) in zip(
-        model.encoder.named_parameters(), ref_model.encoder.named_parameters(), strict=True
-    ):
-        if id(p_scaled) in active_enc_ids:
-            assert (p_scaled - enc_before[name]).abs().max().item() > 0.0, name
-        torch.testing.assert_close(p_scaled, p_ref, rtol=1e-6, atol=1e-7)
+        if ref_model is not None:
+            assert muon.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert muon.param_groups[1]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[0]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[1]["lr"] == pytest.approx(5e-5, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[2]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+            assert adamw.param_groups[3]["lr"] == pytest.approx(2e-4, abs=1e-12, rel=0.0)
+            active_enc_ids = {id(p) for p in split["enc_muon"] + split["enc_decay"]}
+            for (name, p_scaled), (_, p_ref) in zip(
+                model.encoder.named_parameters(), ref_model.encoder.named_parameters(), strict=True
+            ):
+                if id(p_scaled) in active_enc_ids:
+                    assert (p_scaled - enc_before[name]).abs().max().item() > 0.0, name
+                torch.testing.assert_close(p_scaled, p_ref, rtol=1e-6, atol=1e-7)
 
-    # Also verify pre-existing encoder momentum buffers remain bitwise unchanged if frozen on a later step.
-    enc_step1 = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
-    muon_buf_step1 = {
-        id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in muon.state[p].items()}
-        for p in split["enc_muon"]
-    }
-    adamw_buf_step1 = {
-        id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in adamw.state[p].items()}
-        for p in split["enc_decay"] + split["enc_no_decay"]
-    }
-    muon.zero_grad(set_to_none=True)
-    adamw.zero_grad(set_to_none=True)
-    out2 = model(frames, commands, queries)
-    sum(supervised_losses(out2, target_phase, target_stamp, model.pupil)).backward()
-    set_all_lrs(2e-4, muon, adamw)
-    freeze_encoder_for_step(model, muon, adamw)
-    clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
-    muon.step()
-    adamw.step()
-    for name, p in model.encoder.named_parameters():
-        torch.testing.assert_close(p, enc_step1[name], rtol=0.0, atol=0.0)
-    for p in split["enc_muon"]:
-        for k, v in muon_buf_step1[id(p)].items():
-            if torch.is_tensor(v):
-                torch.testing.assert_close(muon.state[p][k], v, rtol=0.0, atol=0.0)
-            else:
-                assert muon.state[p][k] == v
-    for p in split["enc_decay"] + split["enc_no_decay"]:
-        for k, v in adamw_buf_step1[id(p)].items():
-            if torch.is_tensor(v):
-                torch.testing.assert_close(adamw.state[p][k], v, rtol=0.0, atol=0.0)
-            else:
-                assert adamw.state[p][k] == v
+        # Step 2: verify populated encoder Muon/AdamW momentum buffers & weights stay bitwise unchanged when frozen!
+        enc_step1 = {name: p.detach().clone() for name, p in model.encoder.named_parameters()}
+        dec_step1 = {
+            name: p.detach().clone()
+            for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+        }
+        muon_buf_step1 = {
+            id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in muon.state[p].items()}
+            for p in split["enc_muon"]
+        }
+        adamw_buf_step1 = {
+            id(p): {k: v.detach().clone() if torch.is_tensor(v) else v for k, v in adamw.state[p].items()}
+            for p in split["enc_decay"] + split["enc_no_decay"]
+        }
+        assert all(len(buf) > 0 for buf in muon_buf_step1.values())
+        assert all(len(buf) > 0 for buf in adamw_buf_step1.values())
+
+        muon.zero_grad(set_to_none=True)
+        adamw.zero_grad(set_to_none=True)
+        out2 = model(frames, commands, queries)
+        sum(supervised_losses(out2, target_phase, target_stamp, model.pupil)).backward()
+        set_all_lrs(2e-4, muon, adamw)
+        freeze_encoder_for_step(model, muon, adamw)
+        clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
+        muon.step()
+        adamw.step()
+        for name, p in model.encoder.named_parameters():
+            torch.testing.assert_close(p, enc_step1[name], rtol=0.0, atol=0.0)
+        for p in split["enc_muon"]:
+            for k, v in muon_buf_step1[id(p)].items():
+                if torch.is_tensor(v):
+                    torch.testing.assert_close(muon.state[p][k], v, rtol=0.0, atol=0.0)
+                else:
+                    assert muon.state[p][k] == v
+        for p in split["enc_decay"] + split["enc_no_decay"]:
+            for k, v in adamw_buf_step1[id(p)].items():
+                if torch.is_tensor(v):
+                    torch.testing.assert_close(adamw.state[p][k], v, rtol=0.0, atol=0.0)
+                else:
+                    assert adamw.state[p][k] == v
+        dec_changed_step2 = sum(
+            int((p - dec_step1[name]).abs().max().item() > 0.0)
+            for name, p in (*model.phase_decoder.named_parameters(), *model.psf_decoder.named_parameters())
+        )
+        assert dec_changed_step2 > 0
 
 
 def test_specula_supervised_readers_phase_rms_query_panels_and_baseline(tmp_path: Path) -> None:
@@ -3187,8 +3208,23 @@ def test_psfr_train_transfer_freeze_branching_and_command_modes(
         with pytest.raises(ValueError, match="schedule"):
             run_psfr_train(parse_args(override_cli + ["--resume"]))
 
-    # Resume from epoch 1 to epoch 5 WITHOUT repeating --pretrained-encoder!
-    epoch5_state = run_psfr_train(parse_args(base_sup_cli + ["--resume"]))
+    # Resume from epoch 1 -> 2 with --frame-chunk OMITTED (verifying saved frame_chunk=2 is inherited, not reset to 4),
+    # then resume from epoch 2 -> 5 WITHOUT repeating --pretrained-encoder or --frame-chunk!
+    omitted_fc_cli = list(base_sup_cli)
+    fc_idx = omitted_fc_cli.index("--frame-chunk")
+    del omitted_fc_cli[fc_idx : fc_idx + 2]
+    with pytest.raises(_SimulatedPreemption):
+        with patch(
+            "ultimate_project.training.psfr_runners._atomic_save_checkpoint",
+            side_effect=_preempt_at_epoch(sup_ckpt, 2),
+        ):
+            run_psfr_train(parse_args(omitted_fc_cli + ["--resume"]))
+    epoch2_state = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert epoch2_state["epoch"] == 2
+    assert epoch2_state["settings"]["config"]["frame_chunk"] == 2
+
+    epoch5_state = run_psfr_train(parse_args(omitted_fc_cli + ["--resume"]))
+    assert epoch5_state["settings"]["config"]["frame_chunk"] == 2
     stable_ckpt = companion_checkpoint_path(sup_ckpt, "stable")
     best_ckpt = companion_checkpoint_path(sup_ckpt, "best")
     assert sup_ckpt.exists() and stable_ckpt.exists() and best_ckpt.exists()
@@ -3705,10 +3741,76 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
 
     res_stretch = compute_stamp_wing_and_mtf_metrics(j_stretch, j_true, pixel_scale_mas=j_scale_expected)
     assert res_stretch["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-7)
-    assert res_stretch["wing_e1_true"] == pytest.approx(0.0, abs=1e-12)
+    assert res_stretch["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
+    assert res_stretch["wing_e2_true"] == pytest.approx(0.0, abs=1e-14)
     assert res_stretch["wing_e1_pred"] > 0.02
+    assert res_stretch["wing_e2_pred"] == pytest.approx(0.0, abs=1e-14)
     assert res_stretch["wing_ellipticity_error"] > 0.02
     assert res_stretch["hellinger_super_nyquist_wings"] > 1e-3
+
+    # +y stretch (transpose) flips wing_e1 sign symmetrically (-e1) while keeping wing_e2 == 0.
+    res_stretch_y = compute_stamp_wing_and_mtf_metrics(j_stretch.T, j_true, pixel_scale_mas=j_scale_expected)
+    assert res_stretch_y["wing_e1_pred"] == pytest.approx(-res_stretch["wing_e1_pred"], rel=0.0, abs=1e-14)
+    assert res_stretch_y["wing_e2_pred"] == pytest.approx(0.0, abs=1e-14)
+
+    # Exact 0.0 (atol=1e-14) wing_e1 and wing_e2 on a circularly symmetric 128 x 128 core + Kolmogorov halo
+    # (no -64 Nyquist border bias or 45-degree corner bias), plus off-center shifted stamps and miniature 8 x 8 stamps!
+    from ultimate_project.evaluation.psfr_eval import _quadrupole_moments_batch
+
+    psf_kolm = 0.7 * np.exp(-0.5 * (geom.r_lam_d / 1.0) ** 2) + 0.3 * (
+        1.0 + (geom.r_lam_d / 3.0) ** 2
+    ) ** (-11.0 / 6.0)
+    psf_kolm *= 0.80 / psf_kolm.sum()
+    res_kolm = compute_stamp_wing_and_mtf_metrics(psf_kolm, psf_kolm, pixel_scale_mas=j_scale_expected)
+    assert res_kolm["core_e1_true"] == pytest.approx(0.0, abs=1e-14)
+    assert res_kolm["core_e2_true"] == pytest.approx(0.0, abs=1e-14)
+    assert res_kolm["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
+    assert res_kolm["wing_e2_true"] == pytest.approx(0.0, abs=1e-14)
+    assert res_kolm["wing_e1_pred"] == pytest.approx(0.0, abs=1e-14)
+    assert res_kolm["wing_e2_pred"] == pytest.approx(0.0, abs=1e-14)
+
+    for shift_x, shift_y in ((4.0, -3.0), (-5.0, 2.0), (12.0, 0.0)):
+        r_sh = np.hypot(geom.xs_px[None, :] - shift_x, geom.ys_px[:, None] - shift_y) * geom.scale_lam_d_per_px
+        psf_sh = 0.7 * np.exp(-0.5 * (r_sh / 1.0) ** 2) + 0.3 * (1.0 + (r_sh / 3.0) ** 2) ** (-11.0 / 6.0)
+        psf_sh *= 0.80 / psf_sh.sum()
+        # Full pipeline (compute_stamp_wing_and_mtf_metrics) on UNTRUNCATED border-reaching shifted Kolmogorov halo!
+        res_sh = compute_stamp_wing_and_mtf_metrics(psf_sh, psf_sh, pixel_scale_mas=j_scale_expected)
+        assert res_sh["core_e1_true"] == pytest.approx(0.0, abs=1e-14)
+        assert res_sh["core_e2_true"] == pytest.approx(0.0, abs=1e-14)
+        assert res_sh["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
+        assert res_sh["wing_e2_true"] == pytest.approx(0.0, abs=1e-14)
+
+        qm_sh = _quadrupole_moments_batch(
+            (psf_sh / psf_sh.sum())[None],
+            np.array([shift_x], dtype=np.float64),
+            np.array([shift_y], dtype=np.float64),
+            geom,
+        )
+        assert qm_sh["wing_e1"][0] == pytest.approx(0.0, abs=1e-14)
+        assert qm_sh["wing_e2"][0] == pytest.approx(0.0, abs=1e-14)
+
+    # Pure integer centroid offsets d in (1, 2, 3, 5) px share the per-pair border-safe wing radius,
+    # keeping wing_r2_rel_error and wing_ellipticity_error at machine zero rather than O(d / 64)!
+    for d_px in (1.0, 2.0, 3.0, 5.0):
+        r_off = np.hypot(geom.xs_px[None, :] - d_px, geom.ys_px[:, None]) * geom.scale_lam_d_per_px
+        psf_off = 0.7 * np.exp(-0.5 * (r_off / 1.0) ** 2) + 0.3 * (1.0 + (r_off / 3.0) ** 2) ** (-11.0 / 6.0)
+        psf_off *= 0.80 / psf_off.sum()
+        res_off = compute_stamp_wing_and_mtf_metrics(psf_off, psf_kolm, pixel_scale_mas=j_scale_expected)
+        assert res_off["wing_r2_rel_error"] == pytest.approx(0.0, abs=1e-12)
+        assert res_off["wing_ellipticity_error"] == pytest.approx(0.0, abs=1e-14)
+
+    mini_stamp = np.exp(-0.5 * (mini_geom.r_lam_d / 1.2) ** 2)
+    mini_stamp *= 0.75 / mini_stamp.sum()
+    res_mini = evaluate_psf_stamp_batch(
+        np.zeros_like(mini_stamp)[None],
+        mini_stamp[None],
+        pixel_scales_mas=[j_scale_expected],
+        geometry=mini_geom,
+    )
+    for k, val in res_mini.items():
+        if k != "geometry":
+            assert np.isfinite(val).all(), k
+    assert res_mini["wing_r2_true"][0] > 0.0
 
     # 4. Centroid shift accuracy in mas and phase piston invariance vs signed piston drift.
     shifted = np.roll(j_true, shift=2, axis=1)  # +2 px shift along +x (col) on interior-supported core
@@ -3889,6 +3991,8 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
                 "eval",
                 str(gt_only_csv),
                 "--check-gt-propagation",
+                "--frame-chunk",
+                "1",
                 "--output-dir",
                 str(gt_out_dir),
                 "--device",
@@ -3941,14 +4045,123 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
         pupil,
         seed=931,
         run_id="pipe_val_run_1",
+    )
+    _write_gt_consistent_specula_exposure(
+        tmp_path / "pipe_val_long",
+        pupil,
+        seed=932,
+        run_id="pipe_val_long_run",
         sample_kind="long_psf",
     )
     val_sup_csv = tmp_path / "pipe_val_sup.csv"
     val_sup_csv.write_text("exposure_dir\npipe_val_0\n", encoding="utf-8")
     eval_csv = tmp_path / "pipe_eval.csv"
     eval_csv.write_text("exposure_dir\npipe_val_0\npipe_val_1\n", encoding="utf-8")
+    long_eval_csv = tmp_path / "pipe_eval_long.csv"
+    long_eval_csv.write_text("exposure_dir\npipe_val_0\npipe_val_long\n", encoding="utf-8")
+
+    # Programmatic runners also reject frame_chunk < 1 or boolean frame_chunk with ValueError.
+    from types import SimpleNamespace
+    from ultimate_project.evaluation import run_psfr_eval
+    from ultimate_project.training import run_psfr_pretrain, run_psfr_profile, run_psfr_train
+
+    for bad_fc in (0, -2, True):
+        with pytest.raises(ValueError, match="frame-chunk"):
+            run_psfr_pretrain(
+                SimpleNamespace(
+                    manifest=pre_csv,
+                    checkpoint=tmp_path / "bad_pre.pt",
+                    subaperture_pitch_m=0.24757,
+                    epochs=1,
+                    max_targets=4,
+                    command_delay_steps=1,
+                    mask_fraction=0.75,
+                    source_dropout=0.15,
+                    frame_chunk=bad_fc,
+                )
+            )
+        with pytest.raises(ValueError, match="frame-chunk"):
+            run_psfr_train(SimpleNamespace(manifest=train_csv, checkpoint=tmp_path / "bad_tr.pt", frame_chunk=bad_fc))
+        with pytest.raises(ValueError, match="frame-chunk"):
+            run_psfr_profile(SimpleNamespace(steps=1, profile_frames=2, cpu_smoke=True, mps_bf16=False, cluster_profile=False, frame_chunk=bad_fc))
+        with pytest.raises(ValueError, match="frame-chunk"):
+            run_psfr_eval(SimpleNamespace(manifest=gt_only_csv, checkpoint=None, check_gt_propagation=True, frame_chunk=bad_fc))
 
     pre_ckpt = tmp_path / f"pipe_pre_{device}.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "pretrain",
+                str(pre_csv),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--frame-chunk",
+                "1",
+                "--max-targets",
+                "8",
+                "--grad-accum",
+                "1",
+                "--epochs",
+                "1",
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    pre_ep1 = torch.load(pre_ckpt, map_location="cpu", weights_only=True)
+    assert pre_ep1["settings"]["config"]["frame_chunk"] == 1
+
+    # Resume psfr pretrain with a CHANGED --frame-chunk (1 -> 3) into epoch 2!
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "pretrain",
+                str(pre_csv),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--frame-chunk",
+                "3",
+                "--max-targets",
+                "8",
+                "--grad-accum",
+                "1",
+                "--epochs",
+                "2",
+                "--resume",
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    pre_ep2 = torch.load(pre_ckpt, map_location="cpu", weights_only=True)
+    assert pre_ep2["epoch"] == 2
+    assert pre_ep2["settings"]["config"]["frame_chunk"] == 3
+
+    # Resume psfr pretrain with --frame-chunk OMITTED into epoch 3 -> inherits saved frame_chunk == 3 (not 4)!
     assert (
         cli_main(
             [
@@ -3972,65 +4185,88 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
                 "--grad-accum",
                 "1",
                 "--epochs",
-                "1",
+                "3",
+                "--resume",
                 "--device",
                 device,
             ]
         )
         == 0
     )
+    pre_ep3 = torch.load(pre_ckpt, map_location="cpu", weights_only=True)
+    assert pre_ep3["epoch"] == 3
+    assert pre_ep3["settings"]["config"]["frame_chunk"] == 3
+
+    # Verify supervised psfr train --resume ALSO allows changing --frame-chunk (2 -> 1) without resetting best_val_loss!
+    from unittest.mock import patch
+    from ultimate_project.training.psfr_runners import _atomic_save_checkpoint as real_sup_save
+
+    class _StopAfterEpoch1(RuntimeError):
+        pass
+
+    def _stop_sup_ep1(state: dict, path: Path) -> None:
+        real_sup_save(state, path)
+        if path == sup_ckpt and int(state["epoch"]) == 1:
+            raise _StopAfterEpoch1()
 
     sup_ckpt = tmp_path / f"pipe_sup_{device}.pt"
-    assert (
-        cli_main(
-            [
-                "psfr",
-                "train",
-                str(train_csv),
-                "--val-manifest",
-                str(val_sup_csv),
-                "--checkpoint",
-                str(sup_ckpt),
-                "--pretrained-encoder",
-                str(pre_ckpt),
-                "--telemetry-source",
-                "probe",
-                "--dim",
-                "24",
-                "--decoder-dim",
-                "16",
-                "--heads",
-                "2",
-                "--encoder-pairs",
-                "1",
-                "--phase-depth",
-                "1",
-                "--psf-depth",
-                "1",
-                "--encoder-lr-scale",
-                "0.5",
-                "--freeze-encoder-epochs",
-                "1",
-                "--grad-accum",
-                "1",
-                "--val-queries",
-                "6",
-                "--query-chunk",
-                "5",
-                "--schedule",
-                "wsd",
-                "--warmup-fraction",
-                "0.0",
-                "--cooldown-fraction",
-                "0.5",
-                "--epochs",
-                "2",
-                "--device",
-                device,
-            ]
-        )
-        == 0
-    )
+    sup_base_cli = [
+        "psfr",
+        "train",
+        str(train_csv),
+        "--val-manifest",
+        str(val_sup_csv),
+        "--checkpoint",
+        str(sup_ckpt),
+        "--telemetry-source",
+        "probe",
+        "--dim",
+        "24",
+        "--decoder-dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--encoder-lr-scale",
+        "0.5",
+        "--freeze-encoder-epochs",
+        "1",
+        "--grad-accum",
+        "1",
+        "--val-queries",
+        "6",
+        "--query-chunk",
+        "5",
+        "--schedule",
+        "wsd",
+        "--warmup-fraction",
+        "0.0",
+        "--cooldown-fraction",
+        "0.5",
+        "--epochs",
+        "2",
+        "--device",
+        device,
+    ]
+    with pytest.raises(_StopAfterEpoch1):
+        with patch("ultimate_project.training.psfr_runners._atomic_save_checkpoint", side_effect=_stop_sup_ep1):
+            cli_main(sup_base_cli + ["--pretrained-encoder", str(pre_ckpt), "--frame-chunk", "2"])
+
+    sup_ep1 = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert sup_ep1["epoch"] == 1
+    assert sup_ep1["settings"]["config"]["frame_chunk"] == 2
+    assert math.isfinite(sup_ep1["best_val_loss"])
+
+    assert cli_main(sup_base_cli + ["--resume", "--frame-chunk", "1"]) == 0
+    sup_ep2 = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert sup_ep2["epoch"] == 2
+    assert sup_ep2["settings"]["config"]["frame_chunk"] == 1
+    assert sup_ep2["best_val_loss"] <= sup_ep1["best_val_loss"]
     sup_stable = companion_checkpoint_path(sup_ckpt, "stable")
     assert sup_stable.exists()
 
@@ -4088,6 +4324,43 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
     branch_best = companion_checkpoint_path(branch_ckpt, "best")
     assert branch_best.exists()
 
+    # Model evaluation (--checkpoint supplied) rejects sample_kind == "long_psf" before running global attention,
+    # whereas standalone --check-gt-propagation (no --checkpoint) accepts long_psf!
+    with pytest.raises(ValueError, match="long_psf"):
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(long_eval_csv),
+                "--checkpoint",
+                str(branch_best),
+                "--output-dir",
+                str(tmp_path / f"reject_long_eval_{device}"),
+                "--device",
+                device,
+            ]
+        )
+    long_gt_dir = tmp_path / f"long_gt_only_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(long_eval_csv),
+                "--check-gt-propagation",
+                "--train-manifest",
+                str(train_csv),
+                "--frame-chunk",
+                "1",
+                "--output-dir",
+                str(long_gt_dir),
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+
     eval_dir = tmp_path / f"pipe_eval_out_{device}"
     assert (
         cli_main(
@@ -4102,6 +4375,8 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
                 "--check-gt-propagation",
                 "--query-chunk",
                 "7",
+                "--frame-chunk",
+                "1",
                 "--output-dir",
                 str(eval_dir),
                 "--device",

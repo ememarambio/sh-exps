@@ -285,20 +285,12 @@ def clear_encoder_grads(model: nn.Module) -> None:
 
 def freeze_encoder_for_step(
     model: nn.Module,
-    *optimizers: torch.optim.Optimizer | None,
+    *_optimizers: torch.optim.Optimizer | None,
 ) -> None:
-    """Zero encoder group LRs and set encoder ``.grad = None`` before stepping so weights/moments/WD stay untouched."""
+    """Clear encoder ``.grad = None`` before clipping and stepping so weights, moments, and WD stay untouched."""
     base = unwrap_model(model)
-    encoder_ids = {id(p) for p in base.encoder.parameters()}
     for param in base.encoder.parameters():
         param.grad = None
-    for opt in optimizers:
-        if opt is None:
-            continue
-        for pg in opt.param_groups:
-            params = pg.get("params", ())
-            if pg.get("role") == "encoder" or (params and all(id(p) in encoder_ids for p in params)):
-                pg["lr"] = 0.0
 
 
 def build_exposure_optimizers(

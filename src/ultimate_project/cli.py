@@ -310,6 +310,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument("--dim", type=int, help="Transformer hidden dimension.")
     pretrain.add_argument("--heads", type=int, help="Attention head count.")
     pretrain.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    pretrain.add_argument("--frame-chunk", type=int, help="Frame chunk size for local encoder blocks.")
     pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
     pretrain.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
     pretrain.add_argument(
@@ -561,6 +562,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Query chunk size when decoding all 2,050 J/K field queries per exposure (default: 256).",
     )
     psfr_eval.add_argument(
+        "--frame-chunk",
+        type=int,
+        default=None,
+        help="Optional frame chunk override for local encoder blocks, phase decoding, and GT propagation.",
+    )
+    psfr_eval.add_argument(
         "--cadence-s",
         type=float,
         default=0.002,
@@ -684,6 +691,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
         if args.grad_accum is not None and args.grad_accum < 1:
             parser.error("grad-accum must be positive")
+        if args.frame_chunk is not None and args.frame_chunk < 1:
+            parser.error("frame-chunk must be positive")
         if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
             parser.error("weight-decay and clip-grad must be nonnegative")
         try:
@@ -715,7 +724,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 **{
                     k: v
                     for k, v in vars(args).items()
-                    if k in ("dim", "heads", "encoder_pairs") and v is not None
+                    if k in ("dim", "heads", "encoder_pairs", "frame_chunk") and v is not None
                 },
                 encoder_attention=args.encoder_attention,
             )
@@ -738,6 +747,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("freeze-encoder-epochs must be nonnegative")
         if args.grad_accum is not None and args.grad_accum < 1:
             parser.error("grad-accum must be positive")
+        if args.frame_chunk is not None and args.frame_chunk < 1:
+            parser.error("frame-chunk must be positive")
         if args.query_chunk < 1:
             parser.error("query-chunk must be positive")
         if not (
@@ -800,6 +811,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             args.profile_frames = 100 if args.cluster_profile else 2
         if not 1 <= args.profile_frames <= 100:
             parser.error("--profile-frames must be between 1 and 100")
+        if args.frame_chunk is not None and args.frame_chunk < 1:
+            parser.error("--frame-chunk must be positive")
         try:
             ExposureConfig(
                 **(dict(frame_size=28, patch_grid=4, modes=8, stamp=8, fft_size=64) if args.cpu_smoke else {}),
@@ -819,6 +832,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("psfr eval requires --checkpoint unless --check-gt-propagation is specified")
         if args.query_chunk < 1:
             parser.error("--query-chunk must be positive")
+        if args.frame_chunk is not None and args.frame_chunk < 1:
+            parser.error("--frame-chunk must be positive")
         if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
             parser.error("--cadence-s must be positive")
         if args.command_delay_steps < 0:

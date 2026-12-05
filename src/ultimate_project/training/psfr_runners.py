@@ -259,6 +259,9 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         raise ValueError("clip-grad must be finite and nonnegative")
     if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
         raise ValueError("grad-accum must be a positive integer")
+    raw_frame_chunk = getattr(args, "frame_chunk", None)
+    if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
+        raise ValueError("frame-chunk must be a positive integer")
     schedule_mode = validate_psfr_schedule(
         schedule_raw,
         lr=lr,
@@ -306,12 +309,28 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             else max(1, math.ceil(16 / world_size))
         )
 
+        saved_pretrain: dict[str, Any] | None = None
+        if args.resume:
+            saved_pretrain = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if (
+                not isinstance(saved_pretrain, dict)
+                or "settings" not in saved_pretrain
+                or "pretrainer" not in saved_pretrain
+            ):
+                raise ValueError(f"Checkpoint {checkpoint_path} is not a valid PSFR pretraining checkpoint")
+
         torch.manual_seed(args.seed)
         overrides = {
             k: v
             for k, v in vars(args).items()
-            if k in ("dim", "heads", "encoder_pairs") and v is not None
+            if k in ("dim", "heads", "encoder_pairs", "frame_chunk") and v is not None
         }
+        if raw_frame_chunk is not None:
+            overrides["frame_chunk"] = int(raw_frame_chunk)
+        elif saved_pretrain is not None:
+            saved_fc = dict(saved_pretrain["settings"].get("config", {})).get("frame_chunk")
+            if saved_fc is not None:
+                overrides["frame_chunk"] = int(saved_fc)
         cfg = ExposureConfig(**overrides, encoder_attention=args.encoder_attention)
         scales = training_scales(
             records,
@@ -377,8 +396,9 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         best_val_loss = math.inf
         saved_stable = False
 
-        if args.resume:
-            saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if saved_pretrain is not None:
+            saved = saved_pretrain
+            saved_pretrain = None
             if (
                 encoder_training_settings(saved["settings"]) != encoder_training_settings(settings)
                 or not torch.equal(
@@ -854,6 +874,9 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     if isinstance(raw_query_chunk, bool) or int(raw_query_chunk) < 1:
         raise ValueError("query-chunk must be a positive integer")
     query_chunk = int(raw_query_chunk)
+    raw_frame_chunk = getattr(args, "frame_chunk", None)
+    if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
+        raise ValueError("frame-chunk must be a positive integer")
     val_queries = _parse_val_queries_spec(getattr(args, "val_queries", 64))
 
     schedule_raw = getattr(args, "schedule", "wsd")
@@ -905,19 +928,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             val_queries,
         )
 
-    overrides = {
-        k: v
-        for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
-        and v is not None
-    }
-    cfg = ExposureConfig(
-        **overrides,
-        encoder_attention=getattr(args, "encoder_attention", "interleaved"),
-        psf_use_commands=psf_use_commands,
-    )
-
-    # Validate applied DM command timestamps & fit auxiliary telemetry scales on training split before updates.
+    # Load resume/branch checkpoint metadata first so omitted --frame-chunk inherits saved frame_chunk.
     pre_saved: dict[str, Any] | None = None
     saved_resume_or_branch: dict[str, Any] | None = None
     if resume or branch_path is not None:
@@ -930,6 +941,27 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             or "settings" not in saved_resume_or_branch
         ):
             raise ValueError(f"Checkpoint {load_target} is not a valid supervised PSFR checkpoint")
+
+    overrides = {
+        k: v
+        for k, v in vars(args).items()
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        and v is not None
+    }
+    if raw_frame_chunk is not None:
+        overrides["frame_chunk"] = int(raw_frame_chunk)
+    elif saved_resume_or_branch is not None:
+        saved_fc = dict(saved_resume_or_branch["settings"].get("config", {})).get("frame_chunk")
+        if saved_fc is not None:
+            overrides["frame_chunk"] = int(saved_fc)
+    cfg = ExposureConfig(
+        **overrides,
+        encoder_attention=getattr(args, "encoder_attention", "interleaved"),
+        psf_use_commands=psf_use_commands,
+    )
+
+    # Validate applied DM command timestamps & fit auxiliary telemetry scales on training split before updates.
+    if saved_resume_or_branch is not None:
         saved_features = {
             str(k): int(v)
             for k, v in dict(saved_resume_or_branch["settings"].get("telemetry_features", {})).items()
@@ -1132,6 +1164,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
                 cmp_saved = dict(saved_settings)
                 cmp_curr = dict(settings)
+                cmp_saved_cfg = dict(cmp_saved.get("config", {}))
+                cmp_curr_cfg = dict(cmp_curr.get("config", {}))
+                cmp_saved_cfg.pop("frame_chunk", None)
+                cmp_curr_cfg.pop("frame_chunk", None)
+                cmp_saved["config"] = cmp_saved_cfg
+                cmp_curr["config"] = cmp_curr_cfg
                 saved_rms = float(cmp_saved.pop("phase_rms", phase_rms))
                 curr_rms = float(cmp_curr.pop("phase_rms", phase_rms))
                 if cmp_saved != cmp_curr or not math.isclose(saved_rms, curr_rms, rel_tol=1e-6, abs_tol=1e-9):
@@ -1346,7 +1384,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 )
                 set_all_lrs(last_lr, muon, adamw)
                 if encoder_frozen:
-                    freeze_encoder_for_step(base_model, muon, adamw)
+                    freeze_encoder_for_step(base_model)
                 last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
                     muon,
                     adamw,
@@ -1430,6 +1468,9 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         profile_frames = 100 if args.cluster_profile else 2
     if not 1 <= profile_frames <= 100:
         raise ValueError("--profile-frames must be between 1 and 100")
+    raw_frame_chunk = getattr(args, "frame_chunk", None)
+    if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
+        raise ValueError("frame-chunk must be a positive integer")
 
     if args.mps_bf16:
         check_mps_bf16()

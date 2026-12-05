@@ -240,7 +240,7 @@ def read_supervised_exposures(
                 if meta.get("sample_kind") == "long_psf":
                     raise ValueError(
                         f"Exposure {directory} has meta.json sample_kind='long_psf', "
-                        "which is excluded from supervised training"
+                        "which is excluded from supervised training and model evaluation"
                     )
             records.append(directory)
     if not records:
