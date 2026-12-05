@@ -314,9 +314,49 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_prof_cuda.psfr_command == "profile"
     assert ns_prof_cuda.profile_frames == 100
 
-    ns_prof_cpu = parse_args(["psfr", "profile", "--cpu-smoke", "--steps", "1", "--consistency"])
+    ns_prof_cpu = parse_args(
+        [
+            "psfr",
+            "profile",
+            "--cpu-smoke",
+            "--dim",
+            "24",
+            "--decoder-dim",
+            "16",
+            "--heads",
+            "2",
+            "--no-psf-commands",
+            "--steps",
+            "1",
+            "--consistency",
+        ]
+    )
     assert ns_prof_cpu.profile_frames == 2
     assert ns_prof_cpu.consistency is True
+    assert ns_prof_cpu.dim == 24
+    assert ns_prof_cpu.decoder_dim == 16
+    assert ns_prof_cpu.psf_use_commands is False
+
+    ns_psfr_train = parse_args(
+        [
+            "psfr",
+            "train",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+        ]
+    )
+    assert ns_psfr_train.command == "psfr"
+    assert ns_psfr_train.psfr_command == "train"
+    assert ns_psfr_train.command_mode == "real"
+    assert ns_psfr_train.psf_use_commands is True
+    assert ns_psfr_train.encoder_lr_scale == pytest.approx(1.0)
+    assert ns_psfr_train.freeze_encoder_epochs == 0
+    assert ns_psfr_train.psf_shape_loss == "hellinger"
+    assert ns_psfr_train.consistency_weight == pytest.approx(0.0)
+    assert ns_psfr_train.val_queries == "64"
+    assert ns_psfr_train.query_chunk == 256
+    assert ns_psfr_train.schedule == "wsd"
 
     bad_psfr = (
         ["psfr"],
@@ -325,6 +365,8 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "profile", "--cpu-smoke", "--steps", "0"],
         ["psfr", "profile", "--cpu-smoke", "--profile-frames", "0"],
         ["psfr", "profile", "--cpu-smoke", "--profile-frames", "101"],
+        ["psfr", "profile", "--cpu-smoke", "--decoder-dim", "0"],
+        ["psfr", "profile", "--cpu-smoke", "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--epochs", "0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--max-targets", "0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--command-delay-steps", "-1"],
@@ -340,6 +382,23 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--schedule", "linear"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--warmup-fraction", "0.7", "--cooldown-fraction", "0.5"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(existing_ckpt), "--subaperture-pitch-m", "0.24757"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(existing_ckpt), "--resume", "--branch-from", str(existing_ckpt)],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--branch-from", str(existing_ckpt), "--pretrained-encoder", str(existing_ckpt)],
+        ["psfr", "train", str(manifest), "--checkpoint", str(existing_ckpt), "--branch-from", str(existing_ckpt)],
+        ["psfr", "train", str(manifest), "--checkpoint", str(existing_ckpt)],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--command-mode", "fake"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--psf-shape-loss", "l1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--encoder-lr-scale", "0.0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--encoder-lr-scale", "-0.2"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--freeze-encoder-epochs", "-1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--phase-weight", "0", "--shape-weight", "0", "--flux-weight", "0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--consistency-weight", "-0.1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--val-queries", "0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--val-queries", "invalid"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--query-chunk", "0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--telemetry-source", "dm"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--no-consistency-detach"],
     )
     for cmd_args in bad_psfr:
         with pytest.raises(SystemExit):
@@ -655,7 +714,79 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     )
     assert proc_psfr.returncode == 0, proc_psfr.stderr
     assert "pretrain" in proc_psfr.stdout
+    assert "train" in proc_psfr.stdout
     assert "profile" in proc_psfr.stdout
+
+    proc_psfr_train_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "train", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr_train_help.returncode == 0, proc_psfr_train_help.stderr
+    for expected_flag in (
+        "--val-manifest",
+        "--pretrained-encoder",
+        "--branch-from",
+        "--resume",
+        "--command-mode",
+        "--no-psf-commands",
+        "--decoder-dim",
+        "--encoder-lr-scale",
+        "--freeze-encoder-epochs",
+        "--psf-shape-loss",
+        "--consistency-weight",
+        "--val-queries",
+    ):
+        assert expected_flag in proc_psfr_train_help.stdout
+
+    proc_psfr_prof_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "profile", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr_prof_help.returncode == 0, proc_psfr_prof_help.stderr
+    assert "--decoder-dim" in proc_psfr_prof_help.stdout
+    assert "--no-psf-commands" in proc_psfr_prof_help.stdout
+
+    # Verify every documented `psfr train` and `psfr profile` CLI invocation in docs/specula-training-recipe.md
+    # parses cleanly against build_parser()!
+    import shlex
+
+    recipe_text = (repo_root / "docs" / "specula-training-recipe.md").read_text(encoding="utf-8")
+    joined_lines: list[str] = []
+    acc = ""
+    for raw_line in recipe_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.endswith("\\"):
+            acc += stripped[:-1] + " "
+        else:
+            acc += stripped
+            joined_lines.append(acc.strip())
+            acc = ""
+
+    checked_cmds = 0
+    for cmd_line in joined_lines:
+        if "ultimate_project psfr train " in cmd_line or "ultimate_project psfr profile " in cmd_line:
+            idx = cmd_line.index("ultimate_project ") + len("ultimate_project ")
+            raw_tail = cmd_line[idx:].rstrip("'")
+            tokens = shlex.split(raw_tail)
+            # Strip trailing --resume if testing fresh parse on non-existent tmp path, or point existing ckpt!
+            test_tokens = list(tokens)
+            if "--checkpoint" in test_tokens:
+                c_idx = test_tokens.index("--checkpoint") + 1
+                test_tokens[c_idx] = str(repo_root / "pyproject.toml") if "--resume" in test_tokens else str(repo_root / "nonexistent_doc_check.pt")
+            if "--branch-from" in test_tokens:
+                b_idx = test_tokens.index("--branch-from") + 1
+                test_tokens[b_idx] = str(repo_root / "dev.py")
+            parse_args(test_tokens)
+            checked_cmds += 1
+    assert checked_cmds >= 8
 
     console_script = Path(sys.executable).parent / "ultimate-project"
     if console_script.exists():

@@ -1,4 +1,4 @@
-"""Closed-loop PSFR MultiMAE pretraining and exposure profiling runners."""
+"""Closed-loop PSFR MultiMAE pretraining, supervised exposure training, and profiling runners."""
 
 from __future__ import annotations
 
@@ -21,8 +21,12 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from ultimate_project.data.specula import (
     batch_tensor,
     exposure_frames,
+    exposure_phase_and_psf_queries,
     exposure_readings,
     read_exposures,
+    read_supervised_exposures,
+    select_stratified_field_indices,
+    training_phase_rms,
     training_scales,
     validate_disjoint_exposure_splits,
 )
@@ -42,23 +46,29 @@ from ultimate_project.training.optimizers import (
     build_exposure_optimizers,
     build_pretrainer_optimizers,
     clip_psfr_grad_norms,
+    freeze_encoder_for_step,
     set_all_lrs,
     zero_optimizers,
 )
-from ultimate_project.training.psfr_losses import supervised_losses
+from ultimate_project.training.psfr_losses import (
+    PSF_SHAPE_LOSS_CHOICES,
+    supervised_losses,
+)
 from ultimate_project.training.schedules import (
     psfr_schedule_bounds,
     psfr_schedule_lr,
     validate_psfr_schedule,
 )
 
+COMMAND_MODE_CHOICES: tuple[str, str] = ("real", "zero")
+
 
 def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Compare the parameters used by the pretrainer across checkpoint formats."""
     config = settings["config"].copy()
     # MultiMAE checkpoints contain the encoder and telemetry reconstruction heads;
-    # ignore decoder-only keys so pre-ablation checkpoints resume and transfer cleanly.
-    for key in ("phase_depth", "psf_depth", "decoder_dim", "psf_use_commands"):
+    # ignore decoder-only and memory-chunking keys so pre-ablation checkpoints resume/transfer cleanly.
+    for key in ("phase_depth", "psf_depth", "decoder_dim", "psf_use_commands", "frame_chunk"):
         config.pop(key, None)
     return {**settings, "config": config}
 
@@ -608,6 +618,809 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         cleanup_distributed(distributed)
 
 
+def _resolve_psf_use_commands(args: Any) -> bool:
+    if bool(getattr(args, "no_psf_commands", False)):
+        return False
+    val = getattr(args, "psf_use_commands", True)
+    if type(val) is not bool:
+        raise ValueError("psf_use_commands must be a boolean")
+    return val
+
+
+def _validate_telemetry_names(raw_names: Any) -> list[str]:
+    names = sorted(raw_names or [])
+    if (
+        len(set(names)) != len(names)
+        or any(
+            not isinstance(name, str)
+            or not name.isidentifier()
+            or name in {"dm", "spots"}
+            or hasattr(torch.nn.ModuleDict(), name)
+            for name in names
+        )
+    ):
+        raise ValueError("Telemetry source names must be distinct identifiers available as module names")
+    return names
+
+
+def _parse_val_queries_spec(raw_val_queries: Any) -> int | str:
+    if raw_val_queries is None:
+        return 64
+    if isinstance(raw_val_queries, bool):
+        raise ValueError("val-queries must be a positive integer or 'all'")
+    if isinstance(raw_val_queries, int):
+        if raw_val_queries < 1:
+            raise ValueError("val-queries must be a positive integer or 'all'")
+        return raw_val_queries
+    token = str(raw_val_queries).strip().lower()
+    if token == "all":
+        return "all"
+    try:
+        parsed = int(token)
+    except ValueError as exc:
+        raise ValueError("val-queries must be a positive integer or 'all'") from exc
+    if parsed < 1:
+        raise ValueError("val-queries must be a positive integer or 'all'")
+    return parsed
+
+
+def _shared_encoder_contract(settings: dict[str, Any]) -> dict[str, Any]:
+    """Extract encoder-defining config and telemetry settings shared by pretraining and supervised runs."""
+    enc_cfg = encoder_training_settings({"config": settings["config"]})["config"]
+    return {
+        "config": enc_cfg,
+        "cadence_s": float(settings["cadence_s"]),
+        "command_delay_steps": int(settings["command_delay_steps"]),
+        "telemetry_features": {
+            str(k): int(v) for k, v in dict(settings.get("telemetry_features", {})).items()
+        },
+    }
+
+
+def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """Strip lineage, loss-weight, freeze-warmup, and chunking fields allowed to change under --branch-from."""
+    comparable = dict(settings)
+    cfg_copy = dict(comparable["config"])
+    cfg_copy.pop("frame_chunk", None)
+    comparable["config"] = cfg_copy
+    for key in (
+        "pretrained_encoder",
+        "branched_from",
+        "freeze_encoder_epochs",
+        "consistency_weight",
+        "phase_weight",
+        "shape_weight",
+        "flux_weight",
+        "psf_shape_loss",
+        "val_queries",
+        "phase_rms",
+    ):
+        comparable.pop(key, None)
+    return comparable
+
+
+def _branch_compatible_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
+    """Extract schedule invariants that must match when branching from a checkpoint."""
+    comparable = dict(schedule)
+    for key in ("total_updates", "freeze_encoder_epochs", "grad_accum"):
+        comparable.pop(key, None)
+    return comparable
+
+
+@torch.no_grad()
+def _evaluate_supervised_validation(
+    base_model: PSFReconstructionTransformer,
+    val_records: list[Path],
+    pupil: np.ndarray,
+    names: list[str],
+    modes: int,
+    *,
+    cadence_s: float,
+    command_delay_steps: int,
+    command_mode: str,
+    phase_rms: float,
+    val_queries: int | str,
+    query_chunk: int,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    distributed: bool,
+) -> tuple[dict[str, tuple[float, int]], float]:
+    """Evaluate canonical unweighted V_ref = L_phase + L_hellinger + L_flux in float32 via encode-once chunked queries."""
+    was_training = base_model.training
+    base_model.eval()
+    totals: Counter[str] = Counter()
+    counts: Counter[str] = Counter()
+    metric_keys = ["phase", "hellinger", "flux"]
+    try:
+        for val_idx in range(rank, len(val_records), world_size):
+            path = val_records[val_idx]
+            frames, commands, telemetry = _load_exposure_inputs(
+                path,
+                pupil,
+                names,
+                modes,
+                cadence_s,
+                command_delay_steps,
+                device,
+            )
+            if command_mode == "zero":
+                commands = torch.zeros_like(commands)
+            target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
+                path,
+                pupil,
+                mode="val",
+                num_fields=val_queries,
+                device=device,
+                frames_expected=frames.shape[1],
+            )
+            memory = base_model.encode(frames, commands, telemetry=telemetry)
+            phase_pred = base_model.decode_phase(memory).float()
+            psf_parts = [
+                base_model.psf_decoder(memory, q_chunk).float()
+                for q_chunk in queries.split(query_chunk, dim=1)
+            ]
+            psf_pred = torch.cat(psf_parts, dim=1)
+            l_phase, l_hellinger, l_flux = supervised_losses(
+                {"phase_j_rad": phase_pred, "psf": psf_pred},
+                target_phase,
+                target_stamps,
+                base_model.pupil,
+                phase_rms=phase_rms,
+                shape_loss="hellinger",
+            )
+            totals["phase"] += float(l_phase.item())
+            totals["hellinger"] += float(l_hellinger.item())
+            totals["flux"] += float(l_flux.item())
+            for k in metric_keys:
+                counts[k] += 1
+    finally:
+        if was_training:
+            base_model.train()
+
+    reduced = _reduce_source_counters(totals, counts, metric_keys, device, distributed)
+    if all(k in reduced for k in metric_keys):
+        v_ref = float(sum(reduced[k][0] / reduced[k][1] for k in metric_keys))
+    else:
+        v_ref = math.nan
+    return reduced, v_ref
+
+
+def run_psfr_train(args: Any) -> dict[str, Any]:
+    """Train PSFReconstructionTransformer on supervised SPECULA exposures with WSD, transfer, and branching."""
+    epochs = int(getattr(args, "epochs", 1))
+    if isinstance(getattr(args, "epochs", 1), bool) or epochs < 1:
+        raise ValueError("epochs must be positive")
+
+    cadence_s = float(getattr(args, "cadence_s", 0.002))
+    if isinstance(getattr(args, "cadence_s", 0.002), bool) or not math.isfinite(cadence_s) or cadence_s <= 0.0:
+        raise ValueError("cadence-s must be finite and positive")
+
+    command_delay_steps = int(getattr(args, "command_delay_steps", 1))
+    if isinstance(getattr(args, "command_delay_steps", 1), bool) or command_delay_steps < 0:
+        raise ValueError("command-delay-steps must be nonnegative")
+
+    command_mode = str(getattr(args, "command_mode", "real")).strip().lower()
+    if command_mode not in COMMAND_MODE_CHOICES:
+        raise ValueError(f"Unsupported command-mode {command_mode!r}; expected one of {COMMAND_MODE_CHOICES}")
+
+    psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
+    if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
+        raise ValueError(
+            f"Unsupported psf-shape-loss {psf_shape_loss!r}; expected one of {PSF_SHAPE_LOSS_CHOICES}"
+        )
+
+    phase_weight = float(getattr(args, "phase_weight", 1.0))
+    shape_weight = float(getattr(args, "shape_weight", 1.0))
+    flux_weight = float(getattr(args, "flux_weight", 1.0))
+    consistency_weight = float(getattr(args, "consistency_weight", 0.0))
+    for w_name, w_val in (
+        ("phase-weight", phase_weight),
+        ("shape-weight", shape_weight),
+        ("flux-weight", flux_weight),
+        ("consistency-weight", consistency_weight),
+    ):
+        if not math.isfinite(w_val) or w_val < 0.0:
+            raise ValueError(f"{w_name} must be finite and nonnegative")
+    if phase_weight + shape_weight + flux_weight + consistency_weight <= 0.0:
+        raise ValueError("At least one loss weight must be positive")
+
+    lr = float(getattr(args, "lr", 2e-4))
+    encoder_lr_scale = float(getattr(args, "encoder_lr_scale", 1.0))
+    if (
+        isinstance(getattr(args, "encoder_lr_scale", 1.0), bool)
+        or not math.isfinite(encoder_lr_scale)
+        or encoder_lr_scale <= 0.0
+    ):
+        raise ValueError("encoder-lr-scale must be a finite positive float")
+
+    raw_freeze_epochs = getattr(args, "freeze_encoder_epochs", 0)
+    if isinstance(raw_freeze_epochs, bool) or int(raw_freeze_epochs) < 0:
+        raise ValueError("freeze-encoder-epochs must be a nonnegative integer")
+    freeze_encoder_epochs = int(raw_freeze_epochs)
+
+    weight_decay = float(getattr(args, "weight_decay", 0.05))
+    clip_grad = float(getattr(args, "clip_grad", 1.0))
+    if not math.isfinite(weight_decay) or weight_decay < 0.0:
+        raise ValueError("weight-decay must be finite and nonnegative")
+    if not math.isfinite(clip_grad) or clip_grad < 0.0:
+        raise ValueError("clip-grad must be finite and nonnegative")
+
+    raw_grad_accum = getattr(args, "grad_accum", None)
+    if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
+        raise ValueError("grad-accum must be a positive integer")
+
+    raw_query_chunk = getattr(args, "query_chunk", 256)
+    if isinstance(raw_query_chunk, bool) or int(raw_query_chunk) < 1:
+        raise ValueError("query-chunk must be a positive integer")
+    query_chunk = int(raw_query_chunk)
+    val_queries = _parse_val_queries_spec(getattr(args, "val_queries", 64))
+
+    schedule_raw = getattr(args, "schedule", "wsd")
+    warmup_fraction = float(getattr(args, "warmup_fraction", 0.05))
+    cooldown_fraction = float(getattr(args, "cooldown_fraction", 0.20))
+    min_lr_ratio = float(getattr(args, "min_lr_ratio", 0.1))
+    schedule_mode = validate_psfr_schedule(
+        schedule_raw,
+        lr=lr,
+        warmup_fraction=warmup_fraction,
+        cooldown_fraction=cooldown_fraction,
+        min_lr_ratio=min_lr_ratio,
+        warn_on_cosine=True,
+    )
+
+    names = _validate_telemetry_names(getattr(args, "telemetry_source", []))
+    psf_use_commands = _resolve_psf_use_commands(args)
+
+    resume = bool(getattr(args, "resume", False))
+    branch_from_arg = getattr(args, "branch_from", None)
+    pretrained_arg = getattr(args, "pretrained_encoder", None)
+    if resume and branch_from_arg is not None:
+        raise ValueError("--resume and --branch-from are mutually exclusive")
+    if branch_from_arg is not None and pretrained_arg is not None:
+        raise ValueError("--branch-from and --pretrained-encoder are mutually exclusive")
+
+    manifest_path = Path(args.manifest)
+    checkpoint_path = Path(args.checkpoint)
+    branch_path = Path(branch_from_arg) if branch_from_arg is not None else None
+    pretrained_path = Path(pretrained_arg) if pretrained_arg is not None else None
+
+    if branch_path is not None and checkpoint_path.resolve() == branch_path.resolve():
+        raise ValueError("--branch-from requires a new --checkpoint path distinct from the source checkpoint")
+    if checkpoint_path.exists() and not resume:
+        raise ValueError("Checkpoint already exists. Choose a new path or use --resume.")
+
+    records = read_supervised_exposures(manifest_path, reject_long_psf=True)
+    val_manifest_arg = getattr(args, "val_manifest", None)
+    val_records: list[Path] | None = None
+    if val_manifest_arg is not None:
+        val_records = read_supervised_exposures(Path(val_manifest_arg), reject_long_psf=True)
+        validate_disjoint_exposure_splits(records, val_records)
+
+    pupil = np.load(records[0] / "pupil.npy")
+    if val_records is not None:
+        select_stratified_field_indices(
+            np.load(val_records[0] / "field_ids.npy"),
+            np.load(val_records[0] / "field_xy_arcsec.npy"),
+            val_queries,
+        )
+
+    overrides = {
+        k: v
+        for k, v in vars(args).items()
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        and v is not None
+    }
+    cfg = ExposureConfig(
+        **overrides,
+        encoder_attention=getattr(args, "encoder_attention", "interleaved"),
+        psf_use_commands=psf_use_commands,
+    )
+
+    # Validate applied DM command timestamps & fit auxiliary telemetry scales on training split before updates.
+    pre_saved: dict[str, Any] | None = None
+    saved_resume_or_branch: dict[str, Any] | None = None
+    if resume or branch_path is not None:
+        load_target = checkpoint_path if resume else branch_path
+        assert load_target is not None
+        saved_resume_or_branch = torch.load(load_target, map_location="cpu", weights_only=True)
+        if (
+            not isinstance(saved_resume_or_branch, dict)
+            or "model" not in saved_resume_or_branch
+            or "settings" not in saved_resume_or_branch
+        ):
+            raise ValueError(f"Checkpoint {load_target} is not a valid supervised PSFR checkpoint")
+        saved_features = {
+            str(k): int(v)
+            for k, v in dict(saved_resume_or_branch["settings"].get("telemetry_features", {})).items()
+        }
+        if sorted(saved_features) != names:
+            raise ValueError(
+                f"Checkpoint telemetry sources {sorted(saved_features)} differ from requested {names}"
+            )
+        telemetry_features = saved_features
+        training_scales(
+            records,
+            [],
+            cfg.modes,
+            cadence_s=cadence_s,
+            delay_steps=command_delay_steps,
+        )
+        adapters = {
+            name: TelemetryAdapter(telemetry_features[name], cfg.dim)
+            for name in names
+        }
+    elif pretrained_path is not None:
+        pre_saved = torch.load(pretrained_path, map_location="cpu", weights_only=True)
+        if not isinstance(pre_saved, dict) or "encoder" not in pre_saved or "settings" not in pre_saved:
+            raise ValueError(f"Checkpoint {pretrained_path} does not contain 'encoder' and 'settings'")
+        pre_pupil = (
+            pre_saved["pretrainer"]["registered_pupil"]
+            if "pretrainer" in pre_saved and "registered_pupil" in pre_saved["pretrainer"]
+            else pre_saved.get("registered_pupil", pre_saved.get("model", {}).get("pupil"))
+        )
+        if pre_pupil is None or not torch.equal(pre_pupil.cpu(), torch.as_tensor(pupil, dtype=torch.float32)):
+            raise ValueError("Pretrained encoder pupil does not match training manifest pupil")
+        pre_features = {
+            str(k): int(v) for k, v in dict(pre_saved["settings"].get("telemetry_features", {})).items()
+        }
+        if sorted(pre_features) != names:
+            raise ValueError(
+                f"Pretrained encoder telemetry sources {sorted(pre_features)} differ from requested {names}"
+            )
+        telemetry_features = pre_features
+        training_scales(
+            records,
+            [],
+            cfg.modes,
+            cadence_s=cadence_s,
+            delay_steps=command_delay_steps,
+        )
+        adapters = {
+            name: TelemetryAdapter(telemetry_features[name], cfg.dim)
+            for name in names
+        }
+    else:
+        scales = training_scales(
+            records,
+            names,
+            cfg.modes,
+            cadence_s=cadence_s,
+            delay_steps=command_delay_steps,
+        )
+        telemetry_features = {name: int(len(scales[name])) for name in names}
+        adapters = {
+            name: TelemetryAdapter(telemetry_features[name], cfg.dim, target_scale=scales[name])
+            for name in names
+        }
+
+    if val_records is not None:
+        training_scales(
+            val_records,
+            [],
+            cfg.modes,
+            cadence_s=cadence_s,
+            delay_steps=command_delay_steps,
+        )
+
+    phase_rms = training_phase_rms(records, pupil)
+
+    distributed, rank, local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
+    main_process = is_main_process(rank)
+    try:
+        if device.type == "mps":
+            check_mps_bf16()
+        use_bf16 = device.type == "mps" or (
+            device.type == "cuda" and torch.cuda.is_bf16_supported()
+        )
+        grad_accum = (
+            int(raw_grad_accum)
+            if raw_grad_accum is not None
+            else max(1, math.ceil(16 / world_size))
+        )
+
+        seed = int(getattr(args, "seed", 19))
+        torch.manual_seed(seed)
+        base_model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+
+        settings = dict(
+            objective="supervised-v1",
+            config=asdict(cfg),
+            cadence_s=cadence_s,
+            command_delay_steps=command_delay_steps,
+            command_mode=command_mode,
+            telemetry_features=telemetry_features,
+            phase_rms=float(phase_rms),
+            psf_shape_loss=psf_shape_loss,
+            phase_weight=phase_weight,
+            shape_weight=shape_weight,
+            flux_weight=flux_weight,
+            consistency_weight=consistency_weight,
+            encoder_lr_scale=encoder_lr_scale,
+            freeze_encoder_epochs=freeze_encoder_epochs,
+            val_queries=str(val_queries),
+            pretrained_encoder=str(pretrained_path.resolve()) if pretrained_path is not None else None,
+            seed=seed,
+            exposures=[str(p) for p in records],
+        )
+
+        if pre_saved is not None:
+            if _shared_encoder_contract(pre_saved["settings"]) != _shared_encoder_contract(settings):
+                raise ValueError(
+                    "Pretrained encoder configuration, cadence, or command delay differs from requested settings"
+                )
+            base_model.encoder.load_state_dict(pre_saved["encoder"], strict=True)
+            del pre_saved
+
+        base_model = base_model.to(device).train()
+        need_unused_ddp = (
+            bool(names)
+            or phase_weight == 0.0
+            or (shape_weight == 0.0 and flux_weight == 0.0 and consistency_weight == 0.0)
+        )
+        forward_model: torch.nn.Module = base_model
+        if distributed:
+            if device.type == "cuda":
+                forward_model = DDP(
+                    base_model,
+                    device_ids=[local_rank],
+                    output_device=local_rank,
+                    find_unused_parameters=need_unused_ddp,
+                )
+            else:
+                forward_model = DDP(base_model, find_unused_parameters=need_unused_ddp)
+
+        muon, adamw = build_exposure_optimizers(
+            base_model,
+            lr=lr,
+            weight_decay=weight_decay,
+            encoder_lr_scale=encoder_lr_scale,
+        )
+
+        steps_per_epoch = math.ceil(len(records) / world_size)
+        updates_per_epoch = math.ceil(steps_per_epoch / grad_accum)
+        total_updates = updates_per_epoch * epochs
+        _, cooldown_start = psfr_schedule_bounds(
+            total_updates,
+            schedule=schedule_mode,
+            warmup_fraction=warmup_fraction,
+            cooldown_fraction=cooldown_fraction,
+        )
+        current_schedule = dict(
+            mode=schedule_mode,
+            lr=lr,
+            encoder_lr_scale=encoder_lr_scale,
+            freeze_encoder_epochs=freeze_encoder_epochs,
+            weight_decay=weight_decay,
+            clip_grad=clip_grad,
+            grad_accum=grad_accum,
+            updates_per_epoch=updates_per_epoch,
+            effective_batch=grad_accum * world_size,
+            warmup_fraction=warmup_fraction,
+            cooldown_fraction=cooldown_fraction,
+            min_lr_ratio=min_lr_ratio,
+            total_updates=total_updates,
+        )
+
+        stable_path = companion_checkpoint_path(checkpoint_path, "stable")
+        best_path = companion_checkpoint_path(checkpoint_path, "best")
+
+        start_epoch = 0
+        global_step = 0
+        best_val_loss = math.inf
+        saved_stable = False
+
+        if saved_resume_or_branch is not None:
+            load_target = checkpoint_path if resume else branch_path
+            assert load_target is not None
+            saved = saved_resume_or_branch
+            saved_resume_or_branch = None
+            if not torch.equal(saved["model"]["pupil"].cpu(), torch.as_tensor(pupil, dtype=torch.float32)):
+                raise ValueError("Checkpoint pupil differs from requested training manifest pupil")
+
+            saved_settings = dict(saved["settings"])
+            saved_schedule = saved.get("schedule")
+            if not isinstance(saved_schedule, dict):
+                raise ValueError(f"Checkpoint {load_target} is missing 'schedule' metadata")
+
+            if resume:
+                # Inherit lineage fields on --resume when omitted on CLI, while rejecting conflicting explicit values.
+                if pretrained_path is None and saved_settings.get("pretrained_encoder") is not None:
+                    settings["pretrained_encoder"] = saved_settings["pretrained_encoder"]
+                if "branched_from" in saved_settings:
+                    settings["branched_from"] = saved_settings["branched_from"]
+
+                cmp_saved = dict(saved_settings)
+                cmp_curr = dict(settings)
+                saved_rms = float(cmp_saved.pop("phase_rms", phase_rms))
+                curr_rms = float(cmp_curr.pop("phase_rms", phase_rms))
+                if cmp_saved != cmp_curr or not math.isclose(saved_rms, curr_rms, rel_tol=1e-6, abs_tol=1e-9):
+                    raise ValueError("Checkpoint and requested supervised training configuration differ")
+                if dict(saved_schedule) != current_schedule:
+                    raise ValueError(
+                        "Checkpoint schedule, learning rate, grad_accum, or total_updates differs from "
+                        "requested --resume configuration; use --branch-from to change training horizon"
+                    )
+            else:
+                if _branch_compatible_settings(saved_settings) != _branch_compatible_settings(settings):
+                    raise ValueError(
+                        "Branched checkpoint architecture, telemetry, seed, or dataset settings differ "
+                        "from source checkpoint"
+                    )
+                if _branch_compatible_schedule(saved_schedule) != _branch_compatible_schedule(current_schedule):
+                    raise ValueError(
+                        "Branched checkpoint schedule, learning rate, effective batch, or updates_per_epoch "
+                        "differs from source checkpoint"
+                    )
+
+            saved_opts = saved.get("optimizers")
+            if not isinstance(saved_opts, dict) or not {"muon", "adamw"}.issubset(saved_opts):
+                raise ValueError("Checkpoint is missing hybrid Muon/AdamW 'optimizers' states")
+            muon_state = saved_opts["muon"]
+            adamw_state = saved_opts["adamw"]
+            muon_groups = muon_state.get("param_groups") if isinstance(muon_state, dict) else None
+            adamw_groups = adamw_state.get("param_groups") if isinstance(adamw_state, dict) else None
+            if (
+                not isinstance(muon_groups, list)
+                or len(muon_groups) != len(muon.param_groups)
+                or not isinstance(adamw_groups, list)
+                or len(adamw_groups) != len(adamw.param_groups)
+            ):
+                raise ValueError(
+                    "Checkpoint optimizer parameter group counts disagree with requested encoder_lr_scale"
+                )
+
+            phase_rms = float(saved.get("phase_rms", saved_settings.get("phase_rms", phase_rms)))
+            settings["phase_rms"] = phase_rms
+            if branch_path is not None:
+                settings["branched_from"] = str(branch_path.resolve())
+                if settings.get("pretrained_encoder") is None and saved_settings.get("pretrained_encoder") is not None:
+                    settings["pretrained_encoder"] = saved_settings["pretrained_encoder"]
+
+            base_model.load_state_dict(saved["model"], strict=True)
+            muon.load_state_dict(muon_state)
+            adamw.load_state_dict(adamw_state)
+            optimizer_to_device(muon, device)
+            optimizer_to_device(adamw, device)
+
+            start_epoch = int(saved["epoch"])
+            global_step = int(saved.get("global_step", start_epoch * updates_per_epoch))
+            if start_epoch >= epochs or global_step >= total_updates:
+                raise ValueError(
+                    f"Checkpoint {load_target} is already at epoch={start_epoch} (global_step={global_step}); "
+                    f"specify --epochs > {start_epoch}"
+                )
+            if resume:
+                best_val_loss = float(saved.get("best_val_loss", math.inf))
+                saved_stable = bool(saved.get("saved_stable", False)) and (global_step >= cooldown_start)
+            else:
+                best_val_loss = math.inf
+                saved_stable = global_step >= cooldown_start
+            del saved
+
+        if distributed:
+            dist.barrier()
+
+        def _make_state(epoch_value: int) -> dict[str, Any]:
+            return dict(
+                epoch=epoch_value,
+                global_step=global_step,
+                best_val_loss=best_val_loss,
+                saved_stable=saved_stable,
+                phase_rms=float(phase_rms),
+                registered_pupil=base_model.pupil.detach().cpu(),
+                schedule=dict(current_schedule),
+                settings=settings,
+                model=base_model.state_dict(),
+                encoder=base_model.encoder.state_dict(),
+                optimizers={"muon": muon.state_dict(), "adamw": adamw.state_dict()},
+            )
+
+        last_state: dict[str, Any] = _make_state(start_epoch)
+        train_keys = ["phase", "shape", "flux", "consistency"]
+
+        for epoch in range(start_epoch, epochs):
+            forward_model.train()
+            order = torch.randperm(
+                len(records),
+                generator=torch.Generator().manual_seed(seed + epoch),
+            ).tolist()
+            if world_size > 1:
+                padded_len = steps_per_epoch * world_size
+                padded_order = (order * math.ceil(padded_len / len(order)))[:padded_len]
+                rank_indices = padded_order[rank::world_size]
+            else:
+                rank_indices = order
+
+            # Support seamless mid-epoch continuation when branching from a mid-epoch .stable.pt snapshot.
+            initial_window_offset = 0
+            if epoch == start_epoch and global_step > start_epoch * updates_per_epoch:
+                completed_in_epoch = global_step - start_epoch * updates_per_epoch
+                if 0 < completed_in_epoch < updates_per_epoch:
+                    initial_window_offset = completed_in_epoch * grad_accum
+
+            totals: Counter[str] = Counter()
+            counts: Counter[str] = Counter()
+            last_muon_norm = 0.0
+            last_adamw_norm = 0.0
+            last_lr = lr
+            encoder_frozen = epoch < freeze_encoder_epochs
+
+            for window_start in range(initial_window_offset, len(rank_indices), grad_accum):
+                if (
+                    schedule_mode == "wsd"
+                    and not saved_stable
+                    and 0 < cooldown_start < total_updates
+                    and global_step >= cooldown_start
+                ):
+                    saved_stable = True
+                    if main_process:
+                        _atomic_save_checkpoint(_make_state(epoch), stable_path)
+                    if distributed:
+                        dist.barrier()
+
+                window = rank_indices[window_start : window_start + grad_accum]
+                k_window = len(window)
+                zero_optimizers(muon, adamw)
+
+                for micro_idx, index in enumerate(window):
+                    is_last_micro = micro_idx == k_window - 1
+                    sync_ctx = (
+                        forward_model.no_sync()
+                        if (isinstance(forward_model, DDP) and not is_last_micro)
+                        else nullcontext()
+                    )
+                    path = records[index]
+                    frames, commands, telemetry = _load_exposure_inputs(
+                        path,
+                        pupil,
+                        names,
+                        cfg.modes,
+                        cadence_s,
+                        command_delay_steps,
+                        device,
+                    )
+                    if command_mode == "zero":
+                        commands = torch.zeros_like(commands)
+
+                    step_seed = (
+                        seed
+                        + epoch * (steps_per_epoch * world_size)
+                        + (window_start + micro_idx) * world_size
+                        + rank
+                    )
+                    query_gen = torch.Generator(device="cpu").manual_seed(step_seed)
+                    target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
+                        path,
+                        pupil,
+                        mode="train",
+                        num_fields=16,
+                        generator=query_gen,
+                        device=device,
+                        frames_expected=frames.shape[1],
+                    )
+                    with sync_ctx:
+                        with _sdpa_backend_context(device), torch.autocast(
+                            device.type,
+                            dtype=torch.bfloat16,
+                            enabled=use_bf16,
+                        ):
+                            outputs = forward_model(frames, commands, queries, telemetry=telemetry)
+                        loss_phase, loss_shape, loss_flux = supervised_losses(
+                            outputs,
+                            target_phase,
+                            target_stamps,
+                            base_model.pupil,
+                            phase_rms=phase_rms,
+                            shape_loss=psf_shape_loss,  # type: ignore[arg-type]
+                        )
+                        micro_loss = (
+                            phase_weight * loss_phase
+                            + shape_weight * loss_shape
+                            + flux_weight * loss_flux
+                        )
+                        if consistency_weight > 0.0:
+                            loss_cons = base_model.on_axis_consistency(
+                                outputs, queries, detach_propagated=True
+                            )
+                            micro_loss = micro_loss + consistency_weight * loss_cons
+                            totals["consistency"] += float(loss_cons.item())
+                            counts["consistency"] += 1
+                        (micro_loss / float(k_window)).backward()
+
+                    totals["phase"] += float(loss_phase.item())
+                    totals["shape"] += float(loss_shape.item())
+                    totals["flux"] += float(loss_flux.item())
+                    for k in ("phase", "shape", "flux"):
+                        counts[k] += 1
+
+                last_lr = psfr_schedule_lr(
+                    global_step,
+                    total_updates,
+                    lr=lr,
+                    schedule=schedule_mode,
+                    warmup_fraction=warmup_fraction,
+                    cooldown_fraction=cooldown_fraction,
+                    min_lr_ratio=min_lr_ratio,
+                    warn_on_cosine=False,
+                )
+                set_all_lrs(last_lr, muon, adamw)
+                if encoder_frozen:
+                    freeze_encoder_for_step(base_model, muon, adamw)
+                last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
+                    muon,
+                    adamw,
+                    max_norm=clip_grad,
+                )
+                muon.step()
+                adamw.step()
+                global_step += 1
+
+            reduced_train = _reduce_source_counters(totals, counts, train_keys, device, distributed)
+
+            val_summary = ""
+            improved_best = False
+            if val_records is not None:
+                reduced_val, v_ref = _evaluate_supervised_validation(
+                    base_model,
+                    val_records,
+                    pupil,
+                    names,
+                    cfg.modes,
+                    cadence_s=cadence_s,
+                    command_delay_steps=command_delay_steps,
+                    command_mode=command_mode,
+                    phase_rms=phase_rms,
+                    val_queries=val_queries,
+                    query_chunk=query_chunk,
+                    device=device,
+                    rank=rank,
+                    world_size=world_size,
+                    distributed=distributed,
+                )
+                if math.isfinite(v_ref) and v_ref < best_val_loss:
+                    best_val_loss = v_ref
+                    improved_best = True
+                val_parts = ", ".join(
+                    f"{name}={loss_sum / cnt:.6g}"
+                    for name, (loss_sum, cnt) in sorted(reduced_val.items())
+                )
+                val_summary = f" | val V_ref={v_ref:.6g} ({val_parts})"
+
+            if (
+                schedule_mode == "wsd"
+                and not saved_stable
+                and 0 < cooldown_start < total_updates
+                and global_step == cooldown_start
+            ):
+                saved_stable = True
+                if main_process:
+                    _atomic_save_checkpoint(_make_state(epoch + 1), stable_path)
+
+            state = _make_state(epoch + 1)
+            if main_process:
+                _atomic_save_checkpoint(state, checkpoint_path)
+                if improved_best:
+                    _atomic_save_checkpoint(state, best_path)
+                train_parts = ", ".join(
+                    f"{name}={loss_sum / cnt:.6g}"
+                    for name, (loss_sum, cnt) in reduced_train.items()
+                )
+                frozen_tag = ", encoder=frozen" if encoder_frozen else ""
+                print(
+                    f"Epoch {epoch + 1} supervised loss: {train_parts}{val_summary} "
+                    f"[lr={last_lr:.3e}{frozen_tag}, muon_grad={last_muon_norm:.3g}, adamw_grad={last_adamw_norm:.3g}]",
+                    flush=True,
+                )
+            if distributed:
+                dist.barrier()
+            last_state = state
+
+        return last_state
+    finally:
+        cleanup_distributed(distributed)
+
+
 def run_psfr_profile(args: Any) -> dict[str, Any]:
     """Profile one closed-loop SPECULA exposure on CPU, Apple MPS BF16, or CUDA."""
     if args.steps < 1:
@@ -639,9 +1452,16 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk") and v is not None
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        and v is not None
     }
-    cfg = ExposureConfig(**geometry, **overrides, encoder_attention=args.encoder_attention)
+    psf_use_commands = _resolve_psf_use_commands(args)
+    cfg = ExposureConfig(
+        **geometry,
+        **overrides,
+        encoder_attention=args.encoder_attention,
+        psf_use_commands=psf_use_commands,
+    )
     t = 2 if args.cpu_smoke else profile_frames
     side = 8 * cfg.patch_grid
     pupil = torch.ones(side, side)
@@ -699,11 +1519,13 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         torch=torch.__version__,
         autocast="bf16" if use_bf16 else "fp32",
         dim=cfg.dim,
+        decoder_dim=cfg.effective_decoder_dim,
         heads=cfg.heads,
         encoder_attention=cfg.encoder_attention,
         encoder_pairs=cfg.encoder_pairs,
         phase_depth=cfg.phase_depth,
         psf_depth=cfg.psf_depth,
+        psf_use_commands=cfg.psf_use_commands,
         frames=t,
         queries=32,
         frame_chunk=cfg.frame_chunk,
@@ -735,9 +1557,11 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
 
 
 __all__ = [
+    "COMMAND_MODE_CHOICES",
     "check_mps_bf16",
     "companion_checkpoint_path",
     "encoder_training_settings",
     "run_psfr_pretrain",
     "run_psfr_profile",
+    "run_psfr_train",
 ]

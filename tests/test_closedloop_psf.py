@@ -2438,7 +2438,7 @@ def test_encoder_lr_scale_and_ddp_safe_encoder_freeze(device: str) -> None:
     muon_one, adamw_one = build_exposure_optimizers(model_one, lr=2e-4, weight_decay=0.05, encoder_lr_scale=1.0)
     assert len(muon_one.param_groups) == 1
     assert len(adamw_one.param_groups) == 2
-    for bad_scale in (-0.1, float("nan"), float("inf"), True):
+    for bad_scale in (0.0, -0.1, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="encoder_lr_scale"):
             build_exposure_optimizers(model_one, encoder_lr_scale=bad_scale)  # type: ignore[arg-type]
 
@@ -2819,3 +2819,699 @@ def test_pre_ablation_pretrain_checkpoint_resume_compatibility(tmp_path: Path) -
 
     resumed = run_psfr_pretrain(parse_args(base_cli + ["--epochs", "2", "--resume"]))
     assert resumed["epoch"] == 2
+
+
+def _write_mini_supervised_specula_exposure(
+    exp_dir: Path,
+    pupil: torch.Tensor,
+    *,
+    seed: int,
+    run_id: str,
+    sample_kind: str = "training",
+    t_steps: int = 3,
+    n_fields: int = 20,
+    with_probe: bool = False,
+    probe_scale: tuple[float, float, float] = (1.0, 1.0, 1.0),
+) -> None:
+    import json
+    import numpy as np
+
+    _write_mini_specula_exposure(
+        exp_dir,
+        pupil,
+        seed=seed,
+        run_id=run_id,
+        with_probe=False,
+        t_steps=t_steps,
+    )
+    rng = np.random.default_rng(seed + 10_000)
+    pupil_np = pupil.numpy().astype(np.float32)
+
+    # Residual phase in 1250 nm rad with per-frame piston to exercise auto-demeaning.
+    phase = (
+        rng.normal(0.0, 0.35, size=(t_steps, 256, 256)).astype(np.float32) * pupil_np
+        + rng.normal(0.0, 0.8, size=(t_steps, 1, 1)).astype(np.float32) * (pupil_np > 0)
+    )
+    np.save(exp_dir / "residual_phase.npy", phase)
+
+    # Field catalog: index 0 on-axis (field_id == -1 at (0, 0)) + n_fields - 1 off-axis points across [-10.5", +10.5"]^2.
+    field_ids = np.concatenate((np.array([-1], dtype=np.int64), np.arange(n_fields - 1, dtype=np.int64)))
+    angles = np.linspace(0.0, 2.0 * math.pi, max(n_fields - 1, 1), endpoint=False)
+    radii = np.linspace(1.0, 10.5, max(n_fields - 1, 1))
+    off_xy = np.stack((radii * np.cos(angles), radii * np.sin(angles)), axis=-1).astype(np.float32)
+    if n_fields >= 2:
+        off_xy[-1] = np.array([10.5, 10.5], dtype=np.float32)
+    field_xy = np.vstack((np.zeros((1, 2), dtype=np.float32), off_xy))
+    np.save(exp_dir / "field_ids.npy", field_ids)
+    np.save(exp_dir / "field_xy_arcsec.npy", field_xy)
+
+    # Summed J and K 128x128 PSF stamps (0 < step-mean sum <= 1).
+    j_step = rng.uniform(0.05, 1.0, size=(n_fields, 128, 128)).astype(np.float32)
+    j_step = j_step / j_step.sum(axis=(-1, -2), keepdims=True) * 0.76
+    k_step = rng.uniform(0.05, 1.0, size=(n_fields, 128, 128)).astype(np.float32)
+    k_step = k_step / k_step.sum(axis=(-1, -2), keepdims=True) * 0.84
+    np.save(exp_dir / "psf_j.npy", (j_step * t_steps).astype(np.float32))
+    np.save(exp_dir / "psf_k.npy", (k_step * t_steps).astype(np.float32))
+
+    meta = {
+        "applied_command_delay_steps": 1,
+        "run_id": run_id,
+        "sample_kind": sample_kind,
+        "n_frames": t_steps,
+        "bands_nm": [1250.0, 2200.0],
+        "phase_wavelength_nm": 1250.0,
+        "phase_unit": "rad",
+    }
+    (exp_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    if with_probe:
+        scale_arr = np.asarray(probe_scale, dtype=np.float32)[None, :]
+        vals = np.array([[1.0, -1.0, 1.0], [-1.0, 1.0, -1.0]], dtype=np.float32) * scale_arr
+        np.savez(
+            exp_dir / "probe.npz",
+            values=vals,
+            frame_positions=np.array([0.5, float(max(t_steps - 1, 1)) - 0.5], dtype=np.float32),
+        )
+
+
+def _ddp_supervised_train_worker(
+    rank: int, world_size: int, port: int, args_dict: dict[str, object]
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from ultimate_project.training import run_psfr_train
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    try:
+        run_psfr_train(SimpleNamespace(**args_dict))
+    finally:
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psfr_train_transfer_freeze_branching_and_command_modes(
+    tmp_path: Path, device: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop PSFR training tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0  # 4 illuminated 8x8 subapertures
+
+    # 1. Profile CLI supports --decoder-dim and --no-psf-commands cleanly.
+    if device == "cpu":
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "profile",
+                    "--cpu-smoke",
+                    "--dim",
+                    "24",
+                    "--decoder-dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--no-psf-commands",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--steps",
+                    "1",
+                ]
+            )
+            == 0
+        )
+        prof_report = json.loads(capsys.readouterr().out)
+        assert prof_report["dim"] == 24
+        assert prof_report["decoder_dim"] == 16
+        assert prof_report["psf_use_commands"] is False
+
+    # Build pretrain manifest with distinct probe RMS [3.0, 5.0, 7.0], plus supervised train/val manifests
+    # (omitting max_wind_mps column!) with different probe RMS [1.0, 1.0, 1.0] and sparse probe availability.
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "pre_0",
+        pupil,
+        seed=10,
+        run_id="pre_sim_0",
+        with_probe=True,
+        probe_scale=(3.0, 5.0, 7.0),
+    )
+    pre_manifest = tmp_path / "pretrain.csv"
+    pre_manifest.write_text("exposure_dir,max_wind_mps\npre_0,10.0\n", encoding="utf-8")
+
+    for idx in range(3):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"sup_train_{idx}",
+            pupil,
+            seed=20 + idx,
+            run_id=f"sup_train_sim_{idx}",
+            with_probe=(idx == 0),
+            probe_scale=(1.0, 1.0, 1.0),
+        )
+    sup_train_manifest = tmp_path / "sup_train.csv"
+    sup_train_manifest.write_text(
+        "exposure_dir\nsup_train_0\nsup_train_1\nsup_train_2\n",
+        encoding="utf-8",
+    )
+
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "sup_val_0",
+        pupil,
+        seed=40,
+        run_id="sup_val_sim_0",
+        with_probe=True,
+        probe_scale=(1.0, 1.0, 1.0),
+    )
+    sup_val_manifest = tmp_path / "sup_val.csv"
+    sup_val_manifest.write_text("exposure_dir\nsup_val_0\n", encoding="utf-8")
+
+    # 2. Fail-fast startup rejection of sample_kind == "long_psf" and shared run_id splits.
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "sup_long",
+        pupil,
+        seed=50,
+        run_id="sup_long_sim",
+        sample_kind="long_psf",
+    )
+    long_manifest = tmp_path / "sup_long.csv"
+    long_manifest.write_text("exposure_dir\nsup_long\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="long_psf"):
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(long_manifest),
+                    "--checkpoint",
+                    str(tmp_path / "reject_long.pt"),
+                    "--dim",
+                    "24",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--device",
+                    device,
+                ]
+            )
+        )
+
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "sup_val_leak",
+        pupil,
+        seed=60,
+        run_id="sup_train_sim_1",
+    )
+    leak_manifest = tmp_path / "sup_val_leak.csv"
+    leak_manifest.write_text("exposure_dir\nsup_val_leak\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="sup_train_sim_1"):
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(sup_train_manifest),
+                    "--val-manifest",
+                    str(leak_manifest),
+                    "--checkpoint",
+                    str(tmp_path / "reject_leak.pt"),
+                    "--dim",
+                    "24",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--device",
+                    device,
+                ]
+            )
+        )
+
+    # 3. Pretrain encoder -> transfer into supervised psfr train (--pretrained-encoder, --encoder-lr-scale 0.25,
+    #    --freeze-encoder-epochs 1, --decoder-dim 16) -> .stable.pt consistency branching (--branch-from).
+    pre_ckpt = tmp_path / f"pre_{device}.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(pre_manifest),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--epochs",
+                "1",
+                "--device",
+                device,
+            ]
+        )
+    )
+    pre_loaded = torch.load(pre_ckpt, map_location="cpu", weights_only=True)
+    expected_probe_scale = pre_loaded["encoder"]["telemetry_adapters.probe.target_scale"]
+    torch.testing.assert_close(expected_probe_scale, torch.tensor([3.0, 5.0, 7.0]))
+
+    # Run 5-epoch WSD transfer (--frame-chunk 2 differs from pretrain default 4!), simulating preemption
+    # after epoch 1 to verify frozen-epoch bitwise encoder invariance AND lineage-free --resume!
+    from unittest.mock import patch
+    from ultimate_project.training.psfr_runners import _atomic_save_checkpoint as real_atomic_save
+
+    class _SimulatedPreemption(RuntimeError):
+        pass
+
+    sup_ckpt = tmp_path / f"sup_{device}.pt"
+    base_sup_cli = [
+        "psfr",
+        "train",
+        str(sup_train_manifest),
+        "--val-manifest",
+        str(sup_val_manifest),
+        "--checkpoint",
+        str(sup_ckpt),
+        "--telemetry-source",
+        "probe",
+        "--dim",
+        "24",
+        "--decoder-dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--frame-chunk",
+        "2",
+        "--encoder-lr-scale",
+        "0.25",
+        "--freeze-encoder-epochs",
+        "1",
+        "--grad-accum",
+        "3",
+        "--val-queries",
+        "8",
+        "--query-chunk",
+        "6",
+        "--schedule",
+        "wsd",
+        "--warmup-fraction",
+        "0.2",
+        "--cooldown-fraction",
+        "0.2",
+        "--epochs",
+        "5",
+        "--seed",
+        "31",
+        "--device",
+        device,
+    ]
+
+    def _preempt_at_epoch(target_path: Path, stop_epoch: int):
+        def _wrapped(state: dict, path: Path) -> None:
+            real_atomic_save(state, path)
+            if path == target_path and int(state["epoch"]) == stop_epoch:
+                raise _SimulatedPreemption()
+
+        return _wrapped
+
+    with pytest.raises(_SimulatedPreemption):
+        with patch(
+            "ultimate_project.training.psfr_runners._atomic_save_checkpoint",
+            side_effect=_preempt_at_epoch(sup_ckpt, 1),
+        ):
+            run_psfr_train(parse_args(base_sup_cli + ["--pretrained-encoder", str(pre_ckpt)]))
+
+    epoch1_state = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert epoch1_state["epoch"] == 1
+    for key, val in pre_loaded["encoder"].items():
+        torch.testing.assert_close(epoch1_state["encoder"][key].cpu(), val, rtol=0.0, atol=0.0)
+
+    # Strict --resume rejects schedule/LR/horizon changes (use --branch-from for horizon extension).
+    for bad_resume_extra in (
+        ["--lr", "5e-4"],
+        ["--grad-accum", "1"],
+        ["--epochs", "6"],
+    ):
+        override_cli = list(base_sup_cli)
+        flag = bad_resume_extra[0]
+        if flag in override_cli:
+            f_idx = override_cli.index(flag)
+            override_cli[f_idx + 1] = bad_resume_extra[1]
+        else:
+            override_cli.extend(bad_resume_extra)
+        with pytest.raises(ValueError, match="schedule"):
+            run_psfr_train(parse_args(override_cli + ["--resume"]))
+
+    # Resume from epoch 1 to epoch 5 WITHOUT repeating --pretrained-encoder!
+    epoch5_state = run_psfr_train(parse_args(base_sup_cli + ["--resume"]))
+    stable_ckpt = companion_checkpoint_path(sup_ckpt, "stable")
+    best_ckpt = companion_checkpoint_path(sup_ckpt, "best")
+    assert sup_ckpt.exists() and stable_ckpt.exists() and best_ckpt.exists()
+    stable_loaded = torch.load(stable_ckpt, map_location="cpu", weights_only=True)
+    assert stable_loaded["global_step"] == 4
+    assert epoch5_state["global_step"] == 5
+    assert epoch5_state["settings"]["pretrained_encoder"] == str(pre_ckpt.resolve())
+    torch.testing.assert_close(
+        epoch5_state["encoder"]["telemetry_adapters.probe.target_scale"].cpu(),
+        expected_probe_scale,
+        rtol=0.0,
+        atol=0.0,
+    )
+    assert (
+        epoch5_state["encoder"]["spatial.command_proj.weight"].cpu()
+        - pre_loaded["encoder"]["spatial.command_proj.weight"]
+    ).abs().max().item() > 0.0
+    assert len(epoch5_state["optimizers"]["muon"]["param_groups"]) == 2
+    assert len(epoch5_state["optimizers"]["adamw"]["param_groups"]) == 4
+
+    if device == "cpu":
+        # Verify preempted + lineage-free resumed transfer run matches uninterrupted 5-epoch transfer run bitwise!
+        sup_unint_ckpt = tmp_path / "sup_uninterrupted_cpu.pt"
+        sup_unint_cli = list(base_sup_cli)
+        sup_unint_cli[sup_unint_cli.index("--checkpoint") + 1] = str(sup_unint_ckpt)
+        sup_unint_state = run_psfr_train(parse_args(sup_unint_cli + ["--pretrained-encoder", str(pre_ckpt)]))
+        for key, tensor in epoch5_state["model"].items():
+            torch.testing.assert_close(tensor, sup_unint_state["model"][key], rtol=0.0, atol=0.0)
+
+    # Branch from sup.stable.pt (epoch=4, global_step=4) into a 6-epoch consistency run (--consistency-weight 0.1,
+    # --psf-shape-loss mse, --phase-weight 2.5, --frame-chunk 1), preempt at epoch 5, and resume WITHOUT --branch-from!
+    branch_ckpt = tmp_path / f"branched_{device}.pt"
+    branch_resume_cli = [
+        "psfr",
+        "train",
+        str(sup_train_manifest),
+        "--val-manifest",
+        str(sup_val_manifest),
+        "--checkpoint",
+        str(branch_ckpt),
+        "--telemetry-source",
+        "probe",
+        "--dim",
+        "24",
+        "--decoder-dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--frame-chunk",
+        "1",
+        "--encoder-lr-scale",
+        "0.25",
+        "--consistency-weight",
+        "0.1",
+        "--psf-shape-loss",
+        "mse",
+        "--phase-weight",
+        "2.5",
+        "--grad-accum",
+        "3",
+        "--val-queries",
+        "8",
+        "--query-chunk",
+        "6",
+        "--schedule",
+        "wsd",
+        "--warmup-fraction",
+        "0.2",
+        "--cooldown-fraction",
+        "0.2",
+        "--epochs",
+        "6",
+        "--seed",
+        "31",
+        "--device",
+        device,
+    ]
+
+    # --branch-from rejects seed changes and effective_batch / lr changes.
+    bad_seed_cli = list(branch_resume_cli)
+    bad_seed_cli[bad_seed_cli.index("--checkpoint") + 1] = str(tmp_path / f"bad_seed_{device}.pt")
+    bad_seed_cli[bad_seed_cli.index("--seed") + 1] = "99"
+    with pytest.raises(ValueError, match="seed"):
+        run_psfr_train(parse_args(bad_seed_cli + ["--branch-from", str(stable_ckpt)]))
+
+    bad_accum_cli = list(branch_resume_cli)
+    bad_accum_cli[bad_accum_cli.index("--checkpoint") + 1] = str(tmp_path / f"bad_accum_{device}.pt")
+    bad_accum_cli[bad_accum_cli.index("--grad-accum") + 1] = "1"
+    with pytest.raises(ValueError, match="effective batch"):
+        run_psfr_train(parse_args(bad_accum_cli + ["--branch-from", str(stable_ckpt)]))
+
+    with pytest.raises(_SimulatedPreemption):
+        with patch(
+            "ultimate_project.training.psfr_runners._atomic_save_checkpoint",
+            side_effect=_preempt_at_epoch(branch_ckpt, 5),
+        ):
+            run_psfr_train(parse_args(branch_resume_cli + ["--branch-from", str(stable_ckpt)]))
+
+    # Resume the branched run from epoch 5 -> 6 with NO --branch-from and NO --pretrained-encoder!
+    branch_state = run_psfr_train(parse_args(branch_resume_cli + ["--resume"]))
+    branch_best = companion_checkpoint_path(branch_ckpt, "best")
+    assert branch_ckpt.exists() and branch_best.exists()
+    assert branch_state["global_step"] == 6
+    assert branch_state["settings"]["branched_from"] == str(stable_ckpt.resolve())
+    assert branch_state["settings"]["pretrained_encoder"] == str(pre_ckpt.resolve())
+    assert branch_state["phase_rms"] == pytest.approx(stable_loaded["phase_rms"], rel=0.0, abs=1e-9)
+    torch.testing.assert_close(
+        branch_state["encoder"]["telemetry_adapters.probe.target_scale"].cpu(),
+        expected_probe_scale,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    if device == "cpu":
+        # Verify preempted + lineage-free resumed branched run matches uninterrupted 6-epoch branched run bitwise!
+        branch_unint_ckpt = tmp_path / "branched_uninterrupted_cpu.pt"
+        branch_unint_cli = list(branch_resume_cli)
+        branch_unint_cli[branch_unint_cli.index("--checkpoint") + 1] = str(branch_unint_ckpt)
+        branch_unint_state = run_psfr_train(parse_args(branch_unint_cli + ["--branch-from", str(stable_ckpt)]))
+        for key, tensor in branch_state["model"].items():
+            torch.testing.assert_close(tensor, branch_unint_state["model"][key], rtol=0.0, atol=0.0)
+
+    # Verify best_val_loss equals exact pure-FP32 unweighted L_phase + L_hellinger + L_flux on CPU and MPS!
+    from ultimate_project.data import exposure_frames, exposure_phase_and_psf_queries, exposure_readings, batch_tensor
+
+    best_loaded = torch.load(branch_best, map_location="cpu", weights_only=True)
+    eval_cfg = ExposureConfig(**best_loaded["settings"]["config"])
+    eval_mdl = PSFReconstructionTransformer(
+        pupil,
+        eval_cfg,
+        telemetry_adapters={"probe": TelemetryAdapter(3, eval_cfg.dim)},
+    ).to(device).eval()
+    eval_mdl.load_state_dict(best_loaded["model"])
+    with torch.no_grad():
+        v_frames = exposure_frames(tmp_path / "sup_val_0", pupil.numpy(), 0.002).to(device)
+        v_read = exposure_readings(tmp_path / "sup_val_0", ["probe"], 702, 3, cadence_s=0.002, delay_steps=1)
+        v_cmds = batch_tensor(v_read.pop("dm")[0], device)
+        v_tel = {k: (batch_tensor(v[0], device), batch_tensor(v[1], device)) for k, v in v_read.items()}
+        v_phase_gt, v_q, v_stamps_gt = exposure_phase_and_psf_queries(
+            tmp_path / "sup_val_0", pupil.numpy(), mode="val", num_fields=8, device=device, frames_expected=3
+        )
+        v_mem = eval_mdl.encode(v_frames, v_cmds, telemetry=v_tel)
+        v_ph_pred = eval_mdl.decode_phase(v_mem).float()
+        v_psf_pred = torch.cat([eval_mdl.psf_decoder(v_mem, qc).float() for qc in v_q.split(6, dim=1)], dim=1)
+    lp, lh, lf = supervised_losses(
+        {"phase_j_rad": v_ph_pred, "psf": v_psf_pred},
+        v_phase_gt,
+        v_stamps_gt,
+        eval_mdl.pupil,
+        phase_rms=best_loaded["phase_rms"],
+        shape_loss="hellinger",
+    )
+    expected_v_ref = float(lp.item() + lh.item() + lf.item())
+    assert branch_state["best_val_loss"] == pytest.approx(expected_v_ref, rel=1e-6, abs=1e-7)
+
+    # 4. --command-mode zero persists setting and is invariant to raw dm_commands.npy amplitudes,
+    #    plus bitwise preemption --resume equivalence on CPU with partial --grad-accum 2 tail window!
+    if device == "cpu":
+        zero_ckpt_a = tmp_path / "zero_a.pt"
+        zero_args_base = [
+            "psfr",
+            "train",
+            str(sup_train_manifest),
+            "--command-mode",
+            "zero",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--grad-accum",
+            "2",
+            "--warmup-fraction",
+            "0.0",
+            "--cooldown-fraction",
+            "0.0",
+            "--epochs",
+            "2",
+            "--seed",
+            "41",
+            "--device",
+            "cpu",
+        ]
+        with pytest.raises(_SimulatedPreemption):
+            with patch(
+                "ultimate_project.training.psfr_runners._atomic_save_checkpoint",
+                side_effect=_preempt_at_epoch(zero_ckpt_a, 1),
+            ):
+                run_psfr_train(parse_args(zero_args_base + ["--checkpoint", str(zero_ckpt_a)]))
+        resumed_zero = run_psfr_train(
+            parse_args(zero_args_base + ["--checkpoint", str(zero_ckpt_a), "--resume"])
+        )
+        assert resumed_zero["settings"]["command_mode"] == "zero"
+        assert resumed_zero["global_step"] == 4  # 3 exposures with grad_accum=2 -> 2 updates/epoch * 2 epochs
+
+        zero_ckpt_b = tmp_path / "zero_uninterrupted.pt"
+        uninterrupted_zero = run_psfr_train(
+            parse_args(zero_args_base + ["--checkpoint", str(zero_ckpt_b)])
+        )
+        for key, tensor in resumed_zero["model"].items():
+            torch.testing.assert_close(tensor, uninterrupted_zero["model"][key], rtol=0.0, atol=0.0)
+
+        # Scaling raw dm_commands.npy by 100x leaves --command-mode zero trained weights bitwise identical,
+        # while retaining active command_key_ids slots!
+        import shutil
+        import numpy as np
+
+        scaled_rows = ["exposure_dir"]
+        for idx in range(3):
+            dst = tmp_path / f"sup_train_100x_{idx}"
+            shutil.copytree(tmp_path / f"sup_train_{idx}", dst)
+            dm_orig = np.load(dst / "dm_commands.npy")
+            np.save(dst / "dm_commands.npy", (dm_orig * 100.0).astype(np.float32))
+            scaled_rows.append(f"sup_train_100x_{idx}")
+        scaled_manifest = tmp_path / "sup_train_100x.csv"
+        scaled_manifest.write_text("\n".join(scaled_rows) + "\n", encoding="utf-8")
+        zero_ckpt_100x = tmp_path / "zero_100x.pt"
+        scaled_zero_args = ["psfr", "train", str(scaled_manifest)] + zero_args_base[3:] + [
+            "--checkpoint",
+            str(zero_ckpt_100x),
+        ]
+        scaled_zero = run_psfr_train(parse_args(scaled_zero_args))
+        assert "psf_decoder.command_key_ids" in scaled_zero["model"]
+        for key, tensor in scaled_zero["model"].items():
+            torch.testing.assert_close(tensor, uninterrupted_zero["model"][key], rtol=0.0, atol=0.0)
+
+
+def test_psfr_train_two_rank_gloo_ddp_with_frozen_to_unfrozen_transition(tmp_path: Path) -> None:
+    import socket
+    import torch.multiprocessing as mp
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop DDP supervised training tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    for idx in range(3):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ddp_sup_train_{idx}",
+            pupil,
+            seed=700 + idx,
+            run_id=f"ddp_sup_train_run_{idx}",
+            with_probe=(idx == 0),
+        )
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "ddp_sup_val_0",
+        pupil,
+        seed=800,
+        run_id="ddp_sup_val_run_0",
+        with_probe=True,
+    )
+    train_csv = tmp_path / "ddp_sup_train.csv"
+    val_csv = tmp_path / "ddp_sup_val.csv"
+    train_csv.write_text(
+        "exposure_dir\nddp_sup_train_0\nddp_sup_train_1\nddp_sup_train_2\n",
+        encoding="utf-8",
+    )
+    val_csv.write_text("exposure_dir\nddp_sup_val_0\n", encoding="utf-8")
+    ckpt = tmp_path / "ddp_sup_train.pt"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    args_dict: dict[str, object] = dict(
+        manifest=train_csv,
+        val_manifest=val_csv,
+        checkpoint=ckpt,
+        pretrained_encoder=None,
+        branch_from=None,
+        resume=False,
+        encoder_attention="omega",
+        command_mode="real",
+        psf_use_commands=False,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        telemetry_source=["probe"],
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=2,
+        encoder_lr_scale=0.25,
+        freeze_encoder_epochs=1,
+        phase_weight=1.0,
+        shape_weight=1.0,
+        flux_weight=1.0,
+        psf_shape_loss="hellinger",
+        consistency_weight=0.1,
+        val_queries="all",
+        query_chunk=16,
+        epochs=2,
+        lr=2e-4,
+        weight_decay=0.05,
+        clip_grad=1.0,
+        grad_accum=2,
+        schedule="wsd",
+        warmup_fraction=0.0,
+        cooldown_fraction=0.5,
+        min_lr_ratio=0.1,
+        seed=23,
+        device="cpu",
+    )
+    mp.spawn(_ddp_supervised_train_worker, args=(2, port, args_dict), nprocs=2, join=True)
+
+    assert ckpt.exists()
+    assert companion_checkpoint_path(ckpt, "stable").exists()
+    assert companion_checkpoint_path(ckpt, "best").exists()
+    saved = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert saved["epoch"] == 2
+    assert len(saved["optimizers"]["muon"]["param_groups"]) == 2
+    assert len(saved["optimizers"]["adamw"]["param_groups"]) == 4

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Sequence
 
@@ -10,12 +11,18 @@ import torch
 from tqdm.auto import tqdm
 
 from ultimate_project.evaluation.runners import EVAL_MODES, run_evaluation
-from ultimate_project.models import MODEL_CHOICES, build_model
+from ultimate_project.models import ExposureConfig, MODEL_CHOICES, build_model
 from ultimate_project.optics.pupil import load_or_generate_pupil
 from ultimate_project.training.checkpoints import load_checkpoint
 from ultimate_project.training.distributed import resolve_device
 from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_sweep
-from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_profile
+from ultimate_project.training.psfr_losses import PSF_SHAPE_LOSS_CHOICES
+from ultimate_project.training.psfr_runners import (
+    COMMAND_MODE_CHOICES,
+    run_psfr_pretrain,
+    run_psfr_profile,
+    run_psfr_train,
+)
 from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_psfr_schedule
 from ultimate_project.training.trainer import run_training
 
@@ -354,11 +361,175 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     pretrain.add_argument("--resume", action="store_true", help="Resume at the last completed epoch.")
 
+    psfr_train = psfr_sub.add_parser(
+        "train",
+        help="Train PSFReconstructionTransformer on supervised SPECULA exposures.",
+    )
+    psfr_train.add_argument("manifest", type=Path, help="CSV manifest listing supervised SPECULA exposure directories.")
+    psfr_train.add_argument(
+        "--val-manifest",
+        type=Path,
+        default=None,
+        help="Optional held-out CSV manifest (must not share exposure directories or meta.json run_id with manifest).",
+    )
+    psfr_train.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
+    psfr_train.add_argument(
+        "--pretrained-encoder",
+        type=Path,
+        default=None,
+        help="Optional pretrain checkpoint path initializing model.encoder and TelemetryAdapter target_scale.",
+    )
+    psfr_train.add_argument(
+        "--branch-from",
+        type=Path,
+        default=None,
+        help="Optional supervised checkpoint (e.g. <stem>.stable.pt) to branch into a new --checkpoint.",
+    )
+    psfr_train.add_argument("--resume", action="store_true", help="Strict preemption continuation from --checkpoint.")
+    psfr_train.add_argument(
+        "--encoder-attention",
+        choices=("interleaved", "omega"),
+        default="interleaved",
+        help="Cross-frame attention schedule (default: interleaved).",
+    )
+    psfr_train.add_argument(
+        "--command-mode",
+        choices=COMMAND_MODE_CHOICES,
+        default="real",
+        help="Applied DM command input mode: real telemetry or zeroed control retaining all 12 slots (default: real).",
+    )
+    psfr_train.add_argument(
+        "--no-psf-commands",
+        dest="psf_use_commands",
+        action="store_false",
+        default=True,
+        help="Omit direct per-frame DM command cross-attention keys from FieldPSFDecoder.",
+    )
+    psfr_train.add_argument("--cadence-s", type=float, default=0.002, help="Frame cadence in seconds (default: 0.002).")
+    psfr_train.add_argument(
+        "--command-delay-steps",
+        type=int,
+        default=1,
+        help="Expected applied DM command lag relative to SHWFS timestamps in simulation steps (default: 1).",
+    )
+    psfr_train.add_argument(
+        "--telemetry-source",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Optional vector source stored as NAME.npz per exposure (repeatable).",
+    )
+    psfr_train.add_argument("--dim", type=int, help="Encoder hidden dimension (divisible by 4 * heads).")
+    psfr_train.add_argument(
+        "--decoder-dim",
+        type=int,
+        help="Optional cross-attention decoder hidden dimension (divisible by 4 * heads).",
+    )
+    psfr_train.add_argument("--heads", type=int, help="Attention head count.")
+    psfr_train.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    psfr_train.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
+    psfr_train.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
+    psfr_train.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
+    psfr_train.add_argument(
+        "--encoder-lr-scale",
+        type=float,
+        default=1.0,
+        help="Multiplicative learning-rate scale for model.encoder parameter groups (default: 1.0).",
+    )
+    psfr_train.add_argument(
+        "--freeze-encoder-epochs",
+        type=int,
+        default=0,
+        help="Initial epochs with DDP-safe frozen encoder weights and zero encoder weight decay (default: 0).",
+    )
+    psfr_train.add_argument("--phase-weight", type=float, default=1.0, help="Supervised phase MSE loss weight (default: 1.0).")
+    psfr_train.add_argument("--shape-weight", type=float, default=1.0, help="Unit-flux PSF shape loss weight (default: 1.0).")
+    psfr_train.add_argument("--flux-weight", type=float, default=1.0, help="PSF crop-flux MSE loss weight (default: 1.0).")
+    psfr_train.add_argument(
+        "--psf-shape-loss",
+        choices=PSF_SHAPE_LOSS_CHOICES,
+        default="hellinger",
+        help="Unit-flux PSF shape loss objective: hellinger (default) or mse.",
+    )
+    psfr_train.add_argument(
+        "--consistency-weight",
+        type=float,
+        default=0.0,
+        help="Detached on-axis Fraunhofer optical consistency loss weight (default: 0.0).",
+    )
+    psfr_train.add_argument(
+        "--val-queries",
+        type=str,
+        default="64",
+        help="Stratified validation field count per exposure (default: 64 -> 128 J/K queries, or 'all' -> 2,050 queries).",
+    )
+    psfr_train.add_argument(
+        "--query-chunk",
+        type=int,
+        default=256,
+        help="Query chunk size during validation PSF decoding (default: 256).",
+    )
+    psfr_train.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
+    psfr_train.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
+    psfr_train.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.05,
+        help="Decoupled weight decay for Muon and AdamW decay group (default: 0.05).",
+    )
+    psfr_train.add_argument(
+        "--clip-grad",
+        type=float,
+        default=1.0,
+        help="Independent per-pool gradient norm clip bound; 0 disables clipping while checking finiteness (default: 1.0).",
+    )
+    psfr_train.add_argument(
+        "--grad-accum",
+        type=int,
+        default=None,
+        help="Microsteps per optimizer update per rank (default: ceil(16 / world_size)).",
+    )
+    psfr_train.add_argument(
+        "--schedule",
+        choices=PSFR_SCHEDULE_CHOICES,
+        default="wsd",
+        help="Learning-rate schedule: wsd (default) or cosine (emits UserWarning).",
+    )
+    psfr_train.add_argument(
+        "--warmup-fraction",
+        type=float,
+        default=0.05,
+        help="Fraction of total updates used for linear warmup (default: 0.05).",
+    )
+    psfr_train.add_argument(
+        "--cooldown-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of total updates used for WSD 1 - sqrt(t) cooldown (default: 0.20).",
+    )
+    psfr_train.add_argument(
+        "--min-lr-ratio",
+        type=float,
+        default=0.1,
+        help="Final learning-rate ratio relative to --lr (default: 0.1).",
+    )
+    psfr_train.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+    psfr_train.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
+    )
+
     profile = psfr_sub.add_parser(
         "profile",
         help="Profile one closed-loop SPECULA exposure per device (CPU, MPS BF16, or CUDA).",
     )
     profile.add_argument("--dim", type=int, help="Transformer hidden dimension.")
+    profile.add_argument(
+        "--decoder-dim",
+        type=int,
+        help="Optional cross-attention decoder hidden dimension (divisible by 4 * heads).",
+    )
     profile.add_argument("--heads", type=int, help="Attention head count.")
     profile.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
     profile.add_argument(
@@ -374,6 +545,13 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     profile.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
     profile.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
+    profile.add_argument(
+        "--no-psf-commands",
+        dest="psf_use_commands",
+        action="store_false",
+        default=True,
+        help="Omit direct per-frame DM command cross-attention keys from FieldPSFDecoder.",
+    )
     profile.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
     profile.add_argument(
         "--steps",
@@ -462,6 +640,89 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("Telemetry source names must be distinct identifiers available as module names")
         if args.checkpoint.exists() and not args.resume:
             parser.error("Checkpoint already exists. Choose a new path or use --resume.")
+        try:
+            ExposureConfig(
+                **{
+                    k: v
+                    for k, v in vars(args).items()
+                    if k in ("dim", "heads", "encoder_pairs") and v is not None
+                },
+                encoder_attention=args.encoder_attention,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    elif args.command == "psfr" and args.psfr_command == "train":
+        if args.resume and args.branch_from is not None:
+            parser.error("--resume and --branch-from are mutually exclusive")
+        if args.branch_from is not None and args.pretrained_encoder is not None:
+            parser.error("--branch-from and --pretrained-encoder are mutually exclusive")
+        if args.epochs < 1:
+            parser.error("epochs must be positive")
+        if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
+            parser.error("cadence-s must be positive")
+        if args.command_delay_steps < 0:
+            parser.error("command-delay-steps must be nonnegative")
+        if not math.isfinite(args.encoder_lr_scale) or args.encoder_lr_scale <= 0.0:
+            parser.error("encoder-lr-scale must be positive")
+        if args.freeze_encoder_epochs < 0:
+            parser.error("freeze-encoder-epochs must be nonnegative")
+        if args.grad_accum is not None and args.grad_accum < 1:
+            parser.error("grad-accum must be positive")
+        if args.query_chunk < 1:
+            parser.error("query-chunk must be positive")
+        if not (
+            math.isfinite(args.weight_decay)
+            and args.weight_decay >= 0.0
+            and math.isfinite(args.clip_grad)
+            and args.clip_grad >= 0.0
+        ):
+            parser.error("weight-decay and clip-grad must be nonnegative")
+        weights = (args.phase_weight, args.shape_weight, args.flux_weight, args.consistency_weight)
+        if any(not math.isfinite(w) or w < 0.0 for w in weights) or sum(weights) <= 0.0:
+            parser.error("Loss weights must be finite, nonnegative, and not all zero")
+        val_q_token = str(args.val_queries).strip().lower()
+        if val_q_token != "all":
+            try:
+                if int(val_q_token) < 1:
+                    parser.error("--val-queries must be a positive integer or 'all'")
+            except ValueError:
+                parser.error("--val-queries must be a positive integer or 'all'")
+        try:
+            validate_psfr_schedule(
+                args.schedule,
+                lr=args.lr,
+                warmup_fraction=args.warmup_fraction,
+                cooldown_fraction=args.cooldown_fraction,
+                min_lr_ratio=args.min_lr_ratio,
+                warn_on_cosine=False,
+            )
+            ExposureConfig(
+                **{
+                    k: v
+                    for k, v in vars(args).items()
+                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                    and v is not None
+                },
+                encoder_attention=args.encoder_attention,
+                psf_use_commands=args.psf_use_commands,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        names = sorted(args.telemetry_source)
+        if (
+            len(set(names)) != len(names)
+            or any(
+                not name.isidentifier()
+                or name in {"dm", "spots"}
+                or hasattr(torch.nn.ModuleDict(), name)
+                for name in names
+            )
+        ):
+            parser.error("Telemetry source names must be distinct identifiers available as module names")
+        if args.branch_from is not None and args.checkpoint.resolve() == args.branch_from.resolve():
+            parser.error("--branch-from requires a new --checkpoint path distinct from the source checkpoint")
+        if args.checkpoint.exists() and not args.resume:
+            parser.error("Checkpoint already exists. Choose a new path or use --resume.")
     elif args.command == "psfr" and args.psfr_command == "profile":
         if args.steps < 1:
             parser.error("--steps must be positive")
@@ -469,6 +730,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             args.profile_frames = 100 if args.cluster_profile else 2
         if not 1 <= args.profile_frames <= 100:
             parser.error("--profile-frames must be between 1 and 100")
+        try:
+            ExposureConfig(
+                **(dict(frame_size=28, patch_grid=4, modes=8, stamp=8, fft_size=64) if args.cpu_smoke else {}),
+                **{
+                    k: v
+                    for k, v in vars(args).items()
+                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                    and v is not None
+                },
+                encoder_attention=args.encoder_attention,
+                psf_use_commands=args.psf_use_commands,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
 
     return args
 
@@ -559,6 +834,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "psfr":
         if args.psfr_command == "pretrain":
             run_psfr_pretrain(args)
+            return 0
+        if args.psfr_command == "train":
+            run_psfr_train(args)
             return 0
         if args.psfr_command == "profile":
             run_psfr_profile(args)

@@ -318,9 +318,9 @@ def build_exposure_optimizers(
     if (
         isinstance(encoder_lr_scale, bool)
         or not math.isfinite(float(encoder_lr_scale))
-        or float(encoder_lr_scale) < 0.0
+        or float(encoder_lr_scale) <= 0.0
     ):
-        raise ValueError("encoder_lr_scale must be a finite nonnegative float")
+        raise ValueError("encoder_lr_scale must be a finite positive float")
     scale = float(encoder_lr_scale)
     base_lr = float(lr)
 
