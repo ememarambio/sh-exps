@@ -588,3 +588,293 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     # CLI validation rejects mutually exclusive --demo + --checkpoint
     with pytest.raises(SystemExit):
         parse_args(["psfr", "probes", "--demo", "--checkpoint", str(ckpt_primary)])
+
+
+def test_spin2_whisker_physics_chromatic_scaling_and_mtf_cutoff() -> None:
+    from ultimate_project.models.psfr_pretrain import sample_wind_tubes
+    from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
+    from ultimate_project.visualization.digital_paper import spin2_whisker_endpoints
+
+    # 1. Spin-2 quadrupole whisker orientation: theta = 0.5 * atan2(e2, e1) in +y-up Cartesian coords
+    x = np.zeros(4, dtype=np.float64)
+    y = np.zeros(4, dtype=np.float64)
+    e1 = np.array([0.20, -0.20, 0.0, 0.0], dtype=np.float64)
+    e2 = np.array([0.0, 0.0, 0.20, -0.20], dtype=np.float64)
+    x0, x1, y0, y1, mag, theta = spin2_whisker_endpoints(x, y, e1, e2, scale_arcsec_per_e=10.0)
+
+    np.testing.assert_allclose(mag, 0.20, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(theta, [0.0, 0.5 * math.pi, 0.25 * math.pi, -0.25 * math.pi], rtol=0.0, atol=1e-12)
+    # e1 > 0, e2 == 0 -> pure horizontal (+x) stick of length 2.0"
+    assert (x1[0] - x0[0]) == pytest.approx(2.0, abs=1e-12)
+    assert (y1[0] - y0[0]) == pytest.approx(0.0, abs=1e-12)
+    # e1 < 0, e2 == 0 -> pure vertical (+y) stick of length 2.0"
+    assert (x1[1] - x0[1]) == pytest.approx(0.0, abs=1e-12)
+    assert (y1[1] - y0[1]) == pytest.approx(2.0, abs=1e-12)
+    # e1 == 0, e2 > 0 -> +45 deg stick (+dx, +dy)
+    assert (x1[2] - x0[2]) == pytest.approx(math.sqrt(2.0), abs=1e-12)
+    assert (y1[2] - y0[2]) == pytest.approx(math.sqrt(2.0), abs=1e-12)
+    # e1 == 0, e2 < 0 -> -45 deg stick (+dx, -dy)
+    assert (x1[3] - x0[3]) == pytest.approx(math.sqrt(2.0), abs=1e-12)
+    assert (y1[3] - y0[3]) == pytest.approx(-math.sqrt(2.0), abs=1e-12)
+
+    # 2. Exact 0.5 * lambda / D angular pixel scaling (1250 nm -> 2200 nm) and uncropped MTF diffraction cutoff
+    rad_to_mas = 180.0 * 3600.0 * 1000.0 / math.pi
+    px_j_mas = 0.5 * (1250e-9 / SUBARU_DIAMETER_M) * rad_to_mas
+    px_k_mas = 0.5 * (2200e-9 / SUBARU_DIAMETER_M) * rad_to_mas
+    assert px_j_mas == pytest.approx(16.27262, rel=1e-4)
+    assert px_k_mas == pytest.approx(28.63981, rel=1e-4)
+    assert (px_k_mas / px_j_mas) == pytest.approx(2200.0 / 1250.0, rel=1e-12)
+
+    # Uncropped Fraunhofer PSF (stamp == fft_size == 128, pupil 64x64 -> 0.5 lam/D/px) has exact zero MTF for u > D/lam
+    from ultimate_project.optics.propagation import calibrated_amplitude
+
+    yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, 64), np.linspace(-1.0, 1.0, 64), indexing="ij")
+    circ_pupil = ((xx * xx + yy * yy) <= 1.0).astype(np.float32)
+    amp = calibrated_amplitude(torch.from_numpy(circ_pupil))
+    uncropped_cfg = ExposureConfig(frame_size=28, patch_grid=4, modes=8, stamp=128, fft_size=128)
+    zero_phase = torch.zeros(1, 1, 64, 64, dtype=torch.float32)
+    airy = integrated_on_axis_psf(zero_phase, amp, torch.tensor([1250.0]), uncropped_cfg)[0].numpy()
+    airy_unit = airy / airy.sum()
+    mtf_2d = np.abs(np.fft.fftshift(np.fft.fft2(airy_unit)))
+    freqs = np.fft.fftshift(np.fft.fftfreq(128, d=0.5))  # u / (D / lambda)
+    uu_y, uu_x = np.meshgrid(freqs, freqs, indexing="ij")
+    u_rad = np.hypot(uu_x, uu_y)
+    assert float(np.max(mtf_2d[u_rad > 1.03])) < 1e-6
+
+    # 3. Wind-tube duration formula clamp(floor(2*d/(cadence_s*v_max)+0.5), 1, T)
+    d_sub = SUBARU_DIAMETER_M / 32.0
+    active = torch.arange(16, dtype=torch.int64)
+    t_masks = sample_wind_tubes(
+        active,
+        100,
+        torch.tensor([19.06, 38.12, 0.0], dtype=torch.float32),
+        d_sub,
+        0.002,
+        0.75,
+        8,
+    )
+    assert t_masks.tube_frames.tolist() == [13, 6, 100]
+
+
+def test_render_paper_all_seven_figures_mp4_fallback_and_companion_bundle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    import subprocess
+    from PIL import Image
+    from ultimate_project.visualization.digital_paper import PAPER_FIGURE_STEMS
+
+    bundle_dir = tmp_path / "demo_probes"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+
+    figures_dir = tmp_path / "figures"
+    companion_dir = tmp_path / "companion_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(bundle_dir),
+                "--output-dir",
+                str(figures_dir),
+                "--companion-dir",
+                str(companion_dir),
+                "--dpi",
+                "300",
+                "--fps",
+                "20",
+                "--video-dpi",
+                "100",
+                "--max-video-frames",
+                "3",
+            ]
+        )
+        == 0
+    )
+
+    render_manifest = json.loads((figures_dir / "render_manifest.json").read_text(encoding="utf-8"))
+    assert render_manifest["is_preview"] is True
+    assert set(render_manifest["figures"]) == set(PAPER_FIGURE_STEMS)
+
+    import imageio_ffmpeg
+
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    for stem in PAPER_FIGURE_STEMS:
+        pdf_path = figures_dir / f"{stem}.pdf"
+        png_path = figures_dir / f"{stem}.png"
+        mp4_path = figures_dir / f"{stem}.mp4"
+        assert pdf_path.is_file() and pdf_path.stat().st_size > 1024
+        assert png_path.is_file() and png_path.stat().st_size > 1024
+        assert mp4_path.is_file() and mp4_path.stat().st_size > 512
+
+        # Check PDF MediaBox physical width == 7.10 in * 72 pt/in == 511.2 pt and Type 42 TrueType font embedding
+        pdf_bytes = pdf_path.read_bytes()
+        assert pdf_bytes.startswith(b"%PDF")
+        mbox = re.search(rb"/MediaBox\s*\[\s*0(?:\.0+)?\s+0(?:\.0+)?\s+([0-9.]+)\s+([0-9.]+)\s*\]", pdf_bytes)
+        assert mbox is not None
+        assert float(mbox.group(1)) == pytest.approx(7.10 * 72.0, abs=0.5)
+        assert b"/FontFile2" in pdf_bytes or b"/CIDFontType2" in pdf_bytes
+        assert b"/Subtype /Type3" not in pdf_bytes
+
+        # Check PNG exact 300 DPI width == 2130 px and even dimensions
+        with Image.open(png_path) as im:
+            w_png, h_png = im.size
+        assert w_png == 2130
+        assert w_png % 2 == 0 and h_png % 2 == 0
+
+        # Probe MP4 stream via ffmpeg -i to verify h264, yuv420p, 20 fps, and even WxH
+        probe_proc = subprocess.run([ffmpeg_exe, "-i", str(mp4_path)], capture_output=True, text=True, check=False)
+        info_txt = probe_proc.stderr
+        assert "h264" in info_txt
+        assert "yuv420p" in info_txt
+        assert "20 fps" in info_txt or "20 tbr" in info_txt
+        dim_match = re.search(r"(\d{3,4})x(\d{3,4})", info_txt)
+        assert dim_match is not None
+        assert int(dim_match.group(1)) % 2 == 0
+        assert int(dim_match.group(2)) % 2 == 0
+
+    # Verify companion_dir JSON + WebP/PNG schema & strict zero-NaN JSON compliance
+    def _reject_nan(token: str) -> None:
+        raise ValueError(f"Non-standard JSON constant {token!r} found")
+
+    comp_manifest = json.loads(
+        (companion_dir / "companion_manifest.json").read_text(encoding="utf-8"),
+        parse_constant=_reject_nan,
+    )
+    assert comp_manifest["model_name"] == MODEL_DISPLAY_NAME
+    assert comp_manifest["simulator_name"] == SIMULATOR_DISPLAY_NAME
+    assert comp_manifest["is_preview"] is True
+    assert comp_manifest["preview_badge_text"] == "PREVIEW DATA"
+    for sec_key, sec_file in comp_manifest["sections"].items():
+        sec_payload = json.loads((companion_dir / sec_file).read_text(encoding="utf-8"), parse_constant=_reject_nan)
+        assert isinstance(sec_payload, dict) and sec_payload, f"Empty companion section {sec_key}"
+    for media in comp_manifest["figure_media"].values():
+        assert (companion_dir / media["png"]).is_file()
+        assert (companion_dir / media["pdf"]).is_file()
+        assert (companion_dir / media["video"]).is_file()
+
+    # Verify graceful Pillow .webp/.gif fallback when imageio_ffmpeg is absent!
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+    fallback_dir = tmp_path / "figures_fallback"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(bundle_dir),
+                "--output-dir",
+                str(fallback_dir),
+                "--dpi",
+                "100",
+                "--video-dpi",
+                "80",
+                "--max-video-frames",
+                "2",
+            ]
+        )
+        == 0
+    )
+    fb_manifest = json.loads((fallback_dir / "render_manifest.json").read_text(encoding="utf-8"))
+    for stem in PAPER_FIGURE_STEMS:
+        vinfo = fb_manifest["figures"][stem]["video"]
+        assert vinfo["format"] in ("webp", "gif")
+        assert Path(vinfo["path"]).is_file()
+        assert vinfo["width_px"] % 2 == 0 and vinfo["height_px"] % 2 == 0
+
+
+def _wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def _rel_lum(h: str) -> float:
+        h = h.lstrip("#")
+        rgb = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    la, lb = _rel_lum(hex_a), _rel_lum(hex_b)
+    hi, lo = max(la, lb), min(la, lb)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    comp_root = repo_root / "paper_companion"
+    assert (comp_root / "package.json").is_file()
+    assert (comp_root / "vite.config.js").is_file()
+    assert (comp_root / "index.html").is_file()
+    assert (comp_root / "src" / "App.vue").is_file()
+    assert (comp_root / "src" / "style.css").is_file()
+    assert (comp_root / "src" / "utils" / "colormaps.js").is_file()
+
+    component_files = sorted((comp_root / "src" / "components").glob("Fig0*.vue"))
+    assert len(component_files) == 7
+
+    # 1. Strict Model vs Simulator naming across all Vue/HTML/JS sources
+    all_src_files = [
+        comp_root / "index.html",
+        comp_root / "src" / "App.vue",
+        comp_root / "src" / "utils" / "colormaps.js",
+        *component_files,
+    ]
+    combined_text = "\n".join(p.read_text(encoding="utf-8") for p in all_src_files)
+    assert "PSF-Reconstruction Transformer" in combined_text
+    assert "PREVIEW DATA" in combined_text
+    for forbidden in ("SPECULA Transformer", "SPECULA model", "SPECULA encoder", "SPECULA reconstructor"):
+        assert forbidden.lower() not in combined_text.lower()
+
+    # 2. WCAG >= 4.5:1 text contrast in both Light Editorial & Dark Observatory themes
+    css_text = (comp_root / "src" / "style.css").read_text(encoding="utf-8")
+    dark_idx = css_text.index('[data-theme="dark"]')
+    light_block = css_text[:dark_idx]
+    dark_block = css_text[dark_idx:]
+
+    def _extract_vars(block: str) -> dict[str, str]:
+        return dict(re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})", block))
+
+    for theme_name, block in (("light", light_block), ("dark", dark_block)):
+        tv = _extract_vars(block)
+        for fg_key in ("ink", "navy", "muted"):
+            for bg_key in ("bg", "panel"):
+                ratio = _wcag_contrast_ratio(tv[fg_key], tv[bg_key])
+                assert ratio >= 4.5, f"{theme_name} --{fg_key} vs --{bg_key} contrast {ratio:.2f} < 4.5"
+
+    # 3. Verify +y-up coordinate transforms & exported JSON property coverage against Vue components
+    colormaps_js = (comp_root / "src" / "utils" / "colormaps.js").read_text(encoding="utf-8")
+    assert "h - 1 - r" in colormaps_js  # +y-up Canvas row flip
+    assert "0.5 * Math.atan2(e2, e1)" in colormaps_js  # spin-2 whisker angle
+    fig02_vue = (comp_root / "src" / "components" / "Fig02WhiskerWeather.vue").read_text(encoding="utf-8")
+    assert "fovLim - y" in fig02_vue  # +y-up SVG flip
+
+    bundle_dir = tmp_path / "b"
+    figs_dir = tmp_path / "f"
+    comp_out = tmp_path / "c"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(bundle_dir),
+                "--output-dir",
+                str(figs_dir),
+                "--companion-dir",
+                str(comp_out),
+                "--dpi",
+                "100",
+                "--video-dpi",
+                "80",
+                "--max-video-frames",
+                "2",
+            ]
+        )
+        == 0
+    )
+
+    for idx, comp_vue in enumerate(component_files, start=1):
+        vue_src = comp_vue.read_text(encoding="utf-8")
+        sec_json = json.loads((comp_out / f"fig0{idx}.json").read_text(encoding="utf-8"))
+        # Every top-level `data.<prop>` accessed in template/script must exist in fig0X.json!
+        referenced_props = set(re.findall(r"\bdata\.([a-zA-Z_][a-zA-Z0-9_]*)", vue_src))
+        missing = referenced_props - set(sec_json.keys())
+        assert not missing, f"{comp_vue.name} references missing JSON keys: {sorted(missing)}"
