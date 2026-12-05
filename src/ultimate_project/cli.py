@@ -271,6 +271,17 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional held-out CSV manifest (must not share exposure directories or meta.json run_id with manifest).",
     )
+    pretrain.add_argument(
+        "--probe-exposure",
+        type=Path,
+        default=None,
+        help="Optional SPECULA exposure directory for WSD .probes/ snapshots (defaults to first --val-manifest row).",
+    )
+    pretrain.add_argument(
+        "--no-probes",
+        action="store_true",
+        help="Disable automatic <stem>.probes/step_XXXXXX.npz snapshot capture.",
+    )
     pretrain.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
     pretrain.add_argument(
         "--encoder-attention",
@@ -373,6 +384,17 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         type=Path,
         default=None,
         help="Optional held-out CSV manifest (must not share exposure directories or meta.json run_id with manifest).",
+    )
+    psfr_train.add_argument(
+        "--probe-exposure",
+        type=Path,
+        default=None,
+        help="Optional SPECULA exposure directory for WSD .probes/ snapshots (defaults to first --val-manifest row).",
+    )
+    psfr_train.add_argument(
+        "--no-probes",
+        action="store_true",
+        help="Disable automatic <stem>.probes/step_XXXXXX.npz snapshot capture.",
     )
     psfr_train.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
     psfr_train.add_argument(

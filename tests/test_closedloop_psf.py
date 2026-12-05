@@ -4520,3 +4520,362 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
             s2["model"]["phase"]["phase_rms_rad"], rel=0.0, abs=0.0
         )
 
+
+def test_probe_step_schedule_wsd_regimes_and_layerscale_rms() -> None:
+    from ultimate_project.training import (
+        build_probe_step_schedule,
+        compute_layerscale_rms,
+    )
+
+    steps = build_probe_step_schedule(1000, warmup_steps=50, cooldown_start=800)
+    assert len(steps) <= 24
+    assert list(steps) == sorted(set(steps))
+    assert steps[0] == 0
+    assert 49 in steps  # warmup end
+    assert 799 in steps  # exact post-step state matching .stable.pt
+    assert 800 in steps  # first WSD cooldown step
+    assert steps[-1] == 999  # final step
+
+    warm_pts = [s for s in steps if s < 50]
+    plat_pts = [s for s in steps if 50 <= s < 800]
+    cool_pts = [s for s in steps if s >= 800]
+    assert len(warm_pts) >= 4
+    assert len(plat_pts) <= 6
+    assert len(cool_pts) >= 8  # dense across 20% WSD cooldown vs sparse across 75% plateau
+
+    pupil = torch.zeros(32, 32, dtype=torch.float32)
+    pupil[8:24, 8:24] = 1.0
+    cfg = ExposureConfig(frame_size=28, patch_grid=4, modes=8, dim=16, heads=2, encoder_pairs=1, phase_depth=1, stamp=8, fft_size=64)
+    model = PSFReconstructionTransformer(pupil, cfg)
+    rms_map = compute_layerscale_rms(model)
+    assert set(rms_map) == {"all", "encoder", "phase_decoder", "psf_decoder"}
+    for v in rms_map.values():
+        assert v == pytest.approx(1e-4, rel=1e-5, abs=1e-8)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_history_jsonl_and_wsd_probes_monotonicity_resume_and_branch(tmp_path: Path, device: str) -> None:
+    import hashlib
+    import json
+    import numpy as np
+    from unittest.mock import patch
+    from ultimate_project.cli import parse_args
+    from ultimate_project.training.psfr_runners import (
+        MAX_PROBES_DIR_BYTES,
+        MAX_PROBE_SNAPSHOT_BYTES,
+        _atomic_save_checkpoint as real_save,
+        companion_checkpoint_path,
+        companion_history_path,
+        companion_probes_dir,
+        run_psfr_pretrain,
+        run_psfr_train,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for PSFR telemetry tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    for idx in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"tel_train_{idx}",
+            pupil,
+            seed=910 + idx,
+            run_id=f"tel_train_run_{idx}",
+            with_probe=True,
+        )
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "tel_val_0",
+        pupil,
+        seed=930,
+        run_id="tel_val_run_0",
+        with_probe=True,
+    )
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "tel_probe_custom",
+        pupil,
+        seed=940,
+        run_id="tel_probe_custom_run",
+        with_probe=False,
+    )
+
+    train_pre_csv = tmp_path / "tel_pre_train.csv"
+    train_pre_csv.write_text(
+        "exposure_dir,max_wind_mps\ntel_train_0,15.0\ntel_train_1,15.0\n",
+        encoding="utf-8",
+    )
+    val_pre_csv = tmp_path / "tel_pre_val.csv"
+    val_pre_csv.write_text("exposure_dir,max_wind_mps\ntel_val_0,15.0\n", encoding="utf-8")
+    train_sup_csv = tmp_path / "tel_sup_train.csv"
+    train_sup_csv.write_text("exposure_dir\ntel_train_0\ntel_train_1\n", encoding="utf-8")
+    val_sup_csv = tmp_path / "tel_sup_val.csv"
+    val_sup_csv.write_text("exposure_dir\ntel_val_0\n", encoding="utf-8")
+
+    # 1. Without --val-manifest or --probe-exposure: writes .history.jsonl, ZERO .probes/!
+    no_val_ckpt = tmp_path / f"pre_noval_{device}.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(train_pre_csv),
+                "--checkpoint",
+                str(no_val_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--grad-accum",
+                "1",
+                "--epochs",
+                "1",
+                "--device",
+                device,
+            ]
+        )
+    )
+    assert companion_history_path(no_val_ckpt).is_file()
+    assert not companion_probes_dir(no_val_ckpt).exists()
+
+    # 2. Pretrain WITH --probe-exposure (and no --val-manifest): captures sinh-electron spots & 100% DM dropout OPD!
+    pre_probe_ckpt = tmp_path / f"pre_probe_{device}.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(train_pre_csv),
+                "--probe-exposure",
+                str(tmp_path / "tel_probe_custom"),
+                "--checkpoint",
+                str(pre_probe_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--grad-accum",
+                "1",
+                "--epochs",
+                "1",
+                "--device",
+                device,
+            ]
+        )
+    )
+    pre_hist_lines = [
+        json.loads(line)
+        for line in companion_history_path(pre_probe_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in pre_hist_lines] == [0, 1]
+    assert "layerscale_rms" in pre_hist_lines[0]
+    assert pre_hist_lines[-1]["epoch_end"] is True
+    assert "train_epoch_losses" in pre_hist_lines[-1]
+
+    pre_snaps = sorted(companion_probes_dir(pre_probe_ckpt).glob("step_*.npz"))
+    assert len(pre_snaps) == 2
+    with np.load(pre_snaps[-1]) as p_npz:
+        assert str(p_npz["probe_kind"]) == "pretrain"
+        assert p_npz["spot_frame_true_electrons"].shape == (224, 224)
+        assert p_npz["spot_frame_recon_electrons"].shape == (224, 224)
+        assert np.isfinite(p_npz["spot_frame_recon_electrons"]).all()
+        assert p_npz["dm_true_opd_nm"].shape[1] == 702
+        assert p_npz["dm_recon_dropout_opd_nm"].shape == p_npz["dm_true_opd_nm"].shape
+        assert math.isfinite(float(p_npz["dm_dropout_mse"]))
+
+    # 3. Supervised --no-probes suppresses .probes/ even when --val-manifest is supplied.
+    if device == "cpu":
+        noprobes_ckpt = tmp_path / "sup_noprobes.pt"
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(train_sup_csv),
+                    "--val-manifest",
+                    str(val_sup_csv),
+                    "--no-probes",
+                    "--checkpoint",
+                    str(noprobes_ckpt),
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--grad-accum",
+                    "2",
+                    "--val-queries",
+                    "4",
+                    "--epochs",
+                    "1",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+        assert companion_history_path(noprobes_ckpt).is_file()
+        assert not companion_probes_dir(noprobes_ckpt).exists()
+
+    # 4. Supervised WSD run with simulated crash + stale tail records -> --resume -> --branch-from .stable.pt.
+    sup_ckpt = tmp_path / f"sup_wsd_{device}.pt"
+    sup_cli = [
+        "psfr",
+        "train",
+        str(train_sup_csv),
+        "--val-manifest",
+        str(val_sup_csv),
+        "--checkpoint",
+        str(sup_ckpt),
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--grad-accum",
+        "1",
+        "--val-queries",
+        "4",
+        "--schedule",
+        "wsd",
+        "--warmup-fraction",
+        "0.25",
+        "--cooldown-fraction",
+        "0.25",
+        "--epochs",
+        "2",
+        "--device",
+        device,
+    ]
+
+    class _PreemptEpoch1(RuntimeError):
+        pass
+
+    def _stop_after_ep1(state: dict, path: Path) -> None:
+        real_save(state, path)
+        if path == sup_ckpt and int(state["epoch"]) == 1:
+            raise _PreemptEpoch1()
+
+    with pytest.raises(_PreemptEpoch1):
+        with patch("ultimate_project.training.psfr_runners._atomic_save_checkpoint", side_effect=_stop_after_ep1):
+            run_psfr_train(parse_args(sup_cli))
+
+    # Inject simulated crashed post-checkpoint history line (step=2) and stale probe (step_000002.npz).
+    sup_hist = companion_history_path(sup_ckpt)
+    sup_probes = companion_probes_dir(sup_ckpt)
+    with sup_hist.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"global_step": 2, "stale": True}) + "\n")
+        fh.write(json.dumps({"global_step": 99, "stale": True}) + "\n")
+    np.savez_compressed(sup_probes / "step_000099.npz", stale=np.int64(1))
+
+    run_psfr_train(parse_args(sup_cli + ["--resume"]))
+    sup_records = [json.loads(line) for line in sup_hist.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["global_step"] for r in sup_records] == [0, 1, 2, 3]
+    assert all("stale" not in r for r in sup_records)
+    assert sup_records[1]["epoch_end"] is True and "val_metrics" in sup_records[1]
+    assert sup_records[3]["epoch_end"] is True and "val_metrics" in sup_records[3]
+    assert not (sup_probes / "step_000099.npz").exists()
+
+    probe_files = sorted(sup_probes.glob("step_*.npz"))
+    assert len(probe_files) >= 3
+    total_probe_bytes = sum(p.stat().st_size for p in probe_files)
+    assert total_probe_bytes < MAX_PROBES_DIR_BYTES
+    for pf in probe_files:
+        assert pf.stat().st_size <= MAX_PROBE_SNAPSHOT_BYTES
+
+    # Verify post-step probe at cooldown_start - 1 (step 2, since total_updates=4, cooldown_start=3) matches .stable.pt!
+    stable_path = companion_checkpoint_path(sup_ckpt, "stable")
+    assert stable_path.is_file()
+    stable_state = torch.load(stable_path, map_location="cpu", weights_only=True)
+    assert stable_state["global_step"] == 3
+    assert (sup_probes / "step_000002.npz").is_file()
+    with np.load(sup_probes / "step_000002.npz") as snap2:
+        assert int(snap2["global_step"]) == 2
+        assert snap2["radial_dex_j"].ndim == 1
+        assert snap2["mtf_rel_error_j"].ndim == 1
+        assert snap2["phase_pred_mid_j_rad"].dtype == np.float16
+
+    parent_hist_sha_before = hashlib.sha256(sup_hist.read_bytes()).hexdigest()
+    parent_probe_shas_before = {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sup_probes.glob("step_*.npz"))
+    }
+
+    branch_ckpt = tmp_path / f"sup_branch_{device}.pt"
+    branch_cli = [
+        "psfr",
+        "train",
+        str(train_sup_csv),
+        "--val-manifest",
+        str(val_sup_csv),
+        "--checkpoint",
+        str(branch_ckpt),
+        "--branch-from",
+        str(stable_path),
+        "--consistency-weight",
+        "0.1",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--grad-accum",
+        "1",
+        "--val-queries",
+        "4",
+        "--schedule",
+        "wsd",
+        "--warmup-fraction",
+        "0.25",
+        "--cooldown-fraction",
+        "0.25",
+        "--epochs",
+        "3",
+        "--device",
+        device,
+    ]
+    run_psfr_train(parse_args(branch_cli))
+
+    # Parent history and probes MUST remain 100% bitwise untouched!
+    assert hashlib.sha256(sup_hist.read_bytes()).hexdigest() == parent_hist_sha_before
+    assert {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sup_probes.glob("step_*.npz"))
+    } == parent_probe_shas_before
+
+    # Branched history has unique strictly increasing steps 0..5 (retaining parent 0..2 < start_global_step=3, appending 3..5)!
+    branch_hist = companion_history_path(branch_ckpt)
+    branch_records = [json.loads(line) for line in branch_hist.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["global_step"] for r in branch_records] == [0, 1, 2, 3, 4, 5]
+    assert branch_records[2]["consistency_weight"] == 0.0
+    assert branch_records[3]["consistency_weight"] == 0.1
+    branch_probe_steps = [
+        int(p.stem.split("_")[1]) for p in sorted(companion_probes_dir(branch_ckpt).glob("step_*.npz"))
+    ]
+    assert branch_probe_steps == sorted(set(branch_probe_steps))
+    assert 2 in branch_probe_steps and 5 in branch_probe_steps
+
+

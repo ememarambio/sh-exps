@@ -23,6 +23,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest"]
 notebook = ["marimo"]
+paper = ["pillow", "imageio-ffmpeg"]
 
 [project.scripts]
 ultimate-project = "ultimate_project.cli:main"

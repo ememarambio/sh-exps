@@ -740,6 +740,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     opt_deps = pyproject["project"]["optional-dependencies"]
     assert opt_deps["dev"] == ["pytest"]
     assert opt_deps["notebook"] == ["marimo"]
+    assert opt_deps["paper"] == ["pillow", "imageio-ffmpeg"]
 
     expected_exports = {
         "optics",
@@ -795,6 +796,8 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     )
     assert proc_psfr_pre_help.returncode == 0, proc_psfr_pre_help.stderr
     assert "--frame-chunk" in proc_psfr_pre_help.stdout
+    assert "--probe-exposure" in proc_psfr_pre_help.stdout
+    assert "--no-probes" in proc_psfr_pre_help.stdout
 
     proc_psfr_train_help = subprocess.run(
         [sys.executable, "-m", "ultimate_project", "psfr", "train", "--help"],
@@ -807,6 +810,8 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     assert proc_psfr_train_help.returncode == 0, proc_psfr_train_help.stderr
     for expected_flag in (
         "--val-manifest",
+        "--probe-exposure",
+        "--no-probes",
         "--pretrained-encoder",
         "--branch-from",
         "--resume",

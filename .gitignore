@@ -17,3 +17,10 @@ dist/
 32x32_shwfs/
 checkpoints/
 test_results/
+*.history.jsonl
+*.probes/
+probe_bundle/
+paper_output/
+paper_companion/node_modules/
+paper_companion/dist/
+paper_companion/public/bundle/
