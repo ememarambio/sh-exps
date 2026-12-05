@@ -3515,3 +3515,733 @@ def test_psfr_train_two_rank_gloo_ddp_with_frozen_to_unfrozen_transition(tmp_pat
     assert saved["epoch"] == 2
     assert len(saved["optimizers"]["muon"]["param_groups"]) == 2
     assert len(saved["optimizers"]["adamw"]["param_groups"]) == 4
+
+
+def _make_bandlimited_ao_seeing_stamp_128(
+    *,
+    core_share: float = 0.65,
+    crop_flux: float = 0.72,
+) -> np.ndarray:
+    """Construct a positive 128x128 (0.5 * lam/D) AO+seeing PSF stamp strictly bandlimited to u <= D/lambda."""
+    import numpy as np
+
+    stamp = 128
+    # Pupil radius 32 px inside a 128x128 FFT gives 64/128 = 0.5 * lambda/D per pixel and OTF(u > D/lambda) == 0 identically!
+    yy, xx = np.ogrid[-64:64, -64:64]
+    disk_r32 = (np.hypot(xx, yy) <= 32.0).astype(np.float64)
+
+    f0 = np.fft.fftshift(np.fft.fft2(disk_r32))
+    p0 = np.abs(f0) ** 2
+    p0 /= p0.sum()
+
+    rng = np.random.default_rng(12345)
+    ky_p = np.fft.fftfreq(stamp) * stamp
+    kr_p = np.hypot(ky_p[None, :], ky_p[:, None])
+    psd_sqrt = np.exp(-0.5 * (kr_p / 24.0) ** 2)
+    halo_acc = np.zeros((stamp, stamp), dtype=np.float64)
+    for _ in range(24):
+        noise = rng.normal(size=(stamp, stamp)) + 1j * rng.normal(size=(stamp, stamp))
+        ph = np.fft.ifft2(noise * psd_sqrt).real
+        ph = ph / max(float(ph[disk_r32 > 0].std()), 1e-8) * 1.8
+        field = disk_r32 * np.exp(1j * ph)
+        pk = np.abs(np.fft.fftshift(np.fft.fft2(field))) ** 2
+        halo_acc += pk / pk.sum()
+
+    # Exact D4 dihedral symmetry around DC index 64 so ground-truth stamp has e1 == 0, e2 == 0 while OTF(u > 1) == 0!
+    idx_flip = (-np.arange(stamp)) % stamp
+    h1 = halo_acc
+    h2 = h1[:, idx_flip]
+    h3 = h1[idx_flip, :]
+    h4 = h2[idx_flip, :]
+    halo_sym = 0.125 * (h1 + h2 + h3 + h4 + h1.T + h2.T + h3.T + h4.T)
+    halo_sym /= halo_sym.sum()
+    return (core_share * p0 + (1.0 - core_share) * halo_sym) * crop_flux
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
+    tmp_path: Path, device: str
+) -> None:
+    import json
+    import numpy as np
+    from ultimate_project.evaluation import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        compute_stamp_wing_and_mtf_metrics,
+        evaluate_phase_window,
+        evaluate_psf_stamp_batch,
+        resolve_exposure_pixel_scales_mas,
+    )
+    from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
+
+    # 1. Pixel-scale resolution: analytical 0.5 * lambda / D fallback vs meta.json["pixel_scale_mas"] override.
+    j_scale_expected = (0.5 * 1250e-9 / SUBARU_DIAMETER_M) * (180.0 * 3600.0 * 1000.0 / math.pi)
+    k_scale_expected = (0.5 * 2200e-9 / SUBARU_DIAMETER_M) * (180.0 * 3600.0 * 1000.0 / math.pi)
+    assert analytical_pixel_scale_mas(1250.0) == pytest.approx(j_scale_expected, rel=1e-12)
+    assert analytical_pixel_scale_mas(2200.0) == pytest.approx(k_scale_expected, rel=1e-12)
+
+    exp_fallback = tmp_path / "scale_fallback"
+    exp_fallback.mkdir()
+    assert resolve_exposure_pixel_scales_mas(exp_fallback) == pytest.approx(
+        (j_scale_expected, k_scale_expected), rel=1e-12
+    )
+    exp_override = tmp_path / "scale_override"
+    exp_override.mkdir()
+    (exp_override / "meta.json").write_text(
+        json.dumps({"pixel_scale_mas": {"J": 16.5, "K": 29.0}}), encoding="utf-8"
+    )
+    assert resolve_exposure_pixel_scales_mas(exp_override) == pytest.approx((16.5, 29.0), rel=1e-12)
+
+    # 2. Construct J (1250 nm) and K (2200 nm) 128x128 (0.5 * lam/D) bandlimited AO+seeing stamps.
+    j_true = _make_bandlimited_ao_seeing_stamp_128(core_share=0.55, crop_flux=0.70)
+    k_true = _make_bandlimited_ao_seeing_stamp_128(core_share=0.72, crop_flux=0.78)
+    geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    assert geom.nyquist_radius_lam_d == pytest.approx(16.0)
+    assert np.array_equal(geom.mask_core | geom.mask_ao | geom.mask_wings, np.ones((128, 128), dtype=bool))
+    assert not (geom.mask_core & geom.mask_ao).any()
+    assert not (geom.mask_core & geom.mask_wings).any()
+    assert not (geom.mask_ao & geom.mask_wings).any()
+
+    # Also verify non-overlapping zone partition when miniature patch_grid=4 has nyquist_lam_d=2.0 < 2.44!
+    mini_geom = build_stamp_grid_geometry(8, pupil_diameter_px=32, fft_size=64, patch_grid=4)
+    assert np.array_equal(mini_geom.mask_core | mini_geom.mask_ao | mini_geom.mask_wings, np.ones((8, 8), dtype=bool))
+    assert not (mini_geom.mask_core & mini_geom.mask_wings).any()
+
+    # Candidate A: perturb ONLY super-Nyquist seeing wings r > 16 lambda/D (> 32 px) by +25% (0.09691 dex).
+    j_cand_a = j_true.copy()
+    j_cand_a[geom.mask_wings] *= 1.25
+    k_cand_a = k_true.copy()
+    k_cand_a[geom.mask_wings] *= 1.25
+
+    res_a = evaluate_psf_stamp_batch(
+        torch.tensor(np.stack((j_cand_a, k_cand_a)), device=device, dtype=torch.float32)
+        if device == "mps"
+        else np.stack((j_cand_a, k_cand_a)),
+        torch.tensor(np.stack((j_true, k_true)), device=device, dtype=torch.float32)
+        if device == "mps"
+        else np.stack((j_true, k_true)),
+        pixel_scales_mas=[j_scale_expected, k_scale_expected],
+        geometry=geom,
+    )
+    tol_dex = 2e-4 if device == "mps" else 1e-4
+    for band_idx in (0, 1):
+        assert res_a["radial_dex_core"][band_idx] == pytest.approx(0.0, abs=1e-7)
+        assert res_a["radial_dex_ao_control"][band_idx] == pytest.approx(0.0, abs=1e-7)
+        assert res_a["radial_dex_super_nyquist_wings"][band_idx] == pytest.approx(
+            math.log10(1.25), rel=0.0, abs=tol_dex
+        )
+        # Exact 2D zone-partitioned squared Hellinger additivity: H_core^2 + H_ao^2 + H_wings^2 == H^2.
+        assert (
+            res_a["hellinger_sq_core"][band_idx]
+            + res_a["hellinger_sq_ao_control"][band_idx]
+            + res_a["hellinger_sq_super_nyquist_wings"][band_idx]
+        ) == pytest.approx(res_a["hellinger_sq"][band_idx], rel=0.0, abs=1e-12)
+        assert (
+            res_a["hellinger_core"][band_idx] ** 2
+            + res_a["hellinger_ao_control"][band_idx] ** 2
+            + res_a["hellinger_super_nyquist_wings"][band_idx] ** 2
+        ) == pytest.approx(res_a["hellinger"][band_idx] ** 2, rel=0.0, abs=1e-12)
+
+    # Candidate B: exact ground truth -> zero error across all regimes and zero MTF beyond u = D / lambda!
+    res_b_j = compute_stamp_wing_and_mtf_metrics(j_true, j_true, pixel_scale_mas=j_scale_expected)
+    assert res_b_j["radial_dex_core"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["radial_dex_ao_control"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["hellinger"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["mtf_rel_error"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["centroid_error_mas"] == pytest.approx(0.0, abs=1e-12)
+    assert res_b_j["mtf_beyond_cutoff_true"] == pytest.approx(0.0, abs=1e-6)
+    assert np.allclose(res_b_j["mtf_true_radial"][~geom.mtf_passband_mask], 0.0, atol=1e-6)
+
+    # Also verify physical Fraunhofer propagation through integrated_on_axis_psf on device has MTF == 0 for u > D/lam!
+    prop_cfg = ExposureConfig(frame_size=224, patch_grid=32, stamp=128, fft_size=128)
+    yy_p, xx_p = np.ogrid[-32:32, -32:32]
+    circ_pupil = torch.tensor((xx_p * xx_p + yy_p * yy_p <= 32 * 32).astype(np.float32), device=device)
+    aberr_phase = (
+        torch.sin(torch.linspace(-1.0, 1.0, 64, device=device))[None, None, None, :].expand(1, 2, 64, 64)
+        * 0.4
+    )
+    prop_dtype = torch.float32 if device == "mps" else torch.float64
+    psf_prop = integrated_on_axis_psf(
+        aberr_phase.to(prop_dtype),
+        circ_pupil,
+        torch.tensor([1250.0], device=device, dtype=prop_dtype),
+        prop_cfg,
+    )[0]
+    res_prop = compute_stamp_wing_and_mtf_metrics(
+        psf_prop,
+        psf_prop,
+        pixel_scale_mas=j_scale_expected,
+        pupil_diameter_px=64,
+        fft_size=128,
+        patch_grid=32,
+    )
+    assert res_prop["mtf_beyond_cutoff_true"] == pytest.approx(0.0, abs=1e-6)
+    assert np.allclose(
+        res_prop["mtf_true_radial"][~res_prop["geometry"].mtf_passband_mask],
+        0.0,
+        atol=1e-6,
+    )
+
+    # 3. Anisotropic +x wing stretching: azimuthally rescaled per radial bin so 1D radial profile matches GT,
+    #    yet wing_e1_pred > 0 and 2D hellinger_super_nyquist_wings > 0!
+    dx = geom.xs_px[None, :]
+    dy = geom.ys_px[:, None]
+    r2_px = np.maximum(dx * dx + dy * dy, 1e-12)
+    cos_2theta = (dx * dx - dy * dy) / r2_px
+    j_stretch = j_true.copy()
+    j_stretch[geom.mask_wings] *= 1.0 + 0.45 * cos_2theta[geom.mask_wings]
+    # Rescale every radial annulus to match j_true's exact annular mean!
+    r_flat = geom.r_lam_d.reshape(-1)
+    j_stretch_flat = j_stretch.reshape(-1)
+    j_true_flat = j_true.reshape(-1)
+    for idx, (lo, hi) in enumerate(geom.radial_edges_lam_d):
+        in_bin = (r_flat >= lo) & (r_flat <= hi) if idx == 0 else (r_flat > lo) & (r_flat <= hi)
+        s_mean = float(j_stretch_flat[in_bin].mean())
+        t_mean = float(j_true_flat[in_bin].mean())
+        if s_mean > 0.0:
+            j_stretch_flat[in_bin] *= t_mean / s_mean
+    j_stretch = j_stretch_flat.reshape(128, 128)
+
+    res_stretch = compute_stamp_wing_and_mtf_metrics(j_stretch, j_true, pixel_scale_mas=j_scale_expected)
+    assert res_stretch["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-7)
+    assert res_stretch["wing_e1_true"] == pytest.approx(0.0, abs=1e-12)
+    assert res_stretch["wing_e1_pred"] > 0.02
+    assert res_stretch["wing_ellipticity_error"] > 0.02
+    assert res_stretch["hellinger_super_nyquist_wings"] > 1e-3
+
+    # 4. Centroid shift accuracy in mas and phase piston invariance vs signed piston drift.
+    shifted = np.roll(j_true, shift=2, axis=1)  # +2 px shift along +x (col) on interior-supported core
+    # Zero wrapped column to avoid periodic wraparound artifact
+    shifted[:, :2] = 0.0
+    j_ref_clean = j_true.copy()
+    j_ref_clean[:, -2:] = 0.0
+    shifted_clean = np.roll(j_ref_clean, shift=2, axis=1)
+    res_shift = compute_stamp_wing_and_mtf_metrics(shifted_clean, j_ref_clean, pixel_scale_mas=20.0)
+    assert res_shift["centroid_error_mas"] == pytest.approx(40.0, rel=1e-4)
+
+    pupil_2d = np.zeros((16, 16), dtype=np.float32)
+    pupil_2d[2:14, 2:14] = 1.0
+    rng_ph = np.random.default_rng(77)
+    targ_ph = rng_ph.normal(0.0, 0.4, size=(4, 16, 16)).astype(np.float32) * pupil_2d
+    pred_ph = targ_ph - targ_ph[:, pupil_2d > 0].mean(axis=-1)[:, None, None] * pupil_2d
+    ph_zero = evaluate_phase_window(pred_ph, targ_ph + 3.2 * pupil_2d, pupil_2d)
+    assert ph_zero["phase_rms_rad"] == pytest.approx(0.0, abs=1e-7)
+    assert ph_zero["signed_piston_rad"] == pytest.approx(0.0, abs=1e-7)
+
+    ph_piston = evaluate_phase_window(pred_ph + 1.75 * pupil_2d, targ_ph, pupil_2d)
+    assert ph_piston["phase_rms_rad"] == pytest.approx(0.0, abs=1e-7)
+    assert ph_piston["signed_piston_rad"] == pytest.approx(1.75, abs=1e-6)
+    assert ph_piston["abs_piston_rad"] == pytest.approx(1.75, abs=1e-6)
+
+
+def _write_gt_consistent_specula_exposure(
+    exp_dir: Path,
+    pupil: torch.Tensor,
+    *,
+    seed: int,
+    run_id: str,
+    sample_kind: str = "training",
+    t_steps: int = 2,
+    n_fields: int = 18,
+    field_grid_size: int = 32,
+    with_probe: bool = True,
+    probe_scale: tuple[float, float, float] = (2.0, 4.0, 6.0),
+    include_telemetry: bool = True,
+) -> None:
+    """Write a SPECULA exposure whose on-axis J & K stamps equal n_frames * integrated_on_axis_psf(residual_phase)."""
+    import json
+    import numpy as np
+
+    if include_telemetry:
+        _write_mini_specula_exposure(
+            exp_dir,
+            pupil,
+            seed=seed,
+            run_id=run_id,
+            with_probe=False,
+            t_steps=t_steps,
+        )
+    else:
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        np.save(exp_dir / "pupil.npy", pupil.numpy().astype(np.float32))
+
+    rng = np.random.default_rng(seed + 20_000)
+    pupil_np = pupil.numpy().astype(np.float32)
+    phase = (
+        rng.normal(0.0, 0.3, size=(t_steps, 256, 256)).astype(np.float32) * pupil_np
+        + rng.normal(0.0, 0.5, size=(t_steps, 1, 1)).astype(np.float32) * (pupil_np > 0)
+    )
+    np.save(exp_dir / "residual_phase.npy", phase)
+
+    field_ids = np.concatenate((np.array([-1], dtype=np.int64), np.arange(n_fields - 1, dtype=np.int64)))
+    angles = np.linspace(0.0, 2.0 * math.pi, max(n_fields - 1, 1), endpoint=False)
+    radii = np.linspace(1.5, 10.5, max(n_fields - 1, 1))
+    off_xy = np.stack((radii * np.cos(angles), radii * np.sin(angles)), axis=-1).astype(np.float32)
+    if n_fields >= 2:
+        off_xy[-1] = np.array([10.5, 10.5], dtype=np.float32)  # r = 14.85" > 7.5" outer_field
+    field_xy = np.vstack((np.zeros((1, 2), dtype=np.float32), off_xy))
+    np.save(exp_dir / "field_ids.npy", field_ids)
+    np.save(exp_dir / "field_xy_arcsec.npy", field_xy)
+
+    cfg = ExposureConfig()
+    phase_t = torch.from_numpy(phase).unsqueeze(0).to(torch.float64)
+    on_j = integrated_on_axis_psf(
+        phase_t, pupil, torch.tensor([1250.0], dtype=torch.float64), cfg
+    )[0].numpy()
+    on_k = integrated_on_axis_psf(
+        phase_t, pupil, torch.tensor([2200.0], dtype=torch.float64), cfg
+    )[0].numpy()
+
+    j_cube = np.empty((n_fields, 128, 128), dtype=np.float32)
+    k_cube = np.empty((n_fields, 128, 128), dtype=np.float32)
+    j_cube[0] = (on_j * t_steps).astype(np.float32)
+    k_cube[0] = (on_k * t_steps).astype(np.float32)
+    for f_idx in range(1, n_fields):
+        # Smoothly broaden off-axis stamps by field radius to emulate anisoplanatic wings
+        r_arc = float(np.hypot(field_xy[f_idx, 0], field_xy[f_idx, 1]))
+        halo = rng.uniform(0.02, 0.08, size=(128, 128)).astype(np.float64)
+        halo /= halo.sum()
+        w = min(0.35, 0.02 * r_arc)
+        j_cube[f_idx] = (((1.0 - w) * on_j + w * halo * 0.75) * t_steps).astype(np.float32)
+        k_cube[f_idx] = (((1.0 - w) * on_k + w * halo * 0.82) * t_steps).astype(np.float32)
+
+    np.save(exp_dir / "psf_j.npy", j_cube)
+    np.save(exp_dir / "psf_k.npy", k_cube)
+
+    meta = {
+        "applied_command_delay_steps": 1,
+        "run_id": run_id,
+        "sample_kind": sample_kind,
+        "n_frames": t_steps,
+        "bands_nm": [1250.0, 2200.0],
+        "phase_wavelength_nm": 1250.0,
+        "phase_unit": "rad",
+        "stamp_size": 128,
+        "full_psf_size": 512,
+        "grid_size": field_grid_size,
+    }
+    (exp_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    if include_telemetry and with_probe:
+        scale_arr = np.asarray(probe_scale, dtype=np.float32)[None, :]
+        vals = np.array([[1.0, -1.0, 1.0], [-1.0, 1.0, -1.0]], dtype=np.float32) * scale_arr
+        np.savez(
+            exp_dir / "probe.npz",
+            values=vals,
+            frame_positions=np.array([0.5, float(max(t_steps - 1, 1)) - 0.5], dtype=np.float32),
+        )
+
+
+def _ddp_psfr_eval_worker(
+    rank: int, world_size: int, port: int, args_dict: dict[str, object]
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from ultimate_project.evaluation import run_psfr_eval
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    try:
+        run_psfr_eval(SimpleNamespace(**args_dict))
+    finally:
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
+    tmp_path: Path, device: str
+) -> None:
+    import json
+    import socket
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.cli import main as cli_main
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for end-to-end PSFR pipeline tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    # 1. Standalone --check-gt-propagation without --checkpoint (works even on phase+PSF-only exposures,
+    #    sample_kind == "long_psf", and science-field meta.json["grid_size"] != 32 without shifting ao_nyquist!).
+    _write_gt_consistent_specula_exposure(
+        tmp_path / "gt_only_0",
+        pupil,
+        seed=901,
+        run_id="gt_run_0",
+        sample_kind="long_psf",
+        field_grid_size=16,
+        include_telemetry=False,
+    )
+    gt_only_csv = tmp_path / "gt_only.csv"
+    gt_only_csv.write_text("exposure_dir\ngt_only_0\n", encoding="utf-8")
+    gt_out_dir = tmp_path / f"gt_audit_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(gt_only_csv),
+                "--check-gt-propagation",
+                "--output-dir",
+                str(gt_out_dir),
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    gt_summary = json.loads((gt_out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert gt_summary["checkpoint"] is None
+    assert "model" not in gt_summary
+    assert gt_summary["optical_geometry"]["patch_grid"] == 32
+    assert gt_summary["optical_geometry"]["ao_nyquist_radius_lam_d"] == pytest.approx(16.0)
+    assert gt_summary["gt_propagation"]["overall"]["hellinger"] == pytest.approx(0.0, abs=1e-6)
+    assert gt_summary["gt_propagation"]["overall"]["flux_abs_error"] == pytest.approx(0.0, abs=1e-6)
+    assert (gt_out_dir / "metrics.npz").exists()
+    assert not (gt_out_dir / "predictions").exists()
+
+    # 2. Full end-to-end CLI pipeline smoke test:
+    #    psfr pretrain -> psfr train --pretrained-encoder -> psfr train --branch-from -> psfr eval
+    _write_gt_consistent_specula_exposure(
+        tmp_path / "pipe_pre_0",
+        pupil,
+        seed=910,
+        run_id="pipe_pre_run_0",
+        probe_scale=(3.0, 5.0, 7.0),
+    )
+    pre_csv = tmp_path / "pipe_pre.csv"
+    pre_csv.write_text("exposure_dir,max_wind_mps\npipe_pre_0,8.0\n", encoding="utf-8")
+
+    for idx in range(2):
+        _write_gt_consistent_specula_exposure(
+            tmp_path / f"pipe_train_{idx}",
+            pupil,
+            seed=920 + idx,
+            run_id=f"pipe_train_run_{idx}",
+            probe_scale=(1.0, 1.0, 1.0),
+        )
+    train_csv = tmp_path / "pipe_train.csv"
+    train_csv.write_text("exposure_dir\npipe_train_0\npipe_train_1\n", encoding="utf-8")
+
+    _write_gt_consistent_specula_exposure(
+        tmp_path / "pipe_val_0",
+        pupil,
+        seed=930,
+        run_id="pipe_val_run_0",
+    )
+    _write_gt_consistent_specula_exposure(
+        tmp_path / "pipe_val_1",
+        pupil,
+        seed=931,
+        run_id="pipe_val_run_1",
+        sample_kind="long_psf",
+    )
+    val_sup_csv = tmp_path / "pipe_val_sup.csv"
+    val_sup_csv.write_text("exposure_dir\npipe_val_0\n", encoding="utf-8")
+    eval_csv = tmp_path / "pipe_eval.csv"
+    eval_csv.write_text("exposure_dir\npipe_val_0\npipe_val_1\n", encoding="utf-8")
+
+    pre_ckpt = tmp_path / f"pipe_pre_{device}.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "pretrain",
+                str(pre_csv),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "8",
+                "--grad-accum",
+                "1",
+                "--epochs",
+                "1",
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+
+    sup_ckpt = tmp_path / f"pipe_sup_{device}.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--val-manifest",
+                str(val_sup_csv),
+                "--checkpoint",
+                str(sup_ckpt),
+                "--pretrained-encoder",
+                str(pre_ckpt),
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--encoder-lr-scale",
+                "0.5",
+                "--freeze-encoder-epochs",
+                "1",
+                "--grad-accum",
+                "1",
+                "--val-queries",
+                "6",
+                "--query-chunk",
+                "5",
+                "--schedule",
+                "wsd",
+                "--warmup-fraction",
+                "0.0",
+                "--cooldown-fraction",
+                "0.5",
+                "--epochs",
+                "2",
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    sup_stable = companion_checkpoint_path(sup_ckpt, "stable")
+    assert sup_stable.exists()
+
+    branch_ckpt = tmp_path / f"pipe_branch_{device}.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--val-manifest",
+                str(val_sup_csv),
+                "--checkpoint",
+                str(branch_ckpt),
+                "--branch-from",
+                str(sup_stable),
+                "--telemetry-source",
+                "probe",
+                "--dim",
+                "24",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--encoder-lr-scale",
+                "0.5",
+                "--consistency-weight",
+                "0.1",
+                "--grad-accum",
+                "1",
+                "--val-queries",
+                "6",
+                "--query-chunk",
+                "5",
+                "--schedule",
+                "wsd",
+                "--warmup-fraction",
+                "0.0",
+                "--cooldown-fraction",
+                "0.5",
+                "--epochs",
+                "3",
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    branch_best = companion_checkpoint_path(branch_ckpt, "best")
+    assert branch_best.exists()
+
+    eval_dir = tmp_path / f"pipe_eval_out_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(eval_csv),
+                "--checkpoint",
+                str(branch_best),
+                "--train-manifest",
+                str(train_csv),
+                "--check-gt-propagation",
+                "--query-chunk",
+                "7",
+                "--output-dir",
+                str(eval_dir),
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    assert (eval_dir / "summary.json").exists()
+    assert (eval_dir / "metrics.npz").exists()
+    assert not (eval_dir / "predictions").exists()
+
+    eval_summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+    assert eval_summary["num_exposures"] == 2
+    assert eval_summary["save_predictions"] is False
+    assert eval_summary["gt_propagation"]["overall"]["hellinger"] == pytest.approx(0.0, abs=1e-6)
+    assert eval_summary["gt_propagation"]["overall"]["flux_abs_error"] == pytest.approx(0.0, abs=1e-6)
+
+    for section in ("model", "baseline"):
+        psf_rep = eval_summary[section]["psf"]
+        assert set(psf_rep["by_band"]) == {"J", "K"}
+        assert set(psf_rep["by_zone"]) == {"all", "on_axis", "off_axis", "inner_field", "outer_field"}
+        assert psf_rep["by_zone"]["on_axis"]["count"] == 4  # 2 exposures * 1 field * 2 bands
+        assert psf_rep["by_zone"]["inner_field"]["count"] > 0
+        assert psf_rep["by_zone"]["outer_field"]["count"] > 0
+        disp = eval_summary[section]["by_run_id"]["dispersion"]
+        assert disp["num_runs"] == 2
+        assert set(eval_summary[section]["by_run_id"]["runs"]) == {"pipe_val_run_0", "pipe_val_run_1"}
+
+    assert "phase" in eval_summary["model"]
+    assert math.isfinite(eval_summary["model"]["phase"]["phase_rms_rad"])
+    assert math.isfinite(eval_summary["model"]["phase"]["signed_piston_rad"])
+
+    npz_data = np.load(eval_dir / "metrics.npz")
+    assert npz_data["model_hellinger"].shape == (2, 18, 2)
+    assert npz_data["baseline_hellinger"].shape == (2, 18, 2)
+    assert npz_data["model_radial_dex_by_band_zone"].shape[:2] == (2, 5)
+    assert npz_data["model_mtf_rel_error_curve_by_band_zone"].shape[:2] == (2, 5)
+
+    # 3. Verify 2-rank Gloo DDP sharding + --save-predictions matches single-process evaluation on CPU!
+    if device == "cpu":
+        ddp_eval_dir = tmp_path / "pipe_eval_ddp"
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        ddp_args: dict[str, object] = dict(
+            manifest=eval_csv,
+            checkpoint=branch_best,
+            output_dir=ddp_eval_dir,
+            train_manifest=train_csv,
+            check_gt_propagation=True,
+            save_predictions=True,
+            query_chunk=7,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            diameter_m=7.92223,
+            device="cpu",
+        )
+        mp.spawn(_ddp_psfr_eval_worker, args=(2, port, ddp_args), nprocs=2, join=True)
+
+        ddp_summary = json.loads((ddp_eval_dir / "summary.json").read_text(encoding="utf-8"))
+        assert ddp_summary["save_predictions"] is True
+        assert ddp_summary["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+            eval_summary["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+        )
+        assert ddp_summary["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+            eval_summary["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
+        )
+        assert ddp_summary["baseline"]["psf"]["overall"]["radial_dex_super_nyquist_wings"] == pytest.approx(
+            eval_summary["baseline"]["psf"]["overall"]["radial_dex_super_nyquist_wings"], rel=1e-6, abs=1e-7
+        )
+        pred_files = sorted((ddp_eval_dir / "predictions").glob("*.npz"))
+        assert len(pred_files) == 2
+        pred0 = np.load(pred_files[0])
+        assert pred0["psf_j"].shape == (18, 128, 128)
+        assert pred0["psf_k"].shape == (18, 128, 128)
+        assert pred0["phase_j_rad"].shape == (2, 256, 256)
+
+        # 4. Verify --command-mode zero checkpoint evaluated via psfr eval ignores raw dm_commands.npy amplitudes!
+        import shutil
+
+        zero_eval_ckpt = tmp_path / "pipe_zero_ckpt.pt"
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "train",
+                    str(train_csv),
+                    "--checkpoint",
+                    str(zero_eval_ckpt),
+                    "--command-mode",
+                    "zero",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--grad-accum",
+                    "1",
+                    "--epochs",
+                    "1",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            == 0
+        )
+        shutil.copytree(tmp_path / "pipe_val_0", tmp_path / "pipe_val_0_dm100x")
+        dm_val = np.load(tmp_path / "pipe_val_0_dm100x" / "dm_commands.npy")
+        np.save(tmp_path / "pipe_val_0_dm100x" / "dm_commands.npy", (dm_val * 100.0).astype(np.float32))
+        val_100x_csv = tmp_path / "pipe_val_100x.csv"
+        val_100x_csv.write_text("exposure_dir\npipe_val_0_dm100x\n", encoding="utf-8")
+
+        z_out_1 = tmp_path / "zero_eval_1"
+        z_out_2 = tmp_path / "zero_eval_2"
+        assert (
+            cli_main(
+                ["psfr", "eval", str(val_sup_csv), "--checkpoint", str(zero_eval_ckpt), "--output-dir", str(z_out_1), "--device", "cpu"]
+            )
+            == 0
+        )
+        assert (
+            cli_main(
+                ["psfr", "eval", str(val_100x_csv), "--checkpoint", str(zero_eval_ckpt), "--output-dir", str(z_out_2), "--device", "cpu"]
+            )
+            == 0
+        )
+        s1 = json.loads((z_out_1 / "summary.json").read_text(encoding="utf-8"))
+        s2 = json.loads((z_out_2 / "summary.json").read_text(encoding="utf-8"))
+        assert s1["model"]["command_mode"] == "zero"
+        assert s1["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+            s2["model"]["psf"]["overall"]["hellinger"], rel=0.0, abs=0.0
+        )
+        assert s1["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+            s2["model"]["phase"]["phase_rms_rad"], rel=0.0, abs=0.0
+        )
+

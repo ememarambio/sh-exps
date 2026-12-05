@@ -607,12 +607,12 @@ def streaming_mean_psf_baseline(
         for start in range(0, len(field_ids), chunk_size):
             stop = min(start + chunk_size, len(field_ids))
             j_norm = normalize_psf_stamps(
-                torch.from_numpy(np.asarray(psf_j[start:stop], dtype=np.float64)),
+                torch.from_numpy(np.array(psf_j[start:stop], dtype=np.float64, copy=True)),
                 n_frames=n_frames,
                 flux_atol=flux_atol,
             ).numpy()
             k_norm = normalize_psf_stamps(
-                torch.from_numpy(np.asarray(psf_k[start:stop], dtype=np.float64)),
+                torch.from_numpy(np.array(psf_k[start:stop], dtype=np.float64, copy=True)),
                 n_frames=n_frames,
                 flux_atol=flux_atol,
             ).numpy()

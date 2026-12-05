@@ -10,9 +10,10 @@ from typing import Sequence
 import torch
 from tqdm.auto import tqdm
 
+from ultimate_project.evaluation.psfr_eval import run_psfr_eval
 from ultimate_project.evaluation.runners import EVAL_MODES, run_evaluation
 from ultimate_project.models import ExposureConfig, MODEL_CHOICES, build_model
-from ultimate_project.optics.pupil import load_or_generate_pupil
+from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, load_or_generate_pupil
 from ultimate_project.training.checkpoints import load_checkpoint
 from ultimate_project.training.distributed import resolve_device
 from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_sweep
@@ -520,6 +521,75 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
     )
 
+    psfr_eval = psfr_sub.add_parser(
+        "eval",
+        help="Evaluate wide-field PSF reconstruction wings, MTF, and optional GT propagation on SPECULA exposures.",
+    )
+    psfr_eval.add_argument("manifest", type=Path, help="CSV manifest listing SPECULA exposure directories to evaluate.")
+    psfr_eval.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Supervised PSFR checkpoint path (.pt); required unless --check-gt-propagation is set.",
+    )
+    psfr_eval.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("psfr_eval_results"),
+        help="Directory to write summary.json, metrics.npz, and optional predictions/ (default: psfr_eval_results).",
+    )
+    psfr_eval.add_argument(
+        "--train-manifest",
+        type=Path,
+        default=None,
+        help="Optional training CSV manifest for streaming step-mean PSF baseline comparison.",
+    )
+    psfr_eval.add_argument(
+        "--check-gt-propagation",
+        action="store_true",
+        help="Verify on-axis Fraunhofer propagation of residual_phase.npy against psf_j.npy and psf_k.npy.",
+    )
+    psfr_eval.add_argument(
+        "--save-predictions",
+        action="store_true",
+        help="Also write per-exposure predicted PSF cubes and phase windows under output_dir/predictions/.",
+    )
+    psfr_eval.add_argument(
+        "--query-chunk",
+        type=int,
+        default=256,
+        help="Query chunk size when decoding all 2,050 J/K field queries per exposure (default: 256).",
+    )
+    psfr_eval.add_argument(
+        "--cadence-s",
+        type=float,
+        default=0.002,
+        help="Fallback frame cadence in seconds when absent from checkpoint settings (default: 0.002).",
+    )
+    psfr_eval.add_argument(
+        "--command-delay-steps",
+        type=int,
+        default=1,
+        help="Fallback applied DM command lag in steps when absent from checkpoint settings (default: 1).",
+    )
+    psfr_eval.add_argument(
+        "--patch-grid",
+        type=int,
+        default=32,
+        help="Fallback SHWFS subaperture grid per axis when --checkpoint is omitted (default: 32).",
+    )
+    psfr_eval.add_argument(
+        "--diameter-m",
+        type=float,
+        default=SUBARU_DIAMETER_M,
+        help=f"Primary aperture diameter in metres for pixel-scale fallback (default: {SUBARU_DIAMETER_M}).",
+    )
+    psfr_eval.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
+    )
+
     profile = psfr_sub.add_parser(
         "profile",
         help="Profile one closed-loop SPECULA exposure per device (CPU, MPS BF16, or CUDA).",
@@ -744,6 +814,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             )
         except ValueError as exc:
             parser.error(str(exc))
+    elif args.command == "psfr" and args.psfr_command == "eval":
+        if args.checkpoint is None and not args.check_gt_propagation:
+            parser.error("psfr eval requires --checkpoint unless --check-gt-propagation is specified")
+        if args.query_chunk < 1:
+            parser.error("--query-chunk must be positive")
+        if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
+            parser.error("--cadence-s must be positive")
+        if args.command_delay_steps < 0:
+            parser.error("--command-delay-steps must be nonnegative")
+        if args.patch_grid < 1:
+            parser.error("--patch-grid must be positive")
+        if not math.isfinite(args.diameter_m) or args.diameter_m <= 0.0:
+            parser.error("--diameter-m must be positive")
 
     return args
 
@@ -837,6 +920,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.psfr_command == "train":
             run_psfr_train(args)
+            return 0
+        if args.psfr_command == "eval":
+            run_psfr_eval(args)
             return 0
         if args.psfr_command == "profile":
             run_psfr_profile(args)

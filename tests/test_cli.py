@@ -358,6 +358,40 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_train.query_chunk == 256
     assert ns_psfr_train.schedule == "wsd"
 
+    ns_psfr_eval = parse_args(
+        [
+            "psfr",
+            "eval",
+            str(manifest),
+            "--checkpoint",
+            str(existing_ckpt),
+        ]
+    )
+    assert ns_psfr_eval.command == "psfr"
+    assert ns_psfr_eval.psfr_command == "eval"
+    assert ns_psfr_eval.checkpoint == existing_ckpt
+    assert ns_psfr_eval.output_dir == Path("psfr_eval_results")
+    assert ns_psfr_eval.train_manifest is None
+    assert ns_psfr_eval.check_gt_propagation is False
+    assert ns_psfr_eval.save_predictions is False
+    assert ns_psfr_eval.query_chunk == 256
+    assert ns_psfr_eval.cadence_s == pytest.approx(0.002)
+    assert ns_psfr_eval.command_delay_steps == 1
+    assert ns_psfr_eval.patch_grid == 32
+    assert ns_psfr_eval.diameter_m == pytest.approx(7.92223)
+    assert ns_psfr_eval.device == "auto"
+
+    ns_psfr_gt = parse_args(
+        [
+            "psfr",
+            "eval",
+            str(manifest),
+            "--check-gt-propagation",
+        ]
+    )
+    assert ns_psfr_gt.checkpoint is None
+    assert ns_psfr_gt.check_gt_propagation is True
+
     bad_psfr = (
         ["psfr"],
         ["psfr", "profile"],
@@ -399,6 +433,13 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--telemetry-source", "dm"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--no-consistency-detach"],
+        ["psfr", "eval", str(manifest)],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--query-chunk", "0"],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--cadence-s", "0.0"],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--command-delay-steps", "-1"],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--patch-grid", "0"],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--diameter-m", "-1.0"],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--eval-mode", "rmse"],
     )
     for cmd_args in bad_psfr:
         with pytest.raises(SystemExit):
@@ -715,6 +756,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     assert proc_psfr.returncode == 0, proc_psfr.stderr
     assert "pretrain" in proc_psfr.stdout
     assert "train" in proc_psfr.stdout
+    assert "eval" in proc_psfr.stdout
     assert "profile" in proc_psfr.stdout
 
     proc_psfr_train_help = subprocess.run(
@@ -754,15 +796,53 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     assert "--decoder-dim" in proc_psfr_prof_help.stdout
     assert "--no-psf-commands" in proc_psfr_prof_help.stdout
 
-    # Verify every documented `psfr train` and `psfr profile` CLI invocation in docs/specula-training-recipe.md
-    # parses cleanly against build_parser()!
+    proc_psfr_eval_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "eval", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr_eval_help.returncode == 0, proc_psfr_eval_help.stderr
+    for expected_eval_flag in (
+        "--checkpoint",
+        "--output-dir",
+        "--train-manifest",
+        "--check-gt-propagation",
+        "--save-predictions",
+        "--query-chunk",
+        "--cadence-s",
+        "--command-delay-steps",
+        "--patch-grid",
+        "--diameter-m",
+        "--device",
+    ):
+        assert expected_eval_flag in proc_psfr_eval_help.stdout
+    assert "encircled" not in proc_psfr_eval_help.stdout.lower()
+
+    # Verify every documented `psfr {pretrain,train,eval,profile}` CLI invocation in fenced sh blocks
+    # of docs/specula-training-recipe.md parses cleanly against build_parser()!
     import shlex
 
     recipe_text = (repo_root / "docs" / "specula-training-recipe.md").read_text(encoding="utf-8")
     joined_lines: list[str] = []
+    in_sh_block = False
     acc = ""
     for raw_line in recipe_text.splitlines():
         stripped = raw_line.strip()
+        if stripped.startswith("```sh"):
+            in_sh_block = True
+            acc = ""
+            continue
+        if in_sh_block and stripped.startswith("```"):
+            if acc.strip():
+                joined_lines.append(acc.strip())
+            in_sh_block = False
+            acc = ""
+            continue
+        if not in_sh_block or not stripped or stripped.startswith("#"):
+            continue
         if stripped.endswith("\\"):
             acc += stripped[:-1] + " "
         else:
@@ -772,21 +852,27 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
 
     checked_cmds = 0
     for cmd_line in joined_lines:
-        if "ultimate_project psfr train " in cmd_line or "ultimate_project psfr profile " in cmd_line:
+        if any(
+            f"ultimate_project psfr {sub} " in cmd_line
+            for sub in ("pretrain", "train", "eval", "profile")
+        ):
             idx = cmd_line.index("ultimate_project ") + len("ultimate_project ")
-            raw_tail = cmd_line[idx:].rstrip("'")
+            raw_tail = cmd_line[idx:].rstrip("'").replace("$PITCH_M", "0.24757")
             tokens = shlex.split(raw_tail)
-            # Strip trailing --resume if testing fresh parse on non-existent tmp path, or point existing ckpt!
             test_tokens = list(tokens)
-            if "--checkpoint" in test_tokens:
+            if "--checkpoint" in test_tokens and test_tokens[1] in ("pretrain", "train"):
                 c_idx = test_tokens.index("--checkpoint") + 1
-                test_tokens[c_idx] = str(repo_root / "pyproject.toml") if "--resume" in test_tokens else str(repo_root / "nonexistent_doc_check.pt")
+                test_tokens[c_idx] = (
+                    str(repo_root / "pyproject.toml")
+                    if "--resume" in test_tokens
+                    else str(repo_root / "nonexistent_doc_check.pt")
+                )
             if "--branch-from" in test_tokens:
                 b_idx = test_tokens.index("--branch-from") + 1
                 test_tokens[b_idx] = str(repo_root / "dev.py")
             parse_args(test_tokens)
             checked_cmds += 1
-    assert checked_cmds >= 8
+    assert checked_cmds >= 17
 
     console_script = Path(sys.executable).parent / "ultimate-project"
     if console_script.exists():

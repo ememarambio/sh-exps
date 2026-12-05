@@ -1,0 +1,1443 @@
+"""Wing- and super-Nyquist spatial-frequency wide-field PSF evaluator (``psfr eval``)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from ultimate_project.data.specula import (
+    batch_tensor,
+    exposure_bands_nm,
+    exposure_frames,
+    exposure_readings,
+    exposure_run_id,
+    read_supervised_exposures,
+    streaming_mean_psf_baseline,
+)
+from ultimate_project.models import (
+    ExposureConfig,
+    PSFReconstructionTransformer,
+    TelemetryAdapter,
+)
+from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
+from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
+from ultimate_project.training.distributed import (
+    cleanup_distributed,
+    is_main_process,
+    setup_distributed,
+)
+from ultimate_project.training.psfr_losses import normalize_psf_stamps
+
+RADIAL_ZONES: tuple[str, str, str] = ("core", "ao_control", "super_nyquist_wings")
+FIELD_ZONES: tuple[str, str, str, str, str] = (
+    "all",
+    "on_axis",
+    "off_axis",
+    "inner_field",
+    "outer_field",
+)
+BAND_NAMES: tuple[str, str] = ("J", "K")
+RADIAL_SIGNIFICANCE_FACTOR: float = 10.0  # 10 * eps == 1e-11 annular signal floor
+
+
+@dataclass(frozen=True)
+class StampGridGeometry:
+    """Precomputed focal-plane radial and Fourier-MTF binning matrices on an ``[S, S]`` stamp."""
+
+    stamp: int
+    pupil_diameter_px: int
+    fft_size: int
+    patch_grid: int
+    core_radius_lam_d: float
+    nyquist_radius_lam_d: float
+    scale_lam_d_per_px: float
+    xs_px: np.ndarray                 # [S]
+    ys_px: np.ndarray                 # [S]
+    r_lam_d: np.ndarray               # [S, S]
+    mask_core: np.ndarray             # [S, S] bool
+    mask_ao: np.ndarray               # [S, S] bool
+    mask_wings: np.ndarray            # [S, S] bool
+    radial_edges_lam_d: np.ndarray    # [B_rad, 2]
+    radial_centers_lam_d: np.ndarray  # [B_rad]
+    radial_zones: tuple[str, ...]     # length B_rad
+    radial_proj: np.ndarray           # [S*S, B_rad] column-normalized annular indicator
+    u_norm: np.ndarray                # [S, S] normalized optical frequency u / (D / lambda)
+    mtf_edges_u_norm: np.ndarray      # [B_mtf, 2]
+    mtf_centers_u_norm: np.ndarray    # [B_mtf]
+    mtf_passband_mask: np.ndarray     # [B_mtf] bool (True on 0 < u_norm <= 1.0)
+    mtf_proj: np.ndarray              # [S*S, B_mtf] column-normalized MTF indicator
+    beyond_cutoff_mask: np.ndarray    # [S, S] bool (u_norm > 1.0)
+
+
+def _build_non_straddling_radial_edges(
+    core_hi: float,
+    ao_hi: float,
+    r_max: float,
+) -> list[tuple[float, float, str]]:
+    """Build ~1.0 lambda/D annular edges with exact knots at ``core_hi`` and ``ao_hi``."""
+    bins: list[tuple[float, float, str]] = []
+
+    core_top = min(core_hi, r_max)
+    prev = 0.0
+    for edge in range(1, int(math.ceil(core_top))):
+        if float(edge) < core_top - 1e-9:
+            bins.append((prev, float(edge), "core"))
+            prev = float(edge)
+    if core_top >= prev:
+        bins.append((prev, core_top, "core"))
+
+    if ao_hi > core_hi and r_max > core_hi:
+        ao_top = min(ao_hi, r_max)
+        prev = core_hi
+        first_int = int(math.floor(core_hi)) + 1
+        for edge in range(first_int, int(math.ceil(ao_top))):
+            if prev + 1e-9 < float(edge) < ao_top - 1e-9:
+                bins.append((prev, float(edge), "ao_control"))
+                prev = float(edge)
+        if ao_top > prev + 1e-12:
+            bins.append((prev, ao_top, "ao_control"))
+
+    wing_lo = max(core_hi, ao_hi)
+    if r_max > wing_lo + 1e-12:
+        prev = wing_lo
+        first_int = int(math.floor(wing_lo)) + 1
+        top_int = int(math.ceil(r_max + 1e-9))
+        for edge in range(first_int, top_int + 1):
+            hi = float(edge)
+            if hi > prev + 1e-12:
+                bins.append((prev, hi, "super_nyquist_wings"))
+                prev = hi
+                if prev >= r_max:
+                    break
+        if prev < r_max:
+            bins.append((prev, r_max + 1e-9, "super_nyquist_wings"))
+
+    return bins
+
+
+def build_stamp_grid_geometry(
+    stamp: int = 128,
+    *,
+    pupil_diameter_px: int = 256,
+    fft_size: int = 512,
+    patch_grid: int = 32,
+    core_radius_lam_d: float = 2.44,
+    num_mtf_bins: int = 16,
+) -> StampGridGeometry:
+    """Precompute exact focal-plane radial and MTF binning geometry on an ``[S, S]`` stamp."""
+    if stamp < 2 or pupil_diameter_px < 1 or fft_size < 1 or patch_grid < 1 or num_mtf_bins < 1:
+        raise ValueError("stamp >= 2 and positive optical dimensions are required")
+    if not math.isfinite(core_radius_lam_d) or core_radius_lam_d <= 0.0:
+        raise ValueError("core_radius_lam_d must be finite and positive")
+
+    scale_lam_d = float(pupil_diameter_px) / float(fft_size)
+    nyquist_lam_d = 0.5 * float(patch_grid)
+    center = float(stamp // 2)
+    xs_px = np.arange(stamp, dtype=np.float64) - center
+    ys_px = np.arange(stamp, dtype=np.float64) - center
+    r_lam_d = np.hypot(xs_px[None, :], ys_px[:, None]) * scale_lam_d
+
+    mask_core = r_lam_d <= core_radius_lam_d
+    mask_ao = (r_lam_d > core_radius_lam_d) & (r_lam_d <= nyquist_lam_d)
+    mask_wings = r_lam_d > max(core_radius_lam_d, nyquist_lam_d)
+
+    raw_rad_bins = _build_non_straddling_radial_edges(
+        core_radius_lam_d,
+        nyquist_lam_d,
+        float(r_lam_d.max()),
+    )
+    r_flat = r_lam_d.reshape(-1)
+    rad_edges: list[tuple[float, float]] = []
+    rad_centers: list[float] = []
+    rad_zones: list[str] = []
+    rad_cols: list[np.ndarray] = []
+
+    for idx, (lo, hi, zone) in enumerate(raw_rad_bins):
+        in_bin = (r_flat >= lo) & (r_flat <= hi) if idx == 0 else (r_flat > lo) & (r_flat <= hi)
+        cnt = int(in_bin.sum())
+        if cnt == 0:
+            continue
+        rad_edges.append((lo, hi))
+        rad_centers.append(float(r_flat[in_bin].mean()))
+        rad_zones.append(zone)
+        rad_cols.append(in_bin.astype(np.float64) / float(cnt))
+
+    radial_proj = (
+        np.stack(rad_cols, axis=-1)
+        if rad_cols
+        else np.zeros((stamp * stamp, 0), dtype=np.float64)
+    )
+
+    ky = np.fft.fftshift(np.fft.fftfreq(stamp)) * float(stamp)
+    kx = np.fft.fftshift(np.fft.fftfreq(stamp)) * float(stamp)
+    kr = np.hypot(kx[None, :], ky[:, None])
+    u_norm = kr * float(fft_size) / float(stamp * pupil_diameter_px)
+    u_flat = u_norm.reshape(-1)
+
+    cutoff = 1.0 + 1e-12
+    pass_edges = np.linspace(0.0, 1.0, num_mtf_bins + 1, dtype=np.float64)
+    pass_knots = [float(pass_edges[i]) for i in range(num_mtf_bins)] + [cutoff]
+    raw_mtf_bins: list[tuple[float, float, float, float, bool]] = [
+        (float(pass_edges[i]), float(pass_edges[i + 1]), pass_knots[i], pass_knots[i + 1], True)
+        for i in range(num_mtf_bins)
+    ]
+    u_max = float(u_norm.max())
+    du = 1.0 / float(num_mtf_bins)
+    if u_max > cutoff:
+        n_extra = int(math.ceil((u_max - 1.0) / du))
+        prev_knot = cutoff
+        for j in range(n_extra):
+            lo_nom = 1.0 + j * du
+            hi_nom = 1.0 + (j + 1) * du
+            next_knot = max(hi_nom, u_max + 1e-9) if j == n_extra - 1 else hi_nom
+            if next_knot > prev_knot:
+                raw_mtf_bins.append((lo_nom, hi_nom, prev_knot, next_knot, False))
+                prev_knot = next_knot
+
+    mtf_edges: list[tuple[float, float]] = []
+    mtf_centers: list[float] = []
+    mtf_passband: list[bool] = []
+    mtf_cols: list[np.ndarray] = []
+    for lo_nom, hi_nom, knot_lo, knot_hi, is_pass in raw_mtf_bins:
+        # Half-open (knot_lo, knot_hi] excludes DC (u_norm == 0) and guarantees disjoint bins!
+        in_bin = (u_flat > knot_lo) & (u_flat <= knot_hi)
+        cnt = int(in_bin.sum())
+        if cnt == 0:
+            continue
+        mtf_edges.append((lo_nom, hi_nom))
+        mtf_centers.append(float(u_flat[in_bin].mean()))
+        mtf_passband.append(is_pass)
+        mtf_cols.append(in_bin.astype(np.float64) / float(cnt))
+
+    mtf_proj = (
+        np.stack(mtf_cols, axis=-1)
+        if mtf_cols
+        else np.zeros((stamp * stamp, 0), dtype=np.float64)
+    )
+    beyond_cutoff_mask = u_norm > cutoff
+
+    return StampGridGeometry(
+        stamp=stamp,
+        pupil_diameter_px=pupil_diameter_px,
+        fft_size=fft_size,
+        patch_grid=patch_grid,
+        core_radius_lam_d=core_radius_lam_d,
+        nyquist_radius_lam_d=nyquist_lam_d,
+        scale_lam_d_per_px=scale_lam_d,
+        xs_px=xs_px,
+        ys_px=ys_px,
+        r_lam_d=r_lam_d,
+        mask_core=mask_core,
+        mask_ao=mask_ao,
+        mask_wings=mask_wings,
+        radial_edges_lam_d=np.asarray(rad_edges, dtype=np.float64),
+        radial_centers_lam_d=np.asarray(rad_centers, dtype=np.float64),
+        radial_zones=tuple(rad_zones),
+        radial_proj=radial_proj,
+        u_norm=u_norm,
+        mtf_edges_u_norm=np.asarray(mtf_edges, dtype=np.float64),
+        mtf_centers_u_norm=np.asarray(mtf_centers, dtype=np.float64),
+        mtf_passband_mask=np.asarray(mtf_passband, dtype=bool),
+        mtf_proj=mtf_proj,
+        beyond_cutoff_mask=beyond_cutoff_mask,
+    )
+
+
+def analytical_pixel_scale_mas(
+    wavelength_nm: float,
+    *,
+    pupil_diameter_px: int = 256,
+    fft_size: int = 512,
+    diameter_m: float = SUBARU_DIAMETER_M,
+) -> float:
+    """Compute focal pixel scale in milliarcseconds from ``(D_pupil_px / N_FFT) * (lambda / D)``."""
+    if not (math.isfinite(wavelength_nm) and wavelength_nm > 0.0):
+        raise ValueError("wavelength_nm must be finite and positive")
+    if not (math.isfinite(diameter_m) and diameter_m > 0.0):
+        raise ValueError("diameter_m must be finite and positive")
+    if pupil_diameter_px < 1 or fft_size < 1:
+        raise ValueError("pupil_diameter_px and fft_size must be positive")
+    rad_per_px = (float(pupil_diameter_px) / float(fft_size)) * (wavelength_nm * 1e-9 / float(diameter_m))
+    return float(rad_per_px * (180.0 * 3600.0 * 1000.0 / math.pi))
+
+
+def resolve_exposure_pixel_scales_mas(
+    directory: Path | str,
+    bands_nm: tuple[float, float] = (1250.0, 2200.0),
+    *,
+    pupil_diameter_px: int = 256,
+    fft_size: int = 512,
+    diameter_m: float = SUBARU_DIAMETER_M,
+) -> tuple[float, float]:
+    """Read ``(j_mas, k_mas)`` from ``meta.json['pixel_scale_mas']`` with ``0.5 * lambda / D`` fallback."""
+    exp_dir = Path(directory)
+    meta_path = exp_dir / "meta.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        raw = meta.get("pixel_scale_mas") if isinstance(meta, dict) else None
+        if raw is not None:
+            if isinstance(raw, Mapping):
+                lowered = {str(k).lower(): v for k, v in raw.items()}
+                if "j" in lowered and "k" in lowered:
+                    pair = (lowered["j"], lowered["k"])
+                elif "psf_j" in lowered and "psf_k" in lowered:
+                    pair = (lowered["psf_j"], lowered["psf_k"])
+                else:
+                    raise ValueError(f"Expected J and K keys in meta.json pixel_scale_mas in {exp_dir}")
+            elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+                pair = (raw[0], raw[1])
+            else:
+                raise ValueError(f"Unsupported meta.json pixel_scale_mas={raw!r} in {exp_dir}")
+            if any(isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0.0 for v in pair):
+                raise ValueError(f"Nonpositive or invalid pixel_scale_mas={raw!r} in {exp_dir}")
+            return (float(pair[0]), float(pair[1]))
+
+    return (
+        analytical_pixel_scale_mas(
+            bands_nm[0],
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+            diameter_m=diameter_m,
+        ),
+        analytical_pixel_scale_mas(
+            bands_nm[1],
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+            diameter_m=diameter_m,
+        ),
+    )
+
+
+def evaluate_phase_window(
+    pred_phase: torch.Tensor | np.ndarray,
+    target_phase: torch.Tensor | np.ndarray,
+    pupil: torch.Tensor | np.ndarray,
+) -> dict[str, float]:
+    """Compute per-frame piston-removed phase RMS and signed piston drift in 1250 nm radians (float64)."""
+    pred_np = pred_phase.detach().cpu().numpy() if torch.is_tensor(pred_phase) else np.asarray(pred_phase)
+    targ_np = target_phase.detach().cpu().numpy() if torch.is_tensor(target_phase) else np.asarray(target_phase)
+    pupil_np = pupil.detach().cpu().numpy() if torch.is_tensor(pupil) else np.asarray(pupil)
+
+    if pred_np.ndim == 4 and pred_np.shape[0] == 1:
+        pred_np = pred_np[0]
+    if targ_np.ndim == 4 and targ_np.shape[0] == 1:
+        targ_np = targ_np[0]
+
+    if pupil_np.ndim != 2 or not (pupil_np > 0).any():
+        raise ValueError("Expected 2D pupil with illuminated pixels")
+    if pred_np.ndim != 3 or pred_np.shape != targ_np.shape or pred_np.shape[1:] != pupil_np.shape or len(pred_np) < 1:
+        raise ValueError("Predicted and target phase sequences must have matching [T, H, W] shapes")
+
+    illum = pupil_np > 0
+    pred_i = np.asarray(pred_np[:, illum], dtype=np.float64)
+    targ_i = np.asarray(targ_np[:, illum], dtype=np.float64)
+    if not (np.isfinite(pred_i).all() and np.isfinite(targ_i).all()):
+        raise ValueError("Nonfinite phase values over illuminated pupil")
+
+    pred_piston = pred_i.mean(axis=-1, keepdims=True)
+    targ_zero = targ_i - targ_i.mean(axis=-1, keepdims=True)
+    pred_zero = pred_i - pred_piston
+
+    per_frame_rms = np.sqrt(np.mean((pred_zero - targ_zero) ** 2, axis=-1))
+    return {
+        "phase_rms_rad": float(np.mean(per_frame_rms)),
+        "signed_piston_rad": float(np.mean(pred_piston)),
+        "abs_piston_rad": float(np.mean(np.abs(pred_piston))),
+    }
+
+
+def _quadrupole_moments_batch(
+    shapes: np.ndarray,
+    cx_px: np.ndarray,
+    cy_px: np.ndarray,
+    geom: StampGridGeometry,
+    *,
+    eps: float = 1e-12,
+) -> dict[str, np.ndarray]:
+    """Compute core-Gaussian (sigma=2.44 lam/D) and outer-wing (r > 2.44 lam/D) quadrupole moments."""
+    dx = (geom.xs_px[None, None, :] - cx_px[:, None, None]) * geom.scale_lam_d_per_px
+    dy = (geom.ys_px[None, :, None] - cy_px[:, None, None]) * geom.scale_lam_d_per_px
+    dx2 = dx * dx
+    dy2 = dy * dy
+    dxy = dx * dy
+    r2 = dx2 + dy2
+
+    core_r2_thresh = geom.core_radius_lam_d ** 2
+    w_core = np.exp(-0.5 * r2 / core_r2_thresh)
+    w_wing = (r2 > core_r2_thresh).astype(np.float64)
+
+    out: dict[str, np.ndarray] = {}
+    for prefix, weight in (("core", w_core), ("wing", w_wing)):
+        ws = weight * shapes
+        norm = ws.sum(axis=(-2, -1)) + eps
+        q_xx = (ws * dx2).sum(axis=(-2, -1)) / norm
+        q_yy = (ws * dy2).sum(axis=(-2, -1)) / norm
+        q_xy = (ws * dxy).sum(axis=(-2, -1)) / norm
+        size_r2 = q_xx + q_yy
+        e1 = (q_xx - q_yy) / (size_r2 + eps)
+        e2 = (2.0 * q_xy) / (size_r2 + eps)
+        out[f"{prefix}_e1"] = e1
+        out[f"{prefix}_e2"] = e2
+        out[f"{prefix}_r2"] = size_r2
+    return out
+
+
+def evaluate_psf_stamp_batch(
+    pred_stamps: torch.Tensor | np.ndarray,
+    target_stamps: torch.Tensor | np.ndarray,
+    *,
+    pixel_scales_mas: float | Sequence[float] | np.ndarray,
+    geometry: StampGridGeometry | None = None,
+    pupil_diameter_px: int = 256,
+    fft_size: int = 512,
+    patch_grid: int = 32,
+    core_radius_lam_d: float = 2.44,
+    flux_atol: float = 1e-4,
+    eps: float = 1e-12,
+    mtf_eps: float = 1e-6,
+    num_mtf_bins: int = 16,
+    chunk_size: int = 256,
+) -> dict[str, Any]:
+    """Evaluate 3-regime radial dex, 2D zone Hellinger, core/wing ellipticity, and radial MTF in float64."""
+    pred_arr = pred_stamps.detach().cpu().numpy() if torch.is_tensor(pred_stamps) else np.asarray(pred_stamps)
+    targ_arr = target_stamps.detach().cpu().numpy() if torch.is_tensor(target_stamps) else np.asarray(target_stamps)
+
+    squeeze_single = False
+    if pred_arr.ndim == 2 and targ_arr.ndim == 2:
+        pred_arr = pred_arr[None, :, :]
+        targ_arr = targ_arr[None, :, :]
+        squeeze_single = True
+
+    if (
+        pred_arr.ndim != 3
+        or pred_arr.shape != targ_arr.shape
+        or pred_arr.shape[1] != pred_arr.shape[2]
+        or pred_arr.shape[1] < 2
+    ):
+        raise ValueError("Expected matching [M, S, S] square predicted and target PSF stamps (S >= 2)")
+
+    m_total, stamp_side, _ = pred_arr.shape
+    geom = (
+        geometry
+        if geometry is not None
+        else build_stamp_grid_geometry(
+            stamp_side,
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+            patch_grid=patch_grid,
+            core_radius_lam_d=core_radius_lam_d,
+            num_mtf_bins=num_mtf_bins,
+        )
+    )
+    if geom.stamp != stamp_side:
+        raise ValueError(f"Geometry stamp={geom.stamp} disagrees with stamp shape {stamp_side}")
+
+    scales_mas = np.broadcast_to(np.asarray(pixel_scales_mas, dtype=np.float64), (m_total,)).copy()
+    if not np.isfinite(scales_mas).all() or (scales_mas <= 0.0).any():
+        raise ValueError("pixel_scales_mas must be finite and positive")
+
+    n_rad = geom.radial_proj.shape[1]
+    n_mtf = geom.mtf_proj.shape[1]
+    zone_col_masks = {
+        zone: np.array([z == zone for z in geom.radial_zones], dtype=bool)
+        for zone in RADIAL_ZONES
+    }
+    sig_floor = RADIAL_SIGNIFICANCE_FACTOR * eps
+
+    scalar_keys = (
+        "flux_pred",
+        "flux_true",
+        "flux_abs_error",
+        "flux_sq_error",
+        "centroid_error_mas",
+        "hellinger",
+        "hellinger_sq",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+        "hellinger_sq_core",
+        "hellinger_sq_ao_control",
+        "hellinger_sq_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "core_e1_pred",
+        "core_e2_pred",
+        "core_r2_pred",
+        "core_e1_true",
+        "core_e2_true",
+        "core_r2_true",
+        "core_ellipticity_error",
+        "core_r2_rel_error",
+        "wing_e1_pred",
+        "wing_e2_pred",
+        "wing_r2_pred",
+        "wing_e1_true",
+        "wing_e2_true",
+        "wing_r2_true",
+        "wing_ellipticity_error",
+        "wing_r2_rel_error",
+        "mtf_rel_error",
+        "mtf_beyond_cutoff_pred",
+        "mtf_beyond_cutoff_true",
+    )
+    scalars = {k: np.empty(m_total, dtype=np.float64) for k in scalar_keys}
+    radial_pred = np.empty((m_total, n_rad), dtype=np.float64)
+    radial_true = np.empty((m_total, n_rad), dtype=np.float64)
+    radial_dex = np.empty((m_total, n_rad), dtype=np.float64)
+    mtf_pred_rad = np.empty((m_total, n_mtf), dtype=np.float64)
+    mtf_true_rad = np.empty((m_total, n_mtf), dtype=np.float64)
+    mtf_rel_curve = np.empty((m_total, n_mtf), dtype=np.float64)
+
+    step = max(1, int(chunk_size))
+    for start in range(0, m_total, step):
+        stop = min(start + step, m_total)
+        sl = slice(start, stop)
+        pred_c = np.asarray(pred_arr[sl], dtype=np.float64)
+        targ_c = np.asarray(targ_arr[sl], dtype=np.float64)
+        if not np.isfinite(pred_c).all():
+            raise ValueError("Predicted PSF stamps contain nonfinite values")
+        if not np.isfinite(targ_c).all() or (targ_c < 0.0).any():
+            raise ValueError("Target PSF stamps must be finite and nonnegative")
+        pred_c = np.maximum(pred_c, 0.0)
+
+        f_pred = pred_c.sum(axis=(-2, -1))
+        f_true = targ_c.sum(axis=(-2, -1))
+        if (f_true > 1.0 + flux_atol).any():
+            raise ValueError("Target PSF stamp sum exceeds 1.0 + flux_atol; normalize by n_frames first")
+
+        scalars["flux_pred"][sl] = f_pred
+        scalars["flux_true"][sl] = f_true
+        scalars["flux_abs_error"][sl] = np.abs(f_pred - f_true)
+        scalars["flux_sq_error"][sl] = (f_pred - f_true) ** 2
+
+        p = np.where(f_pred[:, None, None] > eps, pred_c / np.maximum(f_pred[:, None, None], eps), 0.0)
+        q = np.where(f_true[:, None, None] > eps, targ_c / np.maximum(f_true[:, None, None], eps), 0.0)
+
+        px_c = np.where(f_pred > eps, (p * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)
+        py_c = np.where(f_pred > eps, (p * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)
+        qx_c = np.where(f_true > eps, (q * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)
+        qy_c = np.where(f_true > eps, (q * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)
+        scalars["centroid_error_mas"][sl] = np.hypot(px_c - qx_c, py_c - qy_c) * scales_mas[sl]
+
+        # 1. 1D radial profile & dex error on physical step-mean intensities.
+        i_pred_rad = pred_c.reshape(-1, stamp_side * stamp_side) @ geom.radial_proj
+        i_true_rad = targ_c.reshape(-1, stamp_side * stamp_side) @ geom.radial_proj
+        dex_bins = np.abs(np.log10((i_pred_rad + eps) / (i_true_rad + eps)))
+        radial_pred[sl] = i_pred_rad
+        radial_true[sl] = i_true_rad
+        radial_dex[sl] = dex_bins
+
+        for zone in RADIAL_ZONES:
+            z_mask = zone_col_masks[zone]
+            key = f"radial_dex_{zone}"
+            if not z_mask.any():
+                scalars[key][sl] = 0.0
+                continue
+            z_dex = dex_bins[:, z_mask]
+            z_true = i_true_rad[:, z_mask]
+            active = z_true > sig_floor
+            active_cnt = active.sum(axis=-1)
+            fallback_mean = z_dex.mean(axis=-1)
+            masked_mean = (z_dex * active).sum(axis=-1) / np.maximum(active_cnt, 1)
+            scalars[key][sl] = np.where(active_cnt > 0, masked_mean, fallback_mean)
+
+        # 2. 2D zone-partitioned Hellinger & core/wing quadrupole ellipticity.
+        h_density = 0.5 * (np.sqrt(p + eps) - np.sqrt(q + eps)) ** 2
+        h_sq_core = h_density[:, geom.mask_core].sum(axis=-1)
+        h_sq_ao = h_density[:, geom.mask_ao].sum(axis=-1)
+        h_sq_wings = h_density[:, geom.mask_wings].sum(axis=-1)
+        h_sq_tot = h_sq_core + h_sq_ao + h_sq_wings
+
+        scalars["hellinger_sq_core"][sl] = h_sq_core
+        scalars["hellinger_sq_ao_control"][sl] = h_sq_ao
+        scalars["hellinger_sq_super_nyquist_wings"][sl] = h_sq_wings
+        scalars["hellinger_sq"][sl] = h_sq_tot
+        scalars["hellinger_core"][sl] = np.sqrt(h_sq_core)
+        scalars["hellinger_ao_control"][sl] = np.sqrt(h_sq_ao)
+        scalars["hellinger_super_nyquist_wings"][sl] = np.sqrt(h_sq_wings)
+        scalars["hellinger"][sl] = np.sqrt(h_sq_tot)
+
+        qm_pred = _quadrupole_moments_batch(p, px_c, py_c, geom, eps=eps)
+        qm_true = _quadrupole_moments_batch(q, qx_c, qy_c, geom, eps=eps)
+        for prefix in ("core", "wing"):
+            scalars[f"{prefix}_e1_pred"][sl] = qm_pred[f"{prefix}_e1"]
+            scalars[f"{prefix}_e2_pred"][sl] = qm_pred[f"{prefix}_e2"]
+            scalars[f"{prefix}_r2_pred"][sl] = qm_pred[f"{prefix}_r2"]
+            scalars[f"{prefix}_e1_true"][sl] = qm_true[f"{prefix}_e1"]
+            scalars[f"{prefix}_e2_true"][sl] = qm_true[f"{prefix}_e2"]
+            scalars[f"{prefix}_r2_true"][sl] = qm_true[f"{prefix}_r2"]
+            scalars[f"{prefix}_ellipticity_error"][sl] = np.hypot(
+                qm_pred[f"{prefix}_e1"] - qm_true[f"{prefix}_e1"],
+                qm_pred[f"{prefix}_e2"] - qm_true[f"{prefix}_e2"],
+            )
+            scalars[f"{prefix}_r2_rel_error"][sl] = np.abs(
+                qm_pred[f"{prefix}_r2"] - qm_true[f"{prefix}_r2"]
+            ) / (qm_true[f"{prefix}_r2"] + mtf_eps)
+
+        # 3. Radial MTF relative error across u in (0, D / lambda] and diffraction cutoff audit.
+        mtf_p2d = np.abs(np.fft.fftshift(np.fft.fft2(p, axes=(-2, -1)), axes=(-2, -1)))
+        mtf_q2d = np.abs(np.fft.fftshift(np.fft.fft2(q, axes=(-2, -1)), axes=(-2, -1)))
+        mtf_p_rad = mtf_p2d.reshape(-1, stamp_side * stamp_side) @ geom.mtf_proj
+        mtf_q_rad = mtf_q2d.reshape(-1, stamp_side * stamp_side) @ geom.mtf_proj
+        rel_curve = np.abs(mtf_p_rad - mtf_q_rad) / (mtf_q_rad + mtf_eps)
+
+        mtf_pred_rad[sl] = mtf_p_rad
+        mtf_true_rad[sl] = mtf_q_rad
+        mtf_rel_curve[sl] = rel_curve
+        if geom.mtf_passband_mask.any():
+            scalars["mtf_rel_error"][sl] = rel_curve[:, geom.mtf_passband_mask].mean(axis=-1)
+        else:
+            scalars["mtf_rel_error"][sl] = 0.0
+
+        if geom.beyond_cutoff_mask.any():
+            scalars["mtf_beyond_cutoff_pred"][sl] = mtf_p2d[:, geom.beyond_cutoff_mask].max(axis=-1)
+            scalars["mtf_beyond_cutoff_true"][sl] = mtf_q2d[:, geom.beyond_cutoff_mask].max(axis=-1)
+        else:
+            scalars["mtf_beyond_cutoff_pred"][sl] = 0.0
+            scalars["mtf_beyond_cutoff_true"][sl] = 0.0
+
+    result: dict[str, Any] = {
+        "geometry": geom,
+        "radial_pred": radial_pred[0] if squeeze_single else radial_pred,
+        "radial_true": radial_true[0] if squeeze_single else radial_true,
+        "radial_dex": radial_dex[0] if squeeze_single else radial_dex,
+        "mtf_pred_radial": mtf_pred_rad[0] if squeeze_single else mtf_pred_rad,
+        "mtf_true_radial": mtf_true_rad[0] if squeeze_single else mtf_true_rad,
+        "mtf_rel_error_curve": mtf_rel_curve[0] if squeeze_single else mtf_rel_curve,
+    }
+    for k, arr in scalars.items():
+        result[k] = float(arr[0]) if squeeze_single else arr
+    return result
+
+
+def compute_stamp_wing_and_mtf_metrics(
+    pred_stamp: torch.Tensor | np.ndarray,
+    target_stamp: torch.Tensor | np.ndarray,
+    *,
+    pixel_scale_mas: float = 16.27262,
+    pupil_diameter_px: int = 256,
+    fft_size: int = 512,
+    patch_grid: int = 32,
+    core_radius_lam_d: float = 2.44,
+    flux_atol: float = 1e-4,
+    eps: float = 1e-12,
+    mtf_eps: float = 1e-6,
+    num_mtf_bins: int = 16,
+) -> dict[str, Any]:
+    """Single-stamp convenience wrapper around :func:`evaluate_psf_stamp_batch`."""
+    return evaluate_psf_stamp_batch(
+        pred_stamp,
+        target_stamp,
+        pixel_scales_mas=pixel_scale_mas,
+        pupil_diameter_px=pupil_diameter_px,
+        fft_size=fft_size,
+        patch_grid=patch_grid,
+        core_radius_lam_d=core_radius_lam_d,
+        flux_atol=flux_atol,
+        eps=eps,
+        mtf_eps=mtf_eps,
+        num_mtf_bins=num_mtf_bins,
+    )
+
+
+def _field_zone_masks(field_ids: np.ndarray, field_xy_arcsec: np.ndarray) -> dict[str, np.ndarray]:
+    radii = np.hypot(field_xy_arcsec[:, 0], field_xy_arcsec[:, 1])
+    on_axis = field_ids == -1
+    off_axis = ~on_axis
+    return {
+        "all": np.ones(len(field_ids), dtype=bool),
+        "on_axis": on_axis,
+        "off_axis": off_axis,
+        "inner_field": off_axis & (radii <= 7.5),
+        "outer_field": off_axis & (radii > 7.5),
+    }
+
+
+def _summarize_psf_slice(
+    metrics_cube: dict[str, np.ndarray],
+    mask_3d: np.ndarray,
+) -> dict[str, float | int | None]:
+    """Summarize ``[N_exp, N_fields, 2]`` PSF metric arrays over ``mask_3d``."""
+    count = int(mask_3d.sum())
+    if count == 0:
+        return {"count": 0}
+    summary: dict[str, float | int | None] = {"count": count}
+    mean_keys = (
+        "flux_abs_error",
+        "centroid_error_mas",
+        "hellinger",
+        "hellinger_sq",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+        "hellinger_sq_core",
+        "hellinger_sq_ao_control",
+        "hellinger_sq_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "core_e1_pred",
+        "core_e2_pred",
+        "core_r2_pred",
+        "core_e1_true",
+        "core_e2_true",
+        "core_r2_true",
+        "core_ellipticity_error",
+        "core_r2_rel_error",
+        "wing_e1_pred",
+        "wing_e2_pred",
+        "wing_r2_pred",
+        "wing_e1_true",
+        "wing_e2_true",
+        "wing_r2_true",
+        "wing_ellipticity_error",
+        "wing_r2_rel_error",
+        "mtf_rel_error",
+    )
+    for k in mean_keys:
+        summary[k] = float(np.mean(metrics_cube[k][mask_3d]))
+    summary["flux_rmse"] = float(np.sqrt(np.mean(metrics_cube["flux_sq_error"][mask_3d])))
+    summary["mtf_beyond_cutoff_pred"] = float(np.max(metrics_cube["mtf_beyond_cutoff_pred"][mask_3d]))
+    summary["mtf_beyond_cutoff_true"] = float(np.max(metrics_cube["mtf_beyond_cutoff_true"][mask_3d]))
+    return summary
+
+
+def _build_stratified_psf_report(
+    metrics_cube: dict[str, np.ndarray],
+    zone_masks_1d: dict[str, np.ndarray],
+    run_ids: list[str],
+    phase_per_exp: list[dict[str, float]] | None = None,
+) -> dict[str, Any]:
+    n_exp, n_fields, _ = metrics_cube["hellinger"].shape
+    full_mask = np.ones((n_exp, n_fields, 2), dtype=bool)
+    overall = _summarize_psf_slice(metrics_cube, full_mask)
+
+    by_band: dict[str, Any] = {}
+    for b_idx, b_name in enumerate(BAND_NAMES):
+        b_mask = np.zeros((n_exp, n_fields, 2), dtype=bool)
+        b_mask[:, :, b_idx] = True
+        by_band[b_name] = _summarize_psf_slice(metrics_cube, b_mask)
+
+    by_zone: dict[str, Any] = {}
+    for z_name in FIELD_ZONES:
+        z_mask = np.broadcast_to(zone_masks_1d[z_name][None, :, None], (n_exp, n_fields, 2))
+        by_zone[z_name] = _summarize_psf_slice(metrics_cube, z_mask)
+
+    by_band_and_zone: dict[str, dict[str, Any]] = {b_name: {} for b_name in BAND_NAMES}
+    for b_idx, b_name in enumerate(BAND_NAMES):
+        for z_name in FIELD_ZONES:
+            bz_mask = np.zeros((n_exp, n_fields, 2), dtype=bool)
+            bz_mask[:, zone_masks_1d[z_name], b_idx] = True
+            by_band_and_zone[b_name][z_name] = _summarize_psf_slice(metrics_cube, bz_mask)
+
+    unique_runs = sorted(set(run_ids))
+    runs_summary: dict[str, Any] = {}
+    run_hellinger: list[float] = []
+    run_wings_dex: list[float] = []
+    run_mtf_err: list[float] = []
+    run_phase_rms: list[float] = []
+
+    for rid in unique_runs:
+        exp_sel = np.array([r == rid for r in run_ids], dtype=bool)
+        r_mask = np.broadcast_to(exp_sel[:, None, None], (n_exp, n_fields, 2))
+        r_overall = _summarize_psf_slice(metrics_cube, r_mask)
+        r_bands: dict[str, Any] = {}
+        for b_idx, b_name in enumerate(BAND_NAMES):
+            rb_mask = np.zeros((n_exp, n_fields, 2), dtype=bool)
+            rb_mask[exp_sel, :, b_idx] = True
+            r_bands[b_name] = _summarize_psf_slice(metrics_cube, rb_mask)
+
+        entry: dict[str, Any] = {
+            "num_exposures": int(exp_sel.sum()),
+            "psf_overall": r_overall,
+            "by_band": r_bands,
+        }
+        if phase_per_exp is not None:
+            sel_phases = [phase_per_exp[i] for i, flag in enumerate(exp_sel.tolist()) if flag]
+            p_rms = float(np.mean([p["phase_rms_rad"] for p in sel_phases]))
+            entry["phase"] = {
+                "phase_rms_rad": p_rms,
+                "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in sel_phases])),
+                "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in sel_phases])),
+            }
+            run_phase_rms.append(p_rms)
+
+        runs_summary[rid] = entry
+        assert isinstance(r_overall["hellinger"], float)
+        assert isinstance(r_overall["radial_dex_super_nyquist_wings"], float)
+        assert isinstance(r_overall["mtf_rel_error"], float)
+        run_hellinger.append(r_overall["hellinger"])
+        run_wings_dex.append(r_overall["radial_dex_super_nyquist_wings"])
+        run_mtf_err.append(r_overall["mtf_rel_error"])
+
+    dispersion: dict[str, Any] = {
+        "num_runs": len(unique_runs),
+        "hellinger_mean": float(np.mean(run_hellinger)),
+        "hellinger_std": float(np.std(run_hellinger)),
+        "radial_dex_super_nyquist_wings_mean": float(np.mean(run_wings_dex)),
+        "radial_dex_super_nyquist_wings_std": float(np.std(run_wings_dex)),
+        "mtf_rel_error_mean": float(np.mean(run_mtf_err)),
+        "mtf_rel_error_std": float(np.std(run_mtf_err)),
+    }
+    if run_phase_rms:
+        dispersion["phase_rms_rad_mean"] = float(np.mean(run_phase_rms))
+        dispersion["phase_rms_rad_std"] = float(np.std(run_phase_rms))
+
+    report: dict[str, Any] = {
+        "psf": {
+            "overall": overall,
+            "by_band": by_band,
+            "by_zone": by_zone,
+            "by_band_and_zone": by_band_and_zone,
+        },
+        "by_run_id": {
+            "runs": runs_summary,
+            "dispersion": dispersion,
+        },
+    }
+    if phase_per_exp is not None:
+        report["phase"] = {
+            "phase_rms_rad": float(np.mean([p["phase_rms_rad"] for p in phase_per_exp])),
+            "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in phase_per_exp])),
+            "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in phase_per_exp])),
+        }
+    return report
+
+
+def _atomic_write_json(payload: Mapping[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_npz(arrays: Mapping[str, np.ndarray], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")
+    np.savez_compressed(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+def _load_eval_stamps_and_phase(
+    exp_dir: Path,
+    pupil_np: np.ndarray,
+    *,
+    flux_atol: float = 1e-4,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Load and validate pupil, residual_phase, field catalog, and step-mean [N_fields, 2, S, S] stamps."""
+    if not np.array_equal(np.load(exp_dir / "pupil.npy"), pupil_np):
+        raise ValueError(f"The registered pupil differs in {exp_dir}")
+
+    phase = np.array(np.load(exp_dir / "residual_phase.npy", mmap_mode="r"), dtype=np.float32, copy=True)
+    if phase.ndim != 3 or len(phase) < 1 or phase.shape[1:] != pupil_np.shape:
+        raise ValueError(f"Expected [T, {pupil_np.shape[0]}, {pupil_np.shape[1]}] residual_phase in {exp_dir}")
+    n_frames = int(len(phase))
+    meta_path = exp_dir / "meta.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Expected JSON object in {meta_path}")
+        if "n_frames" in meta and meta["n_frames"] is not None and int(meta["n_frames"]) != n_frames:
+            raise ValueError(f"meta.json n_frames={meta['n_frames']} disagrees with {n_frames} in {exp_dir}")
+        if "phase_wavelength_nm" in meta and meta["phase_wavelength_nm"] is not None:
+            wl = meta["phase_wavelength_nm"]
+            if isinstance(wl, bool) or not math.isclose(float(wl), 1250.0, rel_tol=0.0, abs_tol=1e-3):
+                raise ValueError(f"Expected residual_phase at 1250 nm in {exp_dir}, got {wl!r}")
+        if "phase_unit" in meta and meta["phase_unit"] is not None and meta["phase_unit"] != "rad":
+            raise ValueError(f"Expected residual_phase in 'rad' in {exp_dir}, got {meta['phase_unit']!r}")
+
+    field_ids = np.load(exp_dir / "field_ids.npy")
+    field_xy = np.load(exp_dir / "field_xy_arcsec.npy")
+    if field_ids.ndim != 1 or len(field_ids) < 1 or len(np.unique(field_ids)) != len(field_ids):
+        raise ValueError(f"Invalid field_ids in {exp_dir}")
+    on_axis_rows = np.flatnonzero(field_ids == -1)
+    if len(on_axis_rows) != 1:
+        raise ValueError(f"Expected exactly one field_id == -1 in {exp_dir}")
+    if field_xy.shape != (len(field_ids), 2) or not np.isfinite(field_xy).all():
+        raise ValueError(f"Invalid field_xy_arcsec in {exp_dir}")
+    if not np.allclose(field_xy[int(on_axis_rows[0])], 0.0, rtol=0.0, atol=1e-6):
+        raise ValueError(f"On-axis field must lie within 1e-6 arcsec of (0, 0) in {exp_dir}")
+
+    psf_j_mmap = np.load(exp_dir / "psf_j.npy", mmap_mode="r")
+    psf_k_mmap = np.load(exp_dir / "psf_k.npy", mmap_mode="r")
+    if (
+        psf_j_mmap.ndim != 3
+        or psf_k_mmap.shape != psf_j_mmap.shape
+        or psf_j_mmap.shape[0] != len(field_ids)
+        or psf_j_mmap.shape[1] != psf_j_mmap.shape[2]
+        or psf_j_mmap.shape[1] < 2
+    ):
+        raise ValueError(f"Invalid psf_j.npy / psf_k.npy shapes in {exp_dir}")
+
+    j_norm = normalize_psf_stamps(
+        torch.from_numpy(np.array(psf_j_mmap, dtype=np.float64, copy=True)),
+        n_frames=n_frames,
+        flux_atol=flux_atol,
+    ).numpy()
+    k_norm = normalize_psf_stamps(
+        torch.from_numpy(np.array(psf_k_mmap, dtype=np.float64, copy=True)),
+        n_frames=n_frames,
+        flux_atol=flux_atol,
+    ).numpy()
+    true_stamps = np.stack((j_norm, k_norm), axis=1)  # [N_fields, 2, S, S] float64
+    return phase, field_ids, field_xy, true_stamps, on_axis_rows, n_frames
+
+
+def run_psfr_eval(args: Any) -> dict[str, Any]:
+    """Run wide-field closed-loop PSF evaluation and/or standalone GT Fraunhofer propagation audit."""
+    checkpoint_arg = getattr(args, "checkpoint", None)
+    check_gt_prop = bool(getattr(args, "check_gt_propagation", False))
+    if checkpoint_arg is None and not check_gt_prop:
+        raise ValueError("psfr eval requires --checkpoint unless --check-gt-propagation is enabled")
+
+    raw_query_chunk = getattr(args, "query_chunk", 256)
+    if isinstance(raw_query_chunk, bool) or int(raw_query_chunk) < 1:
+        raise ValueError("query-chunk must be a positive integer")
+    query_chunk = int(raw_query_chunk)
+
+    cadence_s_arg = float(getattr(args, "cadence_s", 0.002))
+    if isinstance(getattr(args, "cadence_s", 0.002), bool) or not math.isfinite(cadence_s_arg) or cadence_s_arg <= 0.0:
+        raise ValueError("cadence-s must be finite and positive")
+
+    delay_steps_arg = int(getattr(args, "command_delay_steps", 1))
+    if isinstance(getattr(args, "command_delay_steps", 1), bool) or delay_steps_arg < 0:
+        raise ValueError("command-delay-steps must be nonnegative")
+
+    diameter_m = float(getattr(args, "diameter_m", SUBARU_DIAMETER_M))
+    if isinstance(getattr(args, "diameter_m", SUBARU_DIAMETER_M), bool) or not math.isfinite(diameter_m) or diameter_m <= 0.0:
+        raise ValueError("diameter-m must be finite and positive")
+
+    raw_patch_grid = getattr(args, "patch_grid", ExposureConfig().patch_grid)
+    if isinstance(raw_patch_grid, bool) or int(raw_patch_grid) < 1:
+        raise ValueError("patch-grid must be a positive integer")
+    patch_grid_arg = int(raw_patch_grid)
+
+    save_predictions = bool(getattr(args, "save_predictions", False))
+    manifest_path = Path(args.manifest)
+    output_dir = Path(getattr(args, "output_dir", "psfr_eval_results"))
+    checkpoint_path = Path(checkpoint_arg) if checkpoint_arg is not None else None
+    train_manifest_arg = getattr(args, "train_manifest", None)
+    train_manifest_path = Path(train_manifest_arg) if train_manifest_arg is not None else None
+
+    eval_records = read_supervised_exposures(manifest_path, reject_long_psf=False)
+    pupil_np = calibrated_amplitude(np.load(eval_records[0] / "pupil.npy")).numpy()
+
+    baseline_stamps: np.ndarray | None = None
+    baseline_field_ids: np.ndarray | None = None
+    baseline_field_xy: np.ndarray | None = None
+    if train_manifest_path is not None:
+        train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
+        for tr_dir in train_records:
+            if not np.array_equal(np.load(tr_dir / "pupil.npy"), pupil_np):
+                raise ValueError(f"Training baseline pupil in {tr_dir} differs from evaluation pupil")
+        baseline_stamps = streaming_mean_psf_baseline(train_records)
+        baseline_field_ids = np.load(train_records[0] / "field_ids.npy")
+        baseline_field_xy = np.load(train_records[0] / "field_xy_arcsec.npy")
+
+    distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
+    main_process = is_main_process(rank)
+    try:
+        model: PSFReconstructionTransformer | None = None
+        cfg: ExposureConfig
+        command_mode = "real"
+        cadence_s = cadence_s_arg
+        command_delay_steps = delay_steps_arg
+        telemetry_names: list[str] = []
+
+        if checkpoint_path is not None:
+            saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
+                raise ValueError(f"Checkpoint {checkpoint_path} is not a valid supervised PSFR checkpoint")
+            ckpt_pupil = saved["model"]["pupil"].cpu().numpy()
+            if not np.array_equal(ckpt_pupil, pupil_np):
+                raise ValueError("Evaluation manifest pupil differs from checkpoint pupil")
+            saved_settings = dict(saved["settings"])
+            cfg = ExposureConfig(**saved_settings["config"])
+            command_mode = str(saved_settings.get("command_mode", "real"))
+            cadence_s = float(saved_settings.get("cadence_s", cadence_s_arg))
+            command_delay_steps = int(saved_settings.get("command_delay_steps", delay_steps_arg))
+            telemetry_features = {
+                str(k): int(v) for k, v in dict(saved_settings.get("telemetry_features", {})).items()
+            }
+            telemetry_names = sorted(telemetry_features)
+            adapters = {
+                name: TelemetryAdapter(telemetry_features[name], cfg.dim)
+                for name in telemetry_names
+            }
+            model = PSFReconstructionTransformer(pupil_np, cfg, telemetry_adapters=adapters)
+            model.load_state_dict(saved["model"], strict=True)
+            model = model.to(device).eval()
+            del saved
+        else:
+            # Infer stamp & fft_size from exposure metadata; never read meta['grid_size'] as patch_grid
+            # because SPECULA meta['grid_size'] is the science-field PSF grid, not the SHWFS subaperture grid!
+            meta0_path = eval_records[0] / "meta.json"
+            meta0 = json.loads(meta0_path.read_text(encoding="utf-8")) if meta0_path.exists() else {}
+            psf0_shape = np.load(eval_records[0] / "psf_j.npy", mmap_mode="r").shape
+            stamp_side = int(meta0.get("stamp_size", psf0_shape[1]))
+            fft_side = int(meta0.get("full_psf_size", max(512, pupil_np.shape[0] * 2)))
+            grid_subap = patch_grid_arg
+            frame_side = 7 * grid_subap
+            cfg = ExposureConfig(
+                frame_size=frame_side,
+                patch_grid=grid_subap,
+                stamp=stamp_side,
+                fft_size=fft_side,
+            )
+
+        geom = build_stamp_grid_geometry(
+            cfg.stamp,
+            pupil_diameter_px=int(pupil_np.shape[0]),
+            fft_size=cfg.fft_size,
+            patch_grid=cfg.patch_grid,
+        )
+
+        if main_process and save_predictions and model is not None:
+            (output_dir / "predictions").mkdir(parents=True, exist_ok=True)
+        if distributed:
+            dist.barrier()
+
+        local_results: list[dict[str, Any]] = []
+        with torch.inference_mode():
+            for exp_idx in range(rank, len(eval_records), world_size):
+                exp_dir = eval_records[exp_idx]
+                phase_gt, field_ids, field_xy, true_stamps, on_axis_rows, _n_frames = _load_eval_stamps_and_phase(
+                    exp_dir,
+                    pupil_np,
+                )
+                on_axis_idx = int(on_axis_rows[0])
+                n_fields = len(field_ids)
+                bands_nm = exposure_bands_nm(exp_dir)
+                j_mas, k_mas = resolve_exposure_pixel_scales_mas(
+                    exp_dir,
+                    bands_nm,
+                    pupil_diameter_px=int(pupil_np.shape[0]),
+                    fft_size=cfg.fft_size,
+                    diameter_m=diameter_m,
+                )
+                scales_pair = np.broadcast_to(
+                    np.array([j_mas, k_mas], dtype=np.float64)[None, :],
+                    (n_fields, 2),
+                ).reshape(-1)
+                run_id = exposure_run_id(exp_dir) or exp_dir.name
+
+                item: dict[str, Any] = {
+                    "exp_idx": exp_idx,
+                    "exp_dir": str(exp_dir),
+                    "run_id": run_id,
+                    "field_ids": field_ids,
+                    "field_xy": field_xy,
+                    "bands_nm": bands_nm,
+                }
+
+                if model is not None:
+                    frames = exposure_frames(exp_dir, pupil_np, cadence_s).to(device)
+                    readings = exposure_readings(
+                        exp_dir,
+                        telemetry_names,
+                        cfg.modes,
+                        frames.shape[1],
+                        cadence_s=cadence_s,
+                        delay_steps=command_delay_steps,
+                    )
+                    commands = batch_tensor(readings.pop("dm")[0], device)
+                    if command_mode == "zero":
+                        commands = torch.zeros_like(commands)
+                    telemetry = {
+                        name: (batch_tensor(vals, device), batch_tensor(ts, device))
+                        for name, (vals, ts) in readings.items()
+                    }
+                    # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries in float32.
+                    memory = model.encode(frames, commands, telemetry=telemetry)
+                    phase_pred_t = model.decode_phase(memory).float()
+
+                    q_arr = np.empty((2 * n_fields, 3), dtype=np.float32)
+                    q_arr[0::2, :2] = field_xy
+                    q_arr[1::2, :2] = field_xy
+                    q_arr[0::2, 2] = float(bands_nm[0])
+                    q_arr[1::2, 2] = float(bands_nm[1])
+                    queries_t = torch.from_numpy(q_arr).unsqueeze(0).to(device)
+
+                    psf_chunks = [
+                        model.psf_decoder(memory, q_chunk).float()
+                        for q_chunk in queries_t.split(query_chunk, dim=1)
+                    ]
+                    psf_pred_np = (
+                        torch.cat(psf_chunks, dim=1)[0]
+                        .cpu()
+                        .numpy()
+                        .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
+                    )
+                    phase_pred_np = phase_pred_t[0].cpu().numpy()
+
+                    if save_predictions:
+                        pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_dir.name}.npz"
+                        _atomic_write_npz(
+                            {
+                                "psf_j": psf_pred_np[:, 0].astype(np.float32),
+                                "psf_k": psf_pred_np[:, 1].astype(np.float32),
+                                "phase_j_rad": phase_pred_np.astype(np.float32),
+                            },
+                            pred_out,
+                        )
+
+                    exp_zones = _field_zone_masks(field_ids, field_xy)
+                    item["phase_metrics"] = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
+                    item["model_psf"] = _pack_exposure_psf_metrics(
+                        evaluate_psf_stamp_batch(
+                            psf_pred_np.reshape(-1, cfg.stamp, cfg.stamp),
+                            true_stamps.reshape(-1, cfg.stamp, cfg.stamp),
+                            pixel_scales_mas=scales_pair,
+                            geometry=geom,
+                        ),
+                        n_fields,
+                        exp_zones,
+                    )
+
+                if baseline_stamps is not None:
+                    assert baseline_field_ids is not None and baseline_field_xy is not None
+                    if (
+                        not np.array_equal(field_ids, baseline_field_ids)
+                        or not np.allclose(field_xy, baseline_field_xy, rtol=0.0, atol=1e-6)
+                        or baseline_stamps.shape != true_stamps.shape
+                    ):
+                        raise ValueError(
+                            f"Field catalog or stamp shape in {exp_dir} disagrees with --train-manifest baseline"
+                        )
+                    exp_zones_base = _field_zone_masks(field_ids, field_xy)
+                    item["baseline_psf"] = _pack_exposure_psf_metrics(
+                        evaluate_psf_stamp_batch(
+                            baseline_stamps.reshape(-1, cfg.stamp, cfg.stamp),
+                            true_stamps.reshape(-1, cfg.stamp, cfg.stamp),
+                            pixel_scales_mas=scales_pair,
+                            geometry=geom,
+                        ),
+                        n_fields,
+                        exp_zones_base,
+                    )
+
+                if check_gt_prop:
+                    prop_dtype = torch.float32 if device.type == "mps" else torch.float64
+                    phase_prop_t = torch.from_numpy(phase_gt).unsqueeze(0).to(device=device, dtype=prop_dtype)
+                    pupil_prop_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
+                    prop_j = integrated_on_axis_psf(
+                        phase_prop_t,
+                        pupil_prop_t,
+                        torch.tensor([bands_nm[0]], device=device, dtype=prop_dtype),
+                        cfg,
+                    )[0].cpu().numpy()
+                    prop_k = integrated_on_axis_psf(
+                        phase_prop_t,
+                        pupil_prop_t,
+                        torch.tensor([bands_nm[1]], device=device, dtype=prop_dtype),
+                        cfg,
+                    )[0].cpu().numpy()
+                    prop_pair = np.stack((prop_j, prop_k), axis=0)
+                    true_on_axis_pair = true_stamps[on_axis_idx]  # [2, S, S]
+                    gt_batch = evaluate_psf_stamp_batch(
+                        prop_pair,
+                        true_on_axis_pair,
+                        pixel_scales_mas=np.array([j_mas, k_mas], dtype=np.float64),
+                        geometry=geom,
+                    )
+                    gt_batch.pop("geometry", None)
+                    item["gt_prop"] = gt_batch
+
+                local_results.append(item)
+
+        if distributed and dist.is_available() and dist.is_initialized():
+            gathered_lists: list[list[dict[str, Any]]] = [[] for _ in range(world_size)]
+            dist.all_gather_object(gathered_lists, local_results)
+            ordered = sorted(
+                (entry for sublist in gathered_lists for entry in sublist),
+                key=lambda d: int(d["exp_idx"]),
+            )
+        else:
+            ordered = sorted(local_results, key=lambda d: int(d["exp_idx"]))
+
+        ref_ids = ordered[0]["field_ids"]
+        ref_xy = ordered[0]["field_xy"]
+        ref_bands = ordered[0]["bands_nm"]
+        for entry in ordered[1:]:
+            if not np.array_equal(entry["field_ids"], ref_ids) or not np.allclose(
+                entry["field_xy"], ref_xy, rtol=0.0, atol=1e-6
+            ):
+                raise ValueError(f"Field grid mismatch across evaluated exposures in {entry['exp_dir']}")
+            if not np.allclose(entry["bands_nm"], ref_bands, rtol=0.0, atol=1e-6):
+                raise ValueError(f"Band wavelengths mismatch across evaluated exposures in {entry['exp_dir']}")
+
+        zone_masks_1d = _field_zone_masks(ref_ids, ref_xy)
+        run_ids = [str(entry["run_id"]) for entry in ordered]
+        exp_dirs = [str(entry["exp_dir"]) for entry in ordered]
+
+        summary: dict[str, Any] = {
+            "manifest": str(manifest_path.resolve()),
+            "num_exposures": len(ordered),
+            "checkpoint": str(checkpoint_path.resolve()) if checkpoint_path is not None else None,
+            "train_manifest": str(train_manifest_path.resolve()) if train_manifest_path is not None else None,
+            "check_gt_propagation": check_gt_prop,
+            "save_predictions": save_predictions and model is not None,
+            "optical_geometry": {
+                "stamp": geom.stamp,
+                "pupil_diameter_px": geom.pupil_diameter_px,
+                "fft_size": geom.fft_size,
+                "patch_grid": geom.patch_grid,
+                "core_radius_lam_d": geom.core_radius_lam_d,
+                "ao_nyquist_radius_lam_d": geom.nyquist_radius_lam_d,
+                "diameter_m": diameter_m,
+            },
+        }
+        npz_payload: dict[str, np.ndarray] = {
+            "exposure_dirs": np.asarray(exp_dirs),
+            "run_ids": np.asarray(run_ids),
+            "field_ids": np.asarray(ref_ids, dtype=np.int64),
+            "field_xy_arcsec": np.asarray(ref_xy, dtype=np.float32),
+            "bands_nm": np.asarray(ordered[0]["bands_nm"], dtype=np.float64),
+            "radial_bin_edges_lam_d": geom.radial_edges_lam_d,
+            "radial_bin_centers_lam_d": geom.radial_centers_lam_d,
+            "radial_bin_zones": np.asarray(geom.radial_zones),
+            "mtf_bin_edges_u_norm": geom.mtf_edges_u_norm,
+            "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm,
+            "mtf_passband_mask": geom.mtf_passband_mask,
+        }
+
+        npz_export_keys = (
+            "flux_pred",
+            "flux_abs_error",
+            "centroid_error_mas",
+            "hellinger",
+            "hellinger_core",
+            "hellinger_ao_control",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "core_e1_pred",
+            "core_e2_pred",
+            "core_r2_pred",
+            "core_ellipticity_error",
+            "wing_e1_pred",
+            "wing_e2_pred",
+            "wing_r2_pred",
+            "wing_ellipticity_error",
+            "mtf_rel_error",
+            "mtf_beyond_cutoff_pred",
+        )
+        target_export_source: dict[str, np.ndarray] | None = None
+
+        if model is not None:
+            phase_list = [entry["phase_metrics"] for entry in ordered]
+            model_cube, model_curves = _collate_psf_cubes(
+                [entry["model_psf"] for entry in ordered],
+            )
+            target_export_source = model_cube
+            model_report = _build_stratified_psf_report(
+                model_cube,
+                zone_masks_1d,
+                run_ids,
+                phase_per_exp=phase_list,
+            )
+            model_report["command_mode"] = command_mode
+            summary["model"] = model_report
+
+            npz_payload["phase_rms_rad"] = np.array([p["phase_rms_rad"] for p in phase_list], dtype=np.float64)
+            npz_payload["signed_piston_rad"] = np.array([p["signed_piston_rad"] for p in phase_list], dtype=np.float64)
+            npz_payload["abs_piston_rad"] = np.array([p["abs_piston_rad"] for p in phase_list], dtype=np.float64)
+            for k in npz_export_keys:
+                npz_payload[f"model_{k}"] = model_cube[k].astype(np.float32)
+            for k, arr in model_curves.items():
+                npz_payload[f"model_{k}"] = arr
+
+        if baseline_stamps is not None:
+            base_cube, base_curves = _collate_psf_cubes(
+                [entry["baseline_psf"] for entry in ordered],
+            )
+            if target_export_source is None:
+                target_export_source = base_cube
+            summary["baseline"] = _build_stratified_psf_report(
+                base_cube,
+                zone_masks_1d,
+                run_ids,
+                phase_per_exp=None,
+            )
+            for k in npz_export_keys:
+                npz_payload[f"baseline_{k}"] = base_cube[k].astype(np.float32)
+            for k, arr in base_curves.items():
+                npz_payload[f"baseline_{k}"] = arr
+
+        if target_export_source is not None:
+            for tk in (
+                "flux_true",
+                "core_e1_true",
+                "core_e2_true",
+                "core_r2_true",
+                "wing_e1_true",
+                "wing_e2_true",
+                "wing_r2_true",
+                "mtf_beyond_cutoff_true",
+            ):
+                npz_payload[f"target_{tk[:-5] if tk.endswith('_true') else tk}"] = (
+                    target_export_source[tk].astype(np.float32)
+                )
+
+        if check_gt_prop:
+            gt_report, gt_arrays = _summarize_gt_propagation(ordered, exp_dirs)
+            summary["gt_propagation"] = gt_report
+            npz_payload.update(gt_arrays)
+
+        if main_process:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_json(summary, output_dir / "summary.json")
+            _atomic_write_npz(npz_payload, output_dir / "metrics.npz")
+            print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+        if distributed:
+            dist.barrier()
+
+        return summary
+    finally:
+        cleanup_distributed(distributed)
+
+
+def _pack_exposure_psf_metrics(
+    batch: dict[str, Any],
+    n_fields: int,
+    zone_masks_1d: dict[str, np.ndarray],
+) -> dict[str, Any]:
+    """Reshape scalar metrics to ``[N_fields, 2]`` and pre-stratify 1D curves to ``[2, len(FIELD_ZONES), B]``."""
+    packed: dict[str, Any] = {}
+    for k, val in batch.items():
+        if k == "geometry":
+            continue
+        arr = np.asarray(val)
+        if arr.ndim == 1:
+            packed[k] = arr.reshape(n_fields, 2)
+        elif arr.ndim == 2:
+            per_field = arr.reshape(n_fields, 2, arr.shape[1])
+            n_bins = per_field.shape[-1]
+            strat = np.zeros((len(BAND_NAMES), len(FIELD_ZONES), n_bins), dtype=np.float64)
+            for b_idx in range(len(BAND_NAMES)):
+                for z_idx, z_name in enumerate(FIELD_ZONES):
+                    z_sel = zone_masks_1d[z_name]
+                    if z_sel.any():
+                        strat[b_idx, z_idx] = per_field[z_sel, b_idx, :].mean(axis=0)
+            packed[k] = strat
+    return packed
+
+
+def _collate_psf_cubes(
+    per_exp: list[dict[str, Any]],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Stack scalar ``[N_exp, N_fields, 2]`` cubes and average ``[2, len(FIELD_ZONES), B]`` curves over exposures."""
+    curve_keys = (
+        "radial_pred",
+        "radial_true",
+        "radial_dex",
+        "mtf_pred_radial",
+        "mtf_true_radial",
+        "mtf_rel_error_curve",
+    )
+    scalar_cubes: dict[str, np.ndarray] = {}
+    for k in per_exp[0]:
+        if k not in curve_keys:
+            scalar_cubes[k] = np.stack([d[k] for d in per_exp], axis=0)
+
+    curves_out: dict[str, np.ndarray] = {}
+    for ck in curve_keys:
+        curves_out[f"{ck}_by_band_zone"] = np.mean([d[ck] for d in per_exp], axis=0)
+    return scalar_cubes, curves_out
+
+
+def _summarize_gt_propagation(
+    ordered: list[dict[str, Any]],
+    exp_dirs: list[str],
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    gt_list = [entry["gt_prop"] for entry in ordered]
+    keys = (
+        "hellinger",
+        "hellinger_sq",
+        "flux_abs_error",
+        "flux_sq_error",
+        "centroid_error_mas",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "mtf_rel_error",
+        "mtf_beyond_cutoff_pred",
+    )
+    stacked = {k: np.stack([g[k] for g in gt_list], axis=0) for k in keys}  # [N_exp, 2]
+
+    def _agg(mask: np.ndarray) -> dict[str, float]:
+        return {
+            "hellinger": float(np.mean(stacked["hellinger"][mask])),
+            "hellinger_sq": float(np.mean(stacked["hellinger_sq"][mask])),
+            "flux_abs_error": float(np.mean(stacked["flux_abs_error"][mask])),
+            "flux_mse": float(np.mean(stacked["flux_sq_error"][mask])),
+            "centroid_error_mas": float(np.mean(stacked["centroid_error_mas"][mask])),
+            "radial_dex_core": float(np.mean(stacked["radial_dex_core"][mask])),
+            "radial_dex_ao_control": float(np.mean(stacked["radial_dex_ao_control"][mask])),
+            "radial_dex_super_nyquist_wings": float(
+                np.mean(stacked["radial_dex_super_nyquist_wings"][mask])
+            ),
+            "mtf_rel_error": float(np.mean(stacked["mtf_rel_error"][mask])),
+            "mtf_beyond_cutoff_pred": float(np.max(stacked["mtf_beyond_cutoff_pred"][mask])),
+        }
+
+    full = np.ones_like(stacked["hellinger"], dtype=bool)
+    by_band: dict[str, Any] = {}
+    for b_idx, b_name in enumerate(BAND_NAMES):
+        b_mask = np.zeros_like(full)
+        b_mask[:, b_idx] = True
+        by_band[b_name] = _agg(b_mask)
+
+    per_exposure = [
+        {
+            "exposure_dir": exp_dirs[i],
+            "J": {
+                "hellinger": float(stacked["hellinger"][i, 0]),
+                "flux_abs_error": float(stacked["flux_abs_error"][i, 0]),
+                "centroid_error_mas": float(stacked["centroid_error_mas"][i, 0]),
+            },
+            "K": {
+                "hellinger": float(stacked["hellinger"][i, 1]),
+                "flux_abs_error": float(stacked["flux_abs_error"][i, 1]),
+                "centroid_error_mas": float(stacked["centroid_error_mas"][i, 1]),
+            },
+        }
+        for i in range(len(ordered))
+    ]
+    report = {
+        "overall": _agg(full),
+        "by_band": by_band,
+        "per_exposure": per_exposure,
+    }
+    arrays = {
+        f"gt_prop_{k}": arr for k, arr in stacked.items()
+    }
+    arrays["gt_prop_radial_dex"] = np.stack([g["radial_dex"] for g in gt_list], axis=0)
+    arrays["gt_prop_mtf_pred_radial"] = np.stack([g["mtf_pred_radial"] for g in gt_list], axis=0)
+    arrays["gt_prop_mtf_true_radial"] = np.stack([g["mtf_true_radial"] for g in gt_list], axis=0)
+    return report, arrays
+
+
+__all__ = [
+    "BAND_NAMES",
+    "FIELD_ZONES",
+    "RADIAL_ZONES",
+    "StampGridGeometry",
+    "analytical_pixel_scale_mas",
+    "build_stamp_grid_geometry",
+    "compute_stamp_wing_and_mtf_metrics",
+    "evaluate_phase_window",
+    "evaluate_psf_stamp_batch",
+    "resolve_exposure_pixel_scales_mas",
+    "run_psfr_eval",
+]
