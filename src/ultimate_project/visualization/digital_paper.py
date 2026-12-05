@@ -1,0 +1,1781 @@
+"""Journal-native 7-figure PDF/PNG + 20 fps H.264 MP4 renderer and web-companion exporter.
+
+Consumes a portable ``probe_bundle/`` produced by ``ultimate-project psfr probes`` on CPU
+without requiring GPUs or raw ``SPECULA`` exposure cubes locally.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Callable, Mapping
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl_psfr_paper")
+
+import matplotlib  # noqa: E402
+
+matplotlib.use("Agg")
+
+import matplotlib.colors as mcolors  # noqa: E402
+from matplotlib.gridspec import GridSpec  # noqa: E402
+import matplotlib.patches as mpatches  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+from ultimate_project.visualization.psfr_probes import (
+    MODEL_DISPLAY_NAME,
+    SIMULATOR_DISPLAY_NAME,
+)
+
+JOURNAL_WIDTH_IN: float = 7.10
+DEFAULT_DPI: int = 300
+DEFAULT_FPS: int = 20
+
+# Locked Light Editorial Palette aligned with presentation/scripts/palette.py
+PALETTE: dict[str, str] = {
+    "bg": "#FFFFFF",
+    "panel": "#EFF1F2",
+    "panel_border": "#C1C9CE",
+    "divider": "#B5C4CB",
+    "ink": "#19272E",
+    "navy": "#193D51",
+    "muted": "#697276",
+    "spot": "#48B0DA",
+    "spot_soft": "#CDEAF5",
+    "dm": "#CF7970",
+    "dm_soft": "#F0CFC9",
+    "dm_dark": "#8F4841",
+    "reg": "#777D82",
+    "reg_soft": "#DEE2E5",
+    "global": "#A8D5CC",
+    "global_dark": "#2F5D55",
+    "omega": "#9E8AC7",
+    "omega_soft": "#EAE4F5",
+    "omega_dark": "#5B4685",
+    "query": "#F4D84F",
+    "query_soft": "#FDF5CD",
+    "query_dark": "#8A6D1B",
+    "masked": "#EDF1F3",
+    "outside_pupil": "#DCE2E6",
+}
+
+PAPER_FIGURE_STEMS: tuple[str, ...] = (
+    "fig01_exposure_cinema",
+    "fig02_whisker_weather",
+    "fig03_flowing_pupil_pca_omega",
+    "fig04_query_raycast_chromatic",
+    "fig05_science_subtraction",
+    "fig06_multimae_wind_tubes",
+    "fig07_wsd_frequency_waterfall",
+)
+
+
+def _paper_rc_context() -> matplotlib.rc_context:
+    return matplotlib.rc_context(
+        {
+            "font.family": "sans-serif",
+            "font.sans-serif": ["DejaVu Sans", "Helvetica Neue", "Arial"],
+            "mathtext.fontset": "dejavusans",
+            "font.size": 8.6,
+            "axes.titlesize": 9.0,
+            "axes.titleweight": "bold",
+            "axes.labelsize": 8.6,
+            "xtick.labelsize": 8.5,
+            "ytick.labelsize": 8.5,
+            "legend.fontsize": 8.5,
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+            "figure.facecolor": PALETTE["bg"],
+            "axes.facecolor": PALETTE["bg"],
+            "axes.edgecolor": PALETTE["ink"],
+            "axes.linewidth": 0.75,
+            "axes.labelcolor": PALETTE["ink"],
+            "xtick.color": PALETTE["ink"],
+            "ytick.color": PALETTE["ink"],
+            "text.color": PALETTE["ink"],
+            "savefig.facecolor": PALETTE["bg"],
+            "savefig.edgecolor": PALETTE["bg"],
+        }
+    )
+
+
+def _new_journal_fig(height_in: float, dpi: int) -> plt.Figure:
+    return plt.figure(figsize=(JOURNAL_WIDTH_IN, height_in), dpi=dpi, facecolor=PALETTE["bg"])
+
+
+def _draw_figure_header(
+    fig: plt.Figure,
+    title: str,
+    subtitle: str,
+    *,
+    is_preview: bool,
+) -> None:
+    fig.text(
+        0.020,
+        0.974,
+        title,
+        fontsize=9.2,
+        fontweight="bold",
+        color=PALETTE["ink"],
+        ha="left",
+        va="center",
+    )
+    fig.text(
+        0.020,
+        0.948,
+        subtitle,
+        fontsize=8.5,
+        color=PALETTE["navy"],
+        ha="left",
+        va="center",
+    )
+    if is_preview:
+        badge_ax = fig.add_axes([0.822, 0.945, 0.158, 0.040])
+        badge_ax.set_xlim(0.0, 1.0)
+        badge_ax.set_ylim(0.0, 1.0)
+        badge_ax.axis("off")
+        pill = mpatches.FancyBboxPatch(
+            (0.02, 0.08),
+            0.96,
+            0.84,
+            boxstyle="round,pad=0.0,rounding_size=0.22",
+            facecolor=PALETTE["query_soft"],
+            edgecolor=PALETTE["query_dark"],
+            linewidth=1.0,
+        )
+        badge_ax.add_patch(pill)
+        badge_ax.text(
+            0.50,
+            0.50,
+            "PREVIEW DATA",
+            fontsize=8.5,
+            fontweight="bold",
+            color=PALETTE["query_dark"],
+            ha="center",
+            va="center",
+        )
+
+    line_ax = fig.add_axes([0.020, 0.932, 0.960, 0.004])
+    line_ax.plot([0.0, 1.0], [0.5, 0.5], color=PALETTE["navy"], lw=1.15)
+    line_ax.set_xlim(0.0, 1.0)
+    line_ax.set_ylim(0.0, 1.0)
+    line_ax.axis("off")
+
+
+def _psf_log10(psf: np.ndarray, floor_dex: float = -4.0) -> np.ndarray:
+    arr = np.asarray(psf, dtype=np.float64)
+    peak = max(float(np.nanmax(arr)), 1e-12)
+    rel = np.clip(arr / peak, 10.0 ** floor_dex, 1.0)
+    return np.log10(rel)
+
+
+def _ensure_even_rgb(frame: np.ndarray) -> np.ndarray:
+    """Guarantee ``H % 2 == 0`` and ``W % 2 == 0`` uint8 RGB frame for ``yuv420p`` H.264 compatibility."""
+    rgb = np.asarray(frame, dtype=np.uint8)
+    if rgb.ndim == 3 and rgb.shape[2] == 4:
+        rgb = rgb[:, :, :3]
+    h, w, _ = rgb.shape
+    pad_h = h % 2
+    pad_w = w % 2
+    if pad_h or pad_w:
+        rgb = np.pad(rgb, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
+def _fig_to_rgb(fig: plt.Figure) -> np.ndarray:
+    fig.canvas.draw()
+    rgba = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8)
+    return _ensure_even_rgb(rgba[:, :, :3])
+
+
+def _save_static_twins(fig: plt.Figure, output_dir: Path, stem: str, dpi: int) -> tuple[Path, Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = output_dir / f"{stem}.pdf"
+    png_path = output_dir / f"{stem}.png"
+    tmp_pdf = output_dir / f"{stem}.{os.getpid()}.tmp.pdf"
+    tmp_png = output_dir / f"{stem}.{os.getpid()}.tmp.png"
+    fig.savefig(tmp_pdf, format="pdf", dpi=dpi, bbox_inches=None, facecolor=PALETTE["bg"])
+    fig.savefig(tmp_png, format="png", dpi=dpi, bbox_inches=None, facecolor=PALETTE["bg"])
+    os.replace(tmp_pdf, pdf_path)
+    os.replace(tmp_png, png_path)
+    return pdf_path, png_path
+
+
+def _resolve_ffmpeg_exe() -> str | None:
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+
+        if imageio_ffmpeg is None:
+            return None
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return str(exe)
+    except Exception:
+        return None
+    return None
+
+
+def _encode_animation(
+    frames_rgb: list[np.ndarray],
+    output_dir: Path,
+    stem: str,
+    *,
+    fps: int = DEFAULT_FPS,
+) -> dict[str, Any]:
+    """Encode 20 fps yuv420p H.264 ``.mp4`` via ``imageio-ffmpeg``, or animated ``.webp``/``.gif`` fallback."""
+    if not frames_rgb:
+        raise ValueError(f"No animation frames generated for {stem}")
+    even_frames = [_ensure_even_rgb(f) for f in frames_rgb]
+    h_px, w_px, _ = even_frames[0].shape
+    assert h_px % 2 == 0 and w_px % 2 == 0
+
+    ffmpeg_exe = _resolve_ffmpeg_exe()
+    if ffmpeg_exe is not None:
+        mp4_path = output_dir / f"{stem}.mp4"
+        tmp_mp4 = output_dir / f"{stem}.{os.getpid()}.tmp.mp4"
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-s",
+            f"{w_px}x{h_px}",
+            "-pix_fmt",
+            "rgb24",
+            "-r",
+            str(fps),
+            "-i",
+            "-",
+            "-an",
+            "-vcodec",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "18",
+            "-preset",
+            "fast",
+            "-movflags",
+            "+faststart",
+            str(tmp_mp4),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        raw_video = b"".join(frm.tobytes() for frm in even_frames)
+        _out, err = proc.communicate(input=raw_video)
+        if proc.returncode != 0:
+            tmp_mp4.unlink(missing_ok=True)
+            raise RuntimeError(f"FFmpeg encoding failed for {stem}: {err.decode('utf-8', errors='replace')}")
+        os.replace(tmp_mp4, mp4_path)
+        return {
+            "path": str(mp4_path),
+            "format": "mp4",
+            "codec": "h264_yuv420p",
+            "fps": fps,
+            "width_px": w_px,
+            "height_px": h_px,
+            "num_frames": len(even_frames),
+        }
+
+    from PIL import Image
+
+    pil_frames = [Image.fromarray(f, mode="RGB") for f in even_frames]
+    duration_ms = max(1, int(round(1000.0 / float(fps))))
+    webp_path = output_dir / f"{stem}.webp"
+    tmp_webp = output_dir / f"{stem}.{os.getpid()}.tmp.webp"
+    try:
+        pil_frames[0].save(
+            tmp_webp,
+            format="WEBP",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=0,
+            quality=88,
+        )
+        os.replace(tmp_webp, webp_path)
+        return {
+            "path": str(webp_path),
+            "format": "webp",
+            "codec": "pillow_animated_webp",
+            "fps": fps,
+            "width_px": w_px,
+            "height_px": h_px,
+            "num_frames": len(even_frames),
+        }
+    except Exception:
+        tmp_webp.unlink(missing_ok=True)
+        gif_path = output_dir / f"{stem}.gif"
+        tmp_gif = output_dir / f"{stem}.{os.getpid()}.tmp.gif"
+        pil_frames[0].save(
+            tmp_gif,
+            format="GIF",
+            save_all=True,
+            append_images=pil_frames[1:],
+            duration=duration_ms,
+            loop=0,
+        )
+        os.replace(tmp_gif, gif_path)
+        return {
+            "path": str(gif_path),
+            "format": "gif",
+            "codec": "pillow_animated_gif",
+            "fps": fps,
+            "width_px": w_px,
+            "height_px": h_px,
+            "num_frames": len(even_frames),
+        }
+
+
+def _render_fig01_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    frame_slot: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.20, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    t_ms_arr = data["time_ms"]
+    t_ms = float(t_ms_arr[frame_slot])
+    t_end_ms = float(data["full_time_ms"][-1])
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — 0.2 s Exposure Cinema",
+        f"{SIMULATOR_DISPLAY_NAME} Telemetry  |  t = {t_ms:5.1f} / {t_end_ms:.0f} ms",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(1, 4, figure=fig, left=0.040, right=0.960, top=0.885, bottom=0.570, wspace=0.18)
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.092, right=0.975, top=0.445, bottom=0.145, wspace=0.34)
+
+    pupil = data["pupil"].astype(np.float32)
+    illum = pupil > 0
+    sh_frame = data["shwfs_frames_electrons"][frame_slot].astype(np.float32)
+    ph_true = data["phase_true_j_rad"][frame_slot].astype(np.float32).copy()
+    ph_pred = data["phase_pred_j_rad"][frame_slot].astype(np.float32).copy()
+    ph_diff = (ph_pred - ph_true).copy()
+    ph_true[~illum] = np.nan
+    ph_pred[~illum] = np.nan
+    ph_diff[~illum] = np.nan
+
+    ph_lim = max(
+        0.5,
+        float(np.nanpercentile(np.abs(data["phase_true_j_rad"][:, illum].astype(np.float32)), 98.5)),
+    )
+    diff_lim = max(
+        0.2,
+        float(
+            np.nanpercentile(
+                np.abs((data["phase_pred_j_rad"] - data["phase_true_j_rad"])[:, illum].astype(np.float32)),
+                98.5,
+            )
+        ),
+    )
+
+    # Top-1: SHWFS electrons (700 nm)
+    ax_sh = fig.add_subplot(gs_top[0, 0])
+    sh_disp = np.arcsinh(np.maximum(sh_frame, 0.0) / 10.0)
+    sh_max = max(float(np.percentile(sh_disp, 99.5)), 1.0)
+    im_sh = ax_sh.imshow(sh_disp, cmap="Blues_r", vmin=0.0, vmax=sh_max, origin="lower", interpolation="nearest")
+    ax_sh.set_title("SHWFS (700 nm)", pad=5)
+    ax_sh.set_xticks([])
+    ax_sh.set_yticks([])
+    cb_sh = fig.colorbar(im_sh, ax=ax_sh, orientation="horizontal", pad=0.05, fraction=0.055)
+    cb_sh.set_ticks([0.0, sh_max])
+    cb_sh.set_ticklabels(["0", f"{int(round(math.sinh(sh_max) * 10.0))} e⁻"])
+
+    # Top-2 & Top-3: Target & Predicted J-band phase sharing one clean centered colorbar
+    cmap_ph = matplotlib.colormaps["viridis"].with_extremes(bad=PALETTE["outside_pupil"])
+    ax_pt = fig.add_subplot(gs_top[0, 1])
+    im_pt = ax_pt.imshow(ph_true, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower")
+    ax_pt.set_title(rf"{SIMULATOR_DISPLAY_NAME} $\phi_J$ (rad)", pad=5)
+    ax_pt.set_xticks([])
+    ax_pt.set_yticks([])
+
+    ax_pp = fig.add_subplot(gs_top[0, 2])
+    ax_pp.imshow(ph_pred, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower")
+    ax_pp.set_title(r"Transformer $\phi_J$ (rad)", pad=5)
+    ax_pp.set_xticks([])
+    ax_pp.set_yticks([])
+
+    cax_ph = fig.add_axes([0.320, 0.520, 0.340, 0.016])
+    cb_ph = fig.colorbar(im_pt, cax=cax_ph, orientation="horizontal")
+    cb_ph.set_ticks([-ph_lim, 0.0, ph_lim])
+    cb_ph.set_ticklabels([f"{-ph_lim:.1f}", "0", f"+{ph_lim:.1f} rad"])
+
+    # Top-4: Residual Δφ_J
+    cmap_res = matplotlib.colormaps["RdBu_r"].with_extremes(bad=PALETTE["outside_pupil"])
+    ax_pd = fig.add_subplot(gs_top[0, 3])
+    im_pd = ax_pd.imshow(ph_diff, cmap=cmap_res, vmin=-diff_lim, vmax=diff_lim, origin="lower")
+    rms_now = float(np.sqrt(np.nanmean(ph_diff * ph_diff)))
+    ax_pd.set_title(rf"$\Delta\phi_J$ ({rms_now:.2f} rad)", pad=5)
+    ax_pd.set_xticks([])
+    ax_pd.set_yticks([])
+    cb_pd = fig.colorbar(im_pd, ax=ax_pd, orientation="horizontal", pad=0.05, fraction=0.055)
+    cb_pd.set_ticks([-diff_lim, 0.0, diff_lim])
+    cb_pd.set_ticklabels([f"{-diff_lim:.2f}", "0", f"+{diff_lim:.2f}"])
+
+    # Bottom-1: Controller vs Applied DM 1-step (2 ms) lag in nm RMS wavefront OPD
+    ax_dm = fig.add_subplot(gs_bot[0, 0])
+    full_t = data["full_time_ms"].astype(np.float32)
+    m0_app = data["dm_applied_opd_nm"][:, 0]
+    m0_ctrl = data["dm_controller_opd_nm"][:, 0]
+    win_hi = min(float(full_t[-1]), max(44.0, t_ms + 12.0))
+    win_lo = max(0.0, win_hi - 44.0)
+    sel_t = (full_t >= win_lo) & (full_t <= win_hi)
+    ax_dm.plot(full_t[sel_t], m0_ctrl[sel_t], color=PALETTE["spot"], lw=1.35, ls="--", label=r"Ctrl $c_t$")
+    ax_dm.plot(full_t[sel_t], m0_app[sel_t], color=PALETTE["dm"], lw=1.55, label=r"DM $u_{t-1}$")
+    ax_dm.axvline(t_ms, color=PALETTE["navy"], lw=1.0, ls=":")
+    ax_dm.set_title("1-Step (2 ms) DM Lag", pad=5)
+    ax_dm.set_xlabel("Exposure Time (ms)")
+    ax_dm.set_ylabel("Mode 1 OPD (nm RMS)")
+    ax_dm.grid(True, color=PALETTE["panel"], lw=0.6)
+    ax_dm.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom-2: Split stamp — Left half: Running Fraunhofer I_{1:t} | Right half: FieldPSFDecoder (0.2 s)
+    ax_psf = fig.add_subplot(gs_bot[0, 1])
+    run_psf = _psf_log10(data["running_fraunhofer_psf_j"][frame_slot], floor_dex=-4.0)
+    pred_psf = _psf_log10(data["psf_pred_on_axis_j"], floor_dex=-4.0)
+    s_side = run_psf.shape[0]
+    half = s_side // 2
+    split_img = np.concatenate((run_psf[:, :half], pred_psf[:, half:]), axis=1)
+    r_max_ld = 0.5 * half
+    im_psf = ax_psf.imshow(
+        split_img,
+        cmap="inferno",
+        vmin=-4.0,
+        vmax=0.0,
+        origin="lower",
+        extent=[-r_max_ld, r_max_ld, -r_max_ld, r_max_ld],
+    )
+    ax_psf.axvline(0.0, color=PALETTE["bg"], lw=1.1, ls="--")
+    for rad_c, ls_c in ((2.44, ":"), (16.0, "--")):
+        if rad_c < r_max_ld:
+            circ = mpatches.Circle((0.0, 0.0), rad_c, fill=False, edgecolor="#FFFFFF", lw=0.75, ls=ls_c, alpha=0.8)
+            ax_psf.add_patch(circ)
+    ax_psf.text(-0.92 * r_max_ld, 0.78 * r_max_ld, r"$\bar{I}_{1:t}$", color="#FFFFFF", fontsize=8.5, fontweight="bold")
+    ax_psf.text(0.12 * r_max_ld, 0.78 * r_max_ld, "Decoder", color=PALETTE["query"], fontsize=8.5, fontweight="bold")
+    ax_psf.set_title(r"$\bar{I}_{1:t}$ vs PSF Decoder (J)", pad=5)
+    ax_psf.set_xlabel("Δx (λ/D)")
+    ax_psf.set_ylabel("Δy (λ/D)")
+    cax_psf = fig.add_axes([0.405, 0.038, 0.220, 0.016])
+    cb_psf = fig.colorbar(im_psf, cax=cax_psf, orientation="horizontal")
+    cb_psf.set_ticks([-4.0, -2.0, 0.0])
+    cb_psf.set_ticklabels(["-4", "-2", "0 log₁₀ I"])
+
+    # Bottom-3: 1D Radial profile across Core / AO Control / Super-Nyquist Wings
+    ax_rad = fig.add_subplot(gs_bot[0, 2])
+    r_ld = data["radial_centers_lam_d"]
+    eps = 1e-11
+    ax_rad.axvspan(0.0, 2.44, color=PALETTE["query_soft"], alpha=0.55)
+    ax_rad.axvspan(2.44, 16.0, color=PALETTE["spot_soft"], alpha=0.35)
+    ax_rad.axvspan(16.0, float(r_ld.max()), color=PALETTE["omega_soft"], alpha=0.35)
+    ax_rad.plot(r_ld, np.log10(np.maximum(data["radial_true_j"], eps)), color=PALETTE["ink"], lw=1.5, label="Truth 0.2 s")
+    ax_rad.plot(
+        r_ld,
+        np.log10(np.maximum(data["radial_running_j"][frame_slot], eps)),
+        color=PALETTE["dm"],
+        lw=1.2,
+        ls="--",
+        label="Running Ī₁:ₜ",
+    )
+    ax_rad.plot(
+        r_ld,
+        np.log10(np.maximum(data["radial_pred_j"], eps)),
+        color=PALETTE["spot"],
+        lw=1.35,
+        label="Transformer",
+    )
+    ax_rad.axvline(2.44, color=PALETTE["muted"], lw=0.75, ls=":")
+    ax_rad.axvline(16.0, color=PALETTE["navy"], lw=0.8, ls="--")
+    ax_rad.set_xlim(0.0, min(32.0, float(r_ld.max())))
+    ax_rad.set_title("3-Zone Radial Profile", pad=5)
+    ax_rad.set_xlabel("Focal Radius r (λ/D)")
+    ax_rad.set_ylabel("log₁₀ Mean Intensity")
+    ax_rad.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    return fig
+
+
+def spin2_whisker_endpoints(
+    x: np.ndarray,
+    y: np.ndarray,
+    e1: np.ndarray,
+    e2: np.ndarray,
+    *,
+    scale_arcsec_per_e: float = 11.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute spin-2 quadrupole stick endpoints ``theta = 0.5 * atan2(e2, e1)`` in ``+y``-up coordinates."""
+    mag = np.hypot(e1, e2)
+    theta = 0.5 * np.arctan2(e2, e1)
+    half_len = 0.5 * scale_arcsec_per_e * mag
+    dx = half_len * np.cos(theta)
+    dy = half_len * np.sin(theta)
+    return x - dx, x + dx, y - dy, y + dy, mag, theta
+
+
+def _render_fig02_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    run_idx: int,
+    band_idx: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.00, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    run_id = str(data["run_ids"][run_idx])
+    band_nm = float(data["bands_nm"][band_idx])
+    band_label = "J (1250 nm)" if abs(band_nm - 1250.0) < 100.0 else f"K ({band_nm:.0f} nm)"
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Wide-Field Whisker Weather",
+        f"Run: {run_id}  |  Band: {band_label}  |  21″ × 21″ FoV  |  Scale: |e| = 0.20 ⇔ 2.4″",
+        is_preview=is_preview,
+    )
+
+    gs = GridSpec(2, 4, figure=fig, left=0.108, right=0.980, top=0.875, bottom=0.100, hspace=0.28, wspace=0.14)
+    xy = data["field_xy_arcsec"].astype(np.float32)
+    # Subsample smoothly if dense so sticks remain crisp and non-overlapping
+    if len(xy) > 100:
+        keep = np.arange(0, len(xy), max(1, len(xy) // 81))
+    else:
+        keep = np.arange(len(xy))
+    xk = xy[keep, 0]
+    yk = xy[keep, 1]
+
+    col_titles = (
+        f"{SIMULATOR_DISPLAY_NAME} Truth",
+        "Mean-PSF Baseline",
+        "Transformer",
+        "Residual δe",
+    )
+    row_configs = (
+        ("core", "Core (r ≤ 2.44 λ/D)"),
+        ("wing", "Wings (r > 16 λ/D)"),
+    )
+    scale_s = 12.0
+
+    for row_i, (reg_key, row_label) in enumerate(row_configs):
+        e1_t = data[f"{reg_key}_true_e1"][run_idx, band_idx, keep]
+        e2_t = data[f"{reg_key}_true_e2"][run_idx, band_idx, keep]
+        e1_m = data[f"{reg_key}_mean_psf_e1"][run_idx, band_idx, keep]
+        e2_m = data[f"{reg_key}_mean_psf_e2"][run_idx, band_idx, keep]
+        e1_p = data[f"{reg_key}_transformer_e1"][run_idx, band_idx, keep]
+        e2_p = data[f"{reg_key}_transformer_e2"][run_idx, band_idx, keep]
+        e1_d = e1_p - e1_t
+        e2_d = e2_p - e2_t
+
+        panels = [
+            (e1_t, e2_t, PALETTE["navy"], PALETTE["bg"]),
+            (e1_m, e2_m, PALETTE["dm_dark"], "#FBF6F5"),
+            (e1_p, e2_p, PALETTE["spot"], "#F4FAFD"),
+            (e1_d, e2_d, PALETTE["omega_dark"], PALETTE["panel"]),
+        ]
+        for col_i, (e1_v, e2_v, stick_col, bg_col) in enumerate(panels):
+            ax = fig.add_subplot(gs[row_i, col_i])
+            ax.set_facecolor(bg_col)
+            x0, x1, y0, y1, mag, _th = spin2_whisker_endpoints(
+                xk,
+                yk,
+                e1_v,
+                e2_v,
+                scale_arcsec_per_e=scale_s,
+            )
+            segs_x = np.stack((x0, x1), axis=-1)
+            segs_y = np.stack((y0, y1), axis=-1)
+            for sx, sy in zip(segs_x, segs_y):
+                ax.plot(sx, sy, color=stick_col, lw=1.25, solid_capstyle="round")
+            ax.scatter([0.0], [0.0], marker="+", s=26, color=PALETTE["ink"], lw=0.9, zorder=5)
+
+            mean_mag = float(np.mean(mag))
+            ax.text(
+                -10.8,
+                -10.8,
+                f"⟨|δe|⟩={mean_mag:.3f}" if col_i == 3 else f"⟨|e|⟩={mean_mag:.2f}",
+                fontsize=8.5,
+                color=PALETTE["ink"],
+                bbox={"boxstyle": "round,pad=0.14", "facecolor": PALETTE["bg"], "edgecolor": "none", "alpha": 0.85},
+            )
+            if row_i == 0 and col_i == 3:
+                # Reference |e| = 0.20 scale bar in clean top-right corner of residual panel
+                ref_len = 0.20 * scale_s
+                ax.plot([10.5 - ref_len, 10.5], [10.4, 10.4], color=PALETTE["ink"], lw=2.0)
+                ax.text(
+                    10.5 - 0.5 * ref_len,
+                    9.4,
+                    "|e|=0.20",
+                    fontsize=8.5,
+                    ha="center",
+                    va="top",
+                    color=PALETTE["ink"],
+                    bbox={"boxstyle": "round,pad=0.12", "facecolor": PALETTE["bg"], "edgecolor": "none", "alpha": 0.90},
+                )
+
+            ax.set_xlim(-12.2, 12.2)
+            ax.set_ylim(-12.2, 12.2)
+            ax.set_aspect("equal")
+            if row_i == 0:
+                ax.set_title(col_titles[col_i], pad=5)
+            if col_i == 0:
+                ax.set_ylabel(f"{row_label}\ny (arcsec)")
+            else:
+                ax.set_yticklabels([])
+            if row_i == 1:
+                ax.set_xlabel("x (arcsec)")
+            else:
+                ax.set_xticklabels([])
+            ax.set_xticks([-10, 0, 10])
+            ax.set_yticks([-10, 0, 10])
+            ax.grid(True, color=PALETTE["divider"], lw=0.45, alpha=0.55)
+    return fig
+
+
+def _render_fig03_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    frame_slot: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.00, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    t_ms = float(data["time_ms"][frame_slot])
+    t_max_ms = float(data["time_ms"][-1])
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Pupil PCA & Ω Exchange",
+        f"Subaru D = 7.92 m  |  t = {t_ms:5.1f} ms  |  400 Ω Registers",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(
+        1,
+        5,
+        figure=fig,
+        width_ratios=[1.0, 1.0, 1.0, 0.20, 1.18],
+        left=0.082,
+        right=0.978,
+        top=0.875,
+        bottom=0.555,
+        wspace=0.16,
+    )
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.085, right=0.975, top=0.430, bottom=0.148, wspace=0.26)
+
+    pca_grid = data["pca_rgb_grid"].astype(np.float32)  # [P_sel, T_vis, G, G, 3]
+    pair_labels = data["pair_labels_one_based"]
+    pca_vars = data["pca_explained_variance_ratio"]
+    n_p = pca_grid.shape[0]
+
+    for slot_i in range(3):
+        p_idx = min(slot_i, n_p - 1)
+        ax = fig.add_subplot(gs_top[0, slot_i])
+        rgb = pca_grid[p_idx, frame_slot].copy()
+        outside = rgb[..., 0] < 0.0
+        bg_rgb = np.array(mcolors.to_rgb(PALETTE["panel"]), dtype=np.float32)
+        rgb[outside] = bg_rgb
+        ax.imshow(np.clip(rgb, 0.0, 1.0), origin="lower", interpolation="nearest", extent=[-1.0, 1.0, -1.0, 1.0])
+        var_pct = 100.0 * float(np.sum(pca_vars[p_idx]))
+        ax.set_title(f"Pair {int(pair_labels[p_idx])} ({var_pct:.0f}% var)", pad=5)
+        ax.set_xticks([-1.0, 0.0, 1.0])
+        ax.set_yticks([-1.0, 0.0, 1.0])
+        if slot_i == 0:
+            ax.set_ylabel("Pupil y / R")
+        else:
+            ax.set_yticklabels([])
+        ax.set_xlabel("Pupil x / R")
+
+    # Top-5 (after spacer col 3): Token & LayerScale RMS evolution across encoder pairs
+    ax_nrm = fig.add_subplot(gs_top[0, 4])
+    tok_rms = data["pair_token_rms"]
+    ls_rms = data["pair_layerscale_rms"]
+    x_pairs = np.arange(1, len(tok_rms) + 1)
+    ax_nrm.plot(x_pairs, tok_rms[:, 0], color=PALETTE["spot"], marker="o", ms=3.0, lw=1.3, label="Spots")
+    ax_nrm.plot(x_pairs, tok_rms[:, 1], color=PALETTE["dm"], marker="s", ms=3.0, lw=1.3, label="DM")
+    ax_nrm.plot(x_pairs, tok_rms[:, 2], color=PALETTE["reg"], marker="^", ms=3.0, lw=1.3, label="Reg")
+    ax_nrm.plot(x_pairs, ls_rms * 10.0, color=PALETTE["omega"], ls="--", lw=1.2, label="10×LS")
+    ax_nrm.set_title("Token RMS by Pair", pad=5)
+    ax_nrm.set_xlabel("Encoder Pair")
+    ax_nrm.set_ylabel("Feature RMS")
+    ax_nrm.grid(True, color=PALETTE["panel"], lw=0.6)
+    ax_nrm.legend(loc="best", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom: 3 Omega register-only attention matrices [R_sel, 4*T, 4*T] at stages (2, 6, 10)
+    reg_mats = data["omega_register_attn"].astype(np.float32)
+    reg_labels = data["omega_stage_labels_one_based"]
+    n_r = reg_mats.shape[0]
+    im_last = None
+    for r_slot in range(3):
+        r_idx = min(r_slot, n_r - 1)
+        ax_r = fig.add_subplot(gs_bot[0, r_slot])
+        mat = np.log10(np.clip(reg_mats[r_idx], 1e-4, 1.0))
+        im_last = ax_r.imshow(
+            mat,
+            cmap="Purples",
+            vmin=-3.6,
+            vmax=-0.6,
+            origin="lower",
+            extent=[0.0, t_max_ms, 0.0, t_max_ms],
+        )
+        ax_r.axvline(t_ms, color=PALETTE["dm"], lw=0.95, ls="--")
+        ax_r.axhline(t_ms, color=PALETTE["dm"], lw=0.95, ls="--")
+        ax_r.set_title(f"Ω Stage {int(reg_labels[r_idx])} ({reg_mats.shape[-1]}×{reg_mats.shape[-1]})", pad=5)
+        ax_r.set_xlabel("Key Time (ms)")
+        if r_slot == 0:
+            ax_r.set_ylabel("Query Time (ms)")
+        else:
+            ax_r.set_yticklabels([])
+
+    if im_last is not None:
+        cax = fig.add_axes([0.35, 0.044, 0.32, 0.018])
+        cb = fig.colorbar(im_last, cax=cax, orientation="horizontal")
+        cb.set_ticks([-3.5, -2.0, -0.6])
+        cb.set_ticklabels(["-3.5", "-2.0", "-0.6 log₁₀ P(Ω)"])
+    return fig
+
+
+def _render_fig04_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    step_idx: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.50, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    queries = data["walk_queries"]
+    qx, qy, qwl = (float(v) for v in queries[step_idx])
+    fov_count = int(data["walk_fov_count"])
+    phase_tag = "FoV Walk" if step_idx < fov_count else "Chromatic Sweep"
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Continuous (x, y, λ) Raycast",
+        f"{phase_tag}: ({qx:+.1f}″, {qy:+.1f}″, λ = {qwl:.0f} nm)",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(1, 3, figure=fig, left=0.090, right=0.975, top=0.885, bottom=0.605, wspace=0.34)
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.090, right=0.975, top=0.405, bottom=0.090, wspace=0.34)
+
+    # Top-1: 21" x 21" FoV trajectory map (+y up)
+    ax_fov = fig.add_subplot(gs_top[0, 0])
+    ax_fov.set_facecolor(PALETTE["panel"])
+    ax_fov.plot(queries[:fov_count, 0], queries[:fov_count, 1], color=PALETTE["navy"], lw=1.2, ls="--")
+    ax_fov.scatter(queries[:fov_count, 0], queries[:fov_count, 1], s=18, color=PALETTE["spot"], zorder=3)
+    ax_fov.scatter([qx], [qy], s=75, facecolor=PALETTE["query"], edgecolor=PALETTE["ink"], lw=1.2, zorder=5)
+    for r_z in (7.5, 10.5):
+        c_z = mpatches.Circle((0.0, 0.0), r_z, fill=False, edgecolor=PALETTE["divider"], ls=":", lw=0.8)
+        ax_fov.add_patch(c_z)
+    ax_fov.set_xlim(-11.5, 11.5)
+    ax_fov.set_ylim(-11.5, 11.5)
+    ax_fov.set_aspect("equal")
+    ax_fov.set_title("Science Query FoV (±10.5″)", pad=5)
+    ax_fov.set_xlabel("Field x (arcsec)")
+    ax_fov.set_ylabel("Field y (arcsec)")
+
+    # Top-2: Query-sliced 32x32 pupil key attention
+    ax_att = fig.add_subplot(gs_top[0, 1])
+    att_map = data["walk_pupil_attn"][step_idx].astype(np.float32)
+    att_disp = att_map / max(float(np.max(att_map)), 1e-12)
+    im_att = ax_att.imshow(att_disp, cmap="YlGnBu", vmin=0.0, vmax=1.0, origin="lower", extent=[-1.0, 1.0, -1.0, 1.0])
+    ax_att.set_title("Pupil Key Attention (Q→K)", pad=5)
+    ax_att.set_xlabel("Pupil x / R")
+    ax_att.set_ylabel("Pupil y / R")
+    cax_att = fig.add_axes([0.415, 0.512, 0.215, 0.014])
+    cb_att = fig.colorbar(im_att, cax=cax_att, orientation="horizontal")
+    cb_att.set_ticks([0.0, 0.5, 1.0])
+
+    # Top-3: Spot-vs-DM Key Attention Gauge + walk evolution
+    ax_g = fig.add_subplot(gs_top[0, 2])
+    spot_f = 100.0 * data["walk_spot_fraction"]
+    dm_f = 100.0 * data["walk_dm_fraction"]
+    idx_x = np.arange(len(queries))
+    ax_g.fill_between(idx_x, 0.0, spot_f, color=PALETTE["spot_soft"], edgecolor=PALETTE["spot"], lw=1.2, label="Spots")
+    ax_g.fill_between(idx_x, spot_f, spot_f + dm_f, color=PALETTE["dm_soft"], edgecolor=PALETTE["dm"], lw=1.2, label="DM")
+    ax_g.axvline(step_idx, color=PALETTE["ink"], lw=1.1, ls="--")
+    ax_g.set_xlim(0, len(queries) - 1)
+    ax_g.set_ylim(0.0, 100.0)
+    ax_g.set_title(f"Gauge: {spot_f[step_idx]:.0f}% Spot / {dm_f[step_idx]:.0f}% DM", pad=5)
+    ax_g.set_xlabel("Query Step (FoV → λ)")
+    ax_g.set_ylabel("Attention Share (%)")
+    ax_g.legend(loc="lower right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom-1: Angular-scaled PSF stamp (mas scale grows as lambda / 1250 nm!)
+    ax_psf = fig.add_subplot(gs_bot[0, 0])
+    geom_meta = manifest["optical_geometry"]
+    mas_per_px = float(geom_meta["pixel_scale_j_mas"]) * (qwl / float(geom_meta["phase_ref_wavelength_nm"]))
+    psf_p = _psf_log10(data["walk_psf_pred"][step_idx], floor_dex=-4.0)
+    psf_t = _psf_log10(data["walk_psf_true"][step_idx], floor_dex=-4.0)
+    s_side = psf_p.shape[0]
+    half = s_side // 2
+    split_st = np.concatenate((psf_t[:, :half], psf_p[:, half:]), axis=1)
+    ext_mas = half * mas_per_px * 0.001  # arcsec
+    ax_psf.imshow(split_st, cmap="inferno", vmin=-4.0, vmax=0.0, origin="lower", extent=[-ext_mas, ext_mas, -ext_mas, ext_mas])
+    ax_psf.axvline(0.0, color="#FFFFFF", lw=1.0, ls="--")
+    ax_psf.text(-0.92 * ext_mas, 0.78 * ext_mas, "Truth", color="#FFFFFF", fontsize=8.5, fontweight="bold")
+    ax_psf.text(0.10 * ext_mas, 0.78 * ext_mas, "Pred", color=PALETTE["query"], fontsize=8.5, fontweight="bold")
+    ax_psf.set_title(f"PSF Stamp ({mas_per_px:.1f} mas/px)", pad=5)
+    ax_psf.set_xlabel("Δx (arcsec)")
+    ax_psf.set_ylabel("Δy (arcsec)")
+
+    # Bottom-2: Radial profile in lambda/D
+    ax_rad = fig.add_subplot(gs_bot[0, 1])
+    r_ld = data["radial_centers_lam_d"]
+    eps = 1e-11
+    ax_rad.plot(r_ld, np.log10(np.maximum(data["walk_radial_true"][step_idx], eps)), color=PALETTE["ink"], lw=1.5, label="Truth")
+    ax_rad.plot(r_ld, np.log10(np.maximum(data["walk_radial_pred"][step_idx], eps)), color=PALETTE["spot"], lw=1.35, ls="--", label="Pred")
+    ax_rad.axvline(2.44, color=PALETTE["muted"], lw=0.75, ls=":")
+    ax_rad.axvline(16.0, color=PALETTE["navy"], lw=0.75, ls="--")
+    ax_rad.set_xlim(0.0, min(32.0, float(r_ld.max())))
+    ax_rad.set_title("Radial Profile (λ/D)", pad=5)
+    ax_rad.set_xlabel("Radius r (λ/D)")
+    ax_rad.set_ylabel("log₁₀ Intensity")
+    ax_rad.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom-3: Radial MTF vs u / (D / lambda) showing exact cutoff at 1.0
+    ax_mtf = fig.add_subplot(gs_bot[0, 2])
+    u_n = data["mtf_centers_u_norm"]
+    ax_mtf.plot(u_n, data["walk_mtf_true"][step_idx], color=PALETTE["ink"], lw=1.5, label="Truth")
+    ax_mtf.plot(u_n, data["walk_mtf_pred"][step_idx], color=PALETTE["dm"], lw=1.35, ls="--", label="Pred")
+    ax_mtf.axvline(1.0, color=PALETTE["navy"], lw=0.95, ls=":", label="u = D/λ")
+    ax_mtf.set_xlim(0.0, min(1.35, float(u_n.max())))
+    ax_mtf.set_ylim(-0.02, max(0.45, float(np.max(data["walk_mtf_true"][step_idx])) * 1.08))
+    ax_mtf.set_title("Optical MTF & Cutoff", pad=5)
+    ax_mtf.set_xlabel("Spatial Freq u / (D/λ)")
+    ax_mtf.set_ylabel("Radial MTF")
+    ax_mtf.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    return fig
+
+
+def _render_fig05_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    wipe_progress: float,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    """Render PRIME crowded off-axis field + Δmag=4.5 companion 4-way subtraction (with curtain-wipe in video)."""
+    fig = _new_journal_fig(5.10, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    f_xy = data["field_xy_arcsec"]
+    dmag = float(data["companion_dmag"])
+    sep_ld = float(data["companion_sep_lam_d"])
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Δmag = {dmag:.1f} Companion Subtraction",
+        f"Off-Axis ({float(f_xy[0]):+.1f}″, {float(f_xy[1]):+.1f}″)  |  r_comp = {sep_ld:.1f} λ/D",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(
+        1,
+        5,
+        figure=fig,
+        width_ratios=[0.92, 0.26, 0.96, 0.22, 0.96],
+        left=0.082,
+        right=0.978,
+        top=0.875,
+        bottom=0.555,
+        wspace=0.14,
+    )
+    gs_bot = GridSpec(1, 4, figure=fig, left=0.096, right=0.978, top=0.430, bottom=0.148, wspace=0.18)
+
+    obs = data["observed_electrons"].astype(np.float32)
+    sig = np.maximum(data["sigma_electrons"].astype(np.float32), 1.0)
+    res_all = data["residual_electrons"].astype(np.float32)  # [4, H, W]
+    methods = [str(m) for m in data["method_names"]]
+    comp_yx = data["companion_yx_px"].astype(np.float32)
+    star_yx = data["star_yx_px"].astype(np.float32)
+    px_mas = float(data["pixel_scale_mas"])
+    side_px = obs.shape[0]
+    fov_s = side_px * px_mas * 0.001
+
+    # Top-1: Observed crowded field with animated curtain wipe to Transformer residual
+    ax_obs = fig.add_subplot(gs_top[0, 0])
+    obs_log = np.log10(np.clip(obs, 1.0, None))
+    obs_norm = (obs_log - 1.0) / max(float(np.percentile(obs_log, 99.7)) - 1.0, 1.0)
+    obs_rgb = matplotlib.colormaps["inferno"](np.clip(obs_norm, 0.0, 1.0))[..., :3]
+    tr_snr_map = np.clip((res_all[-1] / sig + 5.0) / 10.0, 0.0, 1.0)
+    tr_rgb = matplotlib.colormaps["RdBu_r"](tr_snr_map)[..., :3]
+
+    wipe_col = int(round(np.clip(wipe_progress, 0.0, 1.0) * side_px))
+    comp_rgb = obs_rgb.copy()
+    if 0 < wipe_col < side_px:
+        comp_rgb[:, :wipe_col, :] = tr_rgb[:, :wipe_col, :]
+    ax_obs.imshow(comp_rgb, origin="lower", extent=[0.0, fov_s, 0.0, fov_s])
+    if 0 < wipe_col < side_px:
+        ax_obs.axvline(wipe_col * px_mas * 0.001, color=PALETTE["query"], lw=1.4)
+
+    comp_x_s = float(comp_yx[1]) * px_mas * 0.001
+    comp_y_s = float(comp_yx[0]) * px_mas * 0.001
+    ax_obs.add_patch(mpatches.Circle((comp_x_s, comp_y_s), 0.14, fill=False, edgecolor=PALETTE["query"], lw=1.3))
+    ax_obs.set_title("Crowded Field (log₁₀ e⁻)", pad=5)
+    ax_obs.set_xlabel("Δα (arcsec)")
+    ax_obs.set_ylabel("Δδ (arcsec)")
+
+    # Top-2 (col 2 after spacer col 1): Companion Detection SNR across the 4 methods
+    short_names = ["On-Axis", "Mean-Off", "0-DM", "PSFR"]
+    snrs = data["companion_snr"].astype(np.float32)
+    bar_cols = [PALETTE["reg"], PALETTE["muted"], PALETTE["dm"], PALETTE["spot"]]
+    ax_snr = fig.add_subplot(gs_top[0, 2])
+    y_pos = np.arange(4)
+    ax_snr.barh(y_pos, snrs, color=bar_cols, edgecolor=PALETTE["ink"], lw=0.75, height=0.62)
+    ax_snr.axvline(5.0, color=PALETTE["navy"], lw=0.9, ls=":", label="5σ thresh")
+    ax_snr.set_yticks(y_pos)
+    ax_snr.set_yticklabels(short_names)
+    ax_snr.set_xlim(0.0, max(float(np.max(snrs)) * 1.36, 8.0))
+    for yi, v_s in enumerate(snrs):
+        ax_snr.text(float(v_s) + 0.25, yi, f"{v_s:.1f}σ", va="center", fontsize=8.5, fontweight="bold")
+    ax_snr.set_title("Companion Detection SNR", pad=5)
+    ax_snr.set_xlabel("Aperture SNR (σ)")
+
+    # Top-3 (col 4 after spacer col 3): Photometry |Δmag| bias & Astrometry error (mas)
+    ax_err = fig.add_subplot(gs_top[0, 4])
+    dmag_b = np.abs(data["photometry_dmag_bias"].astype(np.float32))
+    astro_e = data["astrometry_error_mas"].astype(np.float32)
+    x_idx = np.arange(4)
+    ax_err.bar(x_idx - 0.17, dmag_b * 100.0, width=0.34, color=PALETTE["dm_soft"], edgecolor=PALETTE["dm_dark"], label="100×|Δmag|")
+    ax_err.bar(x_idx + 0.17, astro_e, width=0.34, color=PALETTE["spot_soft"], edgecolor=PALETTE["navy"], label="Astrom (mas)")
+    ax_err.set_xticks(x_idx)
+    ax_err.set_xticklabels(["On", "Mean", "0-DM", "PSFR"])
+    ax_err.set_title("Photometry & Astrometry", pad=5)
+    ax_err.set_ylabel("Error (0.01 mag / mas)")
+    ax_err.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom row: 4-way zoomed subtraction residuals around host + Δmag=4.5 companion in [-5σ, +5σ]
+    host_y, host_x = float(star_yx[0, 0]), float(star_yx[0, 1])
+    win_r = 28
+    y0 = max(0, int(round(host_y)) - win_r)
+    y1 = min(side_px, y0 + 2 * win_r)
+    x0 = max(0, int(round(host_x)) - win_r)
+    x1 = min(side_px, x0 + 2 * win_r)
+    ext_mas = [
+        (x0 - host_x) * px_mas,
+        (x1 - host_x) * px_mas,
+        (y0 - host_y) * px_mas,
+        (y1 - host_y) * px_mas,
+    ]
+    comp_dx_mas = (float(comp_yx[1]) - host_x) * px_mas
+    comp_dy_mas = (float(comp_yx[0]) - host_y) * px_mas
+
+    im_res = None
+    for m_i in range(4):
+        ax_m = fig.add_subplot(gs_bot[0, m_i])
+        pull = (res_all[m_i, y0:y1, x0:x1] / sig[y0:y1, x0:x1]).astype(np.float32)
+        im_res = ax_m.imshow(pull, cmap="RdBu_r", vmin=-5.0, vmax=5.0, origin="lower", extent=ext_mas)
+        ax_m.scatter([0.0], [0.0], marker="+", s=34, color=PALETTE["ink"], lw=1.0)
+        ax_m.add_patch(
+            mpatches.Circle((comp_dx_mas, comp_dy_mas), 3.2 * px_mas, fill=False, edgecolor=PALETTE["query_dark"], lw=1.35)
+        )
+        title_s = short_names[m_i] if m_i != 2 else methods[2].replace("Zero-DM ", "0-DM ")
+        ax_m.set_title(f"{title_s} ({snrs[m_i]:.1f}σ)", pad=5)
+        ax_m.set_xlabel("Δx (mas)")
+        if m_i == 0:
+            ax_m.set_ylabel("Δy (mas)")
+        else:
+            ax_m.set_yticklabels([])
+
+    if im_res is not None:
+        cax = fig.add_axes([0.35, 0.044, 0.32, 0.018])
+        cb = fig.colorbar(im_res, cax=cax, orientation="horizontal")
+        cb.set_ticks([-5.0, 0.0, 5.0])
+        cb.set_ticklabels(["-5σ", "0", "+5σ residual"])
+    return fig
+
+
+def _render_fig06_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    frame_slot: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.00, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    t_ms = float(data["time_ms"][frame_slot])
+    f_idx = int(data["frame_indices"][frame_slot])
+    tube_k = int(data["tube_frames"])
+    v_max = float(data["wind_mps"])
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Wind-Tube MultiMAE & DM Dropout",
+        f"75% Spot Tubes (K = {tube_k} frames @ {v_max:.1f} m/s)  |  t = {t_ms:5.1f} ms",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(1, 4, figure=fig, left=0.085, right=0.898, top=0.875, bottom=0.550, wspace=0.18)
+    gs_bot = GridSpec(1, 2, figure=fig, left=0.095, right=0.975, top=0.420, bottom=0.100, wspace=0.28)
+
+    # Top-1: Spatiotemporal wind-tube mask kymograph across illuminated subapertures
+    ax_kym = fig.add_subplot(gs_top[0, 0])
+    illum_m = data["illuminated_mask"].astype(bool)
+    vis_t = data["spot_visible_mask_time"][:, illum_m]  # [T_full, A]
+    full_t = data["full_time_ms"]
+    sub_stride = max(1, vis_t.shape[1] // 64)
+    kym_slice = vis_t[:, ::sub_stride].T  # [A_sub, T_full]
+    cmap_mask = mcolors.ListedColormap([PALETTE["masked"], PALETTE["spot"]])
+    ax_kym.imshow(
+        kym_slice,
+        cmap=cmap_mask,
+        vmin=0,
+        vmax=1,
+        aspect="auto",
+        origin="lower",
+        interpolation="nearest",
+        extent=[float(full_t[0]), float(full_t[-1]), 0, kym_slice.shape[0]],
+    )
+    ax_kym.axvline(t_ms, color=PALETTE["dm_dark"], lw=1.1, ls="--")
+    ax_kym.set_title(f"Wind Tubes (K={tube_k})", pad=5)
+    ax_kym.set_xlabel("Time (ms)")
+    ax_kym.set_ylabel("Subap Index")
+
+    sh_true = data["shwfs_true_electrons"][frame_slot].astype(np.float32)
+    sh_mask = data["shwfs_masked_electrons"][frame_slot].astype(np.float32)
+    sh_drop = data["shwfs_recon_dmdrop_electrons"][frame_slot].astype(np.float32)
+    vmax_e = max(float(np.nanpercentile(np.arcsinh(np.maximum(sh_true, 0.0) / 10.0), 99.5)), 1.0)
+
+    cmap_sh = matplotlib.colormaps["Blues_r"].with_extremes(bad=PALETTE["masked"])
+
+    for col_i, (arr_e, title_e) in enumerate(
+        (
+            (sh_true, "True SHWFS (700 nm)"),
+            (sh_mask, "75% Masked Input"),
+            (sh_drop, "DM-Drop Recon"),
+        ),
+        start=1,
+    ):
+        ax_s = fig.add_subplot(gs_top[0, col_i])
+        disp_s = np.where(np.isnan(arr_e), np.nan, np.arcsinh(np.maximum(arr_e, 0.0) / 10.0))
+        im_s = ax_s.imshow(disp_s, cmap=cmap_sh, vmin=0.0, vmax=vmax_e, origin="lower", interpolation="nearest")
+        ax_s.set_title(title_e, pad=5)
+        ax_s.set_xticks([])
+        ax_s.set_yticks([])
+        if col_i == 3:
+            cax_s = fig.add_axes([0.910, 0.562, 0.012, 0.285])
+            cb_s = fig.colorbar(im_s, cax=cax_s, orientation="vertical")
+            cb_s.set_ticks([0.0, vmax_e])
+            cb_s.set_ticklabels(["0", f"{int(round(math.sinh(vmax_e) * 10.0))} e⁻"])
+
+    # Bottom-1: Dirichlet MultiMAE DM reconstruction (nm RMS OPD)
+    dm_gt = data["dm_true_opd_nm"]
+    dm_dir = data["dm_recon_dirichlet_opd_nm"]
+    dm_drp = data["dm_recon_dmdrop_opd_nm"]
+    dm_vis = data["dm_visible_mask_dirichlet"].astype(bool)
+
+    ax_b1 = fig.add_subplot(gs_bot[0, 0])
+    for ti in range(len(full_t)):
+        if dm_vis[ti]:
+            dt_half = float(data["cadence_s"]) * 500.0
+            ax_b1.axvspan(float(full_t[ti]) - dt_half, float(full_t[ti]) + dt_half, color=PALETTE["spot_soft"], alpha=0.55)
+    ax_b1.plot(full_t, dm_gt[:, 0], color=PALETTE["ink"], lw=1.4, label="True DM (nm OPD)")
+    ax_b1.plot(full_t, dm_dir[:, 0], color=PALETTE["dm"], lw=1.3, ls="--", label="Dirichlet Recon")
+    ax_b1.axvline(float(full_t[min(f_idx, len(full_t) - 1)]), color=PALETTE["navy"], lw=0.95, ls=":")
+    ax_b1.set_title(f"Dirichlet Budget (MSE {float(data['dm_mse_dirichlet']):.3f})", pad=5)
+    ax_b1.set_xlabel("Exposure Time (ms)")
+    ax_b1.set_ylabel("Mode 1 OPD (nm RMS)")
+    ax_b1.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom-2: 100% Whole-Exposure DM Dropout reconstruction (nm RMS OPD)
+    ax_b2 = fig.add_subplot(gs_bot[0, 1])
+    ax_b2.plot(full_t, dm_gt[:, 0], color=PALETTE["ink"], lw=1.4, label="True Mode 1")
+    ax_b2.plot(full_t, dm_drp[:, 0], color=PALETTE["omega_dark"], lw=1.35, ls="--", label="100% DM-Drop")
+    if dm_gt.shape[1] > 2:
+        ax_b2.plot(full_t, dm_gt[:, 2], color=PALETTE["muted"], lw=1.0, alpha=0.75, label="True Mode 3")
+        ax_b2.plot(full_t, dm_drp[:, 2], color=PALETTE["spot"], lw=1.05, ls=":", label="Drop Mode 3")
+    ax_b2.axvline(float(full_t[min(f_idx, len(full_t) - 1)]), color=PALETTE["navy"], lw=0.95, ls=":")
+    ax_b2.set_title(f"100% DM Dropout (MSE {float(data['dm_mse_dmdrop']):.3f})", pad=5)
+    ax_b2.set_xlabel("Exposure Time (ms)")
+    ax_b2.set_ylabel("Modal OPD (nm RMS)")
+    ax_b2.legend(loc="upper right", ncol=2, frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    return fig
+
+
+def _render_fig07_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    cursor_idx: int,
+    *,
+    dpi: int,
+) -> plt.Figure:
+    fig = _new_journal_fig(5.60, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+    steps = data["steps"]
+    cur_step = int(steps[cursor_idx])
+    tot_upd = int(data["total_updates"])
+    w_end = int(data["warmup_end_step"])
+    c_start = int(data["cooldown_start_step"])
+
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — WSD Frequency Waterfall",
+        f"Step {cur_step} / {tot_upd}  |  .stable.pt @ {c_start}  |  1 − √τ Cooldown",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(1, 1, figure=fig, left=0.088, right=0.968, top=0.885, bottom=0.742)
+    gs_mid = GridSpec(1, 2, figure=fig, left=0.088, right=0.912, top=0.655, bottom=0.415, wspace=0.18)
+    gs_bot = GridSpec(1, 2, figure=fig, left=0.088, right=0.968, top=0.285, bottom=0.085, wspace=0.28)
+
+    # Top: WSD LR + Muon / AdamW grad norms
+    ax_lr = fig.add_subplot(gs_top[0, 0])
+    s_sub = steps[: cursor_idx + 1]
+    ax_lr.plot(steps, data["lr"] * 1e4, color=PALETTE["panel_border"], lw=1.0)
+    ax_lr.plot(s_sub, data["lr"][: cursor_idx + 1] * 1e4, color=PALETTE["navy"], lw=1.6, label="LR (×10⁻⁴)")
+    ax_lr.plot(s_sub, data["muon_grad_norm"][: cursor_idx + 1], color=PALETTE["spot"], lw=1.25, label="Muon ‖g‖")
+    ax_lr.plot(s_sub, data["adamw_grad_norm"][: cursor_idx + 1], color=PALETTE["dm"], lw=1.25, ls="--", label="AdamW ‖g‖")
+    if w_end > 0:
+        ax_lr.axvline(w_end, color=PALETTE["muted"], lw=0.85, ls=":")
+    if 0 < c_start < tot_upd:
+        ax_lr.axvline(c_start, color=PALETTE["omega_dark"], lw=1.0, ls="--", label=".stable.pt")
+    ax_lr.axvline(cur_step, color=PALETTE["ink"], lw=1.0, ls=":")
+    ax_lr.set_xlim(int(steps[0]), max(int(steps[-1]), 1))
+    ax_lr.set_ylabel("LR / ‖g‖")
+    ax_lr.legend(loc="upper right", ncol=4, frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    ax_lr.grid(True, color=PALETTE["panel"], lw=0.5)
+
+    # Middle: Step x Focal Radius (lam/D) dex kymographs (MSE vs Squared Hellinger + Consistency)
+    r_bins = data["radial_centers_lam_d"]
+    dex_h = data["dex_waterfall_hellinger"].copy()
+    dex_m = data["dex_waterfall_mse"].copy()
+    dex_c = data["dex_waterfall_consistency"].copy()
+    has_mse = bool(data["has_mse_comparison"]) and np.isfinite(dex_m).any()
+    has_cons = bool(data["has_consistency_branch"]) and np.isfinite(dex_c).any()
+
+    # Replace post-cooldown Hellinger rows with consistency branch in right waterfall when present to highlight tightening
+    dex_right = dex_h.copy()
+    if has_cons:
+        valid_c = np.isfinite(dex_c)
+        dex_right = np.where(valid_c, dex_c, dex_right)
+    dex_left = dex_m if has_mse else dex_h.copy()
+
+    # Mask steps > cursor_idx during progressive animation
+    mask_future = np.arange(len(steps)) > cursor_idx
+    disp_left = dex_left.copy()
+    disp_right = dex_right.copy()
+    disp_left[mask_future] = np.nan
+    disp_right[mask_future] = np.nan
+
+    cmap_wf = matplotlib.colormaps["magma_r"].with_extremes(bad=PALETTE["panel"])
+    vmax_dex = max(0.25, float(np.nanpercentile(dex_h, 96.0)))
+    ext_wf = [float(steps[0]), float(max(steps[-1], 1)), float(r_bins[0]), float(min(32.0, r_bins[-1]))]
+    r_sel = r_bins <= 32.0
+
+    ax_w1 = fig.add_subplot(gs_mid[0, 0])
+    ax_w1.imshow(
+        disp_left[:, r_sel].T,
+        cmap=cmap_wf,
+        vmin=0.0,
+        vmax=vmax_dex,
+        aspect="auto",
+        origin="lower",
+        extent=ext_wf,
+    )
+    ax_w1.axhline(2.44, color="#FFFFFF", lw=0.8, ls=":")
+    ax_w1.axhline(16.0, color=PALETTE["ink"], lw=0.85, ls="--")
+    if 0 < c_start < tot_upd:
+        ax_w1.axvline(c_start, color=PALETTE["omega_dark"], lw=0.9, ls="--")
+    ax_w1.set_title("Pixel MSE Δ_dex(r, step)" if has_mse else "Baseline Δ_dex(r, step)", pad=4)
+    ax_w1.set_xlabel("Update Step")
+    ax_w1.set_ylabel("Radius r (λ/D)")
+
+    ax_w2 = fig.add_subplot(gs_mid[0, 1])
+    im_wf = ax_w2.imshow(
+        disp_right[:, r_sel].T,
+        cmap=cmap_wf,
+        vmin=0.0,
+        vmax=vmax_dex,
+        aspect="auto",
+        origin="lower",
+        extent=ext_wf,
+    )
+    ax_w2.axhline(2.44, color="#FFFFFF", lw=0.8, ls=":")
+    ax_w2.axhline(16.0, color=PALETTE["ink"], lw=0.85, ls="--")
+    if 0 < c_start < tot_upd:
+        ax_w2.axvline(c_start, color=PALETTE["omega_dark"], lw=0.9, ls="--")
+    ax_w2.set_title("Sq. Hellinger + .stable.pt Branch", pad=4)
+    ax_w2.set_xlabel("Update Step")
+    ax_w2.set_yticklabels([])
+
+    cax_wf = fig.add_axes([0.922, 0.420, 0.014, 0.230])
+    cb_wf = fig.colorbar(im_wf, cax=cax_wf)
+    cb_wf.set_label("dex", fontsize=8.5)
+
+    # Bottom-1: Radial dex slice at cur_step
+    ax_s1 = fig.add_subplot(gs_bot[0, 0])
+    if has_mse and np.isfinite(dex_m[cursor_idx]).any():
+        ax_s1.plot(r_bins, dex_m[cursor_idx], color=PALETTE["dm"], lw=1.35, ls="--", label="Pixel MSE")
+    ax_s1.plot(r_bins, dex_h[cursor_idx], color=PALETTE["spot"], lw=1.5, label="Sq. Hellinger")
+    if has_cons and np.isfinite(dex_c[cursor_idx]).any():
+        ax_s1.plot(r_bins, dex_c[cursor_idx], color=PALETTE["omega_dark"], lw=1.45, label="+ 0.1× Fraun.")
+    ax_s1.axvline(2.44, color=PALETTE["muted"], lw=0.75, ls=":")
+    ax_s1.axvline(16.0, color=PALETTE["navy"], lw=0.8, ls="--")
+    ax_s1.set_xlim(0.0, min(32.0, float(r_bins[-1])))
+    ax_s1.set_ylim(0.0, vmax_dex * 1.05)
+    ax_s1.set_title(f"Radial Error @ Step {cur_step}", pad=4)
+    ax_s1.set_xlabel("Focal Radius r (λ/D)")
+    ax_s1.set_ylabel("Radial Error (dex)")
+    ax_s1.legend(loc="upper left", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Bottom-2: MTF relative error slice at cur_step
+    ax_s2 = fig.add_subplot(gs_bot[0, 1])
+    u_n = data["mtf_centers_u_norm"]
+    mtf_h = data["mtf_waterfall_hellinger"]
+    mtf_m = data["mtf_waterfall_mse"]
+    mtf_c = data["mtf_waterfall_consistency"]
+    if has_mse and np.isfinite(mtf_m[cursor_idx]).any():
+        ax_s2.plot(u_n, mtf_m[cursor_idx], color=PALETTE["dm"], lw=1.35, ls="--", label="Pixel MSE")
+    ax_s2.plot(u_n, mtf_h[cursor_idx], color=PALETTE["spot"], lw=1.5, label="Sq. Hellinger")
+    if has_cons and np.isfinite(mtf_c[cursor_idx]).any():
+        ax_s2.plot(u_n, mtf_c[cursor_idx], color=PALETTE["omega_dark"], lw=1.45, label="+ 0.1× Fraun.")
+    ax_s2.axvline(1.0, color=PALETTE["navy"], lw=0.9, ls=":", label="u = D/λ")
+    ax_s2.set_xlim(0.0, min(1.3, float(u_n[-1])))
+    ax_s2.set_title("MTF Error vs u / (D/λ)", pad=4)
+    ax_s2.set_xlabel("Normalized Freq u / (D/λ)")
+    ax_s2.set_ylabel("Rel. MTF Error")
+    ax_s2.legend(loc="upper left", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    return fig
+
+
+def _save_uint8_webp_or_png(rgb_uint8: np.ndarray, out_stem: Path) -> str:
+    from PIL import Image
+
+    out_stem.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.fromarray(_ensure_even_rgb(rgb_uint8), mode="RGB")
+    webp_p = out_stem.with_suffix(".webp")
+    try:
+        img.save(webp_p, format="WEBP", quality=88)
+        return webp_p.name
+    except Exception:
+        png_p = out_stem.with_suffix(".png")
+        img.save(png_p, format="PNG")
+        return png_p.name
+
+
+def _colormapped_rgb(
+    arr: np.ndarray,
+    cmap_name: str,
+    vmin: float,
+    vmax: float,
+    *,
+    bad_hex: str = PALETTE["outside_pupil"],
+) -> np.ndarray:
+    cmap = matplotlib.colormaps[cmap_name].with_extremes(bad=bad_hex)
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
+    # Origin="lower" -> flip vertically so standard browser <img> top-left matches +y up!
+    flipped = np.flipud(np.asarray(arr, dtype=np.float32))
+    rgba = cmap(norm(flipped))
+    return np.round(rgba[..., :3] * 255.0).astype(np.uint8)
+
+
+def export_web_companion_bundle(
+    bundle_dir: Path,
+    render_dir: Path,
+    companion_dir: Path,
+    render_manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Export compact JSON + crisp WebP/PNG interactive slices for ``paper_companion/``."""
+    companion_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir = companion_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle_manifest = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+
+    # Copy static PNG twins & rendered animations (.mp4/.webp) for direct figure download/playback fallback
+    figure_media: dict[str, dict[str, str]] = {}
+    for stem, info in render_manifest["figures"].items():
+        png_src = Path(info["png"])
+        pdf_src = Path(info["pdf"])
+        vid_src = Path(info["video"]["path"])
+        shutil.copy2(png_src, assets_dir / png_src.name)
+        shutil.copy2(pdf_src, assets_dir / pdf_src.name)
+        shutil.copy2(vid_src, assets_dir / vid_src.name)
+        figure_media[stem] = {
+            "png": f"assets/{png_src.name}",
+            "pdf": f"assets/{pdf_src.name}",
+            "video": f"assets/{vid_src.name}",
+            "video_format": str(info["video"]["format"]),
+        }
+
+    # 1. Fig 1 interactive exposure scrubber assets
+    with np.load(bundle_dir / "fig01_exposure.npz") as f01:
+        pupil = f01["pupil"].astype(np.float32)
+        illum = pupil > 0
+        ph_lim = max(0.5, float(np.percentile(np.abs(f01["phase_true_j_rad"][:, illum].astype(np.float32)), 98.5)))
+        df_lim = max(
+            0.2,
+            float(
+                np.percentile(
+                    np.abs((f01["phase_pred_j_rad"] - f01["phase_true_j_rad"])[:, illum].astype(np.float32)),
+                    98.5,
+                )
+            ),
+        )
+        sh_max = max(float(np.percentile(np.arcsinh(np.maximum(f01["shwfs_frames_electrons"].astype(np.float32), 0.0) / 10.0), 99.5)), 1.0)
+        f01_frames = []
+        for idx in range(len(f01["time_ms"])):
+            sh_i = np.arcsinh(np.maximum(f01["shwfs_frames_electrons"][idx].astype(np.float32), 0.0) / 10.0)
+            pt_i = f01["phase_true_j_rad"][idx].astype(np.float32).copy()
+            pp_i = f01["phase_pred_j_rad"][idx].astype(np.float32).copy()
+            pd_i = pp_i - pt_i
+            pt_i[~illum] = np.nan
+            pp_i[~illum] = np.nan
+            pd_i[~illum] = np.nan
+            run_i = _psf_log10(f01["running_fraunhofer_psf_j"][idx], floor_dex=-4.0)
+
+            f01_frames.append(
+                {
+                    "time_ms": round(float(f01["time_ms"][idx]), 2),
+                    "frame_index": int(f01["frame_indices"][idx]),
+                    "shwfs_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(sh_i, 'Blues_r', 0.0, sh_max), assets_dir / f'f01_sh_{idx:02d}')}",
+                    "phase_true_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pt_i, 'viridis', -ph_lim, ph_lim), assets_dir / f'f01_pt_{idx:02d}')}",
+                    "phase_pred_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pp_i, 'viridis', -ph_lim, ph_lim), assets_dir / f'f01_pp_{idx:02d}')}",
+                    "phase_diff_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pd_i, 'RdBu_r', -df_lim, df_lim), assets_dir / f'f01_pd_{idx:02d}')}",
+                    "running_psf_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(run_i, 'inferno', -4.0, 0.0), assets_dir / f'f01_run_{idx:02d}')}",
+                    "radial_running_log10": np.round(np.log10(np.maximum(f01["radial_running_j"][idx], 1e-11)), 4).tolist(),
+                }
+            )
+        psf_pred_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_pred_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_pred')}"
+        psf_true_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_true_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_true')}"
+        fig01_json = {
+            "frames": f01_frames,
+            "psf_pred_img": psf_pred_img,
+            "psf_true_img": psf_true_img,
+            "phase_lim_rad": round(ph_lim, 3),
+            "diff_lim_rad": round(df_lim, 3),
+            "full_time_ms": np.round(f01["full_time_ms"], 2).tolist(),
+            "dm_mode0_applied_opd_nm": np.round(f01["dm_applied_opd_nm"][:, 0], 3).tolist(),
+            "dm_mode0_controller_opd_nm": np.round(f01["dm_controller_opd_nm"][:, 0], 3).tolist(),
+            "phase_rms_trace_rad": np.round(f01["phase_rms_trace_rad"], 4).tolist(),
+            "radial_centers_lam_d": np.round(f01["radial_centers_lam_d"], 3).tolist(),
+            "radial_true_log10": np.round(np.log10(np.maximum(f01["radial_true_j"], 1e-11)), 4).tolist(),
+            "radial_pred_log10": np.round(np.log10(np.maximum(f01["radial_pred_j"], 1e-11)), 4).tolist(),
+        }
+    (companion_dir / "fig01.json").write_text(json.dumps(fig01_json), encoding="utf-8")
+
+    # 2. Fig 2 interactive whisker explorer JSON (+y-up field_xy_arcsec & exact e1, e2)
+    with np.load(bundle_dir / "fig02_whiskers.npz") as f02:
+        fig02_json: dict[str, Any] = {
+            "run_ids": [str(r) for r in f02["run_ids"]],
+            "bands_nm": [float(b) for b in f02["bands_nm"]],
+            "field_xy_arcsec": np.round(f02["field_xy_arcsec"], 3).tolist(),
+            "regimes": {},
+        }
+        for reg in ("core", "wing"):
+            fig02_json["regimes"][reg] = {
+                "true_e1": np.round(f02[f"{reg}_true_e1"], 4).tolist(),
+                "true_e2": np.round(f02[f"{reg}_true_e2"], 4).tolist(),
+                "mean_psf_e1": np.round(f02[f"{reg}_mean_psf_e1"], 4).tolist(),
+                "mean_psf_e2": np.round(f02[f"{reg}_mean_psf_e2"], 4).tolist(),
+                "transformer_e1": np.round(f02[f"{reg}_transformer_e1"], 4).tolist(),
+                "transformer_e2": np.round(f02[f"{reg}_transformer_e2"], 4).tolist(),
+                "mean_psf_hellinger": np.round(f02[f"{reg}_mean_psf_hellinger"], 4).tolist(),
+                "transformer_hellinger": np.round(f02[f"{reg}_transformer_hellinger"], 4).tolist(),
+            }
+    (companion_dir / "fig02.json").write_text(json.dumps(fig02_json), encoding="utf-8")
+
+    # 3. Fig 3 interactive PCA depth + Omega register explorer
+    with np.load(bundle_dir / "fig03_tokens_omega.npz") as f03:
+        pca_g = f03["pca_rgb_grid"].astype(np.float32)
+        bg_c = np.array(mcolors.to_rgb(PALETTE["panel"]), dtype=np.float32)
+        pca_imgs: list[list[str]] = []
+        for p_i in range(pca_g.shape[0]):
+            row_imgs = []
+            for t_i in range(pca_g.shape[1]):
+                cell = pca_g[p_i, t_i].copy()
+                cell[cell[..., 0] < 0.0] = bg_c
+                # Upsample 32x32 nearest by 8x -> 256x256 crisp subaperture tiles (+y up via flipud)
+                up = np.repeat(np.repeat(np.flipud(np.clip(cell, 0.0, 1.0)), 8, axis=0), 8, axis=1)
+                u8 = np.round(up * 255.0).astype(np.uint8)
+                row_imgs.append(f"assets/{_save_uint8_webp_or_png(u8, assets_dir / f'f03_pca_p{p_i}_t{t_i:02d}')}")
+            pca_imgs.append(row_imgs)
+
+        omega_imgs = []
+        reg_m = f03["omega_register_attn"].astype(np.float32)
+        for r_i in range(reg_m.shape[0]):
+            log_m = np.log10(np.clip(reg_m[r_i], 1e-4, 1.0))
+            omega_imgs.append(
+                f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(log_m, 'Purples', -3.6, -0.6), assets_dir / f'f03_omega_{r_i}')}"
+            )
+        fig03_json = {
+            "pair_labels": [int(x) for x in f03["pair_labels_one_based"]],
+            "time_ms": np.round(f03["time_ms"], 2).tolist(),
+            "pca_variance_ratio": np.round(f03["pca_explained_variance_ratio"], 4).tolist(),
+            "pca_images": pca_imgs,
+            "omega_stage_labels": [int(x) for x in f03["omega_stage_labels_one_based"]],
+            "omega_images": omega_imgs,
+            "omega_matrix_size": int(reg_m.shape[-1]),
+            "omega_provenance": str(f03["omega_provenance"]),
+            "pair_token_rms": np.round(f03["pair_token_rms"], 4).tolist(),
+            "pair_layerscale_rms": np.round(f03["pair_layerscale_rms"], 5).tolist(),
+        }
+    (companion_dir / "fig03.json").write_text(json.dumps(fig03_json), encoding="utf-8")
+
+    # 4. Fig 4 continuous 2D (x, y, lambda) FoV raycast grid
+    with np.load(bundle_dir / "fig04_query_raycast.npz") as f04:
+        fig04_json = {
+            "grid_xy_arcsec": np.round(f04["grid_xy_arcsec"], 3).tolist(),
+            "grid_wavelengths_nm": np.round(f04["grid_wavelengths_nm"], 1).tolist(),
+            "grid_psf_log10": np.round(
+                np.stack(
+                    [
+                        [
+                            [_psf_log10(f04["grid_psf_crop64"][iy, ix, iw].astype(np.float32)) for iw in range(3)]
+                            for ix in range(5)
+                        ]
+                        for iy in range(5)
+                    ],
+                    axis=0,
+                ),
+                3,
+            ).tolist(),
+            "grid_pupil_attn": np.round(f04["grid_pupil_attn"].astype(np.float32), 5).tolist(),
+            "grid_spot_fraction": np.round(f04["grid_spot_fraction"], 4).tolist(),
+            "grid_dm_fraction": np.round(f04["grid_dm_fraction"], 4).tolist(),
+            "radial_centers_lam_d": np.round(f04["radial_centers_lam_d"], 3).tolist(),
+            "grid_radial_log10": np.round(np.log10(np.maximum(f04["grid_radial_pred"], 1e-11)), 4).tolist(),
+            "mtf_centers_u_norm": np.round(f04["mtf_centers_u_norm"], 4).tolist(),
+            "grid_mtf_pred": np.round(f04["grid_mtf_pred"], 4).tolist(),
+        }
+    (companion_dir / "fig04.json").write_text(json.dumps(fig04_json), encoding="utf-8")
+
+    # 5. Fig 5 crowded-field + companion curtain-wipe / blink assets
+    with np.load(bundle_dir / "fig05_subtraction.npz") as f05:
+        obs_e = f05["observed_electrons"].astype(np.float32)
+        sig_e = np.maximum(f05["sigma_electrons"].astype(np.float32), 1.0)
+        obs_l = np.log10(np.clip(obs_e, 1.0, None))
+        obs_hi = max(float(np.percentile(obs_l, 99.7)), 2.0)
+        obs_img = f"assets/{_save_uint8_webp_or_png(np.repeat(np.repeat(_colormapped_rgb(obs_l, 'inferno', 1.0, obs_hi), 3, axis=0), 3, axis=1), assets_dir / 'f05_observed')}"
+        res_imgs = []
+        for m_i in range(4):
+            pull_m = f05["residual_electrons"][m_i].astype(np.float32) / sig_e
+            up_pull = np.repeat(np.repeat(_colormapped_rgb(pull_m, "RdBu_r", -5.0, 5.0), 3, axis=0), 3, axis=1)
+            res_imgs.append(f"assets/{_save_uint8_webp_or_png(up_pull, assets_dir / f'f05_res_{m_i}')}")
+
+        fig05_json = {
+            "scene_size_px": int(f05["scene_size_px"]),
+            "pixel_scale_mas": round(float(f05["pixel_scale_mas"]), 3),
+            "field_xy_arcsec": [round(float(v), 2) for v in f05["field_xy_arcsec"]],
+            "companion_yx_px": [round(float(v), 2) for v in f05["companion_yx_px"]],
+            "star_yx_px": np.round(f05["star_yx_px"], 2).tolist(),
+            "companion_dmag": round(float(f05["companion_dmag"]), 2),
+            "companion_sep_lam_d": round(float(f05["companion_sep_lam_d"]), 2),
+            "observed_img": obs_img,
+            "methods": [
+                {
+                    "name": str(f05["method_names"][i]),
+                    "residual_img": res_imgs[i],
+                    "snr": round(float(f05["companion_snr"][i]), 2),
+                    "dmag_bias": round(float(f05["photometry_dmag_bias"][i]), 3),
+                    "flux_rel_error_pct": round(float(f05["photometry_flux_rel_error_pct"][i]), 2),
+                    "astrometry_error_mas": round(float(f05["astrometry_error_mas"][i]), 2),
+                }
+                for i in range(4)
+            ],
+        }
+    (companion_dir / "fig05.json").write_text(json.dumps(fig05_json), encoding="utf-8")
+
+    # 6. Fig 6 MultiMAE modality-dropout toggle assets
+    with np.load(bundle_dir / "fig06_multimae.npz") as f06:
+        sh_t0 = f06["shwfs_true_electrons"].astype(np.float32)
+        vmax_m = max(float(np.nanpercentile(np.arcsinh(np.maximum(sh_t0, 0.0) / 10.0), 99.5)), 1.0)
+        f06_frames = []
+        for idx in range(len(f06["time_ms"])):
+            t_arr = np.arcsinh(np.maximum(f06["shwfs_true_electrons"][idx].astype(np.float32), 0.0) / 10.0)
+            m_raw = f06["shwfs_masked_electrons"][idx].astype(np.float32)
+            m_arr = np.where(np.isnan(m_raw), np.nan, np.arcsinh(np.maximum(m_raw, 0.0) / 10.0))
+            d_arr = np.arcsinh(np.maximum(f06["shwfs_recon_dirichlet_electrons"][idx].astype(np.float32), 0.0) / 10.0)
+            x_arr = np.arcsinh(np.maximum(f06["shwfs_recon_dmdrop_electrons"][idx].astype(np.float32), 0.0) / 10.0)
+            f06_frames.append(
+                {
+                    "time_ms": round(float(f06["time_ms"][idx]), 2),
+                    "true_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(t_arr, 'Blues_r', 0.0, vmax_m), assets_dir / f'f06_gt_{idx:02d}')}",
+                    "masked_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(m_arr, 'Blues_r', 0.0, vmax_m, bad_hex=PALETTE['masked']), assets_dir / f'f06_mk_{idx:02d}')}",
+                    "recon_dirichlet_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(d_arr, 'Blues_r', 0.0, vmax_m), assets_dir / f'f06_dr_{idx:02d}')}",
+                    "recon_dmdrop_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(x_arr, 'Blues_r', 0.0, vmax_m), assets_dir / f'f06_dp_{idx:02d}')}",
+                }
+            )
+        fig06_json = {
+            "tube_frames": int(f06["tube_frames"]),
+            "wind_mps": round(float(f06["wind_mps"]), 2),
+            "pitch_m": round(float(f06["pitch_m"]), 4),
+            "frames": f06_frames,
+            "full_time_ms": np.round(f06["full_time_ms"], 2).tolist(),
+            "dm_true_mode0_opd_nm": np.round(f06["dm_true_opd_nm"][:, 0], 3).tolist(),
+            "dm_dirichlet_mode0_opd_nm": np.round(f06["dm_recon_dirichlet_opd_nm"][:, 0], 3).tolist(),
+            "dm_dmdrop_mode0_opd_nm": np.round(f06["dm_recon_dmdrop_opd_nm"][:, 0], 3).tolist(),
+            "dm_visible_mask_dirichlet": f06["dm_visible_mask_dirichlet"].astype(int).tolist(),
+            "metrics": {
+                "spots_mse_dirichlet": round(float(f06["spots_mse_dirichlet"]), 4),
+                "spots_mse_dmdrop": round(float(f06["spots_mse_dmdrop"]), 4),
+                "dm_mse_dirichlet": round(float(f06["dm_mse_dirichlet"]), 4),
+                "dm_mse_dmdrop": round(float(f06["dm_mse_dmdrop"]), 4),
+            },
+        }
+    (companion_dir / "fig06.json").write_text(json.dumps(fig06_json), encoding="utf-8")
+
+    # 7. Fig 7 scrubbable WSD waterfall JSON (replace NaN with null for valid browser JSON!)
+    def _nan_to_none(arr: np.ndarray, decimals: int = 4) -> list[Any]:
+        rounded = np.round(arr.astype(np.float64), decimals)
+        if rounded.ndim == 1:
+            return [None if not math.isfinite(float(v)) else float(v) for v in rounded]
+        return [
+            [None if not math.isfinite(float(v)) else float(v) for v in row]
+            for row in rounded
+        ]
+
+    with np.load(bundle_dir / "fig07_waterfall.npz") as f07:
+        fig07_json = {
+            "steps": [int(s) for s in f07["steps"]],
+            "warmup_end_step": int(f07["warmup_end_step"]),
+            "cooldown_start_step": int(f07["cooldown_start_step"]),
+            "total_updates": int(f07["total_updates"]),
+            "lr": _nan_to_none(f07["lr"], 7),
+            "muon_grad_norm": _nan_to_none(f07["muon_grad_norm"], 4),
+            "adamw_grad_norm": _nan_to_none(f07["adamw_grad_norm"], 4),
+            "layerscale_rms": _nan_to_none(f07["layerscale_rms"], 6),
+            "radial_centers_lam_d": _nan_to_none(f07["radial_centers_lam_d"], 3),
+            "mtf_centers_u_norm": _nan_to_none(f07["mtf_centers_u_norm"], 4),
+            "dex_waterfall_hellinger": _nan_to_none(f07["dex_waterfall_hellinger"], 4),
+            "dex_waterfall_mse": _nan_to_none(f07["dex_waterfall_mse"], 4),
+            "dex_waterfall_consistency": _nan_to_none(f07["dex_waterfall_consistency"], 4),
+            "mtf_waterfall_hellinger": _nan_to_none(f07["mtf_waterfall_hellinger"], 4),
+            "mtf_waterfall_mse": _nan_to_none(f07["mtf_waterfall_mse"], 4),
+            "mtf_waterfall_consistency": _nan_to_none(f07["mtf_waterfall_consistency"], 4),
+            "has_mse_comparison": bool(f07["has_mse_comparison"]),
+            "has_consistency_branch": bool(f07["has_consistency_branch"]),
+        }
+    (companion_dir / "fig07.json").write_text(json.dumps(fig07_json), encoding="utf-8")
+
+    comp_manifest = {
+        "schema_version": 1,
+        "model_name": MODEL_DISPLAY_NAME,
+        "simulator_name": SIMULATOR_DISPLAY_NAME,
+        "data_mode": bundle_manifest["data_mode"],
+        "is_preview": bool(bundle_manifest["is_preview"]),
+        "preview_badge_text": str(bundle_manifest.get("preview_badge_text", "")),
+        "optical_geometry": bundle_manifest["optical_geometry"],
+        "available_ablations": bundle_manifest["available_ablations"],
+        "figure_media": figure_media,
+        "sections": {
+            "fig01": "fig01.json",
+            "fig02": "fig02.json",
+            "fig03": "fig03.json",
+            "fig04": "fig04.json",
+            "fig05": "fig05.json",
+            "fig06": "fig06.json",
+            "fig07": "fig07.json",
+        },
+    }
+    tmp_cm = companion_dir / f"companion_manifest.{os.getpid()}.tmp.json"
+    tmp_cm.write_text(json.dumps(comp_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_cm, companion_dir / "companion_manifest.json")
+    return comp_manifest
+
+
+def render_paper_suite(
+    bundle_dir: Path | str,
+    output_dir: Path | str,
+    *,
+    companion_dir: Path | str | None = None,
+    dpi: int = DEFAULT_DPI,
+    fps: int = DEFAULT_FPS,
+    video_dpi: int = 200,
+    max_video_frames: int | None = None,
+) -> dict[str, Any]:
+    """Render all 7 static 300 DPI ``.pdf``/``.png`` twins + 20 fps ``.mp4`` animations from ``bundle_dir``."""
+    b_dir = Path(bundle_dir)
+    out_dir = Path(output_dir)
+    manifest_path = b_dir / "bundle_manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"Missing bundle_manifest.json in {b_dir}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    figures_report: dict[str, Any] = {}
+
+    def _run_figure(
+        stem: str,
+        npz_name: str,
+        static_builder: Callable[[Mapping[str, np.ndarray]], plt.Figure],
+        video_builders: Callable[[Mapping[str, np.ndarray]], list[Callable[[], plt.Figure]]],
+    ) -> None:
+        with np.load(b_dir / npz_name) as raw:
+            arrays = {k: raw[k] for k in raw.files}
+
+        with _paper_rc_context():
+            fig_static = static_builder(arrays)
+            try:
+                pdf_p, png_p = _save_static_twins(fig_static, out_dir, stem, dpi)
+            finally:
+                plt.close(fig_static)
+
+            makers = video_builders(arrays)
+            if max_video_frames is not None and max_video_frames >= 1 and len(makers) > max_video_frames:
+                sel = np.linspace(0, len(makers) - 1, num=max_video_frames, dtype=np.int64)
+                makers = [makers[int(i)] for i in sel]
+
+            rgb_frames: list[np.ndarray] = []
+            for mk in makers:
+                f_vid = mk()
+                try:
+                    rgb_frames.append(_fig_to_rgb(f_vid))
+                finally:
+                    plt.close(f_vid)
+
+        vid_meta = _encode_animation(rgb_frames, out_dir, stem, fps=fps)
+        figures_report[stem] = {
+            "pdf": str(pdf_p),
+            "png": str(png_p),
+            "dpi": dpi,
+            "width_in": JOURNAL_WIDTH_IN,
+            "video": vid_meta,
+        }
+
+    # 1. fig01_exposure_cinema
+    _run_figure(
+        "fig01_exposure_cinema",
+        "fig01_exposure.npz",
+        lambda d: _render_fig01_frame(d, manifest, len(d["time_ms"]) - 1, dpi=dpi),
+        lambda d: [
+            (lambda i=idx: _render_fig01_frame(d, manifest, i, dpi=video_dpi))
+            for idx in range(len(d["time_ms"]))
+        ],
+    )
+
+    # 2. fig02_whisker_weather
+    def _fig02_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
+        n_runs = len(d["run_ids"])
+        seq: list[tuple[int, int]] = []
+        for b_i in range(2):
+            for r_i in range(n_runs):
+                # Hold each (run_id, band) weather map for 4 frames (0.2 s at 20 fps) for smooth viewing
+                for _ in range(4):
+                    seq.append((r_i, b_i))
+        return [(lambda ri=r_i, bi=b_i: _render_fig02_frame(d, manifest, ri, bi, dpi=video_dpi)) for r_i, b_i in seq]
+
+    _run_figure(
+        "fig02_whisker_weather",
+        "fig02_whiskers.npz",
+        lambda d: _render_fig02_frame(d, manifest, 0, 0, dpi=dpi),
+        _fig02_video_makers,
+    )
+
+    # 3. fig03_flowing_pupil_pca_omega
+    _run_figure(
+        "fig03_flowing_pupil_pca_omega",
+        "fig03_tokens_omega.npz",
+        lambda d: _render_fig03_frame(d, manifest, len(d["time_ms"]) // 2, dpi=dpi),
+        lambda d: [
+            (lambda i=idx: _render_fig03_frame(d, manifest, i, dpi=video_dpi))
+            for idx in range(len(d["time_ms"]))
+        ],
+    )
+
+    # 4. fig04_query_raycast_chromatic
+    _run_figure(
+        "fig04_query_raycast_chromatic",
+        "fig04_query_raycast.npz",
+        lambda d: _render_fig04_frame(d, manifest, min(int(d["walk_fov_count"]), len(d["walk_queries"]) - 1), dpi=dpi),
+        lambda d: [
+            (lambda i=idx: _render_fig04_frame(d, manifest, i, dpi=video_dpi))
+            for idx in range(len(d["walk_queries"]))
+        ],
+    )
+
+    # 5. fig05_science_subtraction
+    wipe_vals = np.concatenate((np.linspace(0.0, 1.0, 12), np.linspace(1.0, 0.0, 8))).tolist()
+    _run_figure(
+        "fig05_science_subtraction",
+        "fig05_subtraction.npz",
+        lambda d: _render_fig05_frame(d, manifest, 0.0, dpi=dpi),
+        lambda d: [
+            (lambda w=wv: _render_fig05_frame(d, manifest, float(w), dpi=video_dpi))
+            for wv in wipe_vals
+        ],
+    )
+
+    # 6. fig06_multimae_wind_tubes
+    _run_figure(
+        "fig06_multimae_wind_tubes",
+        "fig06_multimae.npz",
+        lambda d: _render_fig06_frame(d, manifest, len(d["time_ms"]) // 2, dpi=dpi),
+        lambda d: [
+            (lambda i=idx: _render_fig06_frame(d, manifest, i, dpi=video_dpi))
+            for idx in range(len(d["time_ms"]))
+        ],
+    )
+
+    # 7. fig07_wsd_frequency_waterfall
+    def _fig07_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
+        n_s = len(d["steps"])
+        idxs = np.unique(np.linspace(0, n_s - 1, num=min(24, n_s), dtype=np.int64)).tolist()
+        return [(lambda idx=i: _render_fig07_frame(d, manifest, idx, dpi=video_dpi)) for i in idxs]
+
+    _run_figure(
+        "fig07_wsd_frequency_waterfall",
+        "fig07_waterfall.npz",
+        lambda d: _render_fig07_frame(d, manifest, len(d["steps"]) - 1, dpi=dpi),
+        _fig07_video_makers,
+    )
+
+    report: dict[str, Any] = {
+        "bundle_dir": str(b_dir.resolve()),
+        "output_dir": str(out_dir.resolve()),
+        "model_name": MODEL_DISPLAY_NAME,
+        "simulator_name": SIMULATOR_DISPLAY_NAME,
+        "is_preview": bool(manifest.get("is_preview", False)),
+        "figures": figures_report,
+    }
+    if companion_dir is not None:
+        comp_out = Path(companion_dir)
+        export_web_companion_bundle(b_dir, out_dir, comp_out, report)
+        report["companion_dir"] = str(comp_out.resolve())
+
+    tmp_rep = out_dir / f"render_manifest.{os.getpid()}.tmp.json"
+    tmp_rep.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_rep, out_dir / "render_manifest.json")
+    return report
+
+
+def run_psfr_render_paper(args: Any) -> dict[str, Any]:
+    """CLI runner for ``ultimate-project psfr render-paper``."""
+    report = render_paper_suite(
+        args.bundle_dir,
+        getattr(args, "output_dir", "paper_output/figures"),
+        companion_dir=getattr(args, "companion_dir", None),
+        dpi=int(getattr(args, "dpi", DEFAULT_DPI)),
+        fps=int(getattr(args, "fps", DEFAULT_FPS)),
+        video_dpi=int(getattr(args, "video_dpi", 200)),
+        max_video_frames=getattr(args, "max_video_frames", None),
+    )
+    print(json.dumps(report, indent=2, sort_keys=True), flush=True)
+    return report
+
+
+__all__ = [
+    "DEFAULT_DPI",
+    "DEFAULT_FPS",
+    "JOURNAL_WIDTH_IN",
+    "PALETTE",
+    "PAPER_FIGURE_STEMS",
+    "export_web_companion_bundle",
+    "render_paper_suite",
+    "run_psfr_render_paper",
+    "spin2_whisker_endpoints",
+]

@@ -26,6 +26,7 @@ from ultimate_project.training.psfr_runners import (
 )
 from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_psfr_schedule
 from ultimate_project.training.trainer import run_training
+from ultimate_project.visualization.digital_paper import run_psfr_render_paper
 from ultimate_project.visualization.psfr_probes import run_psfr_probes
 
 NSUBAP_CHOICES = (8, 16, 20, 32)
@@ -775,6 +776,52 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
     )
 
+    render_paper = psfr_sub.add_parser(
+        "render-paper",
+        help="Render all 7 journal PDF/PNG static twins + 20 fps MP4 animations and optional web companion assets.",
+    )
+    render_paper.add_argument(
+        "bundle_dir",
+        type=Path,
+        help="Probe bundle directory produced by 'ultimate-project psfr probes'.",
+    )
+    render_paper.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("paper_output/figures"),
+        help="Directory to write 7 .pdf/.png static twins and .mp4 animations (default: paper_output/figures).",
+    )
+    render_paper.add_argument(
+        "--companion-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to export JSON + WebP/PNG web companion bundle (e.g. paper_companion/public/bundle).",
+    )
+    render_paper.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Static figure raster resolution in DPI at 7.1 in width (default: 300).",
+    )
+    render_paper.add_argument(
+        "--fps",
+        type=int,
+        default=20,
+        help="Animation frame rate in frames per second (default: 20).",
+    )
+    render_paper.add_argument(
+        "--video-dpi",
+        type=int,
+        default=200,
+        help="Animation frame raster resolution in DPI (default: 200).",
+    )
+    render_paper.add_argument(
+        "--max-video-frames",
+        type=int,
+        default=None,
+        help="Optional upper bound on rendered animation frames per figure for quick previews.",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level subcommand CLI argument parser."""
@@ -978,6 +1025,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--subaperture-pitch-m must be positive")
         if not math.isfinite(args.max_wind_mps) or args.max_wind_mps < 0.0:
             parser.error("--max-wind-mps must be nonnegative")
+    elif args.command == "psfr" and args.psfr_command == "render-paper":
+        if args.dpi < 72:
+            parser.error("--dpi must be at least 72")
+        if args.fps < 1:
+            parser.error("--fps must be positive")
+        if args.video_dpi < 72:
+            parser.error("--video-dpi must be at least 72")
+        if args.max_video_frames is not None and args.max_video_frames < 1:
+            parser.error("--max-video-frames must be positive")
 
     return args
 
@@ -1080,6 +1136,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.psfr_command == "probes":
             run_psfr_probes(args)
+            return 0
+        if args.psfr_command == "render-paper":
+            run_psfr_render_paper(args)
             return 0
         raise ValueError(f"Unknown psfr subcommand: {args.psfr_command!r}")
 

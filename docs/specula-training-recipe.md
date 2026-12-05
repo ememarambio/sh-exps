@@ -264,7 +264,44 @@ srun python -m ultimate_project psfr eval test.csv \
 
 Favor a larger model only when its held-out validation gains over both the `dim=144` baseline and the `--train-manifest` mean-PSF baseline justify its measured GPU-hours while keeping `phase_rms_rad`, `outer_field` anisoplanatism, and `super_nyquist_wings` halo errors well behaved across simulation `run_id`s, then evaluate the selected checkpoint once on `test.csv`.
 
-The [capacity probe](../src/ultimate_project/training/psfr_runners.py) (`ultimate-project psfr profile` / `python -m ultimate_project psfr profile`) exercises the exposure model (including `--decoder-dim` and `--no-psf-commands`), both optimizers (reporting separate `last_muon_grad_norm` and `last_adamw_grad_norm` diagnostics) and the reference supervised losses. The existing top-level `train`/`eval` subcommands of `ultimate-project` target single-frame open-loop models (`vit`, `unet`), while `ultimate-project psfr {pretrain, train, eval, profile}` target closed-loop multi-frame SPECULA exposures.
+The [capacity probe](../src/ultimate_project/training/psfr_runners.py) (`ultimate-project psfr profile` / `python -m ultimate_project psfr profile`) exercises the exposure model (including `--decoder-dim` and `--no-psf-commands`), both optimizers (reporting separate `last_muon_grad_norm` and `last_adamw_grad_norm` diagnostics) and the reference supervised losses. The existing top-level `train`/`eval` subcommands of `ultimate-project` target single-frame open-loop models (`vit`, `unet`), while `ultimate-project psfr {pretrain, train, eval, profile, probes, render-paper}` target closed-loop multi-frame SPECULA exposures.
+
+## Training telemetry, portable probe bundles, and digital-paper figures
+
+### Default-on `.history.jsonl` and WSD `.probes/` capture
+
+Both `ultimate-project psfr pretrain` and `ultimate-project psfr train` emit rank-0 training telemetry automatically alongside `--checkpoint <dir>/<stem>.pt`:
+
+- **Step history (`<stem>.history.jsonl`):** One post-step JSONL record per optimizer update `s = 0, 1, ...` with unique monotonically increasing `global_step`, `epoch`, scheduled `lr`, post-accumulation pre-clip `muon_grad_norm` and `adamw_grad_norm`, per-term `train_losses`, periodic `layerscale_rms` (every `50` updates plus step `0` and the final step), and epoch-closing `train_epoch_losses` + `val_metrics` folded onto the epoch-closing update. On `--resume` or `--branch-from <stem>.stable.pt`, parent records strictly satisfying `global_step < start_global_step` are retained/copied before appending new updates without mutating parent files.
+- **WSD probe snapshots (`<stem>.probes/step_XXXXXX.npz`, `< 25 MB` total, `<= 1 MB`/snapshot):** Active whenever `--val-manifest` or `--probe-exposure <dir>` is supplied and `--no-probes` is not set (skipped cleanly when neither `--val-manifest` nor `--probe-exposure` is given). Captures up to `24` post-step snapshots (log-spaced in warmup, sparse on the constant plateau, and dense across the `1 - sqrt(t)` WSD cooldown) on `--probe-exposure` or `val_records[0]` under `torch.inference_mode()` on the unwrapped rank-0 model without DDP `all_reduce` barriers. `psfr train` records `float16` phase residuals plus `float32` 1D radial `dex` and radial MTF curves; `psfr pretrain` records full-frame `sinh`-inverted `electrons` SHWFS spot reconstructions alongside `nm` RMS wavefront OPD DM modal reconstructions.
+
+### Cluster-safe probe bundle export (`psfr probes`) and local 7-figure rendering (`psfr render-paper`)
+
+On a headless GPU cluster (pure PyTorch + NumPy on `cpu`/`mps`/`cuda`, zero FFmpeg or Node.js required), export a `< 100 MB` `probe_bundle/` (`bundle_manifest.json` + 7 figure `.npz` files) using query-sliced exact `float32` cross-attention (`N_sel <= 32` PSF queries, `N_sel <= 8` pupil phase tiles, `[3, heads, 4*T, 4*T]` register attention at stages `2, 6, 10`, and sign-stabilized top-3 PCA -> RGB subaperture token trajectories—never materializing `[heads, N_all, N_all]` global attention):
+
+```sh
+# 1. Cluster export from a single supervised checkpoint (progressively adding optional ablations as runs finish)
+srun python -m ultimate_project psfr probes \
+  --checkpoint runs/base_real.best.pt --manifest val.csv \
+  --omega-checkpoint runs/omega_real.best.pt \
+  --zero-dm-checkpoint runs/base_zero.best.pt \
+  --pretrainer-checkpoint runs/interleaved.best.pt \
+  --mse-run runs/shape_mse.history.jsonl \
+  --consistency-run runs/base_real_cons01.best.pt \
+  --eval-metrics eval_runs/base_real_val \
+  --output-dir probe_bundle
+
+# 2. Deterministic preview bundle (--demo, sets is_preview=true and stamps "PREVIEW DATA")
+ultimate-project psfr probes --demo --output-dir paper_output/demo_probes
+
+# 3. Local CPU-only rendering of all 7 two-column (7.1 in, 300 DPI) .pdf/.png twins + 20 fps yuv420p H.264 .mp4 movies + Vue 3 web companion assets
+pip install -e ".[dev,paper]"
+ultimate-project psfr render-paper paper_output/demo_probes \
+  --output-dir paper_output/figures \
+  --companion-dir paper_companion/public/bundle
+```
+
+The standalone interactive web companion in `paper_companion/` (`cd paper_companion && npm install && npm run build`, or `npm run dev`) consumes `public/bundle/companion_manifest.json` to present all seven **PSF-Reconstruction Transformer** visualizations (`SPECULA` simulator telemetry, wide-field core/wing whisker weather, flowing pupil PCA & `Ω` register exchange, continuous `(x, y, λ)` FoV raycasting, `PRIME`-style crowded-field + `Δmag = 4.5` companion subtraction, wind-tube MultiMAE + `100%` DM dropout, and WSD spatial-frequency waterfalls) with a **Light Editorial <-> Dark Observatory** theme toggle.
 
 ## Reference ledger
 

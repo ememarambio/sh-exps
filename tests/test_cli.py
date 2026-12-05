@@ -785,6 +785,52 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     assert "train" in proc_psfr.stdout
     assert "eval" in proc_psfr.stdout
     assert "profile" in proc_psfr.stdout
+    assert "probes" in proc_psfr.stdout
+    assert "render-paper" in proc_psfr.stdout
+
+    proc_psfr_probes_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "probes", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr_probes_help.returncode == 0, proc_psfr_probes_help.stderr
+    for expected_probe_flag in (
+        "--demo",
+        "--checkpoint",
+        "--output-dir",
+        "--exposure-dir",
+        "--manifest",
+        "--omega-checkpoint",
+        "--zero-dm-checkpoint",
+        "--pretrainer-checkpoint",
+        "--mse-run",
+        "--consistency-run",
+        "--eval-metrics",
+    ):
+        assert expected_probe_flag in proc_psfr_probes_help.stdout
+
+    proc_psfr_render_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "render-paper", "--help"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_psfr_render_help.returncode == 0, proc_psfr_render_help.stderr
+    for expected_render_flag in (
+        "bundle_dir",
+        "--output-dir",
+        "--companion-dir",
+        "--dpi",
+        "--fps",
+        "--video-dpi",
+        "--max-video-frames",
+    ):
+        assert expected_render_flag in proc_psfr_render_help.stdout
 
     proc_psfr_pre_help = subprocess.run(
         [sys.executable, "-m", "ultimate_project", "psfr", "pretrain", "--help"],
@@ -897,12 +943,13 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
 
     checked_cmds = 0
     for cmd_line in joined_lines:
+        normalized_line = cmd_line.replace("ultimate-project psfr ", "ultimate_project psfr ")
         if any(
-            f"ultimate_project psfr {sub} " in cmd_line
-            for sub in ("pretrain", "train", "eval", "profile")
+            f"ultimate_project psfr {sub} " in normalized_line
+            for sub in ("pretrain", "train", "eval", "profile", "probes", "render-paper")
         ):
-            idx = cmd_line.index("ultimate_project ") + len("ultimate_project ")
-            raw_tail = cmd_line[idx:].rstrip("'").replace("$PITCH_M", "0.24757")
+            idx = normalized_line.index("ultimate_project ") + len("ultimate_project ")
+            raw_tail = normalized_line[idx:].rstrip("'").replace("$PITCH_M", "0.24757")
             tokens = shlex.split(raw_tail)
             test_tokens = list(tokens)
             if "--checkpoint" in test_tokens and test_tokens[1] in ("pretrain", "train"):
@@ -917,7 +964,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
                 test_tokens[b_idx] = str(repo_root / "dev.py")
             parse_args(test_tokens)
             checked_cmds += 1
-    assert checked_cmds >= 28
+    assert checked_cmds >= 31
 
     console_script = Path(sys.executable).parent / "ultimate-project"
     if console_script.exists():

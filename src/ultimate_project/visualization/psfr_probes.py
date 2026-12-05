@@ -779,11 +779,11 @@ def _simulate_science_crowded_field(
                 if ny > 0 and nx > 0:
                     canvas[dy0 : dy0 + ny, dx0 : dx0 + nx] += w * stamp[sy0 : sy0 + ny, sx0 : sx0 + nx]
 
-    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 7.5 lam/D = 15.0 px inside host AO wing!
+    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 4.5 lam/D = 9.0 px inside host AO wing!
     host_yx = (80.0, 78.0)
     comp_dmag = 4.5
     comp_ratio = 10.0 ** (-0.4 * comp_dmag)  # 0.0158489
-    comp_sep_px = 15.0  # 7.5 lam/D at 0.5 lam/D per pixel (~244 mas in J-band)
+    comp_sep_px = 9.0  # 4.5 lam/D at 0.5 lam/D per pixel (~146 mas in J-band)
     comp_ang = math.radians(32.0)
     comp_yx = (
         host_yx[0] + comp_sep_px * math.sin(comp_ang),
@@ -791,11 +791,11 @@ def _simulate_science_crowded_field(
     )
 
     stars = [
-        (host_yx[0], host_yx[1], 4.8e5),
-        (118.4, 42.3, 1.5e5),
-        (42.6, 118.8, 1.2e5),
-        (124.2, 116.5, 8.5e4),
-        (36.5, 48.2, 6.5e4),
+        (host_yx[0], host_yx[1], 3.2e5),
+        (118.4, 42.3, 1.2e5),
+        (42.6, 118.8, 9.5e4),
+        (124.2, 116.5, 7.0e4),
+        (36.5, 48.2, 5.5e4),
     ]
     comp_flux_true = stars[0][2] * comp_ratio
 
@@ -828,8 +828,21 @@ def _simulate_science_crowded_field(
         indexing="ij",
     )
     ap_r2 = (xx - comp_yx[1]) ** 2 + (yy - comp_yx[0]) ** 2
-    ap_mask = ap_r2 <= (2.6 ** 2)
-    ann_mask = (ap_r2 >= (4.8 ** 2)) & (ap_r2 <= (8.2 ** 2))
+    ap_mask = ap_r2 <= (2.4 ** 2)
+    host_r = np.hypot(xx - host_yx[1], yy - host_yx[0])
+    # Concentric host-star speckle ring at r = comp_sep_px (excluding the companion core) per Mawet et al. (2014)
+    ann_mask = (np.abs(host_r - comp_sep_px) <= 2.4) & (ap_r2 > (4.0 ** 2))
+    bg_local_mask = (ap_r2 >= (4.2 ** 2)) & (ap_r2 <= (7.2 ** 2))
+
+    # Sample non-overlapping reference apertures around the concentric host ring to capture correlated speckle noise!
+    ring_ref_masks: list[np.ndarray] = []
+    for az_deg in np.linspace(0.0, 360.0, num=10, endpoint=False):
+        az_rad = comp_ang + math.radians(float(az_deg))
+        ry = host_yx[0] + comp_sep_px * math.sin(az_rad)
+        rx = host_yx[1] + comp_sep_px * math.cos(az_rad)
+        if math.hypot(rx - comp_yx[1], ry - comp_yx[0]) < 5.2:
+            continue
+        ring_ref_masks.append(((xx - rx) ** 2 + (yy - ry) ** 2) <= (2.4 ** 2))
 
     unit_comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
     _place_stamp(unit_comp_tmpl, psf_true_off.astype(np.float64), comp_yx[0], comp_yx[1], 1.0)
@@ -841,8 +854,7 @@ def _simulate_science_crowded_field(
     astro_mas: list[float] = []
     snrs: list[float] = []
 
-    # Fit linear star fluxes masking out a 3-px core around the companion candidate so we don't over-subtract it,
-    # or fit star fluxes on the crowded field via weighted linear least squares!
+    # Fit linear star fluxes masking out a 3.2-px core around the companion candidate.
     fit_mask = ap_r2 > (3.2 ** 2)
     w_inv_var = 1.0 / np.maximum(sigma_map[fit_mask] ** 2, 1.0)
 
@@ -862,15 +874,20 @@ def _simulate_science_crowded_field(
         res = observed - model_hosts
         residuals.append(res.astype(np.float32))
 
-        bg_ann_med = float(np.median(res[ann_mask]))
-        bg_ann_mad = float(1.4826 * np.median(np.abs(res[ann_mask] - bg_ann_med)))
-        noise_pix = max(bg_ann_mad, float(np.sqrt(np.mean(sigma_map[ap_mask] ** 2))))
+        bg_ann_med = float(np.median(res[bg_local_mask]))
+        photon_ap_sigma = float(np.sqrt(np.sum(sigma_map[ap_mask] ** 2)))
+        if ring_ref_masks:
+            ref_sums = np.asarray([float(np.sum(res[rm] - np.median(res[ann_mask]))) for rm in ring_ref_masks], dtype=np.float64)
+            speckle_ap_sigma = float(np.sqrt(np.mean(ref_sums * ref_sums)))
+        else:
+            speckle_ap_sigma = 0.0
+        ap_noise = math.hypot(photon_ap_sigma, speckle_ap_sigma)
 
         ap_net = float(np.sum(res[ap_mask] - bg_ann_med))
         flux_est = max(ap_net / ap_tmpl_sum, 1.0)
         rel_pct = 100.0 * (flux_est - comp_flux_true) / comp_flux_true
         d_mag = -2.5 * math.log10(flux_est / comp_flux_true)
-        snr_val = ap_net / max(noise_pix * math.sqrt(float(ap_mask.sum())), 1e-9)
+        snr_val = ap_net / max(ap_noise, 1e-9)
 
         # Positive-clamped aperture centroid inside r <= 3.0 px around expected companion region.
         cent_mask = ap_r2 <= (3.2 ** 2)
@@ -1026,20 +1043,25 @@ def _export_demo_probe_bundle(
         rng,
     )
 
-    # Smooth, high-accuracy PSF-Reconstruction Transformer demo residual error (~0.18 rad RMS vs ~1.20 rad target).
+    # Realistic sub-subaperture fitting error preserving framewise phase variance (Maréchal Strehl conservation).
     yy_p, xx_p = np.meshgrid(
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),
         indexing="ij",
     )
-    high_freq_err = np.zeros_like(phase_true)
+    phase_t_tensor = torch.from_numpy(phase_true).unsqueeze(1)  # [T, 1, 256, 256]
+    low_pass = F.avg_pool2d(F.pad(phase_t_tensor, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)[:, 0].numpy()
+    phase_pred = np.zeros_like(phase_true)
     for t_i in range(t_full):
-        hf = 0.16 * np.sin(2.0 * math.pi * (17.0 * xx_p + 13.0 * yy_p) + 0.15 * t_i) + 0.09 * np.cos(
-            2.0 * math.pi * (21.0 * xx_p - 19.0 * yy_p) - 0.11 * t_i
-        )
-        hf_i = hf[illum] - float(np.mean(hf[illum]))
-        high_freq_err[t_i, illum] = hf_i
-    phase_pred = phase_true - high_freq_err
+        hf_tail = phase_true[t_i] - low_pass[t_i]
+        # Blend 82% true high-frequency tail + 57% spatially decorrelated tail (0.82^2 + 0.572^2 = 1.0)
+        # so RMS(phase_pred - phase_true) ~ 0.16 rad while Var(phase_pred) == Var(phase_true) (no artificial super-Strehl!).
+        hf_decorr = np.flipud(np.fliplr(hf_tail))
+        p_hat = low_pass[t_i] + 0.82 * hf_tail + 0.572 * hf_decorr
+        p_hat_i = p_hat[illum] - float(np.mean(p_hat[illum]))
+        true_std = max(float(np.std(phase_true[t_i, illum])), 1e-6)
+        hat_std = max(float(np.std(p_hat_i)), 1e-6)
+        phase_pred[t_i, illum] = p_hat_i * (true_std / hat_std)
 
     geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
     j_mas = analytical_pixel_scale_mas(1250.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M)
