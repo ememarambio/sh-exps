@@ -68,15 +68,13 @@ const companionScreenPct = computed(() => {
       <div class="ctrl-group">
         <button
           class="ctrl-btn"
+          type="button"
           :class="{ active: blinkObserved }"
-          @mousedown="blinkObserved = true"
-          @mouseup="blinkObserved = false"
-          @mouseleave="blinkObserved = false"
           @click="blinkObserved = !blinkObserved"
         >
           {{ blinkObserved ? "Showing Observed" : "Blink Observed" }}
         </button>
-        <button class="ctrl-btn" :class="{ active: showCompanionRing }" @click="showCompanionRing = !showCompanionRing">
+        <button class="ctrl-btn" type="button" :class="{ active: showCompanionRing }" @click="showCompanionRing = !showCompanionRing">
           Companion Ring
         </button>
       </div>
