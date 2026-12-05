@@ -36,12 +36,12 @@ The package SHALL retain context-managed ViT attention weight capture, query-to-
 - **THEN** all 12 encoder self-attention maps and 3 decoder cross-attention maps are captured and rollout returns a `[320*320, N_subap^2]` row-normalized mapping tensor
 
 ### Requirement: Standard src-layout packaging and subcommand CLI
-The repository SHALL install `ultimate_project` from `src/ultimate_project` via `pyproject.toml` (with `dev = ["pytest"]` and optional `notebook = ["marimo"]` extras), expose top-level subcommands `train`, `eval` (requiring `--stats-path` and `--weights-path` for `vit`/`unet` in `{rmse, klvariance}`), `lr-range`, `sobol-sweep`, and nested `psfr {pretrain, profile}`, and omit standalone `scripts/`.
+The repository SHALL install `ultimate_project` from `src/ultimate_project` via `pyproject.toml` (with `dev = ["pytest"]` and optional `notebook = ["marimo"]` extras), expose top-level subcommands `train`, `eval` (requiring `--stats-path` and `--weights-path` for `vit`/`unet` in `{rmse, klvariance}`), `lr-range`, `sobol-sweep`, and nested `psfr {pretrain, profile, train, eval}`, and omit standalone `scripts/`.
 
 #### Scenario: Subcommand CLI dispatch and untracked file preservation
 - **GIVEN** the `ultimate_project` package installed from `pyproject.toml`
-- **WHEN** CLI subcommands (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr pretrain`, and `psfr profile`) are invoked via `ultimate-project` or `python -m ultimate_project`
-- **THEN** each subcommand parses strictly its own scoped arguments, `eval` requires both `--stats-path` and `--weights-path` while rejecting `noisetest`, `map_twcog`/`map_crlb`, and MAP calibration flags (`--calib-shards`, `--map-cache`, `--signal-map-cache`, `--sigma-ron`), executes on `cpu`, `mps`, or `cuda`, and leaves untracked paths (`output/`, `__marimo__/`) unmodified
+- **WHEN** CLI subcommands (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr pretrain`, `psfr profile` with optional `--decoder-dim`/`--no-psf-commands`, `psfr train`, and `psfr eval`) are invoked via `ultimate-project` or `python -m ultimate_project`
+- **THEN** each subcommand parses strictly its own scoped arguments (`psfr eval` allowing standalone `--check-gt-propagation` without `--checkpoint` and requiring `--checkpoint` otherwise; `psfr train` rejecting mutually exclusive `--resume` + `--branch-from`), single-frame `eval` requires both `--stats-path` and `--weights-path` while rejecting `noisetest`, `map_twcog`/`map_crlb`, and MAP calibration flags (`--calib-shards`, `--map-cache`, `--signal-map-cache`, `--sigma-ron`), executes on `cpu`, `mps`, or `cuda`, and leaves untracked paths (`output/`, `__marimo__/`) unmodified
 
 #### Scenario: Optional notebook dependency isolation and legacy scripts removal
 - **GIVEN** a runtime environment without `marimo` installed

@@ -68,11 +68,11 @@ The PSF decoder SHALL map `[B, Q, 3]` `(x_arcsec, y_arcsec, wavelength_nm)` quer
 - **THEN** predicted `[B, Q, 128, 128]` PSF stamps strictly change (`max abs diff > 0`) and the learned DM command key-slot embeddings receive finite non-zero gradients (`abs().max() > 0`)
 
 ### Requirement: Hybrid Muon and AdamW optimizer partitioning
-Closed-loop optimizer setup SHALL route hidden 2D linear weights inside encoder, phase, PSF, and MultiMAE cross-attention blocks to `Muon` (`match_rms_adamw`), split remaining parameters into two `AdamW` groups—decayed non-block linear/conv weights versus zero-decay norms, `LayerScale`, positional gains, biases, and register/slot/type/query tokens—without overlap or omission, clip `Muon` and `AdamW` gradient norms independently, and persist both states.
+Closed-loop optimizer setup SHALL route hidden 2D linear weights inside encoder, phase, PSF, and MultiMAE cross-attention blocks to `Muon` (`match_rms_adamw`), split remaining parameters into `AdamW` decay (non-block linear/conv weights) and zero-decay (norms, `LayerScale`, positional gains, biases, register/slot/type/query tokens) groups without overlap or omission, support per-pool `encoder_lr_scale` scaling, clip `Muon` and `AdamW` gradient norms independently, and persist states.
 
 #### Scenario: Disjoint and complete parameter partitioning across encoder and both decoders
 - **GIVEN** a closed-loop exposure transformer (`[B, T, 224, 224]` SHWFS frames in `electrons` at `700 nm`, `[B, T, 702]` DM commands, `[B, Q, 3]` queries in `arcsec, arcsec, nm`) with optional auxiliary telemetry streams
-- **WHEN** exposure optimizer parameter groups are constructed with learning rate `lr` (`2e-4` default) and weight decay `wd` (`0.05` default)
+- **WHEN** exposure optimizer parameter groups are constructed with learning rate `lr` (`2e-4` default), weight decay `wd` (`0.05` default), and default `encoder_lr_scale = 1.0`
 - **THEN** hidden 2D linear weights inside all encoder, phase-decoder, and PSF-decoder transformer blocks belong to `Muon` (`lr=lr, momentum=0.95, nesterov=True, weight_decay=wd, adjust_lr_fn="match_rms_adamw"`), non-block `2D` linear and `4D` `7 x 7` patch-convolution weights belong to `AdamW` group `0` (`lr=lr, betas=(0.9, 0.95), weight_decay=wd`), all `RMSNorm` gains, `LayerScale` gates, `0D` spatial positional gains (`1.0`), biases, and `3D`/`4D` broadcast register/slot/modality tokens belong to `AdamW` group `1` (`lr=lr, betas=(0.9, 0.95), weight_decay=0.0`), and the three sets partition all trainable parameters with zero overlap or omission
 
 #### Scenario: Independent per-pool gradient norm clipping isolates readout spikes from encoder momentum
@@ -84,6 +84,11 @@ Closed-loop optimizer setup SHALL route hidden 2D linear weights inside encoder,
 - **GIVEN** a MultiMAE pretrainer (including `702`-mode DM and optional auxiliary source heads) saved at an epoch boundary and resumed via `--resume`
 - **WHEN** `--resume` loads a valid `2`-group `AdamW` + `Muon` checkpoint versus a legacy `1`-group `AdamW` checkpoint
 - **THEN** valid checkpoints restore `Muon` and both `AdamW` (`decay` and `no_decay`) states cleanly with bitwise-continuous updates (`rtol=0, atol=0`), whereas checkpoints with missing hybrid keys or a `1`-group `AdamW` state raise `ValueError` before training starts
+
+#### Scenario: Encoder learning-rate scaling and DDP-safe encoder freezing during transfer
+- **GIVEN** an exposure transformer constructed with `encoder_lr_scale = 0.25` and `freeze_encoder_epochs = 1`
+- **WHEN** epoch `0` executes a full forward/backward/step cycle under non-zero weight decay `wd = 0.05` and epoch `1` resumes scheduled updates at base rate `lr = 2e-4`
+- **THEN** during epoch `0` all encoder parameters and momentum states remain bitwise unchanged (`rtol=0, atol=0`, including zero weight-decay shrinkage) while phase and PSF decoder parameters update, and during epoch `1` encoder `Muon` and `AdamW` groups step at `0.25 * lr = 5e-5` while decoder groups step at `2e-4` (`atol=1e-12`)
 
 ### Requirement: Fraunhofer on-axis propagation and physical conservation laws
 The optical propagator SHALL reject non-2D, non-finite, negative, or all-zero `pupil` arrays and map `[B, T, 256, 256]` J-band phase (`1250 nm` `rad`) and `[B]` `wavelength_nm` (`>= float32`) to `[B, 128, 128]` step-mean stamps by scaling phase by `1250.0 / wavelength_nm`, evaluating a `512 x 512` 2D FFT of `pupil * exp(+i * angle)` (`0.5 * lambda / D`), `fftshift`-centering, normalizing full-grid intensity to unit sum before cropping `[192:320, 192:320]`, and averaging over `T`.
@@ -118,7 +123,7 @@ The optical propagator SHALL reject non-2D, non-finite, negative, or all-zero `p
 - **THEN** it matches `exp(-sigma_phi^2)` (`approx 0.97775`) within `atol=2e-3`
 
 ### Requirement: Supervised phase/PSF loss guards and detached on-axis consistency
-Supervised loss evaluation SHALL run in `float32`, automatically demean `target_phase` over `pupil > 0` per frame while keeping predicted piston in `phase_j_rad`, compute squared Hellinger shape distance (`eps=1e-12`) and crop-flux MSE while raising `ValueError` if any `target_stamp` has pixel `< 0` or stamp sum `> 1.0 + 1e-4`, and evaluate `(0, 0)` consistency (`atol=1e-6`) via Hellinger + crop-flux MSE with `propagated` detached by default.
+Supervised loss evaluation SHALL run in `float32`, demean `target_phase` over `pupil > 0` per frame while penalizing predicted piston, compute unit-flux PSF shape loss (squared Hellinger with `eps=1e-12` by default, or pixel MSE) and crop-flux MSE with configurable term weights while raising `ValueError` if any `target_stamp` has pixel `< 0` or sum `> 1.0 + 1e-4`, and evaluate `(0, 0)` consistency (`atol=1e-6`) via Hellinger + crop-flux MSE with `propagated` detached by default.
 
 #### Scenario: Target piston invariance alongside active predicted piston penalty
 - **GIVEN** predicted `phase_j_rad` and ground-truth `target_phase` in `rad` at `1250 nm` over `pupil > 0`
@@ -133,6 +138,11 @@ Supervised loss evaluation SHALL run in `float32`, automatically demean `target_
 - **GIVEN** a batch of queries containing on-axis coordinates within `|x|, |y| <= 1e-6 arcsec`
 - **WHEN** `on_axis_consistency` is called with default `detach_propagated=True` versus `detach_propagated=False` and backpropagated alone
 - **THEN** both modes return non-negative Hellinger shape plus crop-flux MSE, `detach_propagated=True` leaves `phase_decoder` parameter gradients None/zero while updating `psf_decoder`, and `detach_propagated=False` produces finite non-zero gradients in both `phase_decoder` and `psf_decoder`
+
+#### Scenario: Unit-flux pixel MSE shape option preserves zero-gradient isolation from crop-flux head
+- **GIVEN** finite `[B, Q, 128, 128]` predicted PSFs generated by `psf_spatial_softmax(image_logits) * sigmoid(flux_logit)` and valid step-mean target stamps (`0 < sum <= 1.0`)
+- **WHEN** `shape_loss="mse"` is evaluated and backpropagated through the shape term alone (excluding `flux` MSE)
+- **THEN** the shape term equals `mean_valid(sum_{y,x} (p_{yx} - q_{yx})^2)` in `float32` (`rtol=1e-6, atol=1e-7`) over unit-normalized distributions `p, q`, `image_logits` receives finite non-zero gradients, and `flux_logit` gradient is isolated to `float32` roundoff (`|dL/d(flux_logit)| <= 1e-6 * max|dL/d(image_logits)|`, and `atol=0` for exact dyadic fractions)
 
 ### Requirement: Frozen-flow wind-tube MultiMAE pretraining and DM delay verification
 Pretraining SHALL mask subapertures in `clamp(floor(2 * pitch_m / (cadence_s * v_max_mps) + 0.5), 1, T)` tubes with Dirichlet-budgeted DM/auxiliary masking (`source_dropout` in `[0, 1]`) and zero leakage, inject `K`-only `[-1, 1]^2` Fourier (`pos_gain=1.0`) and modality/slot key embeddings (`V` unshifted) while preserving 1D time RoPE (`t_q` vs `t_k`) and unit query `pos_gain`, and verify `time_ticks - dm_command_time_ticks == delay_steps * step_ticks` (`2 ms` default).
@@ -194,3 +204,42 @@ Closed-loop MultiMAE pretraining SHALL accumulate exposures across `--grad-accum
 - **GIVEN** two `0.2 s` (`100`-frame) exposure directories exported from the same `10 s` atmospheric simulation (`meta.json` `run_id == "sim_0042"` in both directories) placed in `train.csv` and `val.csv` respectively
 - **WHEN** `psfr pretrain train.csv --val-manifest val.csv` initializes
 - **THEN** split validation raises `ValueError` naming the overlapping `run_id` before allocating optimizer updates, whereas disjoint `run_id` manifests evaluate deterministic held-out per-source masked MSE each epoch and atomically write `<checkpoint>.best.pt` whenever mean validation MSE improves
+
+### Requirement: Closed-loop architecture and telemetry ablation controls
+The exposure model SHALL support asymmetric decoder width `decoder_dim` (projecting `dim` encoder memory to `decoder_dim` K/V per cross-attention block without modifying single-frame `denseViT5`), optional omission of direct DM command keys in PSF decoding (`psf_use_commands=False` with zero unused parameters), and zeroed-command telemetry control (`--command-mode zero` retaining all `12` command slots), while matching default `dev.py` `state_dict` bitwise when defaults are used.
+
+#### Scenario: Asymmetric encoder-to-decoder cross-attention width and default bitwise parity
+- **GIVEN** an exposure configuration with `dim=24, decoder_dim=16, heads=2` versus default `decoder_dim=None` on miniature `[B, T, 28, 28]` SHWFS frames (`electrons`), `[B, T, M]` DM commands, `[32, 32]` pupil, and `[B, Q, 3]` `1250/2200 nm` queries
+- **WHEN** forward and backward passes execute and `partition_exposure_parameters` inspects trainable weights
+- **THEN** `decoder_dim=16` produces `[B, T, 24]` encoder tokens, `[16, 24]` cross-attention `k_proj`/`v_proj` weights routed to `Muon` with finite gradients across all parameters, whereas `decoder_dim=None` matches `dev.py` `state_dict` keys and outputs bitwise (`rtol=0, atol=0`)
+
+#### Scenario: Direct PSF command-key exclusion leaves zero unused parameters and preserves command-mode zero slots
+- **GIVEN** an exposure model with `psf_use_commands=False` alongside a model run under `--command-mode zero` (`psf_use_commands=True`)
+- **WHEN** a supervised loss is backpropagated on `psf_use_commands=False`, and `encode` runs under `--command-mode zero`
+- **THEN** `psf_use_commands=False` omits `command_key_ids` from `state_dict()` so every trainable parameter receives a non-None gradient, while `--command-mode zero` feeds zeroed DM coefficients yet retains `[B, T, 12, dim]` command tokens and learned slot identities in both encoder and PSF decoder
+
+### Requirement: Supervised exposure training, pretrained transfer, and checkpoint branching
+Supervised `psfr train` SHALL fit and checkpoint training-set piston-free `phase_rms` (`1250 nm` `rad`), reject `sample_kind=='long_psf'` and shared train/val `exposure_dir` or `run_id`, draw `1` on-axis + `15` off-axis J/K pairs (`32` queries) per training visit, support `--pretrained-encoder` and `--branch-from` under WSD/DDP/`grad-accum`, and select `.best.pt` by canonical unweighted reference validation (`L_phase + L_hellinger + L_flux`) on a stratified panel.
+
+#### Scenario: End-to-end supervised training with pretrained encoder transfer and .stable.pt consistency branching
+- **GIVEN** miniature SPECULA train/val exposure directories (`2 ms` cadence, `1`-step DM lag, `residual_phase.npy` in `1250 nm` `rad`, `n_frames`-summed `psf_j.npy`/`psf_k.npy`, and `probe.npz` auxiliary telemetry) and a `psfr pretrain` checkpoint
+- **WHEN** `psfr train` runs with `--pretrained-encoder` (preserving pretrained `TelemetryAdapter` `target_scale`) under `--schedule wsd` to produce `<stem>.stable.pt` and `<stem>.best.pt`, and a second run invokes `--branch-from <stem>.stable.pt` with `--consistency-weight 0.1` into a new `--checkpoint`
+- **THEN** both runs complete with finite losses, bitwise-preserved pretrained `target_scale` buffers, valid resumed `Muon` + 2-group `AdamW` states, detached on-axis consistency updates in the branched run, and `<stem>.best.pt` selected strictly by unweighted `L_phase + L_hellinger + L_flux`
+
+#### Scenario: Fail-fast rejection of long_psf exposures and shared run_id splits in supervised training
+- **GIVEN** a manifest containing an exposure with `meta.json` `sample_kind == "long_psf"` (`5,000` frames) or a `--val-manifest` sharing `meta.json` `run_id` with `train.csv`
+- **WHEN** `psfr train` initializes
+- **THEN** startup raises `ValueError` naming the offending `sample_kind` or shared `run_id` before allocating optimizer updates, while manifests omitting `max_wind_mps` load cleanly
+
+### Requirement: Wing and super-Nyquist spatial-frequency wide-field PSF evaluation
+Closed-loop `psfr eval` SHALL encode each exposure once, decode phase once, and chunk-decode all `1,025` J/K fields (`1250/2200 nm`) to report piston-free phase RMS and signed piston (`rad`), flux error, centroid error (`mas`), 1D radial `dex` error across core (`<=2.44 lam/D`), AO-control (`<=16 lam/D`), and super-Nyquist (`>16 lam/D`) wings, 2D zone Hellinger + core/wing ellipticity `(e1, e2, R^2)`, radial MTF error, mean-PSF baseline, and GT propagation checks.
+
+#### Scenario: Analytical sensitivity to super-Nyquist wing perturbations, radial MTF cutoff, and 2D wing ellipticity
+- **GIVEN** synthetic step-mean J (`1250 nm`) and K (`2200 nm`) stamps on a `128 x 128` (`0.5 * lambda / D`, `D = 7.92223 m`) grid where candidate A perturbs only outer seeing wings at `r > 16 lambda/D` (`> 32 px`) by `+25%` (`0.0969 dex`) or stretches outer wings along `+x` (`e1 > 0`), and candidate B matches ground truth
+- **WHEN** wing and spatial-frequency evaluation metrics are computed
+- **THEN** candidate A's `super_nyquist_wings` radial `dex` error matches `log10(1.25)` (`atol=1e-4`) while `core` (`<=2.44 lam/D`) and `ao_control` (`2.44..16 lam/D`) radial `dex` errors remain `0.0` (`atol=1e-7`), anisotropic `+x` wing stretching strictly increases wing `e1` (`> 0`) and 2D `super_nyquist_wings` Hellinger error even if azimuthally rescaled, and radial MTF vanishes beyond `u = D / lambda` (`atol=1e-6`)
+
+#### Scenario: Standalone ground-truth Fraunhofer propagation audit and stratified summary/NPZ output
+- **GIVEN** miniature SPECULA exposures whose on-axis (`field_ids == -1`) J and K stamps equal `n_frames * integrated_on_axis_psf(residual_phase)` alongside off-axis stamps across `[-10.5", +10.5"]^2` and distinct `meta.json` `run_id`s
+- **WHEN** `psfr eval` runs both standalone with `--check-gt-propagation` (without `--checkpoint`) and with a trained `--checkpoint` plus `--train-manifest`
+- **THEN** standalone `--check-gt-propagation` exits `0` with near-zero on-axis propagation Hellinger/flux discrepancy (`atol=1e-6`), model evaluation writes `summary.json` and `metrics.npz` stratified by band (`J`, `K`), zone (`on_axis`, `off_axis`, `inner_field <= 7.5"`, `outer_field > 7.5"`), and `run_id` alongside the training-mean PSF baseline, and omits raw prediction cubes unless `--save-predictions` is passed
