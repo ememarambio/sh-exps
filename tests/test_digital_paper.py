@@ -1,0 +1,590 @@
+"""Unit, memory-invariant, and physics tests for PSFR digital-paper probes, rendering, and companion."""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from ultimate_project.cli import main as cli_main, parse_args
+from ultimate_project.models import (
+    ExposureConfig,
+    PSFReconstructionTransformer,
+    TelemetryAdapter,
+    TubeMaskPretrainer,
+)
+from ultimate_project.optics.propagation import integrated_on_axis_psf
+from ultimate_project.visualization.psfr_probes import (
+    MAX_PROBE_BUNDLE_BYTES,
+    MODEL_DISPLAY_NAME,
+    SIMULATOR_DISPLAY_NAME,
+    extract_encoder_pca_and_register_probes,
+    extract_phase_query_sliced_attention,
+    extract_psf_query_sliced_attention,
+    project_tokens_pca_rgb,
+)
+
+
+def _available_devices() -> list[str]:
+    devs = ["cpu"]
+    if torch.backends.mps.is_available():
+        devs.append("mps")
+    if torch.cuda.is_available():
+        devs.append("cuda")
+    return devs
+
+
+def _write_mini_exposure(
+    directory: Path,
+    pupil: np.ndarray,
+    *,
+    n_frames: int = 4,
+    modes: int = 16,
+    frame_size: int = 28,
+    stamp: int = 32,
+    fft_size: int = 128,
+    seed: int = 7,
+    run_id: str = "mini_run_0",
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    np.save(directory / "pupil.npy", pupil.astype(np.float32))
+    shwfs = rng.uniform(5.0, 120.0, size=(n_frames, frame_size, frame_size)).astype(np.float32)
+    np.save(directory / "shwfs_frames.npy", shwfs)
+
+    ctrl = rng.normal(0.0, 25.0, size=(n_frames + 1, modes)).astype(np.float32)
+    np.save(directory / "dm_commands.npy", ctrl[:-1])
+    np.save(directory / "controller_commands.npy", ctrl[1:])
+
+    step_ns = 2_000_000
+    ticks = np.arange(1, n_frames + 1, dtype=np.int64) * step_ns
+    np.save(directory / "time_ticks.npy", ticks)
+    np.save(directory / "dm_command_time_ticks.npy", ticks - step_ns)
+
+    h_p, w_p = pupil.shape
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, h_p, dtype=np.float32),
+        np.linspace(-1.0, 1.0, w_p, dtype=np.float32),
+        indexing="ij",
+    )
+    phase = np.zeros((n_frames, h_p, w_p), dtype=np.float32)
+    for t_i in range(n_frames):
+        p = 0.35 * np.sin(2.0 * math.pi * (xx + 0.2 * t_i)) + 0.22 * np.cos(2.0 * math.pi * yy)
+        phase[t_i] = p * (pupil > 0)
+    np.save(directory / "residual_phase.npy", phase)
+
+    xy = np.array(
+        [
+            [0.0, 0.0],
+            [3.5, 0.0],
+            [-4.0, 3.5],
+            [7.5, -5.0],
+            [10.5, 10.5],
+            [-10.5, 8.0],
+        ],
+        dtype=np.float32,
+    )
+    field_ids = np.array([-1, 0, 1, 2, 3, 4], dtype=np.int64)
+    np.save(directory / "field_ids.npy", field_ids)
+    np.save(directory / "field_xy_arcsec.npy", xy)
+
+    cfg = ExposureConfig(
+        frame_size=frame_size,
+        patch_grid=4,
+        modes=modes,
+        stamp=stamp,
+        fft_size=fft_size,
+    )
+    psf_j_0 = integrated_on_axis_psf(
+        torch.from_numpy(phase).unsqueeze(0),
+        torch.from_numpy(pupil.astype(np.float32)),
+        torch.tensor([1250.0]),
+        cfg,
+    )[0].numpy()
+    psf_k_0 = integrated_on_axis_psf(
+        torch.from_numpy(phase).unsqueeze(0),
+        torch.from_numpy(pupil.astype(np.float32)),
+        torch.tensor([2200.0]),
+        cfg,
+    )[0].numpy()
+
+    psf_j = np.stack([psf_j_0 * float(n_frames) for _ in range(len(field_ids))], axis=0).astype(np.float32)
+    psf_k = np.stack([psf_k_0 * float(n_frames) for _ in range(len(field_ids))], axis=0).astype(np.float32)
+    np.save(directory / "psf_j.npy", psf_j)
+    np.save(directory / "psf_k.npy", psf_k)
+
+    meta = {
+        "schema_version": 1,
+        "run_id": run_id,
+        "sample_kind": "training",
+        "n_frames": n_frames,
+        "applied_command_delay_steps": 1,
+        "phase_wavelength_nm": 1250.0,
+        "phase_unit": "rad",
+        "bands_nm": [1250.0, 2200.0],
+        "stamp_size": stamp,
+        "full_psf_size": fft_size,
+        "max_wind_mps": 18.5,
+    }
+    (directory / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    return directory
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_query_sliced_psf_and_phase_attention_exact_float32_parity(device: str) -> None:
+    torch.manual_seed(17)
+    pupil = torch.zeros(32, 32, dtype=torch.float32)
+    pupil[4:28, 4:28] = 1.0
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=12,
+        command_tokens=4,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=2,
+        phase_depth=2,
+        psf_depth=2,
+        stamp=16,
+        fft_size=64,
+    )
+    adapters = {"aux": TelemetryAdapter(3, cfg.dim)}
+    model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters).to(device).eval()
+
+    frames = torch.rand(1, 3, 28, 28, device=device) * 40.0
+    commands = torch.randn(1, 3, 12, device=device)
+    aux_vals = torch.randn(1, 2, 3, device=device)
+    aux_times = torch.tensor([[0.5, 2.0]], device=device)
+    memory = model.encode(frames, commands, telemetry={"aux": (aux_vals, aux_times)})
+
+    # 1. FieldPSFDecoder query-sliced parity against full query batch + gauge conservation.
+    all_queries = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 1250.0],
+                [4.5, -3.0, 1250.0],
+                [-8.0, 6.5, 2200.0],
+                [10.5, 10.5, 1650.0],
+                [-5.0, -5.0, 2200.0],
+            ]
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    full_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries)
+    sel_idx = [1, 3]
+    sliced_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries[:, sel_idx])
+    with torch.inference_mode():
+        ref_psf = model.psf_decoder(memory, all_queries[:, sel_idx]).float()
+
+    assert sliced_res["weights"].dtype == torch.float32
+    torch.testing.assert_close(
+        sliced_res["weights"].sum(dim=-1),
+        torch.ones_like(sliced_res["weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        sliced_res["weights"],
+        full_res["weights"][:, :, sel_idx, :],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(sliced_res["psf"], ref_psf, rtol=1e-5, atol=1e-6)
+    gauge_sum = sliced_res["spot_fraction"] + sliced_res["dm_fraction"] + sliced_res["context_fraction"]
+    torch.testing.assert_close(gauge_sum, torch.ones_like(gauge_sum), rtol=0.0, atol=1e-6)
+
+    with pytest.raises(ValueError, match="N_sel"):
+        extract_psf_query_sliced_attention(
+            model.psf_decoder,
+            memory,
+            all_queries.repeat(1, 7, 1),  # 35 > 32
+        )
+
+    # 2. OnAxisPhaseDecoder query-sliced parity against all-tile reference + N_sel <= 8 guard.
+    patch_coords = model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]]
+    tiles_chosen = [0, 5, 6, 10, 15]
+    ph_sliced = extract_phase_query_sliced_attention(
+        model.phase_decoder,
+        memory.subapertures,
+        patch_coords,
+        model.pupil,
+        tile_indices=tiles_chosen,
+        query_pupil=model.query_pupil,
+    )
+    assert ph_sliced["weights"].dtype == torch.float32
+    torch.testing.assert_close(
+        ph_sliced["weights"].sum(dim=-1),
+        torch.ones_like(ph_sliced["weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+
+    with torch.inference_mode():
+        full_phase = model.decode_phase(memory).float()[0]  # [T, 32, 32]
+    full_tiles = full_phase.reshape(3, 4, 8, 4, 8).permute(0, 1, 3, 2, 4).reshape(3, 16, 8, 8)
+    for out_slot, tile_id in enumerate(tiles_chosen):
+        pupil_tile = model.pupil.reshape(4, 8, 4, 8).permute(0, 2, 1, 3).reshape(16, 8, 8)[tile_id]
+        pred_masked = ph_sliced["tile_phase"][:, out_slot].masked_fill(pupil_tile == 0, 0.0)
+        torch.testing.assert_close(pred_masked, full_tiles[:, tile_id], rtol=1e-5, atol=1e-6)
+
+    with pytest.raises(ValueError, match="N_sel"):
+        extract_phase_query_sliced_attention(
+            model.phase_decoder,
+            memory.subapertures,
+            patch_coords,
+            model.pupil,
+            tile_indices=list(range(9)),  # 9 > 8
+        )
+
+
+def test_encoder_pca_and_register_probes_miniature_and_12pair_zero_global_matrix() -> None:
+    torch.manual_seed(29)
+    pupil = torch.ones(32, 32, dtype=torch.float32)
+    pupil[0:8, 0:8] = 0.0  # 15 illuminated subapertures out of 16
+
+    for n_pairs, attn_mode, expected_reg_stages in (
+        (1, "interleaved", [1]),
+        (3, "omega", [2]),
+        (12, "omega", [2, 6, 10]),
+    ):
+        cfg = ExposureConfig(
+            frame_size=28,
+            patch_grid=4,
+            modes=8,
+            command_tokens=2,
+            dim=16,
+            heads=2,
+            encoder_pairs=n_pairs,
+            encoder_attention=attn_mode,
+            phase_depth=1,
+            stamp=8,
+            fft_size=64,
+        )
+        model = PSFReconstructionTransformer(pupil, cfg).eval()
+        t_len = 5
+        frames = torch.rand(1, t_len, 28, 28) * 20.0
+        commands = torch.randn(1, t_len, 8)
+        active = torch.nonzero((pupil.reshape(4, 8, 4, 8) > 0).any(dim=(1, 3)).reshape(-1)).reshape(-1)
+        patch_ids = active.expand(1, t_len, -1)
+
+        # Spy on torch.matmul to prove no [heads, N_all, N_all] global score matrix is ever materialized!
+        n_all = t_len * (len(active) + cfg.command_tokens + 4)  # 5 * (15 + 2 + 4) = 105 tokens
+        real_matmul = torch.matmul
+        seen_shapes: list[tuple[int, ...]] = []
+
+        def _spy_matmul(a: torch.Tensor, b: torch.Tensor):
+            out = real_matmul(a, b)
+            seen_shapes.append(tuple(out.shape))
+            return out
+
+        monkey = pytest.MonkeyPatch()
+        monkey.setattr(torch, "matmul", _spy_matmul)
+        try:
+            probe = extract_encoder_pca_and_register_probes(
+                model.encoder,
+                frames,
+                commands,
+                patch_ids,
+            )
+        finally:
+            monkey.undo()
+
+        assert not any(sh[-2:] == (n_all, n_all) for sh in seen_shapes)
+        assert probe["reg_stage_labels_one_based"].tolist() == expected_reg_stages
+        assert probe["register_attention"].shape == (len(expected_reg_stages), cfg.heads, 4 * t_len, 4 * t_len)
+        torch.testing.assert_close(
+            probe["register_attention"].sum(dim=-1),
+            torch.ones_like(probe["register_attention"].sum(dim=-1)),
+            rtol=0.0,
+            atol=1e-6,
+        )
+        assert len(probe["pair_labels_one_based"]) <= min(3, n_pairs)
+        assert probe["pca_rgb"].shape == (len(probe["pair_labels_one_based"]), t_len, len(active), 3)
+        assert np.all((probe["pca_rgb"] >= 0.0) & (probe["pca_rgb"] <= 1.0))
+
+        # Encoder memory matches standard model.encode bitwise!
+        with torch.inference_mode():
+            ref_mem = model.encode(frames, commands)
+        torch.testing.assert_close(probe["memory"].subapertures, ref_mem.subapertures, rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(probe["memory"].commands, ref_mem.commands, rtol=1e-5, atol=1e-6)
+
+    # Deterministic PCA sign stabilization check
+    rng = np.random.default_rng(11)
+    tok = rng.normal(size=(6, 15, 16)).astype(np.float32)
+    rgb1, var1 = project_tokens_pca_rgb(tok)
+    rgb2, var2 = project_tokens_pca_rgb(tok.copy())
+    np.testing.assert_allclose(rgb1, rgb2, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(var1, var2, rtol=0.0, atol=0.0)
+
+
+def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Simulate cluster node without imageio_ffmpeg installed.
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+
+    # 1. --demo mode seeded from read-only presentation/data/specula_insets.npz (and synthetic fallback when absent)
+    demo_dir = tmp_path / "demo_bundle"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(demo_dir)]) == 0
+    manifest_demo = json.loads((demo_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_demo["is_preview"] is True
+    assert manifest_demo["preview_badge_text"] == "PREVIEW DATA"
+    assert manifest_demo["model_name"] == MODEL_DISPLAY_NAME
+    assert manifest_demo["simulator_name"] == SIMULATOR_DISPLAY_NAME
+    assert manifest_demo["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+    assert len(manifest_demo["files"]) == 7
+    for fname in manifest_demo["files"]:
+        assert (demo_dir / fname).is_file()
+
+    with np.load(demo_dir / "fig03_tokens_omega.npz") as f03:
+        assert f03["omega_register_attn"].shape == (3, 400, 400)
+        np.testing.assert_allclose(f03["omega_register_attn"].astype(np.float64).sum(axis=-1), 1.0, atol=2e-3)
+    with np.load(demo_dir / "fig05_subtraction.npz") as f05:
+        assert float(f05["companion_dmag"]) == pytest.approx(4.5)
+        snrs = f05["companion_snr"]
+        assert snrs[-1] > snrs[0]  # PSF-Reconstruction Transformer strictly beats On-Axis subtraction!
+    with np.load(demo_dir / "fig06_multimae.npz") as f06:
+        assert int(f06["tube_frames"]) == 13
+
+    # Synthetic fallback when specula_insets.npz is absent
+    synth_dir = tmp_path / "demo_synth_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--demo",
+                "--insets-path",
+                str(tmp_path / "missing_insets.npz"),
+                "--output-dir",
+                str(synth_dir),
+            ]
+        )
+        == 0
+    )
+    manifest_synth = json.loads((synth_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_synth["is_preview"] is True
+    assert manifest_synth["demo_source"] == "synthetic_fixture"
+
+    # 2. Checkpoint mode: single primary checkpoint -> progressive multi-ablation checkpoints!
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for checkpoint training fixture")
+
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[4:28, 4:28] = 1.0
+    exp_tr = _write_mini_exposure(tmp_path / "exp_tr", pupil, seed=101, run_id="r_tr")
+    exp_val = _write_mini_exposure(tmp_path / "exp_val", pupil, seed=202, run_id="r_val")
+    del exp_tr
+
+    tr_pre_csv = tmp_path / "tr_pre.csv"
+    tr_pre_csv.write_text("exposure_dir,max_wind_mps\nexp_tr,18.5\n", encoding="utf-8")
+    tr_sup_csv = tmp_path / "tr_sup.csv"
+    tr_sup_csv.write_text("exposure_dir\nexp_tr\n", encoding="utf-8")
+    val_sup_csv = tmp_path / "val_sup.csv"
+    val_sup_csv.write_text("exposure_dir\nexp_val\n", encoding="utf-8")
+
+    # Save miniature pretrainer & supervised checkpoints directly via CLI/runners using custom ExposureConfig
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=16,
+        command_tokens=2,
+        dim=16,
+        heads=2,
+        encoder_pairs=3,
+        phase_depth=1,
+        psf_depth=1,
+        stamp=32,
+        fft_size=128,
+    )
+    base_mod = PSFReconstructionTransformer(pupil, cfg)
+    ckpt_primary = tmp_path / "primary.pt"
+    base_settings = {
+        "objective": "supervised-v1",
+        "config": {
+            "frame_size": 28,
+            "patch_grid": 4,
+            "modes": 16,
+            "command_tokens": 2,
+            "dim": 16,
+            "heads": 2,
+            "encoder_pairs": 3,
+            "phase_depth": 1,
+            "frame_chunk": 2,
+            "stamp": 32,
+            "fft_size": 128,
+            "ref_nm": 1250.0,
+            "field_radius_arcsec": 10.5,
+            "encoder_attention": "interleaved",
+            "psf_depth": 1,
+            "decoder_dim": None,
+            "psf_use_commands": True,
+        },
+        "cadence_s": 0.002,
+        "command_delay_steps": 1,
+        "command_mode": "real",
+        "telemetry_features": {},
+    }
+    torch.save(
+        {
+            "epoch": 2,
+            "global_step": 4,
+            "best_val_loss": 0.42,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 4},
+            "settings": base_settings,
+            "model": base_mod.state_dict(),
+            "encoder": base_mod.encoder.state_dict(),
+        },
+        ckpt_primary,
+    )
+
+    # Single-checkpoint export (no optional ablations supplied)
+    single_out = tmp_path / "single_ckpt_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_primary),
+                "--exposure-dir",
+                str(exp_val),
+                "--output-dir",
+                str(single_out),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    m_single = json.loads((single_out / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert m_single["is_preview"] is False
+    assert m_single["preview_badge_text"] == ""
+    assert m_single["available_ablations"]["zero_dm_mode"] == "inference_ablation"
+    assert m_single["available_ablations"]["pretrainer_checkpoint"] is False
+
+    # Multi-ablation export (omega + zero-dm + pretrainer + eval-metrics + mse/consistency histories)
+    omega_cfg_dict = dict(base_settings["config"], encoder_attention="omega")
+    omega_mod = PSFReconstructionTransformer(pupil, ExposureConfig(**omega_cfg_dict))
+    ckpt_omega = tmp_path / "omega.pt"
+    torch.save(
+        {
+            "epoch": 2,
+            "global_step": 4,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 4},
+            "settings": dict(base_settings, config=omega_cfg_dict),
+            "model": omega_mod.state_dict(),
+        },
+        ckpt_omega,
+    )
+    ckpt_zdm = tmp_path / "zdm.pt"
+    torch.save(
+        {
+            "epoch": 2,
+            "global_step": 4,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 4},
+            "settings": dict(base_settings, command_mode="zero"),
+            "model": base_mod.state_dict(),
+        },
+        ckpt_zdm,
+    )
+    pre_mod = TubeMaskPretrainer(PSFReconstructionTransformer(pupil, cfg))
+    ckpt_pre = tmp_path / "pretrain.pt"
+    torch.save(
+        {
+            "epoch": 1,
+            "global_step": 2,
+            "settings": {"config": base_settings["config"], "telemetry_features": {}},
+            "pretrainer": pre_mod.state_dict(),
+            "encoder": pre_mod.encoder.state_dict(),
+        },
+        ckpt_pre,
+    )
+    eval_dir = tmp_path / "eval_out"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(val_sup_csv),
+                "--checkpoint",
+                str(ckpt_primary),
+                "--train-manifest",
+                str(tr_sup_csv),
+                "--output-dir",
+                str(eval_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    mse_hist = tmp_path / "mse_run.history.jsonl"
+    mse_hist.write_text(
+        "\n".join(
+            json.dumps({"global_step": s, "lr": 2e-4, "train_losses": {"shape": 0.25 - 0.03 * s}})
+            for s in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cons_hist = tmp_path / "cons_run.history.jsonl"
+    cons_hist.write_text(
+        "\n".join(
+            json.dumps({"global_step": s, "lr": 1e-4, "train_losses": {"shape": 0.14 - 0.02 * s}})
+            for s in range(2, 4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    multi_out = tmp_path / "multi_ckpt_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_primary),
+                "--manifest",
+                str(val_sup_csv),
+                "--omega-checkpoint",
+                str(ckpt_omega),
+                "--zero-dm-checkpoint",
+                str(ckpt_zdm),
+                "--pretrainer-checkpoint",
+                str(ckpt_pre),
+                "--mse-run",
+                str(mse_hist),
+                "--consistency-run",
+                str(cons_hist),
+                "--eval-metrics",
+                str(eval_dir),
+                "--output-dir",
+                str(multi_out),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    m_multi = json.loads((multi_out / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert m_multi["available_ablations"] == {
+        "omega_checkpoint": True,
+        "zero_dm_checkpoint": True,
+        "zero_dm_mode": "retrained_checkpoint",
+        "pretrainer_checkpoint": True,
+        "mse_run": True,
+        "consistency_run": True,
+        "eval_metrics": True,
+    }
+    assert m_multi["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+
+    # CLI validation rejects mutually exclusive --demo + --checkpoint
+    with pytest.raises(SystemExit):
+        parse_args(["psfr", "probes", "--demo", "--checkpoint", str(ckpt_primary)])

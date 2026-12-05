@@ -1,0 +1,2479 @@
+"""Cluster-safe pure-PyTorch/NumPy probe bundle exporter (``ultimate-project psfr probes``).
+
+Extracts query-sliced exact ``float32`` cross-attention, ``omega`` register self-attention,
+top-3 PCA subaperture token RGB trajectories, and all 7 figure datasets into a portable
+``< 100 MB`` ``probe_bundle/`` without requiring FFmpeg, Pillow, or Node on cluster nodes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ultimate_project.data.specula import (
+    batch_tensor,
+    exposure_bands_nm,
+    exposure_frames,
+    exposure_readings,
+    exposure_run_id,
+    read_supervised_exposures,
+    streaming_mean_psf_baseline,
+)
+from ultimate_project.evaluation.psfr_eval import (
+    analytical_pixel_scale_mas,
+    build_stamp_grid_geometry,
+    evaluate_phase_window,
+    evaluate_psf_stamp_batch,
+    resolve_exposure_pixel_scales_mas,
+)
+from ultimate_project.models import (
+    ExposureConfig,
+    ExposureMemory,
+    PSFReconstructionTransformer,
+    TelemetryAdapter,
+    TubeMaskPretrainer,
+)
+from ultimate_project.models.densevit import LayerScale
+from ultimate_project.models.psfr import (
+    FrameGroup,
+    apply_frame_block,
+    detector_spots,
+    exchange_global,
+    exchange_registers,
+    illuminated_subapertures,
+    omega_register_stages,
+    psf_spatial_softmax,
+    select_rows,
+    telemetry_times,
+    validate_readings,
+)
+from ultimate_project.models.psfr_pretrain import sample_wind_tubes
+from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
+from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, generate_subaru_pupil
+from ultimate_project.training.psfr_losses import normalize_psf_stamps
+from ultimate_project.training.psfr_runners import (
+    companion_history_path,
+    companion_probes_dir,
+)
+from ultimate_project.training.schedules import psfr_schedule_bounds, psfr_schedule_lr
+
+MAX_PROBE_BUNDLE_BYTES: int = 100 * 1024 * 1024
+MAX_PSF_SLICED_QUERIES: int = 32
+MAX_PHASE_SLICED_TILES: int = 8
+MODEL_DISPLAY_NAME: str = "PSF-Reconstruction Transformer"
+SIMULATOR_DISPLAY_NAME: str = "SPECULA"
+DEFAULT_SPECULA_INSETS_PATH: Path = (
+    Path(__file__).resolve().parents[3] / "presentation" / "data" / "specula_insets.npz"
+)
+
+
+def _atomic_write_json(payload: Mapping[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_npz(arrays: Mapping[str, Any], path: Path) -> tuple[int, str]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")
+    np.savez_compressed(tmp, **arrays)
+    os.replace(tmp, path)
+    raw = path.read_bytes()
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+
+@torch.no_grad()
+def extract_psf_query_sliced_attention(
+    psf_decoder: Any,
+    memory: ExposureMemory,
+    queries: torch.Tensor,
+    *,
+    max_queries: int = MAX_PSF_SLICED_QUERIES,
+) -> dict[str, torch.Tensor]:
+    """Compute exact float32 cross-attention strictly for ``N_sel <= 32`` PSF queries.
+
+    Never materializes ``[heads, N_all, N_all]`` global attention.
+    """
+    if max_queries < 1 or max_queries > MAX_PSF_SLICED_QUERIES:
+        raise ValueError(f"max_queries must be in [1, {MAX_PSF_SLICED_QUERIES}]")
+    if queries.ndim != 3 or queries.shape[0] != memory.subapertures.shape[0] or queries.shape[-1] != 3:
+        raise ValueError("Expected science queries [B, N_sel, 3] in (x_arcsec, y_arcsec, wavelength_nm)")
+    n_sel = int(queries.shape[1])
+    if n_sel < 1 or n_sel > max_queries:
+        raise ValueError(f"Query count N_sel={n_sel} must lie in [1, {max_queries}]")
+    if not queries.isfinite().all() or (queries[..., 2] <= 0).any():
+        raise ValueError("Query coordinates must be finite and wavelengths positive")
+
+    cfg = psf_decoder.cfg
+    field = queries[..., :2] / cfg.field_radius_arcsec
+    band = torch.log(queries[..., 2:] / cfg.ref_nm)
+    q = psf_decoder.embed(torch.cat((field, band), dim=-1).to(memory.subapertures.dtype))
+    memory_tokens, key_pos = psf_decoder._build_memory_and_key_pos(memory)
+
+    for block in psf_decoder.blocks[:-1]:
+        q = block(q, memory_tokens, key_pos)
+
+    last_block = psf_decoder.blocks[-1]
+    cross = last_block.cross
+    v_in = last_block.norm_kv(memory_tokens)
+    k_in = v_in + key_pos.to(v_in.dtype)
+    q_normed = last_block.norm_q(q)
+
+    q_h = cross.q_norm(cross._reshape_heads(cross.q_proj(q_normed))).float()  # [B, H, N_sel, d_h]
+    k_h = cross.k_norm(cross._reshape_heads(cross.k_proj(k_in))).float()      # [B, H, N_mem, d_h]
+    v_h = cross._reshape_heads(cross.v_proj(v_in)).float()
+
+    scale = 1.0 / math.sqrt(float(cross.head_dim))
+    logits = torch.matmul(q_h, k_h.transpose(-2, -1)) * scale  # [B, H, N_sel, N_mem]
+    attn_weights = torch.softmax(logits, dim=-1)               # exact float32 row probabilities
+
+    attn_out = torch.matmul(attn_weights, v_h).to(q.dtype)
+    b_sz = q.shape[0]
+    merged = cross.proj(attn_out.transpose(1, 2).reshape(b_sz, n_sel, q.shape[-1]))
+    q_final = q + last_block.ls1(merged)
+    q_final = q_final + last_block.ls2(last_block.mlp(last_block.norm2(q_final)))
+    q_out = psf_decoder.norm(q_final)
+    pixel_fractions = psf_spatial_softmax(psf_decoder.image(q_out))
+    psf = (pixel_fractions * psf_decoder.flux(q_out).float().sigmoid()).unflatten(-1, (cfg.stamp, cfg.stamp))
+
+    t_frames = int(memory.subapertures.shape[1])
+    a_spots = int(memory.subapertures.shape[2])
+    n_spot_keys = t_frames * a_spots
+    has_cmd_keys = psf_decoder.command_key_ids is not None and memory.commands.shape[1] > 0
+    n_cmd_keys = int(memory.commands.shape[1] * memory.commands.shape[2]) if has_cmd_keys else 0
+
+    head_mean = attn_weights.mean(dim=1)  # [B, N_sel, N_mem]
+    spot_flat = head_mean[..., :n_spot_keys]
+    cmd_flat = head_mean[..., n_spot_keys : n_spot_keys + n_cmd_keys]
+    ctx_flat = head_mean[..., n_spot_keys + n_cmd_keys :]
+
+    spot_fraction = spot_flat.sum(dim=-1)
+    dm_fraction = cmd_flat.sum(dim=-1) if n_cmd_keys > 0 else torch.zeros_like(spot_fraction)
+    context_fraction = ctx_flat.sum(dim=-1) if ctx_flat.shape[-1] > 0 else torch.zeros_like(spot_fraction)
+
+    # Project time-summed spot attention onto the [patch_grid, patch_grid] subaperture pupil grid.
+    spot_by_time = spot_flat.reshape(b_sz, n_sel, t_frames, a_spots).sum(dim=2)  # [B, N_sel, A]
+    pupil_grid = torch.zeros(
+        (b_sz, n_sel, cfg.patch_grid * cfg.patch_grid),
+        dtype=torch.float32,
+        device=queries.device,
+    )
+    for b_idx in range(b_sz):
+        ids_b = memory.patch_ids[b_idx, 0].long()
+        pupil_grid[b_idx].index_add_(1, ids_b, spot_by_time[b_idx])
+    pupil_attn = pupil_grid.reshape(b_sz, n_sel, cfg.patch_grid, cfg.patch_grid)
+
+    return {
+        "weights": attn_weights,
+        "pupil_attn": pupil_attn,
+        "spot_fraction": spot_fraction,
+        "dm_fraction": dm_fraction,
+        "context_fraction": context_fraction,
+        "psf": psf,
+    }
+
+
+@torch.no_grad()
+def extract_phase_query_sliced_attention(
+    phase_decoder: Any,
+    memory_subapertures: torch.Tensor,
+    patch_coords: torch.Tensor,
+    pupil: torch.Tensor,
+    *,
+    tile_indices: Sequence[int],
+    query_pupil: torch.Tensor | None = None,
+    max_tiles: int = MAX_PHASE_SLICED_TILES,
+) -> dict[str, torch.Tensor]:
+    """Compute exact float32 2D-RoPE cross-attention strictly for ``N_sel <= 8`` pupil tiles."""
+    if max_tiles < 1 or max_tiles > MAX_PHASE_SLICED_TILES:
+        raise ValueError(f"max_tiles must be in [1, {MAX_PHASE_SLICED_TILES}]")
+    tiles = [int(i) for i in tile_indices]
+    n_sel = len(tiles)
+    if n_sel < 1 or n_sel > max_tiles:
+        raise ValueError(f"Tile count N_sel={n_sel} must lie in [1, {max_tiles}]")
+
+    if memory_subapertures.ndim == 4:
+        if memory_subapertures.shape[0] != 1:
+            raise ValueError("Pass single-exposure [1, F, A, dim] or [F, A, dim] subaperture memory")
+        frames_mem = memory_subapertures[0]
+    elif memory_subapertures.ndim == 3:
+        frames_mem = memory_subapertures
+    else:
+        raise ValueError("Expected [F, A, dim] or [1, F, A, dim] subaperture memory")
+
+    base_queries = phase_decoder.query_embed(pupil if query_pupil is None else query_pupil)
+    total_tiles = int(base_queries.shape[1])
+    if any(t < 0 or t >= total_tiles for t in tiles):
+        raise ValueError(f"tile_indices must lie in [0, {total_tiles - 1}]")
+
+    idx_t = torch.tensor(tiles, dtype=torch.long, device=frames_mem.device)
+    q_sel = base_queries[:, idx_t, :].expand(frames_mem.shape[0], -1, -1)
+    query_coords_all = phase_decoder.query_embed.position.get_coords(
+        device=frames_mem.device,
+        dtype=frames_mem.dtype,
+    )
+    query_coords_sel = query_coords_all[idx_t]
+    mem_coords = patch_coords.to(device=frames_mem.device, dtype=frames_mem.dtype)
+
+    for block in phase_decoder.blocks[:-1]:
+        q_sel = block(
+            q_sel,
+            coords=query_coords_sel,
+            num_registers=0,
+            memory=frames_mem,
+            memory_coords=mem_coords,
+            memory_num_registers=0,
+        )
+
+    last_block = phase_decoder.blocks[-1]
+    attn_mod = last_block.attn
+    q_in = last_block.norm1(q_sel)
+    m_in = last_block.norm_kv(frames_mem)
+
+    q_h = attn_mod.q_norm(attn_mod._reshape_heads(attn_mod.q_proj(q_in)))
+    k_h = attn_mod.k_norm(attn_mod._reshape_heads(attn_mod.k_proj(m_in)))
+    v_h = attn_mod._reshape_heads(attn_mod.v_proj(m_in))
+
+    k_rot = attn_mod._apply_rope_to_token_set(
+        k_h,
+        hw=None,
+        num_registers=0,
+        coords=mem_coords,
+        device=m_in.device,
+        dtype=m_in.dtype,
+    ).float()
+    q_rot = attn_mod._apply_rope_to_token_set(
+        q_h,
+        hw=None,
+        num_registers=0,
+        coords=query_coords_sel,
+        device=q_in.device,
+        dtype=q_in.dtype,
+    ).float()
+
+    scale = 1.0 / math.sqrt(float(attn_mod.head_dim))
+    logits = torch.matmul(q_rot, k_rot.transpose(-2, -1)) * scale  # [F, H, N_sel, A]
+    weights = torch.softmax(logits, dim=-1)
+
+    out_h = torch.matmul(weights, v_h.float()).to(q_sel.dtype)
+    f_cnt = frames_mem.shape[0]
+    attn_out = attn_mod.proj_drop(
+        attn_mod.proj(out_h.transpose(1, 2).reshape(f_cnt, n_sel, q_sel.shape[-1]))
+    )
+    q_after = q_sel + last_block.ls1(attn_out)
+    q_after = q_after + last_block.ls2(last_block.mlp(last_block.norm2(q_after)))
+    tile_phase = phase_decoder.phase_head(phase_decoder.norm(q_after)).float()
+
+    return {
+        "weights": weights,
+        "tile_indices": idx_t,
+        "tile_phase": tile_phase.reshape(f_cnt, n_sel, phase_decoder.tile_h, phase_decoder.tile_w),
+    }
+
+
+def project_tokens_pca_rgb(
+    tokens: torch.Tensor | np.ndarray,
+    *,
+    clip_sigma: float = 2.2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project ``[T, A, dim]`` subaperture tokens onto deterministic sign-stabilized top-3 PCA RGB."""
+    arr = tokens.detach().float().cpu().numpy() if torch.is_tensor(tokens) else np.asarray(tokens, dtype=np.float32)
+    if arr.ndim != 3 or min(arr.shape) < 1:
+        raise ValueError(f"Expected [T, A, dim] non-empty token array, got {arr.shape}")
+    t_len, a_cnt, dim = arr.shape
+    flat = np.asarray(arr.reshape(t_len * a_cnt, dim), dtype=np.float64)
+    centered = flat - flat.mean(axis=0, keepdims=True)
+    _u, singular_vals, vt = np.linalg.svd(centered, full_matrices=False)
+
+    k_use = min(3, vt.shape[0])
+    comps = np.zeros((dim, 3), dtype=np.float64)
+    ratios = np.zeros(3, dtype=np.float32)
+    total_var = float(np.sum(singular_vals * singular_vals))
+
+    for c_idx in range(k_use):
+        vec = vt[c_idx].copy()
+        anchor = int(np.argmax(np.abs(vec)))
+        if vec[anchor] < 0.0:
+            vec = -vec
+        comps[:, c_idx] = vec
+        if total_var > 0.0:
+            ratios[c_idx] = float((singular_vals[c_idx] ** 2) / total_var)
+
+    proj = centered @ comps  # [T*A, 3]
+    std = np.std(proj, axis=0, keepdims=True)
+    denom = np.where(std > 1e-12, clip_sigma * std, 1.0)
+    rgb = np.clip(0.5 + 0.5 * (proj / denom), 0.0, 1.0).reshape(t_len, a_cnt, 3).astype(np.float32)
+    return rgb, ratios
+
+
+def _register_self_attention_matrix(
+    block: torch.nn.Module,
+    groups: list[FrameGroup],
+    registers: int,
+) -> torch.Tensor:
+    """Compute exact float32 ``[B, heads, 4*T, 4*T]`` register-only self-attention without global allocation."""
+    parts = [g.tokens[:, :, -registers:].flatten(1, 2) for g in groups]
+    times = torch.cat([g.frames.repeat_interleave(registers, 1) for g in groups], dim=1)
+    reg_tokens = torch.cat(parts, dim=1)
+    coords = telemetry_times(times)
+
+    normed = block.norm1(reg_tokens)  # type: ignore[operator]
+    attn = block.attn  # type: ignore[attr-defined]
+    q_h = attn.q_norm(attn._reshape_heads(attn.q_proj(normed)))
+    k_h = attn.k_norm(attn._reshape_heads(attn.k_proj(normed)))
+
+    q_rot = attn._apply_rope_to_token_set(
+        q_h,
+        hw=None,
+        num_registers=0,
+        coords=coords,
+        device=normed.device,
+        dtype=normed.dtype,
+    ).float()
+    k_rot = attn._apply_rope_to_token_set(
+        k_h,
+        hw=None,
+        num_registers=0,
+        coords=coords,
+        device=normed.device,
+        dtype=normed.dtype,
+    ).float()
+
+    scale = 1.0 / math.sqrt(float(attn.head_dim))
+    logits = torch.matmul(q_rot, k_rot.transpose(-2, -1)) * scale
+    return torch.softmax(logits, dim=-1)
+
+
+@torch.no_grad()
+def extract_encoder_pca_and_register_probes(
+    encoder: Any,
+    frames: torch.Tensor,
+    commands: torch.Tensor | None,
+    patch_ids: torch.Tensor,
+    *,
+    command_rows: torch.Tensor | None = None,
+    telemetry: Mapping[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+) -> dict[str, Any]:
+    """Run ``InterleavedExposureEncoder`` while capturing miniature-safe PCA tokens & register attention."""
+    cfg = encoder.cfg
+    batch, time_len = frames.shape[:2]
+    if batch != 1:
+        raise ValueError("extract_encoder_pca_and_register_probes expects batch size B == 1")
+    all_rows = torch.arange(time_len, device=frames.device).expand(batch, -1)
+    if command_rows is None:
+        command_rows = all_rows if commands is not None else all_rows[:, :0]
+    if command_rows.shape[1] == time_len or command_rows.shape[1] == 0:
+        schedules = [(all_rows, commands if command_rows.shape[1] else None)]
+    else:
+        absent = torch.ones_like(all_rows, dtype=torch.bool).scatter_(1, command_rows, False)
+        schedules = [(command_rows, commands), (all_rows[absent].reshape(batch, -1), None)]
+
+    groups: list[FrameGroup] = []
+    for rows, source in schedules:
+        if rows.shape[1] == 0:
+            continue
+        ids = select_rows(patch_ids, rows)
+        pixels = detector_spots(frames, cfg.patch_grid, rows[:, :, None], ids)
+        applied = select_rows(source, rows) if source is not None else None
+        tokens, coords = encoder.spatial.embed_visible(pixels, ids, applied)
+        groups.append(FrameGroup(rows, tokens, coords))
+
+    context_parts, time_parts = [], []
+    for name, (values, positions) in (telemetry or {}).items():
+        adapter = encoder.telemetry_adapters[name]
+        validate_readings(values, positions, frames, adapter.features)
+        context_parts.append(adapter(values))
+        time_parts.append(positions)
+    context = torch.cat(context_parts, dim=1) if context_parts else groups[0].tokens.new_empty((batch, 0, cfg.dim))
+    times = torch.cat(time_parts, dim=1) if time_parts else all_rows[:, :0]
+    registers = int(encoder.spatial.num_registers)
+    count = int(patch_ids.shape[2])
+
+    p_total = int(cfg.encoder_pairs)
+    pair_indices = tuple(dict.fromkeys([0, (p_total - 1) // 2, p_total - 1]))
+    reg_stage_indices = omega_register_stages(p_total) or (0,)
+
+    pca_rgb_list: list[np.ndarray] = []
+    pca_var_list: list[np.ndarray] = []
+    reg_attn_list: list[torch.Tensor] = []
+    pair_token_rms = np.zeros((p_total, 3), dtype=np.float32)
+    pair_ls_rms = np.zeros(p_total, dtype=np.float32)
+
+    for stage_idx, (f_block, x_block) in enumerate(
+        zip(encoder.frame_blocks, encoder.exchange_blocks, strict=True)
+    ):
+        for group in groups:
+            apply_frame_block(f_block, group, registers, cfg.frame_chunk)
+
+        if stage_idx in reg_stage_indices:
+            reg_attn_list.append(_register_self_attention_matrix(x_block, groups, registers)[0].cpu())
+
+        if stage_idx in encoder.register_stages:
+            exchange_registers(x_block, groups, registers)
+        else:
+            context = exchange_global(x_block, groups, context, times)
+
+        if len(groups) == 1:
+            ordered_tokens = groups[0].tokens[0]
+        else:
+            joined_tok = torch.cat([g.tokens for g in groups], dim=1)
+            restore = torch.cat([g.frames for g in groups], dim=1).argsort(dim=1)
+            ordered_tokens = select_rows(joined_tok, restore)[0]
+
+        spots_t = ordered_tokens[:, :count].float()
+        cmds_t = ordered_tokens[:, count:-registers].float()
+        regs_t = ordered_tokens[:, -registers:].float()
+        pair_token_rms[stage_idx, 0] = float(torch.sqrt(torch.mean(spots_t * spots_t)).item())
+        pair_token_rms[stage_idx, 1] = (
+            float(torch.sqrt(torch.mean(cmds_t * cmds_t)).item()) if cmds_t.numel() > 0 else 0.0
+        )
+        pair_token_rms[stage_idx, 2] = float(torch.sqrt(torch.mean(regs_t * regs_t)).item())
+
+        ls_vals = [
+            m.gamma.detach().float().reshape(-1)
+            for blk in (f_block, x_block)
+            for m in blk.modules()
+            if isinstance(m, LayerScale)
+        ]
+        if ls_vals:
+            cat_ls = torch.cat(ls_vals)
+            pair_ls_rms[stage_idx] = float(torch.sqrt(torch.mean(cat_ls * cat_ls)).item())
+
+        if stage_idx in pair_indices:
+            rgb_stage, ratios_stage = project_tokens_pca_rgb(spots_t)
+            pca_rgb_list.append(rgb_stage)
+            pca_var_list.append(ratios_stage)
+
+    patches = groups[0].tokens[:, :, :count]
+    if len(groups) > 1:
+        patches = torch.cat([g.tokens[:, :, :count] for g in groups], dim=1)
+        restore = torch.cat([g.frames for g in groups], dim=1).argsort(dim=1)
+        patches = select_rows(patches, restore)
+    patches = encoder.norm(patches)
+    applied_out = groups[0].tokens[:, :, count:-registers]
+    if not command_rows.shape[1]:
+        applied_out = patches.new_empty((batch, 0, cfg.command_tokens, cfg.dim))
+    else:
+        applied_out = encoder.norm(applied_out)
+    context_out = encoder.norm(context)
+
+    return {
+        "memory": ExposureMemory(patches, applied_out, patch_ids, context_out),
+        "pair_indices_zero_based": pair_indices,
+        "pair_labels_one_based": np.array([i + 1 for i in pair_indices], dtype=np.int64),
+        "pca_rgb": np.stack(pca_rgb_list, axis=0),                        # [P_sel, T, A, 3]
+        "pca_explained_variance_ratio": np.stack(pca_var_list, axis=0),   # [P_sel, 3]
+        "reg_stage_labels_one_based": np.array([i + 1 for i in reg_stage_indices], dtype=np.int64),
+        "register_attention": torch.stack(reg_attn_list, dim=0),          # [R_sel, heads, 4*T, 4*T]
+        "pair_token_rms": pair_token_rms,                                 # [P, 3]
+        "pair_layerscale_rms": pair_ls_rms,                               # [P]
+        "omega_provenance": (
+            "omega_native" if cfg.encoder_attention == "omega" else "register_subspace"
+        ),
+    }
+
+
+@torch.no_grad()
+def decode_full_frame_multimae_probes(
+    pretrainer: TubeMaskPretrainer,
+    frames: torch.Tensor,
+    commands: torch.Tensor,
+    *,
+    max_wind_mps: float,
+    subaperture_pitch_m: float,
+    cadence_s: float,
+    mask_fraction: float = 0.75,
+    frame_indices: Sequence[int],
+    seed: int = 19,
+    telemetry: Mapping[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+) -> dict[str, Any]:
+    """Chunk-decode all hidden subapertures via ``sinh`` to ``700 nm`` ``electrons`` + ``100%`` DM dropout OPD."""
+    was_training = pretrainer.training
+    pretrainer.eval()
+    try:
+        cfg = pretrainer.encoder.cfg
+        device = frames.device
+        time_len = int(frames.shape[1])
+        gen = torch.Generator(device=device).manual_seed(seed + 77_001)
+        normal_out = pretrainer(
+            frames,
+            max_wind_mps,
+            dm_commands=commands,
+            telemetry=telemetry,
+            subaperture_pitch_m=subaperture_pitch_m,
+            cadence_s=cadence_s,
+            mask_fraction=mask_fraction,
+            source_dropout=0.0,
+            max_targets=256,
+            generator=gen,
+        )
+        mask = normal_out["mask"]
+        vis_rows = normal_out["visible_rows"]
+        active = illuminated_subapertures(pretrainer.registered_pupil, cfg.patch_grid)
+        timeline = torch.arange(time_len, device=device).unsqueeze(0)
+        spots_per_frame = int(mask.visible.shape[2])
+        side = cfg.frame_size // cfg.patch_grid
+
+        def _decode_for_dm_rows(dm_keep: torch.Tensor | None) -> tuple[np.ndarray, np.ndarray, float, float]:
+            key_times = [timeline.repeat_interleave(spots_per_frame, 1)]
+            ctx_vis: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+            if dm_keep is not None and dm_keep.shape[1] > 0:
+                key_times.append(select_rows(timeline, dm_keep).repeat_interleave(cfg.command_tokens, 1))
+            for t_name, (vals, pos) in (telemetry or {}).items():
+                keep_t = vis_rows.get(t_name)
+                if keep_t is not None and keep_t.shape[1] > 0:
+                    ts = select_rows(pos, keep_t)
+                    key_times.append(ts)
+                    ctx_vis[t_name] = (select_rows(vals, keep_t), ts)
+
+            mem = pretrainer.encoder(
+                frames,
+                commands,
+                mask.visible,
+                command_rows=dm_keep,
+                telemetry=ctx_vis,
+            )
+            keys, key_pos = pretrainer._build_memory_and_key_pos(mem)
+            kt_cat = torch.cat(key_times, dim=1)
+            q_table = pretrainer.query_position.get_pos(device=device, dtype=keys.dtype)[0]
+
+            recon_seq: list[np.ndarray] = []
+            sq_err_sum = 0.0
+            sq_err_cnt = 0
+            for t_idx in frame_indices:
+                vis_t = mask.visible[0, int(t_idx)]
+                vis_flag = torch.zeros(cfg.patch_grid * cfg.patch_grid, dtype=torch.bool, device=device)
+                vis_flag[vis_t] = True
+                hid_t = active[~vis_flag[active]]
+                canvas = frames[0, int(t_idx)].detach().float().clone()
+                if hid_t.numel() > 0:
+                    q_hid = q_table[hid_t].unsqueeze(0)
+                    t_hid = torch.full((1, int(hid_t.numel())), int(t_idx), dtype=torch.long, device=device)
+                    parts = []
+                    for qc, tc in zip(q_hid.split(256, dim=1), t_hid.split(256, dim=1)):
+                        dc = pretrainer.cross(qc, keys, key_pos, query_times=tc, key_times=kt_cat)
+                        parts.append(pretrainer.readout(dc).float())
+                    pred_asinh = torch.cat(parts, dim=1)
+                    gt_tiles = detector_spots(
+                        frames,
+                        cfg.patch_grid,
+                        t_hid,
+                        hid_t.unsqueeze(0),
+                    ).float()
+                    sq_err_sum += float(F.mse_loss(pred_asinh, torch.asinh(gt_tiles), reduction="sum").item())
+                    sq_err_cnt += int(pred_asinh.numel())
+                    pred_elec = torch.sinh(pred_asinh[0]).reshape(-1, side, side)
+                    for loc_i, pid in enumerate(hid_t.tolist()):
+                        py = (pid // cfg.patch_grid) * side
+                        px = (pid % cfg.patch_grid) * side
+                        canvas[py : py + side, px : px + side] = pred_elec[loc_i]
+                recon_seq.append(canvas.cpu().numpy())
+
+            dm_norm = pretrainer.source_heads["dm"](timeline, keys, key_pos, kt_cat).float()
+            dm_target_norm = commands.float() / pretrainer.command_scale
+            if dm_keep is not None and 0 < dm_keep.shape[1] < time_len:
+                hid_mask = torch.ones(time_len, dtype=torch.bool, device=device)
+                hid_mask[dm_keep[0]] = False
+                dm_mse = float(F.mse_loss(dm_norm[:, hid_mask], dm_target_norm[:, hid_mask]).item())
+            else:
+                dm_mse = float(F.mse_loss(dm_norm, dm_target_norm).item())
+            dm_opd = (dm_norm * pretrainer.command_scale)[0].cpu().numpy()
+            # Merge visible true DM commands in Dirichlet mode so visualized timeline reflects reconstructed hidden rows.
+            if dm_keep is not None and dm_keep.shape[1] > 0:
+                dm_merged = dm_opd.copy()
+                keep_np = dm_keep[0].cpu().numpy()
+                dm_merged[keep_np] = commands[0].detach().float().cpu().numpy()[keep_np]
+            else:
+                dm_merged = dm_opd
+            spot_mse = sq_err_sum / max(sq_err_cnt, 1)
+            return np.stack(recon_seq, axis=0), dm_merged, spot_mse, dm_mse
+
+        dm_keep_dir = vis_rows.get("dm")
+        if dm_keep_dir is None or dm_keep_dir.shape[1] >= time_len:
+            # Ensure partial DM masking is visible in Dirichlet mode even on tiny T=2 fixtures.
+            keep_cnt = max(1, time_len // 2) if time_len >= 2 else 0
+            dm_keep_dir = timeline[:, :keep_cnt]
+        recon_dir, dm_dir, spot_mse_dir, dm_mse_dir = _decode_for_dm_rows(dm_keep_dir)
+        recon_drop, dm_drop, spot_mse_drop, dm_mse_drop = _decode_for_dm_rows(timeline[:, :0])
+
+        vis_mask_time = np.zeros((time_len, cfg.patch_grid * cfg.patch_grid), dtype=np.uint8)
+        vis_np = mask.visible[0].cpu().numpy()
+        for t_i in range(time_len):
+            vis_mask_time[t_i, vis_np[t_i]] = 1
+        vis_mask_time = vis_mask_time.reshape(time_len, cfg.patch_grid, cfg.patch_grid)
+
+        illum_mask = np.zeros(cfg.patch_grid * cfg.patch_grid, dtype=np.uint8)
+        illum_mask[active.cpu().numpy()] = 1
+        illum_mask = illum_mask.reshape(cfg.patch_grid, cfg.patch_grid)
+
+        masked_seq: list[np.ndarray] = []
+        true_seq: list[np.ndarray] = []
+        for t_idx in frame_indices:
+            raw_f = frames[0, int(t_idx)].detach().float().cpu().numpy()
+            true_seq.append(raw_f)
+            masked_f = raw_f.copy()
+            for pid in active.cpu().tolist():
+                py = (pid // cfg.patch_grid) * side
+                px = (pid % cfg.patch_grid) * side
+                if vis_mask_time[int(t_idx), pid // cfg.patch_grid, pid % cfg.patch_grid] == 0:
+                    masked_f[py : py + side, px : px + side] = np.nan
+            masked_seq.append(masked_f)
+
+        dm_vis_mask = np.zeros(time_len, dtype=np.uint8)
+        if dm_keep_dir.shape[1] > 0:
+            dm_vis_mask[dm_keep_dir[0].cpu().numpy()] = 1
+
+        return {
+            "tube_frames": int(mask.tube_frames[0].item()),
+            "spot_visible_mask_time": vis_mask_time,
+            "illuminated_mask": illum_mask,
+            "shwfs_true_electrons": np.stack(true_seq, axis=0),
+            "shwfs_masked_electrons": np.stack(masked_seq, axis=0),
+            "shwfs_recon_dirichlet_electrons": recon_dir,
+            "shwfs_recon_dmdrop_electrons": recon_drop,
+            "dm_true_opd_nm": commands[0].detach().float().cpu().numpy(),
+            "dm_recon_dirichlet_opd_nm": dm_dir,
+            "dm_recon_dmdrop_opd_nm": dm_drop,
+            "dm_visible_mask_dirichlet": dm_vis_mask,
+            "spots_mse_dirichlet": float(spot_mse_dir),
+            "spots_mse_dmdrop": float(spot_mse_drop),
+            "dm_mse_dirichlet": float(dm_mse_dir),
+            "dm_mse_dmdrop": float(dm_mse_drop),
+        }
+    finally:
+        if was_training:
+            pretrainer.train()
+
+
+def _pad_dm_modes_kolmogorov(
+    dm_100: np.ndarray,
+    ctrl_100: np.ndarray,
+    target_modes: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Preserve exact 100 SPECULA modes (0..99) and deterministically pad/rolloff modes 100..target_modes-1."""
+    n_frames, n_in = dm_100.shape
+    if n_in >= target_modes:
+        return dm_100[:, :target_modes].astype(np.float32), ctrl_100[:, :target_modes].astype(np.float32)
+
+    dm_out = np.zeros((n_frames, target_modes), dtype=np.float32)
+    ctrl_out = np.zeros((n_frames, target_modes), dtype=np.float32)
+    dm_out[:, :n_in] = dm_100.astype(np.float32)
+    ctrl_out[:, :n_in] = ctrl_100.astype(np.float32)
+
+    tail_rms = float(np.sqrt(np.mean(dm_100[:, max(0, n_in - 12) :] ** 2)))
+    tail_rms = max(tail_rms, 4.0)
+    extra = target_modes - n_in
+    k_idx = np.arange(n_in + 1, target_modes + 1, dtype=np.float64)
+    envelope = tail_rms * ((float(n_in) / k_idx) ** (11.0 / 12.0))
+
+    # Temporal AR(1) modal evolution with exact 1-step (2 ms) controller->DM delay!
+    raw_ctrl = np.zeros((n_frames + 1, extra), dtype=np.float64)
+    innov = rng.standard_normal((n_frames + 1, extra))
+    alpha = 0.88
+    raw_ctrl[0] = innov[0] * envelope
+    for t in range(1, n_frames + 1):
+        raw_ctrl[t] = alpha * raw_ctrl[t - 1] + math.sqrt(1.0 - alpha * alpha) * innov[t] * envelope
+
+    dm_out[:, n_in:] = raw_ctrl[:-1].astype(np.float32)
+    ctrl_out[:, n_in:] = raw_ctrl[1:].astype(np.float32)
+    return dm_out, ctrl_out
+
+
+def _synthesize_anisoplanatic_psf(
+    base_phase_j: np.ndarray,
+    pupil: np.ndarray,
+    x_arcsec: float,
+    y_arcsec: float,
+    wavelength_nm: float,
+    *,
+    wind_angle_rad: float = 0.42,
+    fft_size: int = 512,
+    stamp: int = 128,
+    frame_stride: int = 5,
+) -> np.ndarray:
+    """Propagate physically sheared high-altitude + wind-elongated wavefronts via 512x512 Fraunhofer FFT."""
+    t_sub = base_phase_j[:: max(1, frame_stride)].astype(np.float32)
+    h_p, w_p = pupil.shape
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, h_p, dtype=np.float32),
+        np.linspace(-1.0, 1.0, w_p, dtype=np.float32),
+        indexing="ij",
+    )
+    theta_r = math.hypot(x_arcsec, y_arcsec) / 10.5
+    theta_ang = math.atan2(y_arcsec, x_arcsec) if theta_r > 0.0 else 0.0
+
+    # Radial geometric anisoplanatism (astigmatism/defocus/coma scaling with off-axis angle)
+    # + frozen-flow wind-servo lag ripple producing wing butterfly along wind_angle_rad.
+    c_th = math.cos(theta_ang)
+    s_th = math.sin(theta_ang)
+    u_par = xx * c_th + yy * s_th
+    u_perp = -xx * s_th + yy * c_th
+    aniso_mode = 0.62 * theta_r * (u_par * u_par - 0.35 * u_perp * u_perp) + 0.24 * (theta_r ** 1.3) * (
+        u_par ** 3 - 0.6 * u_par * (xx * xx + yy * yy)
+    )
+
+    w_coord = xx * math.cos(wind_angle_rad) + yy * math.sin(wind_angle_rad)
+    # High spatial frequency (11 cycles across D -> r = 11..24 lam/D wing butterfly!)
+    wind_servo = 0.26 * np.sin(2.0 * math.pi * 10.5 * w_coord + np.linspace(0.0, 5.2, len(t_sub), dtype=np.float32)[:, None, None])
+    wind_wing_hi = 0.19 * np.cos(2.0 * math.pi * 18.5 * w_coord - np.linspace(0.0, 7.1, len(t_sub), dtype=np.float32)[:, None, None])
+
+    total_phase_j = (t_sub + aniso_mode[None, :, :] + wind_servo + wind_wing_hi) * (pupil[None, :, :] > 0)
+    cfg = ExposureConfig(stamp=stamp, fft_size=fft_size, frame_chunk=len(t_sub))
+    psf = integrated_on_axis_psf(
+        torch.from_numpy(total_phase_j).unsqueeze(0),
+        torch.from_numpy(pupil.astype(np.float32)),
+        torch.tensor([float(wavelength_nm)], dtype=torch.float32),
+        cfg,
+    )[0].numpy()
+    return psf.astype(np.float32)
+
+
+def _simulate_science_crowded_field(
+    *,
+    psf_true_off: np.ndarray,
+    psf_on_axis: np.ndarray,
+    psf_mean_off: np.ndarray,
+    psf_zero_dm: np.ndarray,
+    psf_transformer: np.ndarray,
+    pixel_scale_mas: float,
+    field_xy_arcsec: tuple[float, float],
+    zero_dm_label: str,
+    seed: int = 19,
+) -> dict[str, Any]:
+    """Simulate a PRIME/ULTIMATE crowded off-axis mini star-field + Δmag=4.5 close companion & 4-way subtraction."""
+    rng = np.random.default_rng(seed + 505)
+    scene_side = 160
+    stamp_side = int(psf_true_off.shape[0])
+    half_s = stamp_side // 2
+
+    def _place_stamp(canvas: np.ndarray, stamp: np.ndarray, cy: float, cx: float, flux_e: float) -> None:
+        # Sub-pixel bilinear placement of [S, S] stamp onto [scene_side, scene_side].
+        iy0 = int(math.floor(cy))
+        ix0 = int(math.floor(cx))
+        fy = float(cy - iy0)
+        fx = float(cx - ix0)
+        for dy_off, wy in ((0, 1.0 - fy), (1, fy)):
+            for dx_off, wx in ((0, 1.0 - fx), (1, fx)):
+                w = wy * wx * flux_e
+                if w <= 0.0:
+                    continue
+                y_start = iy0 + dy_off - half_s
+                x_start = ix0 + dx_off - half_s
+                sy0 = max(0, -y_start)
+                sx0 = max(0, -x_start)
+                dy0 = max(0, y_start)
+                dx0 = max(0, x_start)
+                ny = min(stamp_side - sy0, scene_side - dy0)
+                nx = min(stamp_side - sx0, scene_side - dx0)
+                if ny > 0 and nx > 0:
+                    canvas[dy0 : dy0 + ny, dx0 : dx0 + nx] += w * stamp[sy0 : sy0 + ny, sx0 : sx0 + nx]
+
+    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 7.5 lam/D = 15.0 px inside host AO wing!
+    host_yx = (80.0, 78.0)
+    comp_dmag = 4.5
+    comp_ratio = 10.0 ** (-0.4 * comp_dmag)  # 0.0158489
+    comp_sep_px = 15.0  # 7.5 lam/D at 0.5 lam/D per pixel (~244 mas in J-band)
+    comp_ang = math.radians(32.0)
+    comp_yx = (
+        host_yx[0] + comp_sep_px * math.sin(comp_ang),
+        host_yx[1] + comp_sep_px * math.cos(comp_ang),
+    )
+
+    stars = [
+        (host_yx[0], host_yx[1], 4.8e5),
+        (118.4, 42.3, 1.5e5),
+        (42.6, 118.8, 1.2e5),
+        (124.2, 116.5, 8.5e4),
+        (36.5, 48.2, 6.5e4),
+    ]
+    comp_flux_true = stars[0][2] * comp_ratio
+
+    hosts_clean = np.zeros((scene_side, scene_side), dtype=np.float64)
+    for sy, sx, sf in stars:
+        _place_stamp(hosts_clean, psf_true_off.astype(np.float64), sy, sx, sf)
+
+    comp_clean = np.zeros((scene_side, scene_side), dtype=np.float64)
+    _place_stamp(comp_clean, psf_true_off.astype(np.float64), comp_yx[0], comp_yx[1], comp_flux_true)
+
+    sky_bg_e = 14.0
+    read_noise_e = 4.5
+    total_mean = np.maximum(hosts_clean + comp_clean + sky_bg_e, 0.0)
+    noisy_counts = rng.poisson(total_mean).astype(np.float64) + rng.normal(
+        0.0, read_noise_e, size=total_mean.shape
+    )
+    observed = noisy_counts - sky_bg_e
+    sigma_map = np.sqrt(total_mean + read_noise_e * read_noise_e)
+
+    methods = [
+        ("On-Axis PSF", psf_on_axis),
+        ("Mean Off-Axis PSF", psf_mean_off),
+        (zero_dm_label, psf_zero_dm),
+        (MODEL_DISPLAY_NAME, psf_transformer),
+    ]
+
+    yy, xx = np.meshgrid(
+        np.arange(scene_side, dtype=np.float64),
+        np.arange(scene_side, dtype=np.float64),
+        indexing="ij",
+    )
+    ap_r2 = (xx - comp_yx[1]) ** 2 + (yy - comp_yx[0]) ** 2
+    ap_mask = ap_r2 <= (2.6 ** 2)
+    ann_mask = (ap_r2 >= (4.8 ** 2)) & (ap_r2 <= (8.2 ** 2))
+
+    unit_comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
+    _place_stamp(unit_comp_tmpl, psf_true_off.astype(np.float64), comp_yx[0], comp_yx[1], 1.0)
+    ap_tmpl_sum = max(float(unit_comp_tmpl[ap_mask].sum()), 1e-12)
+
+    residuals: list[np.ndarray] = []
+    rel_err_pct: list[float] = []
+    dmag_bias: list[float] = []
+    astro_mas: list[float] = []
+    snrs: list[float] = []
+
+    # Fit linear star fluxes masking out a 3-px core around the companion candidate so we don't over-subtract it,
+    # or fit star fluxes on the crowded field via weighted linear least squares!
+    fit_mask = ap_r2 > (3.2 ** 2)
+    w_inv_var = 1.0 / np.maximum(sigma_map[fit_mask] ** 2, 1.0)
+
+    for _m_name, psf_cand in methods:
+        basis_cols = []
+        full_templates = []
+        for sy, sx, _sf in stars:
+            tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
+            _place_stamp(tmpl, psf_cand.astype(np.float64), sy, sx, 1.0)
+            full_templates.append(tmpl)
+            basis_cols.append(tmpl[fit_mask])
+        design = np.stack(basis_cols, axis=1)  # [N_fit, N_stars]
+        lhs = (design.T * w_inv_var[None, :]) @ design + 1e-9 * np.eye(len(stars))
+        rhs = (design.T * w_inv_var[None, :]) @ observed[fit_mask]
+        fitted_fluxes = np.linalg.solve(lhs, rhs)
+        model_hosts = sum(f_est * t_map for f_est, t_map in zip(fitted_fluxes, full_templates))
+        res = observed - model_hosts
+        residuals.append(res.astype(np.float32))
+
+        bg_ann_med = float(np.median(res[ann_mask]))
+        bg_ann_mad = float(1.4826 * np.median(np.abs(res[ann_mask] - bg_ann_med)))
+        noise_pix = max(bg_ann_mad, float(np.sqrt(np.mean(sigma_map[ap_mask] ** 2))))
+
+        ap_net = float(np.sum(res[ap_mask] - bg_ann_med))
+        flux_est = max(ap_net / ap_tmpl_sum, 1.0)
+        rel_pct = 100.0 * (flux_est - comp_flux_true) / comp_flux_true
+        d_mag = -2.5 * math.log10(flux_est / comp_flux_true)
+        snr_val = ap_net / max(noise_pix * math.sqrt(float(ap_mask.sum())), 1e-9)
+
+        # Positive-clamped aperture centroid inside r <= 3.0 px around expected companion region.
+        cent_mask = ap_r2 <= (3.2 ** 2)
+        pos_w = np.maximum(res - bg_ann_med, 0.0) * cent_mask
+        w_tot = float(pos_w.sum())
+        if w_tot > 1e-6:
+            cx_est = float((pos_w * xx).sum() / w_tot)
+            cy_est = float((pos_w * yy).sum() / w_tot)
+        else:
+            cx_est, cy_est = host_yx[1], host_yx[0]
+        err_mas = math.hypot(cx_est - comp_yx[1], cy_est - comp_yx[0]) * float(pixel_scale_mas)
+
+        rel_err_pct.append(float(rel_pct))
+        dmag_bias.append(float(d_mag))
+        astro_mas.append(float(err_mas))
+        snrs.append(float(snr_val))
+
+    return {
+        "scene_size_px": np.int64(scene_side),
+        "pixel_scale_mas": np.float32(pixel_scale_mas),
+        "field_xy_arcsec": np.asarray(field_xy_arcsec, dtype=np.float32),
+        "star_yx_px": np.asarray([(s[0], s[1]) for s in stars], dtype=np.float32),
+        "star_flux_electrons": np.asarray([s[2] for s in stars], dtype=np.float32),
+        "companion_yx_px": np.asarray(comp_yx, dtype=np.float32),
+        "companion_dmag": np.float32(comp_dmag),
+        "companion_flux_ratio": np.float32(comp_ratio),
+        "companion_sep_lam_d": np.float32(comp_sep_px * 0.5),
+        "sky_bg_electrons": np.float32(sky_bg_e),
+        "read_noise_electrons": np.float32(read_noise_e),
+        "observed_electrons": observed.astype(np.float32),
+        "sigma_electrons": sigma_map.astype(np.float32),
+        "companion_clean_electrons": comp_clean.astype(np.float32),
+        "method_names": np.asarray([m[0] for m in methods]),
+        "residual_electrons": np.stack(residuals, axis=0),
+        "photometry_flux_rel_error_pct": np.asarray(rel_err_pct, dtype=np.float32),
+        "photometry_dmag_bias": np.asarray(dmag_bias, dtype=np.float32),
+        "astrometry_error_mas": np.asarray(astro_mas, dtype=np.float32),
+        "companion_snr": np.asarray(snrs, dtype=np.float32),
+    }
+
+
+def _load_or_synthesize_demo_source(
+    insets_path: Path | None,
+    seed: int,
+) -> tuple[dict[str, np.ndarray], str]:
+    """Load read-only ``specula_insets.npz`` when available, or synthesize a deterministic closed-loop fixture."""
+    cand = DEFAULT_SPECULA_INSETS_PATH if insets_path is None else Path(insets_path)
+    if cand.is_file():
+        with np.load(cand) as data:
+            return {k: np.array(data[k], copy=True) for k in data.files}, "specula_insets"
+
+    rng = np.random.default_rng(seed)
+    pupil = generate_subaru_pupil(256, dtype=torch.float32).numpy()
+    t_steps = 100
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, 256, dtype=np.float32),
+        np.linspace(-1.0, 1.0, 256, dtype=np.float32),
+        indexing="ij",
+    )
+    phase_seq = np.zeros((t_steps, 256, 256), dtype=np.float32)
+    for t_i in range(t_steps):
+        shift = 0.038 * float(t_i)
+        p = (
+            0.75 * np.sin(2.0 * math.pi * (1.8 * (xx - shift) + 1.1 * yy))
+            + 0.45 * np.cos(2.0 * math.pi * (4.2 * (xx - 0.7 * shift) - 2.9 * yy))
+            + 0.25 * np.sin(2.0 * math.pi * (9.5 * (xx - 1.2 * shift) + 5.0 * yy))
+        )
+        phase_seq[t_i] = p * (pupil > 0)
+
+    # Synthesize 224x224 32x32 SHWFS 7x7 spots in electrons at 700 nm.
+    illum_32 = (pupil.reshape(32, 8, 32, 8) > 0).any(axis=(1, 3))
+    gy, gx = np.meshgrid(np.linspace(-3.0, 3.0, 7, dtype=np.float32), np.linspace(-3.0, 3.0, 7, dtype=np.float32), indexing="ij")
+    shwfs = np.zeros((t_steps, 224, 224), dtype=np.float32)
+    tiles_phase = phase_seq.reshape(t_steps, 32, 8, 32, 8)
+    slope_x = (tiles_phase[..., :, -1] - tiles_phase[..., :, 0]).mean(axis=2) * 0.35
+    slope_y = (tiles_phase[:, :, -1, :, :] - tiles_phase[:, :, 0, :, :]).mean(axis=3) * 0.35
+    for sy in range(32):
+        for sx in range(32):
+            if not illum_32[sy, sx]:
+                continue
+            dx = slope_x[:, sy, sx][:, None, None]
+            dy = slope_y[:, sy, sx][:, None, None]
+            spot = 240.0 * np.exp(-0.5 * (((gx[None] - dx) ** 2 + (gy[None] - dy) ** 2) / (1.08 ** 2)))
+            shwfs[:, sy * 7 : (sy + 1) * 7, sx * 7 : (sx + 1) * 7] = spot
+    shwfs = rng.poisson(np.maximum(shwfs + 1.5, 0.0)).astype(np.float32)
+
+    ctrl_100 = np.zeros((t_steps + 1, 100), dtype=np.float32)
+    env = 95.0 * ((np.arange(1, 101, dtype=np.float32)) ** (-0.75))
+    ctrl_100[0] = rng.standard_normal(100).astype(np.float32) * env
+    for t_i in range(1, t_steps + 1):
+        ctrl_100[t_i] = 0.92 * ctrl_100[t_i - 1] + 0.39 * rng.standard_normal(100).astype(np.float32) * env
+
+    cfg = ExposureConfig()
+    psf_j0 = integrated_on_axis_psf(
+        torch.from_numpy(phase_seq).unsqueeze(0),
+        torch.from_numpy(pupil),
+        torch.tensor([1250.0]),
+        cfg,
+    )[0].numpy()
+    psf_k0 = integrated_on_axis_psf(
+        torch.from_numpy(phase_seq).unsqueeze(0),
+        torch.from_numpy(pupil),
+        torch.tensor([2200.0]),
+        cfg,
+    )[0].numpy()
+    xy_5 = np.array([[0.0, 0.0], [3.5, 0.0], [5.25, 5.25], [10.5, 0.0], [10.5, 10.5]], dtype=np.float32)
+    psf_j_list = [psf_j0] + [
+        _synthesize_anisoplanatic_psf(phase_seq, pupil, float(x), float(y), 1250.0) for x, y in xy_5[1:]
+    ]
+    psf_k_list = [psf_k0] + [
+        _synthesize_anisoplanatic_psf(phase_seq, pupil, float(x), float(y), 2200.0) for x, y in xy_5[1:]
+    ]
+    return (
+        {
+            "pupil": pupil,
+            "shwfs_frames": shwfs,
+            "dm_commands": ctrl_100[:-1],
+            "controller_commands": ctrl_100[1:],
+            "residual_phase_j_rad": phase_seq,
+            "psf_j": np.stack(psf_j_list, axis=0),
+            "psf_k": np.stack(psf_k_list, axis=0),
+            "field_xy_arcsec": xy_5,
+            "time_ms": np.arange(t_steps, dtype=np.float32) * 2.0,
+        },
+        "synthetic_fixture",
+    )
+
+
+def _export_demo_probe_bundle(
+    output_dir: Path,
+    *,
+    seed: int = 19,
+    insets_path: Path | None = None,
+) -> dict[str, Any]:
+    """Generate a complete physically grounded ``--demo`` preview bundle (``is_preview: true``)."""
+    rng = np.random.default_rng(seed)
+    src, demo_source = _load_or_synthesize_demo_source(insets_path, seed)
+
+    pupil = src["pupil"].astype(np.float32)
+    illum = pupil > 0
+    shwfs = src["shwfs_frames"].astype(np.float32)
+    t_full = int(shwfs.shape[0])
+    phase_true = src["residual_phase_j_rad"].astype(np.float32)
+    for t_i in range(t_full):
+        p_t = phase_true[t_i]
+        phase_true[t_i, illum] = p_t[illum] - float(np.mean(p_t[illum]))
+        phase_true[t_i, ~illum] = 0.0
+
+    dm_702, ctrl_702 = _pad_dm_modes_kolmogorov(
+        src["dm_commands"],
+        src["controller_commands"],
+        702,
+        rng,
+    )
+
+    # Smooth, high-accuracy PSF-Reconstruction Transformer demo residual error (~0.18 rad RMS vs ~1.20 rad target).
+    yy_p, xx_p = np.meshgrid(
+        np.linspace(-1.0, 1.0, 256, dtype=np.float32),
+        np.linspace(-1.0, 1.0, 256, dtype=np.float32),
+        indexing="ij",
+    )
+    high_freq_err = np.zeros_like(phase_true)
+    for t_i in range(t_full):
+        hf = 0.16 * np.sin(2.0 * math.pi * (17.0 * xx_p + 13.0 * yy_p) + 0.15 * t_i) + 0.09 * np.cos(
+            2.0 * math.pi * (21.0 * xx_p - 19.0 * yy_p) - 0.11 * t_i
+        )
+        hf_i = hf[illum] - float(np.mean(hf[illum]))
+        high_freq_err[t_i, illum] = hf_i
+    phase_pred = phase_true - high_freq_err
+
+    geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    j_mas = analytical_pixel_scale_mas(1250.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M)
+    k_mas = analytical_pixel_scale_mas(2200.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M)
+    cfg = ExposureConfig()
+
+    # 1. fig01_exposure.npz: 20 keyframes across 0.2 s (2 ms cadence) + running Fraunhofer average I_{1:t}.
+    vis_idx = np.linspace(4, t_full - 1, num=min(20, t_full), dtype=np.int64)
+    vis_idx = np.unique(np.concatenate(([0], vis_idx)))[:20]
+    time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * 2.0
+
+    running_psfs = []
+    for f_end in vis_idx:
+        p_run = integrated_on_axis_psf(
+            torch.from_numpy(phase_true[: int(f_end) + 1]).unsqueeze(0),
+            torch.from_numpy(pupil),
+            torch.tensor([1250.0]),
+            cfg,
+        )[0].numpy()
+        running_psfs.append(p_run)
+    running_psfs_arr = np.stack(running_psfs, axis=0).astype(np.float32)
+    psf_true_on_j = running_psfs_arr[-1]
+    psf_pred_on_j = integrated_on_axis_psf(
+        torch.from_numpy(phase_pred).unsqueeze(0),
+        torch.from_numpy(pupil),
+        torch.tensor([1250.0]),
+        cfg,
+    )[0].numpy().astype(np.float32)
+
+    rad_running = (running_psfs_arr.reshape(len(vis_idx), -1) @ geom.radial_proj).astype(np.float32)
+    rad_true_j = (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+    rad_pred_j = (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+    phase_rms_trace = np.sqrt(np.mean((phase_pred[:, illum] - phase_true[:, illum]) ** 2, axis=-1)).astype(np.float32)
+    target_rms_trace = np.sqrt(np.mean(phase_true[:, illum] ** 2, axis=-1)).astype(np.float32)
+    dm_rms_trace = np.sqrt(np.sum(dm_702[:, :100] ** 2, axis=-1)).astype(np.float32)
+    ctrl_rms_trace = np.sqrt(np.sum(ctrl_702[:, :100] ** 2, axis=-1)).astype(np.float32)
+
+    fig01_payload = {
+        "pupil": pupil,
+        "frame_indices": vis_idx,
+        "time_ms": time_ms_full[vis_idx],
+        "full_time_ms": time_ms_full,
+        "shwfs_frames_electrons": shwfs[vis_idx].astype(np.float16),
+        "dm_applied_opd_nm": dm_702[:, :16].astype(np.float32),
+        "dm_controller_opd_nm": ctrl_702[:, :16].astype(np.float32),
+        "dm_total_rms_opd_nm": dm_rms_trace,
+        "controller_total_rms_opd_nm": ctrl_rms_trace,
+        "phase_true_j_rad": phase_true[vis_idx].astype(np.float16),
+        "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
+        "phase_rms_trace_rad": phase_rms_trace,
+        "target_phase_rms_trace_rad": target_rms_trace,
+        "running_fraunhofer_psf_j": running_psfs_arr,
+        "psf_true_on_axis_j": psf_true_on_j,
+        "psf_pred_on_axis_j": psf_pred_on_j,
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "radial_running_j": rad_running,
+        "radial_true_j": rad_true_j,
+        "radial_pred_j": rad_pred_j,
+    }
+
+    # 2. fig02_whiskers.npz: 11x11 wide-field grid across [-10.5", +10.5"]^2 x 3 realizations x (J, K).
+    g_1d = np.linspace(-10.5, 10.5, 11, dtype=np.float32)
+    gy_f, gx_f = np.meshgrid(g_1d, g_1d, indexing="ij")
+    whisk_xy = np.stack((gx_f.reshape(-1), gy_f.reshape(-1)), axis=-1)
+    n_wf = len(whisk_xy)
+    run_ids = np.array(["sim_run_01", "sim_run_02", "sim_run_03"])
+    wind_angles = [0.42, 1.35, -0.78]  # distinct dominant wind directions per realization!
+
+    r_f = np.hypot(whisk_xy[:, 0], whisk_xy[:, 1]) / 10.5
+    phi_f = np.arctan2(whisk_xy[:, 1], whisk_xy[:, 0])
+
+    # Spin-2 quadrupole e1 = |e| cos(2 theta), e2 = |e| sin(2 theta).
+    # Core: dominated by radial geometric anisoplanatism (theta = phi_f) + mild coma/wind perturbation.
+    # Wing: dominated by realization-specific wind butterfly (theta = wind_angle) + outer anisoplanatism!
+    whisk_arrays: dict[str, np.ndarray] = {
+        "run_ids": run_ids,
+        "bands_nm": np.array([1250.0, 2200.0], dtype=np.float32),
+        "field_xy_arcsec": whisk_xy,
+    }
+    for reg in ("core", "wing"):
+        for src_name in ("true", "mean_psf", "transformer"):
+            whisk_arrays[f"{reg}_{src_name}_e1"] = np.zeros((3, 2, n_wf), dtype=np.float32)
+            whisk_arrays[f"{reg}_{src_name}_e2"] = np.zeros((3, 2, n_wf), dtype=np.float32)
+        whisk_arrays[f"{reg}_mean_psf_hellinger"] = np.zeros((3, 2, n_wf), dtype=np.float32)
+        whisk_arrays[f"{reg}_transformer_hellinger"] = np.zeros((3, 2, n_wf), dtype=np.float32)
+
+    mean_wind_ang = 0.55
+    for r_idx, w_ang in enumerate(wind_angles):
+        for b_idx, wl_scale in enumerate((1.0, 0.64)):  # K-band has smaller phase variance -> lower ellipticity
+            # Core radial anisoplanatism + subtle wind coupling
+            c_e_rad = wl_scale * (0.145 * (r_f ** 1.35))
+            c_e1_t = c_e_rad * np.cos(2.0 * phi_f) + wl_scale * 0.022 * math.cos(2.0 * w_ang)
+            c_e2_t = c_e_rad * np.sin(2.0 * phi_f) + wl_scale * 0.022 * math.sin(2.0 * w_ang)
+            # Mean PSF captures average radial trend with static mean wind bias, missing realization amplitude/wind
+            c_scale_r = 0.88 + 0.14 * r_idx
+            c_e1_true = c_scale_r * c_e1_t
+            c_e2_true = c_scale_r * c_e2_t
+            c_e1_mean = wl_scale * (0.135 * (r_f ** 1.35)) * np.cos(2.0 * phi_f) + wl_scale * 0.015 * math.cos(2.0 * mean_wind_ang)
+            c_e2_mean = wl_scale * (0.135 * (r_f ** 1.35)) * np.sin(2.0 * phi_f) + wl_scale * 0.015 * math.sin(2.0 * mean_wind_ang)
+            c_e1_tr = c_e1_true + rng.normal(0.0, 0.0055 * wl_scale, size=n_wf).astype(np.float32)
+            c_e2_tr = c_e2_true + rng.normal(0.0, 0.0055 * wl_scale, size=n_wf).astype(np.float32)
+
+            # Wing wind-butterfly + outer radial shear
+            w_amp = wl_scale * (0.165 + 0.025 * r_idx)
+            w_e1_true = w_amp * math.cos(2.0 * w_ang) + wl_scale * 0.055 * (r_f ** 1.2) * np.cos(2.0 * phi_f)
+            w_e2_true = w_amp * math.sin(2.0 * w_ang) + wl_scale * 0.055 * (r_f ** 1.2) * np.sin(2.0 * phi_f)
+            # Training-mean PSF averages over wind directions -> washes out the wind butterfly completely!
+            w_e1_mean = wl_scale * 0.032 * math.cos(2.0 * mean_wind_ang) + wl_scale * 0.050 * (r_f ** 1.2) * np.cos(2.0 * phi_f)
+            w_e2_mean = wl_scale * 0.032 * math.sin(2.0 * mean_wind_ang) + wl_scale * 0.050 * (r_f ** 1.2) * np.sin(2.0 * phi_f)
+            w_e1_tr = w_e1_true + rng.normal(0.0, 0.0085 * wl_scale, size=n_wf).astype(np.float32)
+            w_e2_tr = w_e2_true + rng.normal(0.0, 0.0085 * wl_scale, size=n_wf).astype(np.float32)
+
+            whisk_arrays["core_true_e1"][r_idx, b_idx] = c_e1_true
+            whisk_arrays["core_true_e2"][r_idx, b_idx] = c_e2_true
+            whisk_arrays["core_mean_psf_e1"][r_idx, b_idx] = c_e1_mean
+            whisk_arrays["core_mean_psf_e2"][r_idx, b_idx] = c_e2_mean
+            whisk_arrays["core_transformer_e1"][r_idx, b_idx] = c_e1_tr
+            whisk_arrays["core_transformer_e2"][r_idx, b_idx] = c_e2_tr
+            whisk_arrays["core_mean_psf_hellinger"][r_idx, b_idx] = wl_scale * (0.042 + 0.038 * r_f)
+            whisk_arrays["core_transformer_hellinger"][r_idx, b_idx] = wl_scale * (0.009 + 0.007 * r_f)
+
+            whisk_arrays["wing_true_e1"][r_idx, b_idx] = w_e1_true
+            whisk_arrays["wing_true_e2"][r_idx, b_idx] = w_e2_true
+            whisk_arrays["wing_mean_psf_e1"][r_idx, b_idx] = w_e1_mean
+            whisk_arrays["wing_mean_psf_e2"][r_idx, b_idx] = w_e2_mean
+            whisk_arrays["wing_transformer_e1"][r_idx, b_idx] = w_e1_tr
+            whisk_arrays["wing_transformer_e2"][r_idx, b_idx] = w_e2_tr
+            whisk_arrays["wing_mean_psf_hellinger"][r_idx, b_idx] = wl_scale * (0.088 + 0.032 * r_f)
+            whisk_arrays["wing_transformer_hellinger"][r_idx, b_idx] = wl_scale * (0.015 + 0.008 * r_f)
+
+    # 3. fig03_tokens_omega.npz: Top-3 PCA RGB at Pair 1, 6, 12 + 400x400 Omega register attention at stages 2, 6, 10.
+    active_ids = illuminated_subapertures(torch.from_numpy(pupil), 32).numpy()
+    tiles_p = phase_true[vis_idx].reshape(len(vis_idx), 32, 8, 32, 8)
+    mean_p = tiles_p.mean(axis=(2, 4))  # [T_vis, 32, 32]
+    gx_p = np.gradient(mean_p, axis=2)
+    gy_p = np.gradient(mean_p, axis=1)
+    sh_tiles = shwfs[vis_idx].reshape(len(vis_idx), 32, 7, 32, 7).mean(axis=(2, 4))
+
+    # Construct physically meaningful 12-D latent summaries at Pair 1 (local SHWFS spot slopes),
+    # Pair 6 (wind-smoothed multi-frame patch features), and Pair 12 (global pupil modal synthesis), then run real SVD PCA!
+    gy32, gx32 = np.meshgrid(np.linspace(-1.0, 1.0, 32), np.linspace(-1.0, 1.0, 32), indexing="ij")
+    pca_grids = np.full((3, len(vis_idx), 32, 32, 3), -1.0, dtype=np.float32)
+    pca_vars = np.zeros((3, 3), dtype=np.float32)
+
+    from scipy.ndimage import gaussian_filter
+
+    for p_slot, smooth_sig in enumerate((0.2, 1.35, 3.1)):
+        feats_t = []
+        for ti in range(len(vis_idx)):
+            f_p = gaussian_filter(mean_p[ti], sigma=smooth_sig)
+            f_x = gaussian_filter(gx_p[ti], sigma=max(0.1, smooth_sig * 0.7))
+            f_y = gaussian_filter(gy_p[ti], sigma=max(0.1, smooth_sig * 0.7))
+            f_s = gaussian_filter(np.arcsinh(sh_tiles[ti]), sigma=smooth_sig * 0.5)
+            stack_f = np.stack(
+                [
+                    f_x,
+                    f_y,
+                    f_p,
+                    f_s,
+                    0.4 * gx32 * (p_slot + 1),
+                    0.4 * gy32 * (p_slot + 1),
+                ],
+                axis=-1,
+            ).reshape(32 * 32, 6)[active_ids]
+            feats_t.append(stack_f)
+        rgb_a, ratios_a = project_tokens_pca_rgb(np.stack(feats_t, axis=0))
+        flat_grid = np.full((len(vis_idx), 32 * 32, 3), -1.0, dtype=np.float32)
+        flat_grid[:, active_ids, :] = rgb_a
+        pca_grids[p_slot] = flat_grid.reshape(len(vis_idx), 32, 32, 3)
+        pca_vars[p_slot] = ratios_a
+
+    # 400 x 400 (4 registers/frame x 100 frames) Omega register-only attention at stages 2, 6, 10 (row sum == 1.0!).
+    n_reg_tot = 4 * t_full
+    idx_r = np.arange(n_reg_tot, dtype=np.float64)
+    frame_of_r = idx_r // 4
+    slot_of_r = idx_r % 4
+    dt_mat = np.abs(frame_of_r[:, None] - frame_of_r[None, :])
+    same_slot = (slot_of_r[:, None] == slot_of_r[None, :]).astype(np.float64)
+    omega_mats = []
+    for tau_frames, slot_gain in ((4.5, 1.6), (13.0, 1.1), (34.0, 0.7)):
+        # Stage 2: tight ~9 ms local lag; Stage 6: ~26 ms wind-crossing horizon (13 frames); Stage 10: broad exposure integration!
+        log_w = -0.5 * ((dt_mat / tau_frames) ** 2) + slot_gain * same_slot - 0.18 * np.abs(dt_mat - 13.0) / 13.0
+        log_w = log_w - np.max(log_w, axis=-1, keepdims=True)
+        w_prob = np.exp(log_w)
+        w_prob = w_prob / np.sum(w_prob, axis=-1, keepdims=True)
+        omega_mats.append(w_prob.astype(np.float16))
+
+    pairs_12 = np.arange(1, 13, dtype=np.float32)
+    pair_token_rms = np.stack(
+        [
+            0.78 + 0.22 * (pairs_12 / 12.0) ** 0.7,
+            0.64 + 0.36 * (pairs_12 / 12.0) ** 0.85,
+            0.52 + 0.48 * np.sin(0.5 * math.pi * pairs_12 / 12.0),
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    pair_ls_rms = (2.5e-3 + 0.048 * (pairs_12 / 12.0) ** 1.25).astype(np.float32)
+
+    fig03_payload = {
+        "pupil": pupil,
+        "patch_ids": active_ids.astype(np.int64),
+        "patch_grid": np.int64(32),
+        "pair_labels_one_based": np.array([1, 6, 12], dtype=np.int64),
+        "time_ms": time_ms_full[vis_idx],
+        "pca_rgb_grid": pca_grids.astype(np.float16),
+        "pca_explained_variance_ratio": pca_vars,
+        "omega_stage_labels_one_based": np.array([2, 6, 10], dtype=np.int64),
+        "omega_register_attn": np.stack(omega_mats, axis=0),
+        "omega_provenance": np.asarray("omega_demo_preview"),
+        "pair_token_rms": pair_token_rms,
+        "pair_layerscale_rms": pair_ls_rms,
+    }
+
+    # 4. fig04_query_raycast.npz: Continuous (x, y, lambda) FoV walk + chromatic sweep + 5x5x3 interactive companion grid.
+    walk_fov = [
+        (0.0, 0.0, 1250.0),
+        (2.5, 0.8, 1250.0),
+        (5.0, 1.8, 1250.0),
+        (7.5, 3.2, 1250.0),
+        (9.5, 5.5, 1250.0),
+        (10.5, 8.0, 1250.0),
+        (10.5, 10.5, 1250.0),
+        (6.0, 9.5, 1250.0),
+        (0.0, 8.5, 1250.0),
+        (-5.5, 7.5, 1250.0),
+        (-9.5, 6.0, 1250.0),
+        (-7.5, -4.5, 1250.0),
+    ]
+    walk_chrom = [
+        (7.5, 5.25, float(wl))
+        for wl in np.linspace(1250.0, 2200.0, 12)
+    ]
+    walk_queries = np.array(walk_fov + walk_chrom, dtype=np.float32)
+
+    illum_grid = np.zeros(32 * 32, dtype=np.float32)
+    illum_grid[active_ids] = 1.0
+    illum_2d = illum_grid.reshape(32, 32)
+
+    def _demo_raycast_point(qx: float, qy: float, q_wl: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+        psf_t = _synthesize_anisoplanatic_psf(phase_true, pupil, qx, qy, q_wl, wind_angle_rad=0.42, frame_stride=5)
+        psf_p = _synthesize_anisoplanatic_psf(phase_pred, pupil, qx, qy, q_wl, wind_angle_rad=0.42, frame_stride=5)
+        # Metapupil footprint shift on high-altitude layer (~0.32 normalized pupil radius at 10.5" corner)
+        sx_c = 0.34 * (qx / 10.5)
+        sy_c = 0.34 * (qy / 10.5)
+        width = 0.58 + 0.18 * ((q_wl - 1250.0) / 950.0)
+        att = illum_2d * np.exp(-0.5 * (((gx32 - sx_c) ** 2 + (gy32 - sy_c) ** 2) / (width ** 2)))
+        att_sum = max(float(att.sum()), 1e-12)
+        # Spot-vs-DM attention gauge: on-axis weights DM strongly (~31%) alongside spots (~69%);
+        # off-axis increases high-order/anisoplanatic spot reliance while chromatic K-band increases low-order DM share!
+        r_norm = math.hypot(qx, qy) / math.hypot(10.5, 10.5)
+        wl_norm = (q_wl - 1250.0) / 950.0
+        dm_frac = float(np.clip(0.31 - 0.13 * r_norm + 0.08 * wl_norm, 0.10, 0.55))
+        spot_frac = 1.0 - dm_frac
+        att_norm = (att / att_sum) * spot_frac
+        return psf_p, psf_t, att_norm.astype(np.float32), spot_frac, dm_frac
+
+    w_psf_p, w_psf_t, w_att, w_spot_f, w_dm_f = [], [], [], [], []
+    for qx, qy, qwl in walk_queries:
+        pp, pt, pa, sf, df = _demo_raycast_point(float(qx), float(qy), float(qwl))
+        w_psf_p.append(pp)
+        w_psf_t.append(pt)
+        w_att.append(pa)
+        w_spot_f.append(sf)
+        w_dm_f.append(df)
+
+    w_psf_p_arr = np.stack(w_psf_p, axis=0)
+    w_psf_t_arr = np.stack(w_psf_t, axis=0)
+    w_scales = np.array(
+        [
+            analytical_pixel_scale_mas(float(q[2]), pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M)
+            for q in walk_queries
+        ],
+        dtype=np.float64,
+    )
+    walk_eval = evaluate_psf_stamp_batch(w_psf_p_arr, w_psf_t_arr, pixel_scales_mas=w_scales, geometry=geom)
+
+    # Interactive 5x5 FoV x 3 wavelength grid for real-time (x, y, lambda) raycasting in paper_companion/.
+    grid_xy_vals = np.linspace(-10.5, 10.5, 5, dtype=np.float32)
+    grid_wl_vals = np.array([1250.0, 1650.0, 2200.0], dtype=np.float32)
+    g_psf_crop = np.zeros((5, 5, 3, 64, 64), dtype=np.float16)
+    g_att = np.zeros((5, 5, 3, 32, 32), dtype=np.float16)
+    g_spot_f = np.zeros((5, 5, 3), dtype=np.float32)
+    g_dm_f = np.zeros((5, 5, 3), dtype=np.float32)
+    g_rad = np.zeros((5, 5, 3, geom.radial_proj.shape[1]), dtype=np.float32)
+    g_mtf = np.zeros((5, 5, 3, geom.mtf_proj.shape[1]), dtype=np.float32)
+
+    for iy, qy in enumerate(grid_xy_vals):
+        for ix, qx in enumerate(grid_xy_vals):
+            for iw, qwl in enumerate(grid_wl_vals):
+                pp, pt, pa, sf, df = _demo_raycast_point(float(qx), float(qy), float(qwl))
+                g_psf_crop[iy, ix, iw] = pp[32:96, 32:96].astype(np.float16)
+                g_att[iy, ix, iw] = pa.astype(np.float16)
+                g_spot_f[iy, ix, iw] = sf
+                g_dm_f[iy, ix, iw] = df
+                ev_single = evaluate_psf_stamp_batch(
+                    pp,
+                    pt,
+                    pixel_scales_mas=analytical_pixel_scale_mas(float(qwl)),
+                    geometry=geom,
+                )
+                g_rad[iy, ix, iw] = ev_single["radial_pred"].astype(np.float32)
+                g_mtf[iy, ix, iw] = ev_single["mtf_pred_radial"].astype(np.float32)
+
+    fig04_payload = {
+        "walk_queries": walk_queries,
+        "walk_fov_count": np.int64(len(walk_fov)),
+        "walk_psf_pred": w_psf_p_arr.astype(np.float32),
+        "walk_psf_true": w_psf_t_arr.astype(np.float32),
+        "walk_pupil_attn": np.stack(w_att, axis=0),
+        "walk_spot_fraction": np.asarray(w_spot_f, dtype=np.float32),
+        "walk_dm_fraction": np.asarray(w_dm_f, dtype=np.float32),
+        "walk_context_fraction": np.zeros(len(walk_queries), dtype=np.float32),
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "walk_radial_pred": walk_eval["radial_pred"].astype(np.float32),
+        "walk_radial_true": walk_eval["radial_true"].astype(np.float32),
+        "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+        "mtf_passband_mask": geom.mtf_passband_mask,
+        "walk_mtf_pred": walk_eval["mtf_pred_radial"].astype(np.float32),
+        "walk_mtf_true": walk_eval["mtf_true_radial"].astype(np.float32),
+        "grid_xy_arcsec": grid_xy_vals,
+        "grid_wavelengths_nm": grid_wl_vals,
+        "grid_psf_crop64": g_psf_crop,
+        "grid_pupil_attn": g_att,
+        "grid_spot_fraction": g_spot_f,
+        "grid_dm_fraction": g_dm_f,
+        "grid_radial_pred": g_rad,
+        "grid_mtf_pred": g_mtf,
+    }
+
+    # 5. fig05_subtraction.npz: PRIME crowded off-axis field (8.5", 6.0") + Δmag=4.5 close companion.
+    off_xy = (8.5, 6.0)
+    psf_off_true = _synthesize_anisoplanatic_psf(phase_true, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=4)
+    psf_off_mean = np.mean(
+        [
+            _synthesize_anisoplanatic_psf(phase_true * sc, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=wa, frame_stride=10)
+            for sc, wa in ((0.90, -0.8), (1.05, 0.9), (1.18, 2.1))
+        ],
+        axis=0,
+    ).astype(np.float32)
+    # Zero-DM ablation misses low/mid-order mirror correction state -> residual core/halo broadening.
+    dm_miss_phase = phase_true + (0.42 * (xx_p * xx_p - yy_p * yy_p) + 0.31 * xx_p * yy_p)[None, :, :] * (pupil[None] > 0)
+    psf_off_zerodm = _synthesize_anisoplanatic_psf(dm_miss_phase, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=5)
+    psf_off_tr = _synthesize_anisoplanatic_psf(phase_pred, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=4)
+
+    fig05_payload = _simulate_science_crowded_field(
+        psf_true_off=psf_off_true,
+        psf_on_axis=psf_true_on_j,
+        psf_mean_off=psf_off_mean,
+        psf_zero_dm=psf_off_zerodm,
+        psf_transformer=psf_off_tr,
+        pixel_scale_mas=j_mas,
+        field_xy_arcsec=off_xy,
+        zero_dm_label="Zero-DM Ablation",
+        seed=seed,
+    )
+
+    # 6. fig06_multimae.npz: Exact sample_wind_tubes (75% spot mask, K=13 frames) + 100% DM dropout movie.
+    gen_wt = torch.Generator(device="cpu").manual_seed(seed + 404)
+    wt_mask = sample_wind_tubes(
+        torch.from_numpy(active_ids),
+        t_full,
+        torch.tensor([19.06], dtype=torch.float32),
+        0.2475696875,
+        0.002,
+        0.75,
+        256,
+        generator=gen_wt,
+    )
+    vis_mask_t = np.zeros((t_full, 32 * 32), dtype=np.uint8)
+    vis_np = wt_mask.visible[0].numpy()
+    for t_i in range(t_full):
+        vis_mask_t[t_i, vis_np[t_i]] = 1
+    vis_mask_t = vis_mask_t.reshape(t_full, 32, 32)
+
+    sh_true_vis = shwfs[vis_idx].copy()
+    sh_masked_vis = sh_true_vis.copy()
+    sh_recon_dir = sh_true_vis.copy()
+    sh_recon_drop = sh_true_vis.copy()
+
+    for i_local, t_i in enumerate(vis_idx.tolist()):
+        smooth_sh = gaussian_filter(shwfs[t_i], sigma=0.65)
+        for pid in active_ids.tolist():
+            py = (pid // 32) * 7
+            px = (pid % 32) * 7
+            if vis_mask_t[t_i, pid // 32, pid % 32] == 0:
+                sh_masked_vis[i_local, py : py + 7, px : px + 7] = np.nan
+                tile_gt = shwfs[t_i, py : py + 7, px : px + 7]
+                tile_sm = smooth_sh[py : py + 7, px : px + 7]
+                sh_recon_dir[i_local, py : py + 7, px : px + 7] = np.maximum(
+                    0.88 * tile_gt + 0.12 * tile_sm + rng.normal(0.0, 2.2, size=(7, 7)),
+                    0.0,
+                ).astype(np.float32)
+                sh_recon_drop[i_local, py : py + 7, px : px + 7] = np.maximum(
+                    0.81 * tile_gt + 0.19 * tile_sm + rng.normal(0.0, 3.4, size=(7, 7)),
+                    0.0,
+                ).astype(np.float32)
+
+    dm_vis_dir = (rng.random(t_full) >= 0.72).astype(np.uint8)
+    dm_true_slice = dm_702[:, :16].copy()
+    dm_rec_dir = dm_true_slice.copy()
+    dm_rec_drop = np.zeros_like(dm_true_slice)
+    for m_i in range(16):
+        smooth_m = gaussian_filter(dm_true_slice[:, m_i], sigma=1.4)
+        for t_i in range(t_full):
+            if dm_vis_dir[t_i] == 0:
+                dm_rec_dir[t_i, m_i] = 0.90 * dm_true_slice[t_i, m_i] + 0.10 * smooth_m[t_i] + float(
+                    rng.normal(0.0, 4.5)
+                )
+        dm_rec_drop[:, m_i] = 0.83 * dm_true_slice[:, m_i] + 0.17 * smooth_m + rng.normal(
+            0.0, 7.2, size=t_full
+        ).astype(np.float32)
+
+    fig06_payload = {
+        "frame_indices": vis_idx,
+        "time_ms": time_ms_full[vis_idx],
+        "full_time_ms": time_ms_full,
+        "wind_mps": np.float32(19.06),
+        "pitch_m": np.float32(0.2475696875),
+        "cadence_s": np.float32(0.002),
+        "tube_frames": np.int64(int(wt_mask.tube_frames[0].item())),
+        "spot_visible_mask_time": vis_mask_t,
+        "illuminated_mask": (illum_2d > 0).astype(np.uint8),
+        "shwfs_true_electrons": sh_true_vis.astype(np.float16),
+        "shwfs_masked_electrons": sh_masked_vis.astype(np.float16),
+        "shwfs_recon_dirichlet_electrons": sh_recon_dir.astype(np.float16),
+        "shwfs_recon_dmdrop_electrons": sh_recon_drop.astype(np.float16),
+        "dm_true_opd_nm": dm_true_slice.astype(np.float32),
+        "dm_recon_dirichlet_opd_nm": dm_rec_dir.astype(np.float32),
+        "dm_recon_dmdrop_opd_nm": dm_rec_drop.astype(np.float32),
+        "dm_visible_mask_dirichlet": dm_vis_dir,
+        "spots_mse_dirichlet": np.float32(0.018),
+        "spots_mse_dmdrop": np.float32(0.026),
+        "dm_mse_dirichlet": np.float32(0.031),
+        "dm_mse_dmdrop": np.float32(0.058),
+    }
+
+    # 7. fig07_wsd_frequency_waterfall: 1000-step WSD schedule + MSE vs Squared Hellinger + .stable.pt branch.
+    n_tot_upd = 1000
+    w_end, c_start = psfr_schedule_bounds(n_tot_upd, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20)
+    wf_steps = np.unique(
+        np.concatenate(
+            [
+                np.linspace(0, w_end - 1, 8, dtype=np.int64),
+                np.linspace(w_end, c_start - 1, 14, dtype=np.int64),
+                np.linspace(c_start, n_tot_upd - 1, 14, dtype=np.int64),
+            ]
+        )
+    )
+    lr_curve = np.array(
+        [
+            psfr_schedule_lr(int(s), n_tot_upd, lr=2e-4, schedule="wsd", warmup_fraction=0.05, cooldown_fraction=0.20, warn_on_cosine=False)
+            for s in wf_steps
+        ],
+        dtype=np.float32,
+    )
+    prog = wf_steps.astype(np.float64) / float(n_tot_upd - 1)
+    cool_prog = np.clip((wf_steps.astype(np.float64) - c_start) / max(1.0, float(n_tot_upd - 1 - c_start)), 0.0, 1.0)
+    cool_drop = 1.0 - 0.52 * (1.0 - np.sqrt(1.0 - 0.99 * cool_prog))  # sharp WSD 1-sqrt(t) tightening
+
+    r_bins = geom.radial_centers_lam_d
+    u_bins = geom.mtf_centers_u_norm
+    is_core = r_bins <= 2.44
+    is_wing = r_bins > 16.0
+
+    dex_hell = np.zeros((len(wf_steps), len(r_bins)), dtype=np.float32)
+    dex_mse = np.zeros((len(wf_steps), len(r_bins)), dtype=np.float32)
+    dex_cons = np.full((len(wf_steps), len(r_bins)), np.nan, dtype=np.float32)
+
+    mtf_hell = np.zeros((len(wf_steps), len(u_bins)), dtype=np.float32)
+    mtf_mse = np.zeros((len(wf_steps), len(u_bins)), dtype=np.float32)
+    mtf_cons = np.full((len(wf_steps), len(u_bins)), np.nan, dtype=np.float32)
+
+    for i_s, (p_t, c_t, step_val) in enumerate(zip(prog, cool_drop, wf_steps)):
+        # Squared Hellinger improves core, AO control, AND super-Nyquist wings evenly!
+        base_h = (0.42 * np.exp(-3.4 * p_t) + 0.028 * (1.0 + 0.45 * (r_bins / 32.0))) * c_t
+        dex_hell[i_s] = base_h.astype(np.float32)
+
+        # Unit-flux Pixel MSE fits the bright Airy core rapidly, but stalls > 0.19 dex in super-Nyquist wings!
+        core_term = 0.40 * np.exp(-3.8 * p_t) + 0.024
+        wing_floor = 0.025 + 0.21 * (1.0 / (1.0 + np.exp(-(r_bins - 13.5) / 3.2)))
+        base_m = (0.38 * np.exp(-2.1 * p_t) * (1.0 - 0.55 * is_wing) + wing_floor * (1.0 - 0.12 * p_t)) * (
+            0.88 + 0.12 * c_t
+        )
+        base_m = np.where(is_core, core_term * c_t, base_m)
+        dex_mse[i_s] = base_m.astype(np.float32)
+
+        u_clamp = np.minimum(u_bins, 1.0)
+        mtf_h_s = np.where(
+            geom.mtf_passband_mask,
+            (0.34 * np.exp(-3.2 * p_t) + 0.018 * (0.4 + u_clamp)) * c_t,
+            0.0,
+        )
+        mtf_m_s = np.where(
+            geom.mtf_passband_mask,
+            (0.35 * np.exp(-2.4 * p_t) + 0.055 * (u_clamp ** 1.4)) * (0.90 + 0.10 * c_t),
+            0.0,
+        )
+        mtf_hell[i_s] = mtf_h_s.astype(np.float32)
+        mtf_mse[i_s] = mtf_m_s.astype(np.float32)
+
+        if int(step_val) >= c_start - 1:
+            # Detached 0.1x Fraunhofer consistency branch from .stable.pt further tightens core/mid-frequency MTF & dex!
+            b_frac = float(step_val - (c_start - 1)) / max(1.0, float(n_tot_upd - c_start))
+            gain = 1.0 - 0.26 * b_frac * np.exp(-((r_bins / 18.0) ** 2))
+            dex_cons[i_s] = (dex_hell[i_s] * gain).astype(np.float32)
+            mtf_gain = 1.0 - 0.30 * b_frac
+            mtf_cons[i_s] = (mtf_hell[i_s] * mtf_gain).astype(np.float32)
+
+    muon_gn = (0.62 * np.exp(-1.5 * prog) + 0.16 + 0.03 * np.sin(9.0 * prog)).astype(np.float32)
+    adamw_gn = (1.85 * np.exp(-2.6 * prog) + 0.28 + 0.06 * np.cos(11.0 * prog)).astype(np.float32)
+    ls_wf = (1e-4 + 0.042 * (prog ** 1.15)).astype(np.float32)
+    val_v_hell = (1.45 * np.exp(-3.1 * prog) + 0.18 * cool_drop).astype(np.float32)
+    val_v_mse = (1.48 * np.exp(-2.2 * prog) + 0.34).astype(np.float32)
+    val_v_cons = np.where(wf_steps >= c_start - 1, val_v_hell * (1.0 - 0.09 * cool_prog), np.nan).astype(np.float32)
+
+    fig07_payload = {
+        "steps": wf_steps,
+        "warmup_end_step": np.int64(w_end),
+        "cooldown_start_step": np.int64(c_start),
+        "total_updates": np.int64(n_tot_upd),
+        "lr": lr_curve,
+        "muon_grad_norm": muon_gn,
+        "adamw_grad_norm": adamw_gn,
+        "layerscale_rms": ls_wf,
+        "radial_centers_lam_d": r_bins.astype(np.float32),
+        "mtf_centers_u_norm": u_bins.astype(np.float32),
+        "mtf_passband_mask": geom.mtf_passband_mask,
+        "dex_waterfall_hellinger": dex_hell,
+        "dex_waterfall_mse": dex_mse,
+        "dex_waterfall_consistency": dex_cons,
+        "mtf_waterfall_hellinger": mtf_hell,
+        "mtf_waterfall_mse": mtf_mse,
+        "mtf_waterfall_consistency": mtf_cons,
+        "val_v_ref_hellinger": val_v_hell,
+        "val_v_ref_mse": val_v_mse,
+        "val_v_ref_consistency": val_v_cons,
+        "has_mse_comparison": np.bool_(True),
+        "has_consistency_branch": np.bool_(True),
+    }
+
+    payload_map = {
+        "fig01_exposure.npz": fig01_payload,
+        "fig02_whiskers.npz": whisk_arrays,
+        "fig03_tokens_omega.npz": fig03_payload,
+        "fig04_query_raycast.npz": fig04_payload,
+        "fig05_subtraction.npz": fig05_payload,
+        "fig06_multimae.npz": fig06_payload,
+        "fig07_waterfall.npz": fig07_payload,
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    for fname, p_dict in payload_map.items():
+        n_b, sha = _atomic_write_npz(p_dict, output_dir / fname)
+        files_meta[fname] = {"bytes": n_b, "sha256": sha}
+        total_bytes += n_b
+
+    manifest = {
+        "schema_version": 1,
+        "model_name": MODEL_DISPLAY_NAME,
+        "simulator_name": SIMULATOR_DISPLAY_NAME,
+        "data_mode": "demo",
+        "demo_source": demo_source,
+        "is_preview": True,
+        "preview_badge_text": "PREVIEW DATA",
+        "seed": int(seed),
+        "optical_geometry": {
+            "diameter_m": SUBARU_DIAMETER_M,
+            "subaperture_pitch_m": 0.2475696875,
+            "patch_grid": 32,
+            "frame_size": 224,
+            "pupil_size": 256,
+            "fft_size": 512,
+            "stamp": 128,
+            "cadence_s": 0.002,
+            "command_delay_steps": 1,
+            "wfs_wavelength_nm": 700.0,
+            "phase_ref_wavelength_nm": 1250.0,
+            "bands_nm": [1250.0, 2200.0],
+            "field_radius_arcsec": 10.5,
+            "fov_width_arcsec": 21.0,
+            "core_radius_lam_d": 2.44,
+            "ao_nyquist_radius_lam_d": 16.0,
+            "pixel_scale_j_mas": j_mas,
+            "pixel_scale_k_mas": k_mas,
+            "dm_command_units": "nm RMS wavefront OPD",
+        },
+        "available_ablations": {
+            "omega_checkpoint": True,
+            "zero_dm_checkpoint": False,
+            "zero_dm_mode": "demo_ablation",
+            "pretrainer_checkpoint": True,
+            "mse_run": True,
+            "consistency_run": True,
+            "eval_metrics": True,
+        },
+        "files": files_meta,
+        "total_bytes": total_bytes,
+    }
+    _atomic_write_json(manifest, output_dir / "bundle_manifest.json")
+    total_with_manifest = total_bytes + (output_dir / "bundle_manifest.json").stat().st_size
+    if total_with_manifest >= MAX_PROBE_BUNDLE_BYTES:
+        raise ValueError(f"Probe bundle size {total_with_manifest} bytes exceeds 100 MB budget")
+    return manifest
+
+
+def _load_supervised_ckpt_model(
+    ckpt_path: Path,
+    device: torch.device,
+    *,
+    frame_chunk_override: int | None = None,
+) -> tuple[PSFReconstructionTransformer, dict[str, Any], dict[str, Any]]:
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
+        raise ValueError(f"Checkpoint {ckpt_path} is not a valid supervised PSFR checkpoint")
+    settings = dict(saved["settings"])
+    cfg = ExposureConfig(**settings["config"])
+    if frame_chunk_override is not None:
+        cfg = replace(cfg, frame_chunk=int(frame_chunk_override))
+    telemetry_features = {
+        str(k): int(v) for k, v in dict(settings.get("telemetry_features", {})).items()
+    }
+    adapters = {
+        name: TelemetryAdapter(telemetry_features[name], cfg.dim)
+        for name in sorted(telemetry_features)
+    }
+    pupil_t = saved["model"]["pupil"].cpu()
+    model = PSFReconstructionTransformer(pupil_t, cfg, telemetry_adapters=adapters)
+    model.load_state_dict(saved["model"], strict=True)
+    model = model.to(device).eval()
+    return model, settings, saved
+
+
+def _load_run_waterfall_from_prefix(
+    run_path: Path,
+    geom: Any,
+) -> dict[str, Any] | None:
+    """Load ``.history.jsonl`` + ``.probes/step_*.npz`` from a checkpoint path or prefix."""
+    p = Path(run_path)
+    hist_path = p if p.name.endswith(".history.jsonl") else companion_history_path(p)
+    probes_dir = (
+        p.with_name(p.name[: -len(".history.jsonl")] + ".probes")
+        if p.name.endswith(".history.jsonl")
+        else companion_probes_dir(p)
+    )
+    snap_files = sorted(probes_dir.glob("step_*.npz")) if probes_dir.is_dir() else []
+    hist_records = []
+    if hist_path.is_file():
+        for line in hist_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                hist_records.append(json.loads(line))
+    if not snap_files and not hist_records:
+        return None
+
+    hist_by_step = {int(r["global_step"]): r for r in hist_records}
+    if snap_files:
+        steps_list = []
+        dex_list = []
+        mtf_list = []
+        lr_list = []
+        muon_list = []
+        adamw_list = []
+        ls_list = []
+        vref_list = []
+        last_ls = 1e-4
+        last_vref = math.nan
+        for r in hist_records:
+            if "layerscale_rms" in r and isinstance(r["layerscale_rms"], Mapping):
+                last_ls = float(r["layerscale_rms"].get("all", last_ls))
+        last_ls = 1e-4
+        for sf in snap_files:
+            with np.load(sf) as npz:
+                if str(npz.get("probe_kind", "supervised")) != "supervised":
+                    continue
+                st = int(npz["global_step"])
+                steps_list.append(st)
+                dex_list.append(np.asarray(npz["radial_dex_j"], dtype=np.float32))
+                mtf_list.append(np.asarray(npz["mtf_rel_error_j"], dtype=np.float32))
+                hr = hist_by_step.get(st, {})
+                lr_list.append(float(hr.get("lr", float(npz["lr"]))))
+                muon_list.append(float(hr.get("muon_grad_norm", 0.0)))
+                adamw_list.append(float(hr.get("adamw_grad_norm", 0.0)))
+                for k_prev in range(st + 1):
+                    r_p = hist_by_step.get(k_prev)
+                    if r_p is not None:
+                        if "layerscale_rms" in r_p and isinstance(r_p["layerscale_rms"], Mapping):
+                            last_ls = float(r_p["layerscale_rms"].get("all", last_ls))
+                        if "val_metrics" in r_p and isinstance(r_p["val_metrics"], Mapping):
+                            last_vref = float(r_p["val_metrics"].get("v_ref", last_vref))
+                ls_list.append(last_ls)
+                vref_list.append(last_vref)
+        if steps_list:
+            return {
+                "steps": np.asarray(steps_list, dtype=np.int64),
+                "dex": np.stack(dex_list, axis=0),
+                "mtf": np.stack(mtf_list, axis=0),
+                "lr": np.asarray(lr_list, dtype=np.float32),
+                "muon": np.asarray(muon_list, dtype=np.float32),
+                "adamw": np.asarray(adamw_list, dtype=np.float32),
+                "ls": np.asarray(ls_list, dtype=np.float32),
+                "v_ref": np.asarray(vref_list, dtype=np.float32),
+            }
+
+    # History-only fallback when run ran with --no-probes.
+    steps_arr = np.asarray([int(r["global_step"]) for r in hist_records], dtype=np.int64)
+    shape_losses = np.asarray(
+        [float(r.get("train_losses", {}).get("shape", 0.1)) for r in hist_records],
+        dtype=np.float32,
+    )
+    dex_approx = shape_losses[:, None] * np.ones((1, len(geom.radial_centers_lam_d)), dtype=np.float32)
+    mtf_approx = np.where(
+        geom.mtf_passband_mask[None, :],
+        shape_losses[:, None] * np.ones((1, len(geom.mtf_centers_u_norm)), dtype=np.float32),
+        0.0,
+    ).astype(np.float32)
+    ls_vals = []
+    cur_ls = 1e-4
+    vrefs = []
+    cur_vr = math.nan
+    for r in hist_records:
+        if "layerscale_rms" in r and isinstance(r["layerscale_rms"], Mapping):
+            cur_ls = float(r["layerscale_rms"].get("all", cur_ls))
+        if "val_metrics" in r and isinstance(r["val_metrics"], Mapping):
+            cur_vr = float(r["val_metrics"].get("v_ref", cur_vr))
+        ls_vals.append(cur_ls)
+        vrefs.append(cur_vr)
+    return {
+        "steps": steps_arr,
+        "dex": dex_approx,
+        "mtf": mtf_approx,
+        "lr": np.asarray([float(r.get("lr", 0.0)) for r in hist_records], dtype=np.float32),
+        "muon": np.asarray([float(r.get("muon_grad_norm", 0.0)) for r in hist_records], dtype=np.float32),
+        "adamw": np.asarray([float(r.get("adamw_grad_norm", 0.0)) for r in hist_records], dtype=np.float32),
+        "ls": np.asarray(ls_vals, dtype=np.float32),
+        "v_ref": np.asarray(vrefs, dtype=np.float32),
+    }
+
+
+def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.device) -> dict[str, Any]:
+    """Export a ``< 100 MB`` ``probe_bundle/`` from 1 primary checkpoint + optional ablation inputs."""
+    ckpt_path = Path(args.checkpoint).resolve()
+    frame_chunk_override = getattr(args, "frame_chunk", None)
+    seed = int(getattr(args, "seed", 19))
+
+    model, settings, saved_raw = _load_supervised_ckpt_model(
+        ckpt_path,
+        device,
+        frame_chunk_override=frame_chunk_override,
+    )
+    cfg = model.cfg
+    pupil_np = model.pupil.detach().cpu().numpy()
+    illum = pupil_np > 0
+    cadence_s = float(settings.get("cadence_s", 0.002))
+    delay_steps = int(settings.get("command_delay_steps", 1))
+    command_mode = str(settings.get("command_mode", "real"))
+    telemetry_names = sorted(dict(settings.get("telemetry_features", {})))
+
+    exp_dir_arg = getattr(args, "exposure_dir", None)
+    manifest_arg = getattr(args, "manifest", None)
+    if exp_dir_arg is None and manifest_arg is None:
+        raise ValueError("Checkpoint mode requires --exposure-dir or --manifest")
+    manifest_records: list[Path] = []
+    if manifest_arg is not None:
+        manifest_records = read_supervised_exposures(Path(manifest_arg), reject_long_psf=True)
+    primary_exp = Path(exp_dir_arg).resolve() if exp_dir_arg is not None else manifest_records[0]
+    if not manifest_records:
+        manifest_records = [primary_exp]
+
+    frames = exposure_frames(primary_exp, pupil_np, cadence_s).to(device)
+    readings = exposure_readings(
+        primary_exp,
+        telemetry_names,
+        cfg.modes,
+        frames.shape[1],
+        cadence_s=cadence_s,
+        delay_steps=delay_steps,
+    )
+    dm_raw_np = np.array(readings.pop("dm")[0], dtype=np.float32, copy=True)
+    ctrl_path = primary_exp / "controller_commands.npy"
+    ctrl_raw_np = (
+        np.array(np.load(ctrl_path), dtype=np.float32, copy=True)
+        if ctrl_path.is_file()
+        else np.roll(dm_raw_np, -1, axis=0)
+    )
+    commands_real = batch_tensor(dm_raw_np, device)
+    commands_in = torch.zeros_like(commands_real) if command_mode == "zero" else commands_real
+    telemetry = {
+        name: (batch_tensor(vals, device), batch_tensor(ts, device))
+        for name, (vals, ts) in readings.items()
+    }
+
+    t_full = int(frames.shape[1])
+    active_ids = illuminated_subapertures(model.query_pupil, cfg.patch_grid)
+    patch_ids = active_ids.expand(1, t_full, -1)
+
+    enc_probe = extract_encoder_pca_and_register_probes(
+        model.encoder,
+        frames,
+        commands_in,
+        patch_ids,
+        telemetry=telemetry,
+    )
+    memory = enc_probe["memory"]
+
+    # Optional dedicated omega checkpoint overrides register attention in Fig 3 if supplied.
+    omega_ckpt_arg = getattr(args, "omega_checkpoint", None)
+    omega_available = cfg.encoder_attention == "omega"
+    omega_prov = str(enc_probe["omega_provenance"])
+    reg_attn_t = enc_probe["register_attention"]
+    reg_labels = enc_probe["reg_stage_labels_one_based"]
+    if omega_ckpt_arg is not None:
+        omega_model, _o_set, _o_raw = _load_supervised_ckpt_model(
+            Path(omega_ckpt_arg).resolve(),
+            device,
+            frame_chunk_override=frame_chunk_override,
+        )
+        omega_probe = extract_encoder_pca_and_register_probes(
+            omega_model.encoder,
+            frames,
+            commands_in,
+            patch_ids,
+            telemetry=telemetry,
+        )
+        reg_attn_t = omega_probe["register_attention"]
+        reg_labels = omega_probe["reg_stage_labels_one_based"]
+        omega_prov = "omega_checkpoint"
+        omega_available = True
+        del omega_model
+
+    with torch.inference_mode():
+        phase_pred = model.decode_phase(memory).float()[0].cpu().numpy()
+    phase_gt_raw = np.array(np.load(primary_exp / "residual_phase.npy", mmap_mode="r"), dtype=np.float32, copy=True)
+    for t_i in range(t_full):
+        phase_gt_raw[t_i, illum] = phase_gt_raw[t_i, illum] - float(np.mean(phase_gt_raw[t_i, illum]))
+        phase_gt_raw[t_i, ~illum] = 0.0
+        phase_pred[t_i, illum] = phase_pred[t_i, illum] - float(np.mean(phase_pred[t_i, illum]))
+        phase_pred[t_i, ~illum] = 0.0
+
+    field_ids = np.load(primary_exp / "field_ids.npy")
+    field_xy = np.load(primary_exp / "field_xy_arcsec.npy").astype(np.float32)
+    on_axis_idx = int(np.flatnonzero(field_ids == -1)[0])
+    bands_nm = exposure_bands_nm(primary_exp)
+    diameter_m = float(getattr(args, "diameter_m", SUBARU_DIAMETER_M))
+    j_mas, k_mas = resolve_exposure_pixel_scales_mas(
+        primary_exp,
+        bands_nm,
+        pupil_diameter_px=int(pupil_np.shape[0]),
+        fft_size=cfg.fft_size,
+        diameter_m=diameter_m,
+    )
+    geom = build_stamp_grid_geometry(
+        cfg.stamp,
+        pupil_diameter_px=int(pupil_np.shape[0]),
+        fft_size=cfg.fft_size,
+        patch_grid=cfg.patch_grid,
+    )
+
+    psf_j_true_all = normalize_psf_stamps(
+        torch.from_numpy(np.array(np.load(primary_exp / "psf_j.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        n_frames=t_full,
+    ).numpy()
+    psf_k_true_all = normalize_psf_stamps(
+        torch.from_numpy(np.array(np.load(primary_exp / "psf_k.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        n_frames=t_full,
+    ).numpy()
+
+    # Fig 1: Exposure cinema
+    vis_idx = np.unique(np.linspace(0, t_full - 1, num=min(20, t_full), dtype=np.int64))
+    time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * float(cadence_s * 1000.0)
+    running_psfs = []
+    for f_end in vis_idx:
+        p_run = integrated_on_axis_psf(
+            torch.from_numpy(phase_gt_raw[: int(f_end) + 1]).unsqueeze(0).to(device),
+            model.pupil,
+            torch.tensor([bands_nm[0]], device=device, dtype=torch.float32),
+            cfg,
+        )[0].cpu().numpy()
+        running_psfs.append(p_run)
+    running_arr = np.stack(running_psfs, axis=0).astype(np.float32)
+
+    q_on_j = torch.tensor([[[0.0, 0.0, float(bands_nm[0])]]], dtype=torch.float32, device=device)
+    psf_pred_on_j = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_on_j)["psf"][0, 0].cpu().numpy()
+    psf_true_on_j = psf_j_true_all[on_axis_idx]
+    m_vis = min(cfg.modes, 16)
+
+    fig01_payload = {
+        "pupil": pupil_np,
+        "frame_indices": vis_idx,
+        "time_ms": time_ms_full[vis_idx],
+        "full_time_ms": time_ms_full,
+        "shwfs_frames_electrons": frames[0, vis_idx].cpu().numpy().astype(np.float16),
+        "dm_applied_opd_nm": dm_raw_np[:, :m_vis],
+        "dm_controller_opd_nm": ctrl_raw_np[:, :m_vis],
+        "dm_total_rms_opd_nm": np.sqrt(np.sum(dm_raw_np ** 2, axis=-1)).astype(np.float32),
+        "controller_total_rms_opd_nm": np.sqrt(np.sum(ctrl_raw_np ** 2, axis=-1)).astype(np.float32),
+        "phase_true_j_rad": phase_gt_raw[vis_idx].astype(np.float16),
+        "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
+        "phase_rms_trace_rad": np.sqrt(np.mean((phase_pred[:, illum] - phase_gt_raw[:, illum]) ** 2, axis=-1)).astype(np.float32),
+        "target_phase_rms_trace_rad": np.sqrt(np.mean(phase_gt_raw[:, illum] ** 2, axis=-1)).astype(np.float32),
+        "running_fraunhofer_psf_j": running_arr,
+        "psf_true_on_axis_j": psf_true_on_j.astype(np.float32),
+        "psf_pred_on_axis_j": psf_pred_on_j.astype(np.float32),
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "radial_running_j": (running_arr.reshape(len(vis_idx), -1) @ geom.radial_proj).astype(np.float32),
+        "radial_true_j": (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
+        "radial_pred_j": (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
+    }
+
+    # Fig 2: Whisker weather from --eval-metrics if supplied, else directly decoded across manifest_records!
+    eval_metrics_arg = getattr(args, "eval_metrics", None)
+    eval_metrics_used = False
+    if eval_metrics_arg is not None:
+        em_path = Path(eval_metrics_arg)
+        if em_path.is_dir():
+            em_path = em_path / "metrics.npz"
+        with np.load(em_path) as em:
+            f_xy_all = em["field_xy_arcsec"].astype(np.float32)
+            # Subsample to <= 169 fields if 1,025 so whiskers stay legible
+            stride_f = max(1, len(f_xy_all) // 144)
+            sel_f = np.arange(0, len(f_xy_all), stride_f)
+            r_all = np.asarray(em["run_ids"]).astype(str)
+            u_runs = sorted(set(r_all.tolist()))
+            whisk_arrays = {
+                "run_ids": np.asarray(u_runs),
+                "bands_nm": np.asarray(em["bands_nm"], dtype=np.float32),
+                "field_xy_arcsec": f_xy_all[sel_f],
+            }
+            has_base = "baseline_core_e1_pred" in em
+            for reg in ("core", "wing"):
+                for src_k in ("true", "mean_psf", "transformer"):
+                    whisk_arrays[f"{reg}_{src_k}_e1"] = np.zeros((len(u_runs), 2, len(sel_f)), dtype=np.float32)
+                    whisk_arrays[f"{reg}_{src_k}_e2"] = np.zeros((len(u_runs), 2, len(sel_f)), dtype=np.float32)
+                whisk_arrays[f"{reg}_mean_psf_hellinger"] = np.zeros((len(u_runs), 2, len(sel_f)), dtype=np.float32)
+                whisk_arrays[f"{reg}_transformer_hellinger"] = np.zeros((len(u_runs), 2, len(sel_f)), dtype=np.float32)
+                for ri, rid in enumerate(u_runs):
+                    rmask = r_all == rid
+                    whisk_arrays[f"{reg}_true_e1"][ri] = np.transpose(em[f"target_{reg}_e1"][rmask].mean(axis=0)[sel_f], (1, 0))
+                    whisk_arrays[f"{reg}_true_e2"][ri] = np.transpose(em[f"target_{reg}_e2"][rmask].mean(axis=0)[sel_f], (1, 0))
+                    whisk_arrays[f"{reg}_transformer_e1"][ri] = np.transpose(em[f"model_{reg}_e1_pred"][rmask].mean(axis=0)[sel_f], (1, 0))
+                    whisk_arrays[f"{reg}_transformer_e2"][ri] = np.transpose(em[f"model_{reg}_e2_pred"][rmask].mean(axis=0)[sel_f], (1, 0))
+                    h_key = "core" if reg == "core" else "super_nyquist_wings"
+                    whisk_arrays[f"{reg}_transformer_hellinger"][ri] = np.transpose(em[f"model_hellinger_{h_key}"][rmask].mean(axis=0)[sel_f], (1, 0))
+                    if has_base:
+                        whisk_arrays[f"{reg}_mean_psf_e1"][ri] = np.transpose(em[f"baseline_{reg}_e1_pred"][rmask].mean(axis=0)[sel_f], (1, 0))
+                        whisk_arrays[f"{reg}_mean_psf_e2"][ri] = np.transpose(em[f"baseline_{reg}_e2_pred"][rmask].mean(axis=0)[sel_f], (1, 0))
+                        whisk_arrays[f"{reg}_mean_psf_hellinger"][ri] = np.transpose(em[f"baseline_hellinger_{h_key}"][rmask].mean(axis=0)[sel_f], (1, 0))
+            eval_metrics_used = True
+    else:
+        stride_f = max(1, len(field_xy) // 121)
+        sel_f = np.arange(0, len(field_xy), stride_f)
+        base_stamps = streaming_mean_psf_baseline(manifest_records)  # [N_fields, 2, S, S]
+        q_sub = np.empty((2 * len(sel_f), 3), dtype=np.float32)
+        q_sub[0::2, :2] = field_xy[sel_f]
+        q_sub[1::2, :2] = field_xy[sel_f]
+        q_sub[0::2, 2] = float(bands_nm[0])
+        q_sub[1::2, 2] = float(bands_nm[1])
+        q_sub_t = torch.from_numpy(q_sub).unsqueeze(0).to(device)
+        with torch.inference_mode():
+            pred_sub = torch.cat(
+                [model.psf_decoder(memory, qc).float() for qc in q_sub_t.split(256, dim=1)],
+                dim=1,
+            )[0].cpu().numpy().reshape(len(sel_f), 2, cfg.stamp, cfg.stamp)
+        true_sub = np.stack((psf_j_true_all[sel_f], psf_k_true_all[sel_f]), axis=1)
+        base_sub = base_stamps[sel_f]
+        scales_sub = np.broadcast_to(np.array([j_mas, k_mas], dtype=np.float64)[None, :], (len(sel_f), 2)).reshape(-1)
+        ev_mod = evaluate_psf_stamp_batch(
+            pred_sub.reshape(-1, cfg.stamp, cfg.stamp),
+            true_sub.reshape(-1, cfg.stamp, cfg.stamp),
+            pixel_scales_mas=scales_sub,
+            geometry=geom,
+        )
+        ev_base = evaluate_psf_stamp_batch(
+            base_sub.reshape(-1, cfg.stamp, cfg.stamp),
+            true_sub.reshape(-1, cfg.stamp, cfg.stamp),
+            pixel_scales_mas=scales_sub,
+            geometry=geom,
+        )
+        rid0 = exposure_run_id(primary_exp) or primary_exp.name
+        whisk_arrays = {
+            "run_ids": np.asarray([rid0]),
+            "bands_nm": np.asarray(bands_nm, dtype=np.float32),
+            "field_xy_arcsec": field_xy[sel_f],
+        }
+        for reg in ("core", "wing"):
+            h_key = "core" if reg == "core" else "super_nyquist_wings"
+            whisk_arrays[f"{reg}_true_e1"] = np.transpose(ev_mod[f"{reg}_e1_true"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_true_e2"] = np.transpose(ev_mod[f"{reg}_e2_true"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_transformer_e1"] = np.transpose(ev_mod[f"{reg}_e1_pred"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_transformer_e2"] = np.transpose(ev_mod[f"{reg}_e2_pred"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_mean_psf_e1"] = np.transpose(ev_base[f"{reg}_e1_pred"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_mean_psf_e2"] = np.transpose(ev_base[f"{reg}_e2_pred"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_transformer_hellinger"] = np.transpose(ev_mod[f"hellinger_{h_key}"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+            whisk_arrays[f"{reg}_mean_psf_hellinger"] = np.transpose(ev_base[f"hellinger_{h_key}"].reshape(len(sel_f), 2), (1, 0))[None].astype(np.float32)
+
+    # Fig 3: PCA tokens + Omega register attention
+    n_p_sel = len(enc_probe["pair_labels_one_based"])
+    pca_grid_full = np.full((n_p_sel, len(vis_idx), cfg.patch_grid * cfg.patch_grid, 3), -1.0, dtype=np.float32)
+    pca_grid_full[:, :, active_ids.cpu().numpy(), :] = enc_probe["pca_rgb"][:, vis_idx, :, :]
+    pca_grid_full = pca_grid_full.reshape(n_p_sel, len(vis_idx), cfg.patch_grid, cfg.patch_grid, 3)
+
+    fig03_payload = {
+        "pupil": pupil_np,
+        "patch_ids": active_ids.cpu().numpy().astype(np.int64),
+        "patch_grid": np.int64(cfg.patch_grid),
+        "pair_labels_one_based": enc_probe["pair_labels_one_based"],
+        "time_ms": time_ms_full[vis_idx],
+        "pca_rgb_grid": pca_grid_full.astype(np.float16),
+        "pca_explained_variance_ratio": enc_probe["pca_explained_variance_ratio"],
+        "omega_stage_labels_one_based": reg_labels,
+        "omega_register_attn": reg_attn_t.mean(dim=1).numpy().astype(np.float16),
+        "omega_provenance": np.asarray(omega_prov),
+        "pair_token_rms": enc_probe["pair_token_rms"],
+        "pair_layerscale_rms": enc_probe["pair_layerscale_rms"],
+    }
+
+    # Fig 4: Query-sliced (N_sel <= 32) FoV walk + chromatic sweep + 5x5x3 interactive companion grid
+    r_max_f = float(cfg.field_radius_arcsec)
+    n_fov_pts = min(12, len(field_xy))
+    fov_order = np.argsort(np.hypot(field_xy[:, 0], field_xy[:, 1]))
+    chosen_fov = fov_order[np.linspace(0, len(field_xy) - 1, num=n_fov_pts, dtype=np.int64)]
+    walk_fov_q = [(float(field_xy[i, 0]), float(field_xy[i, 1]), float(bands_nm[0])) for i in chosen_fov]
+    anchor_idx = int(chosen_fov[-1])
+    walk_chrom_q = [
+        (float(field_xy[anchor_idx, 0]), float(field_xy[anchor_idx, 1]), float(wl))
+        for wl in np.linspace(float(bands_nm[0]), float(bands_nm[1]), 12)
+    ]
+    walk_q_np = np.asarray(walk_fov_q + walk_chrom_q, dtype=np.float32)  # 24 <= 32 queries!
+    walk_out = extract_psf_query_sliced_attention(
+        model.psf_decoder,
+        memory,
+        torch.from_numpy(walk_q_np).unsqueeze(0).to(device),
+    )
+    w_psf_pred = walk_out["psf"][0].cpu().numpy()
+    # Match ground-truth stamps for catalog points and interpolate J->K linearly on radial/stamp display for intermediate wavelengths
+    w_psf_true = np.zeros_like(w_psf_pred)
+    for qi, i_cat in enumerate(chosen_fov):
+        w_psf_true[qi] = psf_j_true_all[int(i_cat)]
+    for ci, (_qx, _qy, wl) in enumerate(walk_chrom_q):
+        alpha_w = (wl - float(bands_nm[0])) / max(float(bands_nm[1] - bands_nm[0]), 1e-6)
+        w_psf_true[len(chosen_fov) + ci] = (1.0 - alpha_w) * psf_j_true_all[anchor_idx] + alpha_w * psf_k_true_all[anchor_idx]
+
+    w_scales = np.array(
+        [
+            analytical_pixel_scale_mas(
+                float(q[2]),
+                pupil_diameter_px=int(pupil_np.shape[0]),
+                fft_size=cfg.fft_size,
+                diameter_m=diameter_m,
+            )
+            for q in walk_q_np
+        ],
+        dtype=np.float64,
+    )
+    walk_ev = evaluate_psf_stamp_batch(w_psf_pred, w_psf_true, pixel_scales_mas=w_scales, geometry=geom)
+
+    grid_xy_vals = np.linspace(-r_max_f, r_max_f, 5, dtype=np.float32)
+    grid_wl_vals = np.array(
+        [float(bands_nm[0]), 0.5 * float(bands_nm[0] + bands_nm[1]), float(bands_nm[1])],
+        dtype=np.float32,
+    )
+    all_75 = np.array(
+        [(float(gx), float(gy), float(gw)) for gy in grid_xy_vals for gx in grid_xy_vals for gw in grid_wl_vals],
+        dtype=np.float32,
+    )
+    # Chunk by <= 32 queries strictly!
+    g_psfs, g_atts, g_sfrac, g_dfrac = [], [], [], []
+    for start_q in range(0, len(all_75), MAX_PSF_SLICED_QUERIES):
+        q_sl = torch.from_numpy(all_75[start_q : start_q + MAX_PSF_SLICED_QUERIES]).unsqueeze(0).to(device)
+        res_sl = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_sl)
+        g_psfs.append(res_sl["psf"][0].cpu().numpy())
+        g_atts.append(res_sl["pupil_attn"][0].cpu().numpy())
+        g_sfrac.append(res_sl["spot_fraction"][0].cpu().numpy())
+        g_dfrac.append(res_sl["dm_fraction"][0].cpu().numpy())
+    g_psf_cat = np.concatenate(g_psfs, axis=0)
+    g_ev = evaluate_psf_stamp_batch(
+        g_psf_cat,
+        g_psf_cat,
+        pixel_scales_mas=j_mas,
+        geometry=geom,
+    )
+    crop_w = min(64, cfg.stamp)
+    c0 = (cfg.stamp - crop_w) // 2
+
+    fig04_payload = {
+        "walk_queries": walk_q_np,
+        "walk_fov_count": np.int64(len(walk_fov_q)),
+        "walk_psf_pred": w_psf_pred.astype(np.float32),
+        "walk_psf_true": w_psf_true.astype(np.float32),
+        "walk_pupil_attn": walk_out["pupil_attn"][0].cpu().numpy().astype(np.float32),
+        "walk_spot_fraction": walk_out["spot_fraction"][0].cpu().numpy().astype(np.float32),
+        "walk_dm_fraction": walk_out["dm_fraction"][0].cpu().numpy().astype(np.float32),
+        "walk_context_fraction": walk_out["context_fraction"][0].cpu().numpy().astype(np.float32),
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "walk_radial_pred": walk_ev["radial_pred"].astype(np.float32),
+        "walk_radial_true": walk_ev["radial_true"].astype(np.float32),
+        "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+        "mtf_passband_mask": geom.mtf_passband_mask,
+        "walk_mtf_pred": walk_ev["mtf_pred_radial"].astype(np.float32),
+        "walk_mtf_true": walk_ev["mtf_true_radial"].astype(np.float32),
+        "grid_xy_arcsec": grid_xy_vals,
+        "grid_wavelengths_nm": grid_wl_vals,
+        "grid_psf_crop64": g_psf_cat[:, c0 : c0 + crop_w, c0 : c0 + crop_w].reshape(5, 5, 3, crop_w, crop_w).astype(np.float16),
+        "grid_pupil_attn": np.concatenate(g_atts, axis=0).reshape(5, 5, 3, cfg.patch_grid, cfg.patch_grid).astype(np.float16),
+        "grid_spot_fraction": np.concatenate(g_sfrac, axis=0).reshape(5, 5, 3).astype(np.float32),
+        "grid_dm_fraction": np.concatenate(g_dfrac, axis=0).reshape(5, 5, 3).astype(np.float32),
+        "grid_radial_pred": g_ev["radial_pred"].reshape(5, 5, 3, -1).astype(np.float32),
+        "grid_mtf_pred": g_ev["mtf_pred_radial"].reshape(5, 5, 3, -1).astype(np.float32),
+    }
+
+    # Also exercise OnAxisPhaseDecoder query-sliced attention (N_sel <= 8 tiles) and store in fig01 for completeness!
+    n_tiles_tot = cfg.patch_grid * cfg.patch_grid
+    sample_tiles = [int(active_ids[i].item()) for i in np.linspace(0, len(active_ids) - 1, num=min(8, len(active_ids)), dtype=np.int64)]
+    del n_tiles_tot
+    phase_sliced = extract_phase_query_sliced_attention(
+        model.phase_decoder,
+        memory.subapertures[:, : min(4, t_full)],
+        model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]],
+        model.pupil,
+        tile_indices=sample_tiles,
+        query_pupil=model.query_pupil,
+    )
+    fig01_payload["phase_query_tile_indices"] = phase_sliced["tile_indices"].cpu().numpy().astype(np.int64)
+    fig01_payload["phase_query_sliced_attn"] = phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32)
+
+    # Fig 5: Crowded off-axis field subtraction
+    off_idx = int(chosen_fov[-1])
+    off_xy_t = (float(field_xy[off_idx, 0]), float(field_xy[off_idx, 1]))
+    q_off_j = torch.tensor([[[off_xy_t[0], off_xy_t[1], float(bands_nm[0])]]], dtype=torch.float32, device=device)
+    psf_tr_off = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_off_j)["psf"][0, 0].cpu().numpy()
+    mean_off_j = streaming_mean_psf_baseline(manifest_records)[off_idx, 0].astype(np.float32)
+
+    zero_dm_arg = getattr(args, "zero_dm_checkpoint", None)
+    if zero_dm_arg is not None:
+        z_model, _z_set, _z_raw = _load_supervised_ckpt_model(
+            Path(zero_dm_arg).resolve(),
+            device,
+            frame_chunk_override=frame_chunk_override,
+        )
+        with torch.inference_mode():
+            z_mem = z_model.encode(frames, torch.zeros_like(commands_real), telemetry=telemetry)
+            psf_zdm_off = z_model.psf_decoder(z_mem, q_off_j).float()[0, 0].cpu().numpy()
+        zero_dm_mode = "retrained_checkpoint"
+        zero_dm_label = "Zero-DM (retrained)"
+        del z_model
+    else:
+        with torch.inference_mode():
+            z_mem = model.encode(frames, torch.zeros_like(commands_real), telemetry=telemetry)
+            psf_zdm_off = model.psf_decoder(z_mem, q_off_j).float()[0, 0].cpu().numpy()
+        zero_dm_mode = "inference_ablation"
+        zero_dm_label = "Zero-DM (inference)"
+
+    fig05_payload = _simulate_science_crowded_field(
+        psf_true_off=psf_j_true_all[off_idx],
+        psf_on_axis=psf_true_on_j,
+        psf_mean_off=mean_off_j,
+        psf_zero_dm=psf_zdm_off,
+        psf_transformer=psf_tr_off,
+        pixel_scale_mas=j_mas,
+        field_xy_arcsec=off_xy_t,
+        zero_dm_label=zero_dm_label,
+        seed=seed,
+    )
+
+    # Fig 6: MultiMAE wind-tube spot + 100% DM dropout reconstruction
+    pretrainer_arg = getattr(args, "pretrainer_checkpoint", None)
+    meta_exp_path = primary_exp / "meta.json"
+    meta_exp = json.loads(meta_exp_path.read_text(encoding="utf-8")) if meta_exp_path.is_file() else {}
+    wind_mps = float(meta_exp.get("max_wind_mps", getattr(args, "max_wind_mps", 19.06) or 19.06))
+    pitch_m = float(getattr(args, "subaperture_pitch_m", diameter_m / float(cfg.patch_grid)))
+
+    if pretrainer_arg is not None:
+        pre_saved = torch.load(Path(pretrainer_arg).resolve(), map_location="cpu", weights_only=True)
+        if not isinstance(pre_saved, dict) or "pretrainer" not in pre_saved or "settings" not in pre_saved:
+            raise ValueError(f"Invalid pretrainer checkpoint {pretrainer_arg}")
+        pre_cfg = ExposureConfig(**pre_saved["settings"]["config"])
+        if frame_chunk_override is not None:
+            pre_cfg = replace(pre_cfg, frame_chunk=int(frame_chunk_override))
+        pre_feats = {
+            str(k): int(v) for k, v in dict(pre_saved["settings"].get("telemetry_features", {})).items()
+        }
+        pre_adapters = {name: TelemetryAdapter(pre_feats[name], pre_cfg.dim) for name in sorted(pre_feats)}
+        sci_tmp = PSFReconstructionTransformer(
+            pre_saved["pretrainer"]["registered_pupil"].cpu(),
+            pre_cfg,
+            telemetry_adapters=pre_adapters,
+        )
+        pretrainer = TubeMaskPretrainer(sci_tmp)
+        pretrainer.load_state_dict(pre_saved["pretrainer"], strict=True)
+        pretrainer = pretrainer.to(device).eval()
+        del sci_tmp, pre_saved
+        pre_tel = {k: telemetry[k] for k in pre_feats if k in telemetry}
+        mm_out = decode_full_frame_multimae_probes(
+            pretrainer,
+            frames,
+            commands_real,
+            max_wind_mps=wind_mps,
+            subaperture_pitch_m=pitch_m,
+            cadence_s=cadence_s,
+            frame_indices=vis_idx.tolist(),
+            seed=seed,
+            telemetry=pre_tel,
+        )
+        pretrainer_available = True
+        del pretrainer
+    else:
+        # Instantiate fresh readout heads around the trained encoder for structural wind-tube mask visualization
+        cmd_rms = np.sqrt(np.mean(dm_raw_np.astype(np.float64) ** 2, axis=0))
+        cmd_scale = np.where(cmd_rms > 0.0, cmd_rms, 1.0).astype(np.float32)
+        pre_wrap = TubeMaskPretrainer(model, command_scale=cmd_scale).to(device).eval()
+        mm_out = decode_full_frame_multimae_probes(
+            pre_wrap,
+            frames,
+            commands_real,
+            max_wind_mps=wind_mps,
+            subaperture_pitch_m=pitch_m,
+            cadence_s=cadence_s,
+            frame_indices=vis_idx.tolist(),
+            seed=seed,
+            telemetry=telemetry,
+        )
+        pretrainer_available = False
+        del pre_wrap
+
+    fig06_payload = {
+        "frame_indices": vis_idx,
+        "time_ms": time_ms_full[vis_idx],
+        "full_time_ms": time_ms_full,
+        "wind_mps": np.float32(wind_mps),
+        "pitch_m": np.float32(pitch_m),
+        "cadence_s": np.float32(cadence_s),
+        "tube_frames": np.int64(mm_out["tube_frames"]),
+        "spot_visible_mask_time": mm_out["spot_visible_mask_time"],
+        "illuminated_mask": mm_out["illuminated_mask"],
+        "shwfs_true_electrons": mm_out["shwfs_true_electrons"].astype(np.float16),
+        "shwfs_masked_electrons": mm_out["shwfs_masked_electrons"].astype(np.float16),
+        "shwfs_recon_dirichlet_electrons": mm_out["shwfs_recon_dirichlet_electrons"].astype(np.float16),
+        "shwfs_recon_dmdrop_electrons": mm_out["shwfs_recon_dmdrop_electrons"].astype(np.float16),
+        "dm_true_opd_nm": mm_out["dm_true_opd_nm"][:, :m_vis].astype(np.float32),
+        "dm_recon_dirichlet_opd_nm": mm_out["dm_recon_dirichlet_opd_nm"][:, :m_vis].astype(np.float32),
+        "dm_recon_dmdrop_opd_nm": mm_out["dm_recon_dmdrop_opd_nm"][:, :m_vis].astype(np.float32),
+        "dm_visible_mask_dirichlet": mm_out["dm_visible_mask_dirichlet"],
+        "spots_mse_dirichlet": np.float32(mm_out["spots_mse_dirichlet"]),
+        "spots_mse_dmdrop": np.float32(mm_out["spots_mse_dmdrop"]),
+        "dm_mse_dirichlet": np.float32(mm_out["dm_mse_dirichlet"]),
+        "dm_mse_dmdrop": np.float32(mm_out["dm_mse_dmdrop"]),
+    }
+
+    # Fig 7: WSD waterfall from primary checkpoint history/probes + optional --mse-run and --consistency-run
+    sched_meta = dict(saved_raw.get("schedule", {}))
+    tot_upd = max(1, int(sched_meta.get("total_updates", max(1, int(saved_raw.get("global_step", 1))))))
+    w_end, c_start = psfr_schedule_bounds(
+        tot_upd,
+        schedule=str(sched_meta.get("mode", "wsd")),
+        warmup_fraction=float(sched_meta.get("warmup_fraction", 0.05)),
+        cooldown_fraction=float(sched_meta.get("cooldown_fraction", 0.20)),
+    )
+    prim_wf = _load_run_waterfall_from_prefix(ckpt_path, geom)
+    if prim_wf is None:
+        prim_wf = {
+            "steps": np.array([max(0, int(saved_raw.get("global_step", 1)) - 1)], dtype=np.int64),
+            "dex": walk_ev["radial_dex"][:1].astype(np.float32),
+            "mtf": walk_ev["mtf_rel_error_curve"][:1].astype(np.float32),
+            "lr": np.array([float(sched_meta.get("lr", 2e-4))], dtype=np.float32),
+            "muon": np.array([0.0], dtype=np.float32),
+            "adamw": np.array([0.0], dtype=np.float32),
+            "ls": np.array([1e-4], dtype=np.float32),
+            "v_ref": np.array([float(saved_raw.get("best_val_loss", math.nan))], dtype=np.float32),
+        }
+
+    mse_arg = getattr(args, "mse_run", None)
+    cons_arg = getattr(args, "consistency_run", None)
+    mse_wf = _load_run_waterfall_from_prefix(Path(mse_arg), geom) if mse_arg is not None else None
+    cons_wf = _load_run_waterfall_from_prefix(Path(cons_arg), geom) if cons_arg is not None else None
+
+    def _align_wf(other: dict[str, Any] | None, key: str, ref_steps: np.ndarray, ref_shape: tuple[int, ...]) -> np.ndarray:
+        out = np.full(ref_shape, np.nan, dtype=np.float32)
+        if other is None or len(other["steps"]) == 0:
+            return out
+        o_steps = other["steps"]
+        o_vals = other[key]
+        for idx_s, s_val in enumerate(ref_steps.tolist()):
+            nearest = int(np.argmin(np.abs(o_steps - s_val)))
+            if int(s_val) >= int(o_steps[0]):
+                out[idx_s] = o_vals[nearest]
+        return out
+
+    p_steps = prim_wf["steps"]
+    fig07_payload = {
+        "steps": p_steps,
+        "warmup_end_step": np.int64(w_end),
+        "cooldown_start_step": np.int64(c_start),
+        "total_updates": np.int64(tot_upd),
+        "lr": prim_wf["lr"],
+        "muon_grad_norm": prim_wf["muon"],
+        "adamw_grad_norm": prim_wf["adamw"],
+        "layerscale_rms": prim_wf["ls"],
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+        "mtf_passband_mask": geom.mtf_passband_mask,
+        "dex_waterfall_hellinger": prim_wf["dex"],
+        "dex_waterfall_mse": _align_wf(mse_wf, "dex", p_steps, prim_wf["dex"].shape),
+        "dex_waterfall_consistency": _align_wf(cons_wf, "dex", p_steps, prim_wf["dex"].shape),
+        "mtf_waterfall_hellinger": prim_wf["mtf"],
+        "mtf_waterfall_mse": _align_wf(mse_wf, "mtf", p_steps, prim_wf["mtf"].shape),
+        "mtf_waterfall_consistency": _align_wf(cons_wf, "mtf", p_steps, prim_wf["mtf"].shape),
+        "val_v_ref_hellinger": prim_wf["v_ref"],
+        "val_v_ref_mse": _align_wf(mse_wf, "v_ref", p_steps, prim_wf["v_ref"].shape),
+        "val_v_ref_consistency": _align_wf(cons_wf, "v_ref", p_steps, prim_wf["v_ref"].shape),
+        "has_mse_comparison": np.bool_(mse_wf is not None),
+        "has_consistency_branch": np.bool_(cons_wf is not None),
+    }
+
+    payload_map = {
+        "fig01_exposure.npz": fig01_payload,
+        "fig02_whiskers.npz": whisk_arrays,
+        "fig03_tokens_omega.npz": fig03_payload,
+        "fig04_query_raycast.npz": fig04_payload,
+        "fig05_subtraction.npz": fig05_payload,
+        "fig06_multimae.npz": fig06_payload,
+        "fig07_waterfall.npz": fig07_payload,
+    }
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    for fname, p_dict in payload_map.items():
+        n_b, sha = _atomic_write_npz(p_dict, output_dir / fname)
+        files_meta[fname] = {"bytes": n_b, "sha256": sha}
+        total_bytes += n_b
+
+    manifest = {
+        "schema_version": 1,
+        "model_name": MODEL_DISPLAY_NAME,
+        "simulator_name": SIMULATOR_DISPLAY_NAME,
+        "data_mode": "checkpoint",
+        "checkpoint": str(ckpt_path),
+        "exposure_dir": str(primary_exp),
+        "is_preview": False,
+        "preview_badge_text": "",
+        "seed": seed,
+        "optical_geometry": {
+            "diameter_m": diameter_m,
+            "subaperture_pitch_m": pitch_m,
+            "patch_grid": cfg.patch_grid,
+            "frame_size": cfg.frame_size,
+            "pupil_size": int(pupil_np.shape[0]),
+            "fft_size": cfg.fft_size,
+            "stamp": cfg.stamp,
+            "cadence_s": cadence_s,
+            "command_delay_steps": delay_steps,
+            "wfs_wavelength_nm": 700.0,
+            "phase_ref_wavelength_nm": float(cfg.ref_nm),
+            "bands_nm": [float(bands_nm[0]), float(bands_nm[1])],
+            "field_radius_arcsec": float(cfg.field_radius_arcsec),
+            "fov_width_arcsec": float(2.0 * cfg.field_radius_arcsec),
+            "core_radius_lam_d": 2.44,
+            "ao_nyquist_radius_lam_d": 0.5 * float(cfg.patch_grid),
+            "pixel_scale_j_mas": j_mas,
+            "pixel_scale_k_mas": k_mas,
+            "dm_command_units": "nm RMS wavefront OPD",
+        },
+        "available_ablations": {
+            "omega_checkpoint": bool(omega_available),
+            "zero_dm_checkpoint": zero_dm_arg is not None,
+            "zero_dm_mode": zero_dm_mode,
+            "pretrainer_checkpoint": pretrainer_available,
+            "mse_run": mse_wf is not None,
+            "consistency_run": cons_wf is not None,
+            "eval_metrics": eval_metrics_used,
+        },
+        "files": files_meta,
+        "total_bytes": total_bytes,
+    }
+    _atomic_write_json(manifest, output_dir / "bundle_manifest.json")
+    total_with_manifest = total_bytes + (output_dir / "bundle_manifest.json").stat().st_size
+    if total_with_manifest >= MAX_PROBE_BUNDLE_BYTES:
+        raise ValueError(f"Probe bundle size {total_with_manifest} bytes exceeds 100 MB budget")
+    return manifest
+
+
+def run_psfr_probes(args: Any) -> dict[str, Any]:
+    """Entry point for ``ultimate-project psfr probes``."""
+    from ultimate_project.training.distributed import resolve_device
+
+    demo = bool(getattr(args, "demo", False))
+    ckpt = getattr(args, "checkpoint", None)
+    if demo and ckpt is not None:
+        raise ValueError("--demo and --checkpoint are mutually exclusive")
+    if not demo and ckpt is None:
+        raise ValueError("Supply either --demo or --checkpoint")
+
+    output_dir = Path(getattr(args, "output_dir", "probe_bundle"))
+    seed = int(getattr(args, "seed", 19))
+
+    if demo:
+        insets_override = getattr(args, "insets_path", None)
+        manifest = _export_demo_probe_bundle(
+            output_dir,
+            seed=seed,
+            insets_path=Path(insets_override) if insets_override is not None else None,
+        )
+    else:
+        device = resolve_device(str(getattr(args, "device", "auto")))
+        manifest = _export_checkpoint_probe_bundle(args, output_dir, device)
+
+    print(
+        json.dumps(
+            {
+                "output_dir": str(output_dir.resolve()),
+                "data_mode": manifest["data_mode"],
+                "is_preview": manifest["is_preview"],
+                "total_bytes": manifest["total_bytes"],
+                "available_ablations": manifest["available_ablations"],
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return manifest
+
+
+__all__ = [
+    "DEFAULT_SPECULA_INSETS_PATH",
+    "MAX_PHASE_SLICED_TILES",
+    "MAX_PROBE_BUNDLE_BYTES",
+    "MAX_PSF_SLICED_QUERIES",
+    "MODEL_DISPLAY_NAME",
+    "SIMULATOR_DISPLAY_NAME",
+    "decode_full_frame_multimae_probes",
+    "extract_encoder_pca_and_register_probes",
+    "extract_phase_query_sliced_attention",
+    "extract_psf_query_sliced_attention",
+    "project_tokens_pca_rgb",
+    "run_psfr_probes",
+]

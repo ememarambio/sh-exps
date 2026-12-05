@@ -26,6 +26,7 @@ from ultimate_project.training.psfr_runners import (
 )
 from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_psfr_schedule
 from ultimate_project.training.trainer import run_training
+from ultimate_project.visualization.psfr_probes import run_psfr_probes
 
 NSUBAP_CHOICES = (8, 16, 20, 32)
 PRECISION_CHOICES = ("fp32", "fp16", "bf16")
@@ -672,6 +673,108 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     mode.add_argument("--mps-bf16", action="store_true", help="Profile on Apple MPS using bfloat16 autocast.")
 
+    probes = psfr_sub.add_parser(
+        "probes",
+        help="Export a cluster-safe (< 100 MB, zero-FFmpeg/Node) probe_bundle/ for PSF-Reconstruction Transformer figures.",
+    )
+    probes_src = probes.add_mutually_exclusive_group(required=True)
+    probes_src.add_argument(
+        "--demo",
+        action="store_true",
+        help="Generate a deterministic preview bundle (is_preview=true) from read-only SPECULA insets or synthetic fixture.",
+    )
+    probes_src.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="Primary supervised PSF-Reconstruction Transformer checkpoint (.pt).",
+    )
+    probes.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("probe_bundle"),
+        help="Directory to write bundle_manifest.json and figure .npz files (default: probe_bundle).",
+    )
+    probes.add_argument(
+        "--exposure-dir",
+        type=Path,
+        default=None,
+        help="Representative SPECULA exposure directory for checkpoint mode.",
+    )
+    probes.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional CSV manifest of SPECULA exposures (used for mean-PSF baseline and primary exposure fallback).",
+    )
+    probes.add_argument(
+        "--omega-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional omega-attention supervised checkpoint for stage-(2,6,10) register attention comparison.",
+    )
+    probes.add_argument(
+        "--zero-dm-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional --command-mode zero supervised checkpoint for 4-way science subtraction.",
+    )
+    probes.add_argument(
+        "--pretrainer-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional TubeMaskPretrainer checkpoint for wind-tube spot and 100%% DM dropout reconstruction.",
+    )
+    probes.add_argument(
+        "--mse-run",
+        type=Path,
+        default=None,
+        help="Optional --psf-shape-loss mse checkpoint or .history.jsonl path for WSD waterfall comparison.",
+    )
+    probes.add_argument(
+        "--consistency-run",
+        type=Path,
+        default=None,
+        help="Optional .stable.pt-branched consistency checkpoint or .history.jsonl path for WSD waterfall comparison.",
+    )
+    probes.add_argument(
+        "--eval-metrics",
+        type=Path,
+        default=None,
+        help="Optional psfr eval output directory or metrics.npz for multi-run whisker weather maps.",
+    )
+    probes.add_argument(
+        "--insets-path",
+        type=Path,
+        default=None,
+        help="Optional override path to specula_insets.npz in --demo mode.",
+    )
+    probes.add_argument(
+        "--frame-chunk",
+        type=int,
+        default=None,
+        help="Optional frame chunk override for local encoder blocks and phase decoding.",
+    )
+    probes.add_argument(
+        "--diameter-m",
+        type=float,
+        default=SUBARU_DIAMETER_M,
+        help=f"Primary aperture diameter in metres (default: {SUBARU_DIAMETER_M}).",
+    )
+    probes.add_argument(
+        "--subaperture-pitch-m",
+        type=float,
+        default=SUBARU_DIAMETER_M / 32.0,
+        help="Projected subaperture pitch in metres (default: D / 32).",
+    )
+    probes.add_argument("--max-wind-mps", type=float, default=19.06, help="Fallback max wind speed in m/s (default: 19.06).")
+    probes.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+    probes.add_argument(
+        "--device",
+        default="auto",
+        help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level subcommand CLI argument parser."""
@@ -864,6 +967,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--patch-grid must be positive")
         if not math.isfinite(args.diameter_m) or args.diameter_m <= 0.0:
             parser.error("--diameter-m must be positive")
+    elif args.command == "psfr" and args.psfr_command == "probes":
+        if not args.demo and args.exposure_dir is None and args.manifest is None:
+            parser.error("psfr probes with --checkpoint requires --exposure-dir or --manifest")
+        if args.frame_chunk is not None and args.frame_chunk < 1:
+            parser.error("--frame-chunk must be positive")
+        if not math.isfinite(args.diameter_m) or args.diameter_m <= 0.0:
+            parser.error("--diameter-m must be positive")
+        if not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0:
+            parser.error("--subaperture-pitch-m must be positive")
+        if not math.isfinite(args.max_wind_mps) or args.max_wind_mps < 0.0:
+            parser.error("--max-wind-mps must be nonnegative")
 
     return args
 
@@ -963,6 +1077,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.psfr_command == "profile":
             run_psfr_profile(args)
+            return 0
+        if args.psfr_command == "probes":
+            run_psfr_probes(args)
             return 0
         raise ValueError(f"Unknown psfr subcommand: {args.psfr_command!r}")
 
