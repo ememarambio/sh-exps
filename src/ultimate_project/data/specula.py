@@ -1604,8 +1604,8 @@ def _allocate_pooled_80_10_10(
             return [flat[0]], [flat[1]], []
         return [flat[0], flat[1]], [], []
 
-    n_val = int(round(0.10 * m))
-    n_test = int(round(0.10 * m))
+    n_val = int(math.floor(0.10 * m + 0.5))
+    n_test = int(math.floor(0.10 * m + 0.5))
     if ensure_nonempty_val_test:
         n_val = max(1, n_val)
         n_test = max(1, n_test)
@@ -1742,7 +1742,12 @@ def _stratified_split_observations(
             else:
                 inter_tails.append(shuffled)
 
-    if small_ref_groups and inter_tails and sum(len(g) for g in small_ref_groups) < 5 and sum(len(g) for g in inter_tails) < 5:
+    if (
+        small_ref_groups
+        and inter_tails
+        and sum(len(g) for g in small_ref_groups) < 10
+        and sum(len(g) for g in inter_tails) < 10
+    ):
         tr_p, va_p, te_p = _allocate_pooled_80_10_10(
             small_ref_groups + inter_tails,
             ensure_nonempty_val_test=(len(val_obs) == 0 and len(test_obs) == 0),
@@ -2225,11 +2230,412 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
     return summary
 
 
+def _splitmix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & 0xFFFF_FFFF_FFFF_FFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFF_FFFF_FFFF_FFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFF_FFFF_FFFF_FFFF
+    return (z ^ (z >> 31)) & 0xFFFF_FFFF_FFFF_FFFF
+
+
+def fold_sample_seed(base_seed: int, epoch: int, sample_index: int) -> int:
+    """Deterministically fold ``(base_seed, epoch, sample_index)`` into a 63-bit nonnegative RNG seed."""
+    h = _splitmix64(int(base_seed) & 0xFFFF_FFFF_FFFF_FFFF)
+    h = _splitmix64(h ^ ((int(epoch) * 0x517CC1B727220A95) & 0xFFFF_FFFF_FFFF_FFFF))
+    h = _splitmix64(h ^ ((int(sample_index) * 0x9E3779B97F4A7C15) & 0xFFFF_FFFF_FFFF_FFFF))
+    return int(h & 0x7FFF_FFFF_FFFF_FFFF)
+
+
+def subsample_validation_records(
+    val_records: Sequence[Any],
+    val_windows_per_obs: int | None,
+) -> list[Any]:
+    """Deterministically select ``K`` evenly spaced windows per ``run_id`` (preserving singleton ``None`` runs)."""
+    if val_windows_per_obs is None:
+        return list(val_records)
+    if isinstance(val_windows_per_obs, bool) or int(val_windows_per_obs) < 1:
+        raise ValueError("val_windows_per_obs must be a positive integer")
+    k = int(val_windows_per_obs)
+
+    group_order: list[str] = []
+    groups: dict[str, list[tuple[int, Any]]] = {}
+    for pos, item in enumerate(val_records):
+        rid = exposure_run_id(item)
+        g_key = f"run:{rid}" if rid is not None else f"singleton:{pos}"
+        if g_key not in groups:
+            group_order.append(g_key)
+            groups[g_key] = []
+        groups[g_key].append((pos, item))
+
+    selected_out: list[Any] = []
+    for g_key in group_order:
+        entries = groups[g_key]
+        if len(entries) > 1:
+            entries = sorted(
+                entries,
+                key=lambda pair: exposure_window_sort_key(pair[1], pair[0]),
+            )
+        items = [pair[1] for pair in entries]
+        m = len(items)
+        if k >= m:
+            selected_out.extend(items)
+        elif k == 1:
+            selected_out.append(items[0])
+        else:
+            chosen_idx = [int(round(i * float(m - 1) / float(k - 1))) for i in range(k)]
+            selected_out.extend(items[idx] for idx in chosen_idx)
+    return selected_out
+
+
+def resolve_specula_num_workers(num_workers: int | None, device: torch.device | str) -> int:
+    """Resolve DataLoader ``num_workers`` (default ``2`` on CUDA, ``0`` on CPU/MPS)."""
+    if num_workers is None:
+        dev_type = torch.device(device).type
+        return 2 if dev_type == "cuda" else 0
+    if isinstance(num_workers, bool) or int(num_workers) < 0:
+        raise ValueError("num-workers must be a nonnegative integer")
+    return int(num_workers)
+
+
+def _to_numpy_tree(obj: Any) -> Any:
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().numpy()
+    if isinstance(obj, dict):
+        return {k: _to_numpy_tree(v) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(_to_numpy_tree(x) for x in obj)
+    if isinstance(obj, list):
+        return [_to_numpy_tree(x) for x in obj]
+    return obj
+
+
+def _to_tensor_tree(obj: Any, *, pin: bool = False) -> Any:
+    if isinstance(obj, np.ndarray):
+        t = torch.from_numpy(obj)
+        return t.pin_memory() if pin else t
+    if torch.is_tensor(obj):
+        return obj.pin_memory() if (pin and obj.device.type == "cpu" and not obj.is_pinned()) else obj
+    if isinstance(obj, dict):
+        return {k: _to_tensor_tree(v, pin=pin) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(_to_tensor_tree(x, pin=pin) for x in obj)
+    if isinstance(obj, list):
+        return [_to_tensor_tree(x, pin=pin) for x in obj]
+    return obj
+
+
+class _WorkerNumpyBridgeDataset(torch.utils.data.Dataset[dict[str, Any]]):
+    """Top-level spawn-picklable wrapper serializing worker outputs as NumPy arrays (zero /dev/shm usage)."""
+
+    def __init__(self, inner: torch.utils.data.Dataset[dict[str, Any]]) -> None:
+        self.inner = inner
+
+    def __len__(self) -> int:
+        return len(self.inner)  # type: ignore[arg-type]
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        return _to_numpy_tree(self.inner[idx])
+
+
+def _collate_single_exposure(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    """Top-level picklable single-exposure collate function keeping worker payloads as NumPy over IPC."""
+    if len(batch) != 1:
+        raise ValueError(f"Expected batch_size=1 exposure batch, got {len(batch)}")
+    return batch[0]
+
+
+class _TensorizeDataLoaderIter:
+    """Main-process iterator converting worker NumPy trees to (optionally CUDA-pinned) PyTorch tensors."""
+
+    def __init__(self, inner_iter: Any, *, pin_cuda: bool) -> None:
+        self._inner = inner_iter
+        self._pin_cuda = pin_cuda
+
+    def __iter__(self) -> _TensorizeDataLoaderIter:
+        return self
+
+    def __next__(self) -> dict[str, Any]:
+        raw = next(self._inner)
+        return _to_tensor_tree(raw, pin=self._pin_cuda)
+
+
+class SpeculaDataLoader(torch.utils.data.DataLoader[dict[str, Any]]):
+    """PyTorch DataLoader subclass avoiding worker POSIX shm_open while preserving CUDA ``pin_memory``."""
+
+    def __init__(
+        self,
+        dataset: torch.utils.data.Dataset[dict[str, Any]],
+        *,
+        num_workers: int = 0,
+        pin_cuda: bool = False,
+    ) -> None:
+        self._pin_cuda = bool(pin_cuda)
+        wrapped: torch.utils.data.Dataset[dict[str, Any]] = (
+            _WorkerNumpyBridgeDataset(dataset) if num_workers > 0 else dataset
+        )
+        kwargs: dict[str, Any] = {
+            "batch_size": 1,
+            "shuffle": False,
+            "num_workers": int(num_workers),
+            # Pinning happens on converted tensors in main process when num_workers > 0 to avoid worker shm_open
+            "pin_memory": bool(pin_cuda) if num_workers == 0 else False,
+            "collate_fn": _collate_single_exposure,
+            "persistent_workers": False,
+        }
+        if num_workers > 0:
+            kwargs["prefetch_factor"] = 2
+        super().__init__(wrapped, **kwargs)
+        if pin_cuda:
+            self.pin_memory = True
+
+    def __iter__(self) -> Any:  # type: ignore[override]
+        base_iter = super().__iter__()
+        if self.num_workers == 0:
+            return base_iter
+        return _TensorizeDataLoaderIter(base_iter, pin_cuda=self._pin_cuda)
+
+
+class SpeculaPretrainDataset(torch.utils.data.Dataset[dict[str, Any]]):
+    """Map-style MultiMAE exposure dataset with worker-count-invariant ``(seed, epoch, sample_index)`` masks."""
+
+    def __init__(
+        self,
+        records: Sequence[tuple[ExposureLike, float]],
+        pupil: np.ndarray | torch.Tensor,
+        names: Sequence[str],
+        modes: int,
+        *,
+        command_tokens: int = 12,
+        patch_grid: int = 32,
+        subaperture_pitch_m: float = 0.24757,
+        cadence_s: float = 0.002,
+        command_delay_steps: int = 1,
+        mask_fraction: float = 0.75,
+        source_dropout: float = 0.15,
+        max_targets: int = 256,
+        seed: int = 19,
+        epoch: int = 0,
+        indices: Sequence[int] | None = None,
+    ) -> None:
+        from ultimate_project.models.psfr import illuminated_subapertures
+        from ultimate_project.optics.propagation import calibrated_amplitude
+
+        self.records: tuple[tuple[ExposureSampleRef, float], ...] = tuple(
+            (coerce_exposure_ref(p), float(w)) for p, w in records
+        )
+        self.pupil = _validate_pupil_array(pupil)
+        query_pupil = calibrated_amplitude(self.pupil)
+        self.active_subaps_tuple: tuple[int, ...] = tuple(
+            int(x) for x in illuminated_subapertures(query_pupil, int(patch_grid)).cpu().tolist()
+        )
+        self.names = tuple(str(n) for n in names)
+        self.modes = int(modes)
+        self.command_tokens = int(command_tokens)
+        self.patch_grid = int(patch_grid)
+        self.subaperture_pitch_m = float(subaperture_pitch_m)
+        self.cadence_s = float(cadence_s)
+        self.command_delay_steps = int(command_delay_steps)
+        self.mask_fraction = float(mask_fraction)
+        self.source_dropout = float(source_dropout)
+        self.max_targets = int(max_targets)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.indices: tuple[int, ...] = (
+            tuple(int(i) for i in indices) if indices is not None else tuple(range(len(self.records)))
+        )
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        from ultimate_project.models.psfr_pretrain import (
+            partition_readings,
+            sample_modality_counts,
+            sample_wind_tubes,
+        )
+
+        sample_index = int(self.indices[idx])
+        ref, speed = self.records[sample_index]
+        frames = exposure_frames(ref, self.pupil, self.cadence_s)  # [1, T, H, W] CPU float32
+        t_len = int(frames.shape[1])
+        readings = exposure_readings(
+            ref,
+            self.names,
+            self.modes,
+            t_len,
+            cadence_s=self.cadence_s,
+            delay_steps=self.command_delay_steps,
+        )
+        commands = batch_tensor(readings.pop("dm")[0], "cpu")
+        telemetry: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+            name: (batch_tensor(vals, "cpu"), batch_tensor(ts, "cpu"))  # type: ignore[arg-type]
+            for name, (vals, ts) in readings.items()
+        }
+
+        step_seed = fold_sample_seed(self.seed, self.epoch, sample_index)
+        gen = torch.Generator(device="cpu").manual_seed(step_seed)
+
+        sizes: dict[str, tuple[int, int]] = {"dm": (t_len, self.command_tokens)}
+        sources_for_part: dict[str, torch.Tensor] = {"dm": commands}
+        for name in self.names:
+            if name in telemetry:
+                vals_t, _ = telemetry[name]
+                sizes[name] = (int(vals_t.shape[1]), 1)
+                sources_for_part[name] = vals_t
+
+        active_subaps = torch.tensor(self.active_subaps_tuple, dtype=torch.long)
+        spots_vis, counts = sample_modality_counts(
+            int(active_subaps.numel()),
+            t_len,
+            sizes,
+            self.mask_fraction,
+            self.source_dropout,
+            "cpu",
+            gen,
+        )
+        tube_mask = sample_wind_tubes(
+            active_subaps,
+            t_len,
+            torch.tensor([float(speed)], dtype=torch.float32),
+            self.subaperture_pitch_m,
+            self.cadence_s,
+            1.0 - float(spots_vis) / float(active_subaps.numel()),
+            self.max_targets,
+            gen,
+        )
+        vis_rows: dict[str, torch.Tensor] = {}
+        hid_rows: dict[str, torch.Tensor] = {}
+        for name, src_tensor in sources_for_part.items():
+            keep, hide = partition_readings(src_tensor, counts[name], gen)
+            vis_rows[name] = keep
+            hid_rows[name] = hide
+
+        return {
+            "sample_index": sample_index,
+            "step_seed": step_seed,
+            "max_wind_mps": float(speed),
+            "frames": frames,
+            "commands": commands,
+            "telemetry": telemetry,
+            "mask": {
+                "visible": tube_mask.visible,
+                "target_frames": tube_mask.target_frames,
+                "target_patches": tube_mask.target_patches,
+                "tube_frames": tube_mask.tube_frames,
+                "visible_rows": vis_rows,
+                "hidden_rows": hid_rows,
+            },
+        }
+
+
+class SpeculaSupervisedDataset(torch.utils.data.Dataset[dict[str, Any]]):
+    """Map-style supervised exposure dataset with worker-count-invariant ``(seed, epoch, sample_index)`` query draws."""
+
+    def __init__(
+        self,
+        records: Sequence[ExposureLike],
+        pupil: np.ndarray | torch.Tensor,
+        names: Sequence[str],
+        modes: int,
+        *,
+        cadence_s: float = 0.002,
+        command_delay_steps: int = 1,
+        command_mode: str = "real",
+        num_fields: int = 16,
+        seed: int = 19,
+        epoch: int = 0,
+        indices: Sequence[int] | None = None,
+        flux_atol: float = 1e-4,
+    ) -> None:
+        self.records: tuple[ExposureSampleRef, ...] = tuple(coerce_exposure_ref(r) for r in records)
+        self.pupil = _validate_pupil_array(pupil)
+        self.names = tuple(str(n) for n in names)
+        self.modes = int(modes)
+        self.cadence_s = float(cadence_s)
+        self.command_delay_steps = int(command_delay_steps)
+        self.command_mode = str(command_mode)
+        self.num_fields = int(num_fields)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.flux_atol = float(flux_atol)
+        self.indices: tuple[int, ...] = (
+            tuple(int(i) for i in indices) if indices is not None else tuple(range(len(self.records)))
+        )
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        sample_index = int(self.indices[idx])
+        ref = self.records[sample_index]
+        frames = exposure_frames(ref, self.pupil, self.cadence_s)
+        t_len = int(frames.shape[1])
+        readings = exposure_readings(
+            ref,
+            self.names,
+            self.modes,
+            t_len,
+            cadence_s=self.cadence_s,
+            delay_steps=self.command_delay_steps,
+        )
+        commands = batch_tensor(readings.pop("dm")[0], "cpu")
+        if self.command_mode == "zero":
+            commands = torch.zeros_like(commands)
+        telemetry: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
+            name: (batch_tensor(vals, "cpu"), batch_tensor(ts, "cpu"))  # type: ignore[arg-type]
+            for name, (vals, ts) in readings.items()
+        }
+
+        step_seed = fold_sample_seed(self.seed, self.epoch, sample_index)
+        field_ids, _ = exposure_field_catalog(ref)
+        selected_fields = sample_training_field_indices(
+            field_ids,
+            self.num_fields,
+            generator=torch.Generator(device="cpu").manual_seed(step_seed),
+        )
+        target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
+            ref,
+            self.pupil,
+            mode="train",
+            num_fields=self.num_fields,
+            generator=torch.Generator(device="cpu").manual_seed(step_seed),
+            device="cpu",
+            frames_expected=t_len,
+            flux_atol=self.flux_atol,
+        )
+
+        return {
+            "sample_index": sample_index,
+            "step_seed": step_seed,
+            "field_indices": torch.from_numpy(selected_fields),
+            "frames": frames,
+            "commands": commands,
+            "telemetry": telemetry,
+            "target_phase": target_phase,
+            "queries": queries,
+            "target_stamps": target_stamps,
+        }
+
+
+def build_specula_dataloader(
+    dataset: torch.utils.data.Dataset[dict[str, Any]],
+    *,
+    num_workers: int | None = None,
+    device: torch.device | str = "cpu",
+) -> torch.utils.data.DataLoader[dict[str, Any]]:
+    """Construct a deterministic single-exposure DataLoader with CUDA ``pin_memory`` and spawn-safe workers."""
+    dev = torch.device(device)
+    workers = resolve_specula_num_workers(num_workers, dev)
+    return SpeculaDataLoader(dataset, num_workers=workers, pin_cuda=(dev.type == "cuda"))
+
+
 __all__ = [
     "ExposureSampleRef",
     "INDEX_FILENAME",
+    "SpeculaPretrainDataset",
+    "SpeculaSupervisedDataset",
     "TarArraySlice",
     "batch_tensor",
+    "build_specula_dataloader",
     "coerce_exposure_ref",
     "exposure_bands_nm",
     "exposure_campaign",
@@ -2244,13 +2650,16 @@ __all__ = [
     "exposure_residual_phase",
     "exposure_run_id",
     "exposure_window_sort_key",
+    "fold_sample_seed",
     "read_exposures",
     "read_supervised_exposures",
+    "resolve_specula_num_workers",
     "run_psfr_index",
     "sample_training_field_indices",
     "scan_tar_shard",
     "select_stratified_field_indices",
     "streaming_mean_psf_baseline",
+    "subsample_validation_records",
     "training_phase_rms",
     "training_scales",
     "validate_command_timestamps",

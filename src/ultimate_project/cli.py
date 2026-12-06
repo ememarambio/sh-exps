@@ -400,6 +400,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     pretrain.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
     pretrain.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="DataLoader worker processes (default: 2 on CUDA with pin_memory=True, 0 on CPU/MPS).",
+    )
+    pretrain.add_argument(
+        "--val-windows-per-obs",
+        type=int,
+        default=None,
+        help="Optional deterministic evenly spaced validation windows per run_id.",
+    )
+    pretrain.add_argument(
         "--device",
         default="auto",
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
@@ -570,6 +582,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Final learning-rate ratio relative to --lr (default: 0.1).",
     )
     psfr_train.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+    psfr_train.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="DataLoader worker processes (default: 2 on CUDA with pin_memory=True, 0 on CPU/MPS).",
+    )
+    psfr_train.add_argument(
+        "--val-windows-per-obs",
+        type=int,
+        default=None,
+        help="Optional deterministic evenly spaced validation windows per run_id.",
+    )
     psfr_train.add_argument(
         "--device",
         default="auto",
@@ -914,6 +938,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("grad-accum must be positive")
         if args.frame_chunk is not None and args.frame_chunk < 1:
             parser.error("frame-chunk must be positive")
+        if args.num_workers is not None and args.num_workers < 0:
+            parser.error("num-workers must be nonnegative")
+        if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
+            parser.error("val-windows-per-obs must be positive")
         if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
             parser.error("weight-decay and clip-grad must be nonnegative")
         try:
@@ -972,6 +1000,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("frame-chunk must be positive")
         if args.query_chunk < 1:
             parser.error("query-chunk must be positive")
+        if args.num_workers is not None and args.num_workers < 0:
+            parser.error("num-workers must be nonnegative")
+        if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
+            parser.error("val-windows-per-obs must be positive")
         if not (
             math.isfinite(args.weight_decay)
             and args.weight_decay >= 0.0

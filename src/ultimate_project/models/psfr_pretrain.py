@@ -316,6 +316,7 @@ class TubeMaskPretrainer(nn.Module):
         source_dropout: float = 0.15,
         max_targets: int = 256,
         generator: torch.Generator | None = None,
+        precomputed_mask: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if frames.ndim != 4 or min(frames.shape[:2]) < 1:
             raise ValueError("Expected nonempty detector exposures [B,T,H,W]")
@@ -339,25 +340,53 @@ class TubeMaskPretrainer(nn.Module):
             sources[name] = (values, positions)
             sizes[name] = (values.shape[1], 1)
 
-        active = illuminated_subapertures(self.registered_pupil, cfg.patch_grid)
-        spots, counts = sample_modality_counts(
-            active.numel(), time, sizes, mask_fraction, source_dropout, frames.device, generator
-        )
-        mask = sample_wind_tubes(
-            active, time, speeds, subaperture_pitch_m, cadence_s, 1 - spots / active.numel(), max_targets, generator
-        )
-        visible: dict[str, torch.Tensor] = {}
-        hidden: dict[str, torch.Tensor] = {}
-        context: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-        key_times = [timeline.repeat_interleave(spots, 1)]
-        for name, (values, positions) in sources.items():
-            keep, hide = partition_readings(values, counts[name], generator)
-            visible[name], hidden[name] = keep, hide
-            if keep.shape[1]:
-                times = select_rows(positions, keep)
-                key_times.append(times.repeat_interleave(sizes[name][1], 1))
-                if name != "dm":
-                    context[name] = (select_rows(values, keep), times)
+        if precomputed_mask is not None:
+            nb = frames.device.type == "cuda"
+            vis_spots = precomputed_mask["visible"].to(frames.device, non_blocking=nb)
+            mask = WindTubeMask(
+                visible=vis_spots,
+                target_frames=precomputed_mask["target_frames"].to(frames.device, non_blocking=nb),
+                target_patches=precomputed_mask["target_patches"].to(frames.device, non_blocking=nb),
+                tube_frames=precomputed_mask["tube_frames"].to(frames.device, non_blocking=nb),
+            )
+            spots = int(vis_spots.shape[2])
+            visible = {
+                name: precomputed_mask["visible_rows"][name].to(frames.device, non_blocking=nb)
+                for name in sources
+            }
+            hidden = {
+                name: precomputed_mask["hidden_rows"][name].to(frames.device, non_blocking=nb)
+                for name in sources
+            }
+            context: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+            key_times = [timeline.repeat_interleave(spots, 1)]
+            for name, (values, positions) in sources.items():
+                keep = visible[name]
+                if keep.shape[1]:
+                    times = select_rows(positions, keep)
+                    key_times.append(times.repeat_interleave(sizes[name][1], 1))
+                    if name != "dm":
+                        context[name] = (select_rows(values, keep), times)
+        else:
+            active = illuminated_subapertures(self.registered_pupil, cfg.patch_grid)
+            spots, counts = sample_modality_counts(
+                active.numel(), time, sizes, mask_fraction, source_dropout, frames.device, generator
+            )
+            mask = sample_wind_tubes(
+                active, time, speeds, subaperture_pitch_m, cadence_s, 1 - spots / active.numel(), max_targets, generator
+            )
+            visible = {}
+            hidden = {}
+            context = {}
+            key_times = [timeline.repeat_interleave(spots, 1)]
+            for name, (values, positions) in sources.items():
+                keep, hide = partition_readings(values, counts[name], generator)
+                visible[name], hidden[name] = keep, hide
+                if keep.shape[1]:
+                    times = select_rows(positions, keep)
+                    key_times.append(times.repeat_interleave(sizes[name][1], 1))
+                    if name != "dm":
+                        context[name] = (select_rows(values, keep), times)
         memory = self.encoder(
             frames,
             dm_commands,

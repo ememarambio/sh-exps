@@ -20,6 +20,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ultimate_project.data.specula import (
     ExposureLike,
+    SpeculaPretrainDataset,
+    SpeculaSupervisedDataset,
+    build_specula_dataloader,
     coerce_exposure_ref,
     exposure_field_catalog,
     exposure_meta,
@@ -27,7 +30,9 @@ from ultimate_project.data.specula import (
     exposure_pupil,
     read_exposures,
     read_supervised_exposures,
+    resolve_specula_num_workers,
     select_stratified_field_indices,
+    subsample_validation_records,
     training_phase_rms,
     training_scales,
     validate_disjoint_exposure_splits,
@@ -226,6 +231,17 @@ def _evaluate_pretrain_validation(
     return reduced, mean_val_loss
 
 
+def _move_telemetry_to_device(
+    telemetry: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    device: torch.device,
+) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    nb = device.type == "cuda"
+    return {
+        name: (vals.to(device, non_blocking=nb), pos.to(device, non_blocking=nb))
+        for name, (vals, pos) in telemetry.items()
+    }
+
+
 def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
     if args.epochs < 1 or args.max_targets < 1:
@@ -256,6 +272,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    raw_num_workers = getattr(args, "num_workers", None)
+    if raw_num_workers is not None:
+        resolve_specula_num_workers(raw_num_workers, "cpu")
+    raw_val_wpo = getattr(args, "val_windows_per_obs", None)
+    if raw_val_wpo is not None and (isinstance(raw_val_wpo, bool) or int(raw_val_wpo) < 1):
+        raise ValueError("val-windows-per-obs must be a positive integer")
     schedule_mode = validate_psfr_schedule(
         schedule_raw,
         lr=lr,
@@ -282,11 +304,28 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     if checkpoint_path.exists() and not args.resume:
         raise ValueError("Checkpoint already exists. Choose a new path or use --resume.")
 
+    saved_pretrain_early: dict[str, Any] | None = None
+    if args.resume:
+        saved_pretrain_early = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        if (
+            not isinstance(saved_pretrain_early, dict)
+            or "settings" not in saved_pretrain_early
+            or "pretrainer" not in saved_pretrain_early
+        ):
+            raise ValueError(f"Checkpoint {checkpoint_path} is not a valid PSFR pretraining checkpoint")
+
+    val_windows_per_obs: int | None = int(raw_val_wpo) if raw_val_wpo is not None else None
+    if val_windows_per_obs is None and saved_pretrain_early is not None:
+        saved_wpo = saved_pretrain_early["settings"].get("val_windows_per_obs")
+        if saved_wpo is not None:
+            val_windows_per_obs = int(saved_wpo)
+
     records = read_exposures(manifest_path, args.max_wind_mps)
     val_records: list[tuple[ExposureLike, float]] | None = None
     if val_manifest_arg is not None:
-        val_records = read_exposures(Path(val_manifest_arg), args.max_wind_mps)
-        validate_disjoint_exposure_splits(records, val_records)
+        val_records_all = read_exposures(Path(val_manifest_arg), args.max_wind_mps)
+        validate_disjoint_exposure_splits(records, val_records_all)
+        val_records = subsample_validation_records(val_records_all, val_windows_per_obs)
 
     pupil = exposure_pupil(records[0][0])
     probe_pretrain_target: tuple[ExposureLike, float] | None = None
@@ -326,15 +365,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             else max(1, math.ceil(16 / world_size))
         )
 
-        saved_pretrain: dict[str, Any] | None = None
-        if args.resume:
-            saved_pretrain = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-            if (
-                not isinstance(saved_pretrain, dict)
-                or "settings" not in saved_pretrain
-                or "pretrainer" not in saved_pretrain
-            ):
-                raise ValueError(f"Checkpoint {checkpoint_path} is not a valid PSFR pretraining checkpoint")
+        saved_pretrain: dict[str, Any] | None = saved_pretrain_early
+        saved_pretrain_early = None
 
         torch.manual_seed(args.seed)
         overrides = {
@@ -400,6 +432,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             mask_fraction=args.mask_fraction,
             max_targets=args.max_targets,
             seed=args.seed,
+            val_windows_per_obs=val_windows_per_obs,
             exposures=[(str(path), wind) for path, wind in records],
         )
 
@@ -424,8 +457,10 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         if saved_pretrain is not None:
             saved = saved_pretrain
             saved_pretrain = None
+            saved_settings_cmp = dict(saved["settings"])
+            saved_settings_cmp.setdefault("val_windows_per_obs", None)
             if (
-                encoder_training_settings(saved["settings"]) != encoder_training_settings(settings)
+                encoder_training_settings(saved_settings_cmp) != encoder_training_settings(settings)
                 or not torch.equal(
                     saved["pretrainer"]["registered_pupil"],
                     torch.as_tensor(pupil).float(),
@@ -531,147 +566,162 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             last_lr = lr
             pending_epoch_rec: dict[str, Any] | None = None
 
-            for window_start in range(0, len(rank_indices), grad_accum):
-                if (
-                    schedule_mode == "wsd"
-                    and not saved_stable
-                    and 0 < cooldown_start < total_updates
-                    and global_step >= cooldown_start
-                ):
-                    saved_stable = True
+            epoch_dataset = SpeculaPretrainDataset(
+                records,
+                pupil,
+                names,
+                cfg.modes,
+                command_tokens=cfg.command_tokens,
+                patch_grid=cfg.patch_grid,
+                subaperture_pitch_m=args.subaperture_pitch_m,
+                cadence_s=args.cadence_s,
+                command_delay_steps=args.command_delay_steps,
+                mask_fraction=args.mask_fraction,
+                source_dropout=args.source_dropout,
+                max_targets=args.max_targets,
+                seed=args.seed,
+                epoch=epoch,
+                indices=rank_indices,
+            )
+            epoch_loader = build_specula_dataloader(
+                epoch_dataset,
+                num_workers=raw_num_workers,
+                device=device,
+            )
+            loader_iter = iter(epoch_loader)
+            nb = device.type == "cuda"
+            try:
+                for window_start in range(0, len(rank_indices), grad_accum):
+                    if (
+                        schedule_mode == "wsd"
+                        and not saved_stable
+                        and 0 < cooldown_start < total_updates
+                        and global_step >= cooldown_start
+                    ):
+                        saved_stable = True
+                        if main_process:
+                            _atomic_save_checkpoint(_make_state(epoch), stable_path)
+                        if distributed:
+                            dist.barrier()
+
+                    window = rank_indices[window_start : window_start + grad_accum]
+                    k_window = len(window)
+                    is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
+                    window_totals: Counter[str] = Counter()
+                    window_counts: Counter[str] = Counter()
+                    zero_optimizers(muon, adamw)
+
+                    for micro_idx in range(k_window):
+                        is_last_micro = micro_idx == k_window - 1
+                        sync_ctx = (
+                            forward_model.no_sync()
+                            if (isinstance(forward_model, DDP) and not is_last_micro)
+                            else nullcontext()
+                        )
+                        batch_item = next(loader_iter)
+                        frames = batch_item["frames"].to(device, non_blocking=nb)
+                        commands = batch_item["commands"].to(device, non_blocking=nb)
+                        telemetry = _move_telemetry_to_device(batch_item["telemetry"], device)
+                        speed = float(batch_item["max_wind_mps"])
+                        with sync_ctx:
+                            with _sdpa_backend_context(device), torch.autocast(
+                                device.type,
+                                dtype=torch.bfloat16,
+                                enabled=use_bf16,
+                            ):
+                                result = forward_model(
+                                    frames,
+                                    speed,
+                                    dm_commands=commands,
+                                    telemetry=telemetry,
+                                    source_dropout=args.source_dropout,
+                                    subaperture_pitch_m=args.subaperture_pitch_m,
+                                    cadence_s=args.cadence_s,
+                                    mask_fraction=args.mask_fraction,
+                                    max_targets=args.max_targets,
+                                    precomputed_mask=batch_item["mask"],
+                                )
+                            scaled_loss = result["loss"] / float(k_window)
+                            scaled_loss.backward()
+
+                        for name, value in result["losses"].items():
+                            val_f = float(value.item())
+                            totals[name] += val_f
+                            counts[name] += 1
+                            window_totals[name] += val_f
+                            window_counts[name] += 1
+
+                    step_s = global_step
+                    last_lr = psfr_schedule_lr(
+                        step_s,
+                        total_updates,
+                        lr=lr,
+                        schedule=schedule_mode,
+                        warmup_fraction=warmup_fraction,
+                        cooldown_fraction=cooldown_fraction,
+                        min_lr_ratio=min_lr_ratio,
+                        warn_on_cosine=False,
+                    )
+                    set_all_lrs(last_lr, muon, adamw)
+                    last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
+                        muon,
+                        adamw,
+                        max_norm=clip_grad,
+                    )
+                    muon.step()
+                    adamw.step()
+                    global_step = step_s + 1
+
+                    step_phase = _step_schedule_phase(step_s, warmup_steps, cooldown_start, schedule_mode)
                     if main_process:
-                        _atomic_save_checkpoint(_make_state(epoch), stable_path)
-                    if distributed:
-                        dist.barrier()
+                        update_rec: dict[str, Any] = {
+                            "global_step": step_s,
+                            "epoch": epoch + 1,
+                            "lr": float(last_lr),
+                            "schedule_phase": step_phase,
+                            "muon_grad_norm": float(last_muon_norm),
+                            "adamw_grad_norm": float(last_adamw_norm),
+                            "train_losses": {
+                                k: float(window_totals[k] / window_counts[k])
+                                for k in source_keys
+                                if window_counts[k] > 0
+                            },
+                        }
+                        if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
+                            update_rec["layerscale_rms"] = compute_layerscale_rms(base_trainer)
+                        if is_epoch_last_window:
+                            pending_epoch_rec = update_rec
+                        else:
+                            _append_history_line(history_path, update_rec)
 
-                window = rank_indices[window_start : window_start + grad_accum]
-                k_window = len(window)
-                is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
-                window_totals: Counter[str] = Counter()
-                window_counts: Counter[str] = Counter()
-                zero_optimizers(muon, adamw)
-
-                for micro_idx, index in enumerate(window):
-                    is_last_micro = micro_idx == k_window - 1
-                    sync_ctx = (
-                        forward_model.no_sync()
-                        if (isinstance(forward_model, DDP) and not is_last_micro)
-                        else nullcontext()
-                    )
-                    path, speed = records[index]
-                    frames, commands, telemetry = _load_exposure_inputs(
-                        path,
-                        pupil,
-                        names,
-                        cfg.modes,
-                        args.cadence_s,
-                        args.command_delay_steps,
-                        device,
-                    )
-                    step_seed = (
-                        args.seed
-                        + epoch * (steps_per_epoch * world_size)
-                        + (window_start + micro_idx) * world_size
-                        + rank
-                    )
-                    generator = torch.Generator(device=device).manual_seed(step_seed)
-                    with sync_ctx:
-                        with _sdpa_backend_context(device), torch.autocast(
-                            device.type,
-                            dtype=torch.bfloat16,
-                            enabled=use_bf16,
-                        ):
-                            result = forward_model(
-                                frames,
-                                speed,
-                                dm_commands=commands,
-                                telemetry=telemetry,
-                                source_dropout=args.source_dropout,
+                    if probes_active and step_s in probe_step_set:
+                        if main_process:
+                            assert probe_pretrain_target is not None
+                            probe_payload = _capture_pretrain_probe(
+                                base_trainer,
+                                probe_pretrain_target[0],
+                                probe_pretrain_target[1],
+                                pupil,
+                                names,
+                                cfg.modes,
                                 subaperture_pitch_m=args.subaperture_pitch_m,
                                 cadence_s=args.cadence_s,
+                                command_delay_steps=args.command_delay_steps,
                                 mask_fraction=args.mask_fraction,
+                                source_dropout=args.source_dropout,
                                 max_targets=args.max_targets,
-                                generator=generator,
+                                seed=args.seed,
+                                step_idx=step_s,
+                                epoch_one_based=epoch + 1,
+                                lr=last_lr,
+                                schedule_phase=step_phase,
+                                device=device,
                             )
-                        scaled_loss = result["loss"] / float(k_window)
-                        scaled_loss.backward()
-
-                    for name, value in result["losses"].items():
-                        val_f = float(value.item())
-                        totals[name] += val_f
-                        counts[name] += 1
-                        window_totals[name] += val_f
-                        window_counts[name] += 1
-
-                step_s = global_step
-                last_lr = psfr_schedule_lr(
-                    step_s,
-                    total_updates,
-                    lr=lr,
-                    schedule=schedule_mode,
-                    warmup_fraction=warmup_fraction,
-                    cooldown_fraction=cooldown_fraction,
-                    min_lr_ratio=min_lr_ratio,
-                    warn_on_cosine=False,
-                )
-                set_all_lrs(last_lr, muon, adamw)
-                last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
-                    muon,
-                    adamw,
-                    max_norm=clip_grad,
-                )
-                muon.step()
-                adamw.step()
-                global_step = step_s + 1
-
-                step_phase = _step_schedule_phase(step_s, warmup_steps, cooldown_start, schedule_mode)
-                if main_process:
-                    update_rec: dict[str, Any] = {
-                        "global_step": step_s,
-                        "epoch": epoch + 1,
-                        "lr": float(last_lr),
-                        "schedule_phase": step_phase,
-                        "muon_grad_norm": float(last_muon_norm),
-                        "adamw_grad_norm": float(last_adamw_norm),
-                        "train_losses": {
-                            k: float(window_totals[k] / window_counts[k])
-                            for k in source_keys
-                            if window_counts[k] > 0
-                        },
-                    }
-                    if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
-                        update_rec["layerscale_rms"] = compute_layerscale_rms(base_trainer)
-                    if is_epoch_last_window:
-                        pending_epoch_rec = update_rec
-                    else:
-                        _append_history_line(history_path, update_rec)
-
-                if probes_active and step_s in probe_step_set:
-                    if main_process:
-                        assert probe_pretrain_target is not None
-                        probe_payload = _capture_pretrain_probe(
-                            base_trainer,
-                            probe_pretrain_target[0],
-                            probe_pretrain_target[1],
-                            pupil,
-                            names,
-                            cfg.modes,
-                            subaperture_pitch_m=args.subaperture_pitch_m,
-                            cadence_s=args.cadence_s,
-                            command_delay_steps=args.command_delay_steps,
-                            mask_fraction=args.mask_fraction,
-                            source_dropout=args.source_dropout,
-                            max_targets=args.max_targets,
-                            seed=args.seed,
-                            step_idx=step_s,
-                            epoch_one_based=epoch + 1,
-                            lr=last_lr,
-                            schedule_phase=step_phase,
-                            device=device,
-                        )
-                        _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
-                    if distributed:
-                        dist.barrier()
+                            _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
+                        if distributed:
+                            dist.barrier()
+            finally:
+                del loader_iter, epoch_loader
 
             reduced_train = _reduce_source_counters(totals, counts, source_keys, device, distributed)
 
@@ -832,6 +882,7 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "flux_weight",
         "psf_shape_loss",
         "val_queries",
+        "val_windows_per_obs",
         "phase_rms",
     ):
         comparable.pop(key, None)
@@ -996,6 +1047,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    raw_num_workers = getattr(args, "num_workers", None)
+    if raw_num_workers is not None:
+        resolve_specula_num_workers(raw_num_workers, "cpu")
+    raw_val_wpo = getattr(args, "val_windows_per_obs", None)
+    if raw_val_wpo is not None and (isinstance(raw_val_wpo, bool) or int(raw_val_wpo) < 1):
+        raise ValueError("val-windows-per-obs must be a positive integer")
     val_queries = _parse_val_queries_spec(getattr(args, "val_queries", 64))
 
     schedule_raw = getattr(args, "schedule", "wsd")
@@ -1032,14 +1089,35 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     if checkpoint_path.exists() and not resume:
         raise ValueError("Checkpoint already exists. Choose a new path or use --resume.")
 
+    # Load resume/branch checkpoint metadata first so omitted --frame-chunk / --val-windows-per-obs inherit cleanly.
+    pre_saved: dict[str, Any] | None = None
+    saved_resume_or_branch: dict[str, Any] | None = None
+    if resume or branch_path is not None:
+        load_target = checkpoint_path if resume else branch_path
+        assert load_target is not None
+        saved_resume_or_branch = torch.load(load_target, map_location="cpu", weights_only=True)
+        if (
+            not isinstance(saved_resume_or_branch, dict)
+            or "model" not in saved_resume_or_branch
+            or "settings" not in saved_resume_or_branch
+        ):
+            raise ValueError(f"Checkpoint {load_target} is not a valid supervised PSFR checkpoint")
+
+    val_windows_per_obs: int | None = int(raw_val_wpo) if raw_val_wpo is not None else None
+    if val_windows_per_obs is None and resume and saved_resume_or_branch is not None:
+        saved_wpo = saved_resume_or_branch["settings"].get("val_windows_per_obs")
+        if saved_wpo is not None:
+            val_windows_per_obs = int(saved_wpo)
+
     records = read_supervised_exposures(manifest_path, reject_long_psf=True)
     val_manifest_arg = getattr(args, "val_manifest", None)
     probe_exposure_arg = getattr(args, "probe_exposure", None)
     no_probes = bool(getattr(args, "no_probes", False))
     val_records: list[ExposureLike] | None = None
     if val_manifest_arg is not None:
-        val_records = read_supervised_exposures(Path(val_manifest_arg), reject_long_psf=True)
-        validate_disjoint_exposure_splits(records, val_records)
+        val_records_all = read_supervised_exposures(Path(val_manifest_arg), reject_long_psf=True)
+        validate_disjoint_exposure_splits(records, val_records_all)
+        val_records = subsample_validation_records(val_records_all, val_windows_per_obs)
 
     pupil = exposure_pupil(records[0])
     if val_records is not None:
@@ -1061,20 +1139,6 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             probe_supervised_dir = p_ref
         elif val_records is not None:
             probe_supervised_dir = val_records[0]
-
-    # Load resume/branch checkpoint metadata first so omitted --frame-chunk inherits saved frame_chunk.
-    pre_saved: dict[str, Any] | None = None
-    saved_resume_or_branch: dict[str, Any] | None = None
-    if resume or branch_path is not None:
-        load_target = checkpoint_path if resume else branch_path
-        assert load_target is not None
-        saved_resume_or_branch = torch.load(load_target, map_location="cpu", weights_only=True)
-        if (
-            not isinstance(saved_resume_or_branch, dict)
-            or "model" not in saved_resume_or_branch
-            or "settings" not in saved_resume_or_branch
-        ):
-            raise ValueError(f"Checkpoint {load_target} is not a valid supervised PSFR checkpoint")
 
     overrides = {
         k: v
@@ -1213,6 +1277,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             encoder_lr_scale=encoder_lr_scale,
             freeze_encoder_epochs=freeze_encoder_epochs,
             val_queries=str(val_queries),
+            val_windows_per_obs=val_windows_per_obs,
             pretrained_encoder=str(pretrained_path.resolve()) if pretrained_path is not None else None,
             seed=seed,
             exposures=[str(p) for p in records],
@@ -1305,6 +1370,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     settings["branched_from"] = saved_settings["branched_from"]
 
                 cmp_saved = dict(saved_settings)
+                cmp_saved.setdefault("val_windows_per_obs", None)
                 cmp_curr = dict(settings)
                 cmp_saved_cfg = dict(cmp_saved.get("config", {}))
                 cmp_curr_cfg = dict(cmp_curr.get("config", {}))
@@ -1446,176 +1512,177 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             encoder_frozen = epoch < freeze_encoder_epochs
             pending_epoch_rec: dict[str, Any] | None = None
 
-            for window_start in range(initial_window_offset, len(rank_indices), grad_accum):
-                if (
-                    schedule_mode == "wsd"
-                    and not saved_stable
-                    and 0 < cooldown_start < total_updates
-                    and global_step >= cooldown_start
-                ):
-                    saved_stable = True
-                    if main_process:
-                        _atomic_save_checkpoint(_make_state(epoch), stable_path)
-                    if distributed:
-                        dist.barrier()
+            epoch_dataset = SpeculaSupervisedDataset(
+                records,
+                pupil,
+                names,
+                cfg.modes,
+                cadence_s=cadence_s,
+                command_delay_steps=command_delay_steps,
+                command_mode=command_mode,
+                num_fields=16,
+                seed=seed,
+                epoch=epoch,
+                indices=rank_indices[initial_window_offset:],
+            )
+            epoch_loader = build_specula_dataloader(
+                epoch_dataset,
+                num_workers=raw_num_workers,
+                device=device,
+            )
+            loader_iter = iter(epoch_loader)
+            nb = device.type == "cuda"
+            try:
+                for window_start in range(initial_window_offset, len(rank_indices), grad_accum):
+                    if (
+                        schedule_mode == "wsd"
+                        and not saved_stable
+                        and 0 < cooldown_start < total_updates
+                        and global_step >= cooldown_start
+                    ):
+                        saved_stable = True
+                        if main_process:
+                            _atomic_save_checkpoint(_make_state(epoch), stable_path)
+                        if distributed:
+                            dist.barrier()
 
-                window = rank_indices[window_start : window_start + grad_accum]
-                k_window = len(window)
-                is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
-                window_totals: Counter[str] = Counter()
-                window_counts: Counter[str] = Counter()
-                zero_optimizers(muon, adamw)
+                    window = rank_indices[window_start : window_start + grad_accum]
+                    k_window = len(window)
+                    is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
+                    window_totals: Counter[str] = Counter()
+                    window_counts: Counter[str] = Counter()
+                    zero_optimizers(muon, adamw)
 
-                for micro_idx, index in enumerate(window):
-                    is_last_micro = micro_idx == k_window - 1
-                    sync_ctx = (
-                        forward_model.no_sync()
-                        if (isinstance(forward_model, DDP) and not is_last_micro)
-                        else nullcontext()
-                    )
-                    path = records[index]
-                    frames, commands, telemetry = _load_exposure_inputs(
-                        path,
-                        pupil,
-                        names,
-                        cfg.modes,
-                        cadence_s,
-                        command_delay_steps,
-                        device,
-                    )
-                    if command_mode == "zero":
-                        commands = torch.zeros_like(commands)
-
-                    step_seed = (
-                        seed
-                        + epoch * (steps_per_epoch * world_size)
-                        + (window_start + micro_idx) * world_size
-                        + rank
-                    )
-                    query_gen = torch.Generator(device="cpu").manual_seed(step_seed)
-                    target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
-                        path,
-                        pupil,
-                        mode="train",
-                        num_fields=16,
-                        generator=query_gen,
-                        device=device,
-                        frames_expected=frames.shape[1],
-                    )
-                    with sync_ctx:
-                        with _sdpa_backend_context(device), torch.autocast(
-                            device.type,
-                            dtype=torch.bfloat16,
-                            enabled=use_bf16,
-                        ):
-                            outputs = forward_model(frames, commands, queries, telemetry=telemetry)
-                        loss_phase, loss_shape, loss_flux = supervised_losses(
-                            outputs,
-                            target_phase,
-                            target_stamps,
-                            base_model.pupil,
-                            phase_rms=phase_rms,
-                            shape_loss=psf_shape_loss,  # type: ignore[arg-type]
+                    for micro_idx in range(k_window):
+                        is_last_micro = micro_idx == k_window - 1
+                        sync_ctx = (
+                            forward_model.no_sync()
+                            if (isinstance(forward_model, DDP) and not is_last_micro)
+                            else nullcontext()
                         )
-                        micro_loss = (
-                            phase_weight * loss_phase
-                            + shape_weight * loss_shape
-                            + flux_weight * loss_flux
-                        )
-                        if consistency_weight > 0.0:
-                            loss_cons = base_model.on_axis_consistency(
-                                outputs, queries, detach_propagated=True
+                        batch_item = next(loader_iter)
+                        frames = batch_item["frames"].to(device, non_blocking=nb)
+                        commands = batch_item["commands"].to(device, non_blocking=nb)
+                        telemetry = _move_telemetry_to_device(batch_item["telemetry"], device)
+                        target_phase = batch_item["target_phase"].to(device, non_blocking=nb)
+                        queries = batch_item["queries"].to(device, non_blocking=nb)
+                        target_stamps = batch_item["target_stamps"].to(device, non_blocking=nb)
+                        with sync_ctx:
+                            with _sdpa_backend_context(device), torch.autocast(
+                                device.type,
+                                dtype=torch.bfloat16,
+                                enabled=use_bf16,
+                            ):
+                                outputs = forward_model(frames, commands, queries, telemetry=telemetry)
+                            loss_phase, loss_shape, loss_flux = supervised_losses(
+                                outputs,
+                                target_phase,
+                                target_stamps,
+                                base_model.pupil,
+                                phase_rms=phase_rms,
+                                shape_loss=psf_shape_loss,  # type: ignore[arg-type]
                             )
-                            micro_loss = micro_loss + consistency_weight * loss_cons
-                            cons_f = float(loss_cons.item())
-                            totals["consistency"] += cons_f
-                            counts["consistency"] += 1
-                            window_totals["consistency"] += cons_f
-                            window_counts["consistency"] += 1
-                        (micro_loss / float(k_window)).backward()
+                            micro_loss = (
+                                phase_weight * loss_phase
+                                + shape_weight * loss_shape
+                                + flux_weight * loss_flux
+                            )
+                            if consistency_weight > 0.0:
+                                loss_cons = base_model.on_axis_consistency(
+                                    outputs, queries, detach_propagated=True
+                                )
+                                micro_loss = micro_loss + consistency_weight * loss_cons
+                                cons_f = float(loss_cons.item())
+                                totals["consistency"] += cons_f
+                                counts["consistency"] += 1
+                                window_totals["consistency"] += cons_f
+                                window_counts["consistency"] += 1
+                            (micro_loss / float(k_window)).backward()
 
-                    lp_f = float(loss_phase.item())
-                    ls_f = float(loss_shape.item())
-                    lf_f = float(loss_flux.item())
-                    totals["phase"] += lp_f
-                    totals["shape"] += ls_f
-                    totals["flux"] += lf_f
-                    window_totals["phase"] += lp_f
-                    window_totals["shape"] += ls_f
-                    window_totals["flux"] += lf_f
-                    for k in ("phase", "shape", "flux"):
-                        counts[k] += 1
-                        window_counts[k] += 1
+                        lp_f = float(loss_phase.item())
+                        ls_f = float(loss_shape.item())
+                        lf_f = float(loss_flux.item())
+                        totals["phase"] += lp_f
+                        totals["shape"] += ls_f
+                        totals["flux"] += lf_f
+                        window_totals["phase"] += lp_f
+                        window_totals["shape"] += ls_f
+                        window_totals["flux"] += lf_f
+                        for k in ("phase", "shape", "flux"):
+                            counts[k] += 1
+                            window_counts[k] += 1
 
-                step_s = global_step
-                last_lr = psfr_schedule_lr(
-                    step_s,
-                    total_updates,
-                    lr=lr,
-                    schedule=schedule_mode,
-                    warmup_fraction=warmup_fraction,
-                    cooldown_fraction=cooldown_fraction,
-                    min_lr_ratio=min_lr_ratio,
-                    warn_on_cosine=False,
-                )
-                set_all_lrs(last_lr, muon, adamw)
-                if encoder_frozen:
-                    freeze_encoder_for_step(base_model)
-                last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
-                    muon,
-                    adamw,
-                    max_norm=clip_grad,
-                )
-                muon.step()
-                adamw.step()
-                global_step = step_s + 1
+                    step_s = global_step
+                    last_lr = psfr_schedule_lr(
+                        step_s,
+                        total_updates,
+                        lr=lr,
+                        schedule=schedule_mode,
+                        warmup_fraction=warmup_fraction,
+                        cooldown_fraction=cooldown_fraction,
+                        min_lr_ratio=min_lr_ratio,
+                        warn_on_cosine=False,
+                    )
+                    set_all_lrs(last_lr, muon, adamw)
+                    if encoder_frozen:
+                        freeze_encoder_for_step(base_model)
+                    last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(
+                        muon,
+                        adamw,
+                        max_norm=clip_grad,
+                    )
+                    muon.step()
+                    adamw.step()
+                    global_step = step_s + 1
 
-                step_phase = _step_schedule_phase(step_s, warmup_steps, cooldown_start, schedule_mode)
-                if main_process:
-                    update_rec: dict[str, Any] = {
-                        "global_step": step_s,
-                        "epoch": epoch + 1,
-                        "lr": float(last_lr),
-                        "schedule_phase": step_phase,
-                        "encoder_frozen": bool(encoder_frozen),
-                        "psf_shape_loss": psf_shape_loss,
-                        "consistency_weight": float(consistency_weight),
-                        "muon_grad_norm": float(last_muon_norm),
-                        "adamw_grad_norm": float(last_adamw_norm),
-                        "train_losses": {
-                            k: float(window_totals[k] / window_counts[k])
-                            for k in train_keys
-                            if window_counts[k] > 0
-                        },
-                    }
-                    if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
-                        update_rec["layerscale_rms"] = compute_layerscale_rms(base_model)
-                    if is_epoch_last_window:
-                        pending_epoch_rec = update_rec
-                    else:
-                        _append_history_line(history_path, update_rec)
-
-                if probes_active and step_s in probe_step_set:
+                    step_phase = _step_schedule_phase(step_s, warmup_steps, cooldown_start, schedule_mode)
                     if main_process:
-                        assert probe_supervised_dir is not None
-                        probe_payload = _capture_supervised_probe(
-                            base_model,
-                            probe_supervised_dir,
-                            pupil,
-                            names,
-                            cfg.modes,
-                            cadence_s=cadence_s,
-                            command_delay_steps=command_delay_steps,
-                            command_mode=command_mode,
-                            step_idx=step_s,
-                            epoch_one_based=epoch + 1,
-                            lr=last_lr,
-                            schedule_phase=step_phase,
-                            device=device,
-                        )
-                        _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
-                    if distributed:
-                        dist.barrier()
+                        update_rec: dict[str, Any] = {
+                            "global_step": step_s,
+                            "epoch": epoch + 1,
+                            "lr": float(last_lr),
+                            "schedule_phase": step_phase,
+                            "encoder_frozen": bool(encoder_frozen),
+                            "psf_shape_loss": psf_shape_loss,
+                            "consistency_weight": float(consistency_weight),
+                            "muon_grad_norm": float(last_muon_norm),
+                            "adamw_grad_norm": float(last_adamw_norm),
+                            "train_losses": {
+                                k: float(window_totals[k] / window_counts[k])
+                                for k in train_keys
+                                if window_counts[k] > 0
+                            },
+                        }
+                        if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
+                            update_rec["layerscale_rms"] = compute_layerscale_rms(base_model)
+                        if is_epoch_last_window:
+                            pending_epoch_rec = update_rec
+                        else:
+                            _append_history_line(history_path, update_rec)
+
+                    if probes_active and step_s in probe_step_set:
+                        if main_process:
+                            assert probe_supervised_dir is not None
+                            probe_payload = _capture_supervised_probe(
+                                base_model,
+                                probe_supervised_dir,
+                                pupil,
+                                names,
+                                cfg.modes,
+                                cadence_s=cadence_s,
+                                command_delay_steps=command_delay_steps,
+                                command_mode=command_mode,
+                                step_idx=step_s,
+                                epoch_one_based=epoch + 1,
+                                lr=last_lr,
+                                schedule_phase=step_phase,
+                                device=device,
+                            )
+                            _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
+                        if distributed:
+                            dist.barrier()
+            finally:
+                del loader_iter, epoch_loader
 
             reduced_train = _reduce_source_counters(totals, counts, train_keys, device, distributed)
 

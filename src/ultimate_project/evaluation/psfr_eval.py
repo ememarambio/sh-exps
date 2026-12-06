@@ -18,6 +18,7 @@ from ultimate_project.data.specula import (
     batch_tensor,
     coerce_exposure_ref,
     exposure_bands_nm,
+    exposure_campaign,
     exposure_field_catalog,
     exposure_frames,
     exposure_meta,
@@ -788,6 +789,7 @@ def _build_stratified_psf_report(
     metrics_cube: dict[str, np.ndarray],
     zone_masks_1d: dict[str, np.ndarray],
     run_ids: list[str],
+    campaigns: list[str] | None = None,
     phase_per_exp: list[dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     n_exp, n_fields, _ = metrics_cube["hellinger"].shape
@@ -865,6 +867,40 @@ def _build_stratified_psf_report(
         dispersion["phase_rms_rad_mean"] = float(np.mean(run_phase_rms))
         dispersion["phase_rms_rad_std"] = float(np.std(run_phase_rms))
 
+    camp_list = campaigns if campaigns is not None else ["unknown"] * n_exp
+    by_campaign: dict[str, Any] = {}
+    for camp in sorted(set(camp_list)):
+        c_sel = np.array([c == camp for c in camp_list], dtype=bool)
+        c_mask = np.broadcast_to(c_sel[:, None, None], (n_exp, n_fields, 2))
+        c_overall = _summarize_psf_slice(metrics_cube, c_mask)
+        c_bands: dict[str, Any] = {}
+        for b_idx, b_name in enumerate(BAND_NAMES):
+            cb_mask = np.zeros((n_exp, n_fields, 2), dtype=bool)
+            cb_mask[c_sel, :, b_idx] = True
+            c_bands[b_name] = _summarize_psf_slice(metrics_cube, cb_mask)
+        c_zones: dict[str, Any] = {}
+        for z_name in FIELD_ZONES:
+            cz_mask = np.zeros((n_exp, n_fields, 2), dtype=bool)
+            cz_mask[np.ix_(c_sel, zone_masks_1d[z_name], np.arange(2))] = True
+            c_zones[z_name] = _summarize_psf_slice(metrics_cube, cz_mask)
+        c_runs = sorted({run_ids[i] for i, flag in enumerate(c_sel.tolist()) if flag})
+        c_entry: dict[str, Any] = {
+            "num_exposures": int(c_sel.sum()),
+            "num_runs": len(c_runs),
+            "overall": c_overall,
+            "psf_overall": c_overall,
+            "by_band": c_bands,
+            "by_zone": c_zones,
+        }
+        if phase_per_exp is not None:
+            sel_phases_c = [phase_per_exp[i] for i, flag in enumerate(c_sel.tolist()) if flag]
+            c_entry["phase"] = {
+                "phase_rms_rad": float(np.mean([p["phase_rms_rad"] for p in sel_phases_c])),
+                "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in sel_phases_c])),
+                "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in sel_phases_c])),
+            }
+        by_campaign[camp] = c_entry
+
     report: dict[str, Any] = {
         "psf": {
             "overall": overall,
@@ -872,6 +908,7 @@ def _build_stratified_psf_report(
             "by_zone": by_zone,
             "by_band_and_zone": by_band_and_zone,
         },
+        "by_campaign": by_campaign,
         "by_run_id": {
             "runs": runs_summary,
             "dispersion": dispersion,
@@ -1102,11 +1139,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 ).reshape(-1)
                 exp_ref = coerce_exposure_ref(exp_dir)
                 run_id = exposure_run_id(exp_ref) or exp_ref.name
+                campaign = exposure_campaign(exp_ref) or "unknown"
 
                 item: dict[str, Any] = {
                     "exp_idx": exp_idx,
                     "exp_dir": str(exp_dir),
                     "run_id": run_id,
+                    "campaign": campaign,
                     "field_ids": field_ids,
                     "field_xy": field_xy,
                     "bands_nm": bands_nm,
@@ -1250,6 +1289,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
 
         zone_masks_1d = _field_zone_masks(ref_ids, ref_xy)
         run_ids = [str(entry["run_id"]) for entry in ordered]
+        campaigns = [str(entry["campaign"]) for entry in ordered]
         exp_dirs = [str(entry["exp_dir"]) for entry in ordered]
 
         summary: dict[str, Any] = {
@@ -1272,6 +1312,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         npz_payload: dict[str, np.ndarray] = {
             "exposure_dirs": np.asarray(exp_dirs),
             "run_ids": np.asarray(run_ids),
+            "campaigns": np.asarray(campaigns),
             "field_ids": np.asarray(ref_ids, dtype=np.int64),
             "field_xy_arcsec": np.asarray(ref_xy, dtype=np.float32),
             "bands_nm": np.asarray(ordered[0]["bands_nm"], dtype=np.float64),
@@ -1317,10 +1358,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 model_cube,
                 zone_masks_1d,
                 run_ids,
+                campaigns=campaigns,
                 phase_per_exp=phase_list,
             )
             model_report["command_mode"] = command_mode
             summary["model"] = model_report
+            summary["by_campaign"] = model_report["by_campaign"]
 
             npz_payload["phase_rms_rad"] = np.array([p["phase_rms_rad"] for p in phase_list], dtype=np.float64)
             npz_payload["signed_piston_rad"] = np.array([p["signed_piston_rad"] for p in phase_list], dtype=np.float64)
@@ -1340,6 +1383,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 base_cube,
                 zone_masks_1d,
                 run_ids,
+                campaigns=campaigns,
                 phase_per_exp=None,
             )
             for k in npz_export_keys:

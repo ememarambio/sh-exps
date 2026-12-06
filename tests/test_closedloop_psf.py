@@ -2020,10 +2020,12 @@ def test_pretrain_tail_window_scaling_wsd_stable_best_and_mps_bf16(
         ref_m, ref_d, ref_nd = partition_pretrainer_parameters(ref_trainer)
         for p_ref, p_saved in zip(ref_m + ref_d + ref_nd, pre_tail_state["params"], strict=True):  # type: ignore[arg-type]
             p_ref.data.copy_(p_saved)
+        from ultimate_project.data.specula import fold_sample_seed
+
         t_path, t_speed = records_all[tail_exp_idx]
         t_frames = exposure_frames(t_path, pupil.numpy(), 0.002)
         t_dm = batch_tensor(exposure_readings(t_path, [], 702, 4)["dm"][0], "cpu")
-        ref_gen = torch.Generator(device="cpu").manual_seed(19 + 4)
+        ref_gen = torch.Generator(device="cpu").manual_seed(fold_sample_seed(19, 0, tail_exp_idx))
         ref_out = ref_trainer(
             t_frames,
             t_speed,
@@ -5513,6 +5515,268 @@ def test_tar_parity_memmap_headers_fd_safety_and_long_psf_guards(tmp_path: Path)
         )
         bm_tar = json.loads((bundle_tar / "bundle_manifest.json").read_text(encoding="utf-8"))
         assert bm_tar["stacking_summary"]["long_psf_available"] is True
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_num_workers_determinism_val_windows_subsampling_and_campaign_eval(
+    tmp_path: Path, device: str
+) -> None:
+    import json
+    import numpy as np
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.data.specula import (
+        SpeculaPretrainDataset,
+        SpeculaSupervisedDataset,
+        build_specula_dataloader,
+        exposure_pupil,
+        exposure_run_id,
+        read_exposures,
+        read_supervised_exposures,
+        resolve_specula_num_workers,
+        subsample_validation_records,
+    )
+    from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_train
+
+    assert resolve_specula_num_workers(None, "cuda") == 2
+    assert resolve_specula_num_workers(None, "cpu") == 0
+    if device == "mps":
+        assert resolve_specula_num_workers(None, "mps") == 0
+
+    obs_root = tmp_path / "obs_mw"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    # Create 10 reference_profile + 10 intermediate_profile observations (4 windows each -> 2 val runs = 8 val windows!)
+    for k in range(10):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"mw_ref_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.5, 15.0],
+            num_windows=4,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=2100 + k,
+            include_long_exposures=False,
+        )
+        _write_synthetic_specula_obs_tree(
+            obs_root / "intermediate" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"mw_inter_{k}",
+            campaign="intermediate_profile",
+            profile_ids=["good", "moderate"],
+            observation_index=k,
+            zenith_angle_deg=20.0,
+            wind_speed_scale=1.2,
+            wind_speed_m_s=[11.0, 17.5],
+            interpolation_alpha=(k + 1) / 11.0,
+            num_windows=4,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=2200 + k,
+            include_long_exposures=False,
+        )
+
+    idx_dir = tmp_path / "idx_mw"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+
+    val_sup_all = read_supervised_exposures(idx_dir / "val.csv")
+    # 2 validation run_ids (1 reference + 1 intermediate), 4 windows each = 8 windows
+    assert len(val_sup_all) == 8
+
+    # 1. subsample_validation_records edge cases: K=1, K=2, K>=M, None, and missing run_id singletons
+    sub_k1 = subsample_validation_records(val_sup_all, 1)
+    assert len(sub_k1) == 2
+    assert [r.window_index for r in sub_k1] == [0, 0]  # type: ignore[union-attr]
+
+    sub_k2 = subsample_validation_records(val_sup_all, 2)
+    assert len(sub_k2) == 4
+    assert [r.window_index for r in sub_k2] == [0, 3, 0, 3]  # type: ignore[union-attr]
+    assert {exposure_run_id(r) for r in sub_k2} == {exposure_run_id(r) for r in val_sup_all}
+
+    sub_k_ge = subsample_validation_records(val_sup_all, 10)
+    assert len(sub_k_ge) == 8
+    assert subsample_validation_records(val_sup_all, None) == list(val_sup_all)
+
+    no_rid_a = tmp_path / "no_rid_a"
+    no_rid_b = tmp_path / "no_rid_b"
+    no_rid_a.mkdir()
+    no_rid_b.mkdir()
+    assert subsample_validation_records([no_rid_a, no_rid_b], 1) == [no_rid_a, no_rid_b]
+
+    # 2. Direct dataset/loader mask & 32-query draw bitwise parity + FD safety with num_workers=2 (macOS spawn!)
+    train_pre_sub = read_exposures(idx_dir / "train.csv")[:3]
+    train_sup_sub = read_supervised_exposures(idx_dir / "train.csv")[:3]
+    pupil_f32 = exposure_pupil(train_sup_sub[0])
+
+    ds_pre_0 = SpeculaPretrainDataset(
+        train_pre_sub, pupil_f32, ["probe"], 702, seed=31, epoch=2, max_targets=8
+    )
+    ds_pre_2 = SpeculaPretrainDataset(
+        train_pre_sub, pupil_f32, ["probe"], 702, seed=31, epoch=2, max_targets=8
+    )
+    items_pre_0 = list(build_specula_dataloader(ds_pre_0, num_workers=0, device="cpu"))
+    items_pre_2 = list(build_specula_dataloader(ds_pre_2, num_workers=2, device="cpu"))
+    for a, b in zip(items_pre_0, items_pre_2, strict=True):
+        assert a["sample_index"] == b["sample_index"]
+        assert a["step_seed"] == b["step_seed"]
+        torch.testing.assert_close(a["mask"]["visible"], b["mask"]["visible"], rtol=0, atol=0)
+        torch.testing.assert_close(a["mask"]["target_patches"], b["mask"]["target_patches"], rtol=0, atol=0)
+        torch.testing.assert_close(a["mask"]["visible_rows"]["dm"], b["mask"]["visible_rows"]["dm"], rtol=0, atol=0)
+
+    ds_sup_0 = SpeculaSupervisedDataset(train_sup_sub, pupil_f32, ["probe"], 702, seed=31, epoch=2, num_fields=16)
+    ds_sup_2 = SpeculaSupervisedDataset(train_sup_sub, pupil_f32, ["probe"], 702, seed=31, epoch=2, num_fields=16)
+    items_sup_0 = list(build_specula_dataloader(ds_sup_0, num_workers=0, device="cpu"))
+    items_sup_2 = list(build_specula_dataloader(ds_sup_2, num_workers=2, device="cpu"))
+    for a, b in zip(items_sup_0, items_sup_2, strict=True):
+        assert a["queries"].shape == (1, 32, 3)
+        torch.testing.assert_close(a["field_indices"], b["field_indices"], rtol=0, atol=0)
+        torch.testing.assert_close(a["queries"], b["queries"], rtol=0, atol=0)
+        torch.testing.assert_close(a["target_stamps"], b["target_stamps"], rtol=0, atol=0)
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for end-to-end worker parity tests")
+
+    # Write compact 3-row train manifest for fast num_workers=0 vs num_workers=2 training parity on `device`
+    mini_train_csv = idx_dir / "train_mini.csv"
+    train_lines = (idx_dir / "train.csv").read_text(encoding="utf-8").splitlines()
+    mini_train_csv.write_text("\n".join(train_lines[:4]) + "\n", encoding="utf-8")
+
+    # 3. Pretrain --num-workers 0 vs --num-workers 2 update parity + --val-windows-per-obs 2 resume persistence
+    pre_w0 = tmp_path / f"pre_w0_{device}.pt"
+    pre_w2 = tmp_path / f"pre_w2_{device}.pt"
+    base_pre = [
+        "psfr",
+        "pretrain",
+        str(mini_train_csv),
+        "--val-manifest",
+        str(idx_dir / "val.csv"),
+        "--no-probes",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "2",
+        "--seed",
+        "77",
+        "--device",
+        device,
+    ]
+    common_pre = base_pre + ["--val-windows-per-obs", "2", "--epochs", "1"]
+    st_pre_0 = run_psfr_pretrain(parse_args(common_pre + ["--checkpoint", str(pre_w0), "--num-workers", "0"]))
+    st_pre_2 = run_psfr_pretrain(parse_args(common_pre + ["--checkpoint", str(pre_w2), "--num-workers", "2"]))
+    assert st_pre_0["settings"]["val_windows_per_obs"] == 2
+    for k_p in st_pre_0["pretrainer"]:
+        torch.testing.assert_close(
+            st_pre_0["pretrainer"][k_p],
+            st_pre_2["pretrainer"][k_p],
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    # Omitting --val-windows-per-obs on --resume inherits saved 2; conflicting explicit value raises ValueError!
+    if device == "cpu":
+        res_st = run_psfr_pretrain(
+            parse_args(base_pre + ["--checkpoint", str(pre_w0), "--epochs", "2", "--resume", "--num-workers", "0"])
+        )
+        assert res_st["settings"]["val_windows_per_obs"] == 2
+        with pytest.raises(ValueError, match="configuration"):
+            run_psfr_pretrain(
+                parse_args(
+                    base_pre
+                    + ["--checkpoint", str(pre_w0), "--val-windows-per-obs", "3", "--epochs", "3", "--resume"]
+                )
+            )
+
+    # 4. Supervised --num-workers 0 vs --num-workers 2 update parity + psfr eval by_campaign stratification
+    sup_w0 = tmp_path / f"sup_w0_{device}.pt"
+    sup_w2 = tmp_path / f"sup_w2_{device}.pt"
+    common_sup = [
+        "psfr",
+        "train",
+        str(mini_train_csv),
+        "--val-manifest",
+        str(idx_dir / "val.csv"),
+        "--val-windows-per-obs",
+        "2",
+        "--no-probes",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "2",
+        "--epochs",
+        "1",
+        "--seed",
+        "83",
+        "--device",
+        device,
+    ]
+    st_sup_0 = run_psfr_train(parse_args(common_sup + ["--checkpoint", str(sup_w0), "--num-workers", "0"]))
+    st_sup_2 = run_psfr_train(parse_args(common_sup + ["--checkpoint", str(sup_w2), "--num-workers", "2"]))
+    assert st_sup_0["settings"]["val_windows_per_obs"] == 2
+    for k_m in st_sup_0["model"]:
+        torch.testing.assert_close(
+            st_sup_0["model"][k_m],
+            st_sup_2["model"][k_m],
+            rtol=1e-6,
+            atol=1e-6,
+        )
+
+    eval_out = tmp_path / f"eval_camp_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(idx_dir / "val.csv"),
+                "--checkpoint",
+                str(sup_w0),
+                "--train-manifest",
+                str(mini_train_csv),
+                "--output-dir",
+                str(eval_out),
+                "--device",
+                device,
+            ]
+        )
+        == 0
+    )
+    summary = json.loads((eval_out / "summary.json").read_text(encoding="utf-8"))
+    for section in ("model", "baseline"):
+        by_camp = summary[section]["by_campaign"]
+        assert set(by_camp) == {"reference_profile", "intermediate_profile"}
+        for camp_name in ("reference_profile", "intermediate_profile"):
+            assert by_camp[camp_name]["num_exposures"] == 4
+            assert by_camp[camp_name]["num_runs"] == 1
+            assert set(by_camp[camp_name]["by_band"]) == {"J", "K"}
+            assert math.isfinite(by_camp[camp_name]["psf_overall"]["hellinger"])
+    assert math.isfinite(summary["model"]["by_campaign"]["reference_profile"]["phase"]["phase_rms_rad"])
+    assert math.isfinite(summary["model"]["by_campaign"]["intermediate_profile"]["phase"]["phase_rms_rad"])
+
 
 
 
