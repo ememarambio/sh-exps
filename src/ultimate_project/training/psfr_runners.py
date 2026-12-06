@@ -298,6 +298,18 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         raise ValueError("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
 
     lr = float(getattr(args, "lr", 2e-4))
+    raw_beta1 = getattr(args, "beta1", 0.9)
+    raw_muon_momentum = getattr(args, "muon_momentum", 0.95)
+    if isinstance(raw_beta1, bool) or not math.isfinite(float(raw_beta1)) or not (0.0 < float(raw_beta1) < 1.0):
+        raise ValueError("beta1 must be in (0, 1)")
+    if (
+        isinstance(raw_muon_momentum, bool)
+        or not math.isfinite(float(raw_muon_momentum))
+        or not (0.0 < float(raw_muon_momentum) < 1.0)
+    ):
+        raise ValueError("muon-momentum must be in (0, 1)")
+    beta1 = float(raw_beta1)
+    muon_momentum = float(raw_muon_momentum)
     weight_decay = float(getattr(args, "weight_decay", 0.05))
     clip_grad = float(getattr(args, "clip_grad", 1.0))
     raw_grad_accum = getattr(args, "grad_accum", None)
@@ -495,6 +507,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             muon, adamw = build_pretrainer_optimizers(
                 base_trainer,
                 lr=lr,
+                momentum=muon_momentum,
+                betas=(beta1, 0.95),
                 weight_decay=weight_decay,
             )
             settings = dict(
@@ -525,6 +539,22 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                 schedule=schedule_mode,
                 warmup_fraction=warmup_fraction,
                 cooldown_fraction=cooldown_fraction,
+            )
+            current_pretrain_schedule = dict(
+                mode=schedule_mode,
+                lr=lr,
+                beta1=beta1,
+                muon_momentum=muon_momentum,
+                weight_decay=weight_decay,
+                clip_grad=clip_grad,
+                grad_accum=grad_accum,
+                updates_per_epoch=updates_per_epoch,
+                effective_batch=grad_accum * world_size,
+                warmup_fraction=warmup_fraction,
+                cooldown_fraction=cooldown_fraction,
+                min_lr_ratio=min_lr_ratio,
+                max_steps=max_steps,
+                total_updates=total_updates,
             )
 
             stable_path = companion_checkpoint_path(checkpoint_path, "stable")
@@ -564,28 +594,67 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                         "Checkpoint 'adamw' state must contain 2 parameter groups (decay and no_decay); "
                         "legacy single-group AdamW pretraining checkpoints are incompatible"
                     )
-                base_trainer.load_state_dict(saved["pretrainer"])
-                muon.load_state_dict(saved_opts["muon"])
-                adamw.load_state_dict(adamw_state)
-                optimizer_to_device(muon, device)
-                optimizer_to_device(adamw, device)
+                saved_pre_sched = saved.get("schedule")
+                saved_upe = (
+                    int(saved_pre_sched.get("updates_per_epoch", updates_per_epoch))
+                    if isinstance(saved_pre_sched, dict)
+                    else updates_per_epoch
+                )
                 start_epoch = int(saved["epoch"])
-                global_step = int(saved.get("global_step", start_epoch * updates_per_epoch))
+                global_step = int(saved.get("global_step", start_epoch * saved_upe))
+                raw_cursor = saved.get("window_cursor")
+                if raw_cursor is not None:
+                    start_window_cursor = int(raw_cursor)
+                elif global_step > start_epoch * saved_upe:
+                    completed_in_epoch = global_step - start_epoch * saved_upe
+                    saved_ga = (
+                        int(saved_pre_sched.get("grad_accum", grad_accum))
+                        if isinstance(saved_pre_sched, dict)
+                        else grad_accum
+                    )
+                    start_window_cursor = (
+                        completed_in_epoch * saved_ga
+                        if 0 < completed_in_epoch < saved_upe
+                        else 0
+                    )
+                if isinstance(saved_pre_sched, dict):
+                    cmp_pre_sched = dict(saved_pre_sched)
+                    cmp_pre_sched.setdefault("beta1", 0.9)
+                    cmp_pre_sched.setdefault("muon_momentum", 0.95)
+                    saved_ga_def = int(cmp_pre_sched.get("grad_accum", grad_accum))
+                    cmp_pre_sched.setdefault("updates_per_epoch", math.ceil(len(records) / saved_ga_def))
+                    cmp_pre_sched.setdefault("effective_batch", saved_ga_def)
+                    cmp_pre_sched.setdefault("max_steps", None)
+                    non_horizon_saved = {
+                        k: v for k, v in cmp_pre_sched.items() if k not in ("total_updates", "max_steps")
+                    }
+                    non_horizon_curr = {
+                        k: v
+                        for k, v in current_pretrain_schedule.items()
+                        if k not in ("total_updates", "max_steps")
+                    }
+                    if non_horizon_saved != non_horizon_curr:
+                        raise ValueError(
+                            "Checkpoint schedule, learning rate, beta1/muon_momentum, grad_accum, or world_size "
+                            "differs from requested --resume configuration"
+                        )
+                    if start_window_cursor > 0 and cmp_pre_sched != current_pretrain_schedule:
+                        raise ValueError(
+                            "Mid-epoch pretrain --resume cannot change --epochs or --max-steps (total_updates); "
+                            "finish the active epoch first"
+                        )
+                if start_window_cursor < 0 or (start_window_cursor > 0 and start_window_cursor >= steps_per_epoch):
+                    raise ValueError("Invalid checkpoint window_cursor for requested training split")
                 if start_epoch >= effective_epochs or global_step >= total_updates:
                     raise ValueError(
                         f"Checkpoint {checkpoint_path} is already at epoch={start_epoch} (global_step={global_step}); "
                         f"specify a larger --epochs or --max-steps"
                     )
-                raw_cursor = saved.get("window_cursor")
-                if raw_cursor is not None:
-                    start_window_cursor = int(raw_cursor)
-                elif global_step > start_epoch * updates_per_epoch:
-                    completed_in_epoch = global_step - start_epoch * updates_per_epoch
-                    start_window_cursor = (
-                        completed_in_epoch * grad_accum
-                        if 0 < completed_in_epoch < updates_per_epoch
-                        else 0
-                    )
+                base_trainer.load_state_dict(saved["pretrainer"])
+                muon.load_state_dict(saved_opts["muon"])
+                adamw.load_state_dict(adamw_state)
+                optimizer_to_device(muon, device)
+                optimizer_to_device(adamw, device)
                 if start_window_cursor > 0 and main_process:
                     resume_epoch_totals = {
                         str(k): float(v) for k, v in dict(saved.get("epoch_train_totals", {})).items()
@@ -617,6 +686,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     resume=bool(args.resume),
                     branch_path=None,
                     probes_active=probes_active,
+                    incomplete_epoch_one_based=(start_epoch + 1 if start_window_cursor > 0 else None),
                 )
             if distributed:
                 dist.barrier()
@@ -645,18 +715,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     saved_stable=saved_stable,
                     epoch_train_totals=running_totals,
                     epoch_train_counts=running_counts,
-                    schedule=dict(
-                        mode=schedule_mode,
-                        lr=lr,
-                        weight_decay=weight_decay,
-                        clip_grad=clip_grad,
-                        grad_accum=grad_accum,
-                        warmup_fraction=warmup_fraction,
-                        cooldown_fraction=cooldown_fraction,
-                        min_lr_ratio=min_lr_ratio,
-                        max_steps=max_steps,
-                        total_updates=total_updates,
-                    ),
+                    schedule=dict(current_pretrain_schedule),
                     settings=settings,
                     pretrainer=base_trainer.state_dict(),
                     encoder=base_trainer.encoder.state_dict(),
@@ -943,7 +1002,10 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     val_summary = f" | val MSE: {val_parts} (mean={mean_val_loss:.6g})"
 
                 if main_process and pending_epoch_rec is not None:
-                    pending_epoch_rec["epoch_end"] = True
+                    if closing_next_cursor == 0:
+                        pending_epoch_rec["epoch_end"] = True
+                    else:
+                        pending_epoch_rec["horizon_end"] = True
                     pending_epoch_rec["train_epoch_losses"] = {
                         name: float(loss_sum / cnt)
                         for name, (loss_sum, cnt) in sorted(reduced_train.items())
@@ -1082,6 +1144,8 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
 def _branch_compatible_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
     """Extract schedule invariants that must match when branching from a checkpoint."""
     comparable = dict(schedule)
+    comparable.setdefault("beta1", 0.9)
+    comparable.setdefault("muon_momentum", 0.95)
     for key in ("total_updates", "max_steps", "freeze_encoder_epochs", "grad_accum"):
         comparable.pop(key, None)
     return comparable
@@ -1206,6 +1270,22 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
         raise ValueError("At least one loss weight must be positive")
 
     lr = float(getattr(args, "lr", 2e-4))
+    raw_sup_beta1 = getattr(args, "beta1", 0.9)
+    raw_sup_muon_momentum = getattr(args, "muon_momentum", 0.95)
+    if (
+        isinstance(raw_sup_beta1, bool)
+        or not math.isfinite(float(raw_sup_beta1))
+        or not (0.0 < float(raw_sup_beta1) < 1.0)
+    ):
+        raise ValueError("beta1 must be in (0, 1)")
+    if (
+        isinstance(raw_sup_muon_momentum, bool)
+        or not math.isfinite(float(raw_sup_muon_momentum))
+        or not (0.0 < float(raw_sup_muon_momentum) < 1.0)
+    ):
+        raise ValueError("muon-momentum must be in (0, 1)")
+    beta1 = float(raw_sup_beta1)
+    muon_momentum = float(raw_sup_muon_momentum)
     encoder_lr_scale = float(getattr(args, "encoder_lr_scale", 1.0))
     if (
         isinstance(getattr(args, "encoder_lr_scale", 1.0), bool)
@@ -1522,6 +1602,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             muon, adamw = build_exposure_optimizers(
                 base_model,
                 lr=lr,
+                momentum=muon_momentum,
+                betas=(beta1, 0.95),
                 weight_decay=weight_decay,
                 encoder_lr_scale=encoder_lr_scale,
             )
@@ -1543,6 +1625,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             current_schedule = dict(
                 mode=schedule_mode,
                 lr=lr,
+                beta1=beta1,
+                muon_momentum=muon_momentum,
                 encoder_lr_scale=encoder_lr_scale,
                 freeze_encoder_epochs=freeze_encoder_epochs,
                 weight_decay=weight_decay,
@@ -1603,6 +1687,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                         raise ValueError("Checkpoint and requested supervised training configuration differ")
                     cmp_saved_sched = dict(saved_schedule)
                     cmp_saved_sched.setdefault("max_steps", None)
+                    cmp_saved_sched.setdefault("beta1", 0.9)
+                    cmp_saved_sched.setdefault("muon_momentum", 0.95)
                     if cmp_saved_sched != current_schedule:
                         raise ValueError(
                             "Checkpoint schedule, learning rate, grad_accum, or total_updates differs from "
@@ -1667,14 +1753,16 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                         if 0 < completed_in_epoch < updates_per_epoch
                         else 0
                     )
+                if start_window_cursor < 0 or (start_window_cursor > 0 and start_window_cursor >= steps_per_epoch):
+                    raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                if start_window_cursor > 0 and main_process:
+                    resume_epoch_totals = {
+                        str(k): float(v) for k, v in dict(saved.get("epoch_train_totals", {})).items()
+                    }
+                    resume_epoch_counts = {
+                        str(k): int(v) for k, v in dict(saved.get("epoch_train_counts", {})).items()
+                    }
                 if resume:
-                    if start_window_cursor > 0 and main_process:
-                        resume_epoch_totals = {
-                            str(k): float(v) for k, v in dict(saved.get("epoch_train_totals", {})).items()
-                        }
-                        resume_epoch_counts = {
-                            str(k): int(v) for k, v in dict(saved.get("epoch_train_counts", {})).items()
-                        }
                     best_val_loss = float(saved.get("best_val_loss", math.inf))
                     saved_stable = bool(saved.get("saved_stable", False)) and (global_step >= cooldown_start)
                 else:
@@ -1700,6 +1788,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     resume=resume,
                     branch_path=branch_path,
                     probes_active=probes_active,
+                    incomplete_epoch_one_based=(start_epoch + 1 if start_window_cursor > 0 else None),
                 )
             if distributed:
                 dist.barrier()
@@ -2025,7 +2114,10 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     val_summary = f" | val V_ref={v_ref:.6g} ({val_parts})"
 
                 if main_process and pending_epoch_rec is not None:
-                    pending_epoch_rec["epoch_end"] = True
+                    if closing_next_cursor == 0:
+                        pending_epoch_rec["epoch_end"] = True
+                    else:
+                        pending_epoch_rec["horizon_end"] = True
                     pending_epoch_rec["train_epoch_losses"] = {
                         name: float(loss_sum / cnt)
                         for name, (loss_sum, cnt) in sorted(reduced_train.items())

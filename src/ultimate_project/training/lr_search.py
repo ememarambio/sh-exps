@@ -28,6 +28,7 @@ from ultimate_project.training.schedules import (
     exp_lr,
     linear_warmup_lr,
     resolve_qr_lr_bounds,
+    sobol_sample_adamw,
     suggest_lr_window,
 )
 from ultimate_project.training.trainer import (
@@ -41,50 +42,6 @@ from ultimate_project.training.trainer import (
     evaluate_validation,
     forward_dl_model,
 )
-
-
-def sobol_sample_adamw(
-    draws: int,
-    lr_low: float,
-    lr_high: float,
-    beta1_low: float,
-    beta1_high: float,
-    weight_decay_low: float,
-    weight_decay_high: float,
-    seed: int,
-) -> list[dict[str, float | int]]:
-    """Sample ``draws`` points from a 3D scrambled Sobol sequence over log-hyperparameters."""
-    assert draws > 0
-    assert 0.0 < lr_low <= lr_high
-    assert 0.0 < beta1_low < beta1_high < 1.0
-    assert 0.0 < weight_decay_low <= weight_decay_high
-
-    engine = torch.quasirandom.SobolEngine(dimension=3, scramble=True, seed=int(seed))
-    pts = engine.draw(draws).cpu().numpy()
-
-    log_lr_low = math.log(lr_low)
-    log_lr_high = math.log(lr_high)
-    log_om_low = math.log(1.0 - beta1_high)
-    log_om_high = math.log(1.0 - beta1_low)
-    log_wd_low = math.log(weight_decay_low)
-    log_wd_high = math.log(weight_decay_high)
-
-    configs: list[dict[str, float | int]] = []
-    for trial_idx, (u_lr, u_b1, u_wd) in enumerate(pts):
-        lr = math.exp(log_lr_low + float(u_lr) * (log_lr_high - log_lr_low))
-        one_minus_beta1 = math.exp(log_om_low + float(u_b1) * (log_om_high - log_om_low))
-        beta1 = 1.0 - one_minus_beta1
-        weight_decay = math.exp(log_wd_low + float(u_wd) * (log_wd_high - log_wd_low))
-
-        configs.append(
-            {
-                "trial": trial_idx,
-                "lr": lr,
-                "beta1": beta1,
-                "weight_decay": weight_decay,
-            }
-        )
-    return configs
 
 
 def run_lr_range_test(

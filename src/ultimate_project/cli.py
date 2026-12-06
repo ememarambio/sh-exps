@@ -357,6 +357,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
     pretrain.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
     pretrain.add_argument(
+        "--beta1",
+        type=float,
+        default=0.9,
+        help="AdamW first-moment exponential decay rate in betas=(beta1, 0.95) (default: 0.9).",
+    )
+    pretrain.add_argument(
+        "--muon-momentum",
+        type=float,
+        default=0.95,
+        help="Muon Nesterov momentum factor (default: 0.95).",
+    )
+    pretrain.add_argument(
         "--weight-decay",
         type=float,
         default=0.05,
@@ -551,6 +563,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     psfr_train.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
     psfr_train.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
+    psfr_train.add_argument(
+        "--beta1",
+        type=float,
+        default=0.9,
+        help="AdamW first-moment exponential decay rate in betas=(beta1, 0.95) (default: 0.9).",
+    )
+    psfr_train.add_argument(
+        "--muon-momentum",
+        type=float,
+        default=0.95,
+        help="Muon Nesterov momentum factor (default: 0.95).",
+    )
     psfr_train.add_argument(
         "--weight-decay",
         type=float,
@@ -751,6 +775,240 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Use one CUDA GPU for full 100-frame exposures.",
     )
     mode.add_argument("--mps-bf16", action="store_true", help="Profile on Apple MPS using bfloat16 autocast.")
+
+    def _add_psfr_sweep_common_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument(
+            "--objective",
+            choices=("supervised", "pretrain"),
+            default="supervised",
+            help="Closed-loop sweep objective: supervised (default) or pretrain.",
+        )
+        sp.add_argument(
+            "--outdir",
+            "--output-dir",
+            dest="outdir",
+            type=Path,
+            default=Path("psfr_sweep"),
+            help="Output directory for sweep CSV/JSON artifacts (default: psfr_sweep).",
+        )
+        sp.add_argument(
+            "--pretrained-encoder",
+            type=Path,
+            default=None,
+            help="Optional pretrain checkpoint path initializing model.encoder in supervised sweeps.",
+        )
+        sp.add_argument(
+            "--encoder-attention",
+            choices=("interleaved", "omega"),
+            default="interleaved",
+            help="Cross-frame attention schedule (default: interleaved).",
+        )
+        sp.add_argument(
+            "--command-mode",
+            choices=COMMAND_MODE_CHOICES,
+            default="real",
+            help="Applied DM command input mode for supervised sweeps (default: real).",
+        )
+        sp.add_argument(
+            "--no-psf-commands",
+            dest="psf_use_commands",
+            action="store_false",
+            default=True,
+            help="Omit direct per-frame DM command cross-attention keys from FieldPSFDecoder.",
+        )
+        sp.add_argument("--cadence-s", type=float, default=0.002, help="Frame cadence in seconds (default: 0.002).")
+        sp.add_argument(
+            "--command-delay-steps",
+            type=int,
+            default=1,
+            help="Expected applied DM command lag relative to SHWFS timestamps in steps (default: 1).",
+        )
+        sp.add_argument(
+            "--subaperture-pitch-m",
+            type=float,
+            default=SUBARU_DIAMETER_M / 32.0,
+            help="Projected subaperture pitch in metres for pretrain objective (default: D / 32).",
+        )
+        sp.add_argument("--max-wind-mps", type=float, default=None, help="Fallback max wind speed for pretrain rows.")
+        sp.add_argument("--mask-fraction", type=float, default=0.75, help="MultiMAE token mask fraction (default: 0.75).")
+        sp.add_argument("--source-dropout", type=float, default=0.15, help="MultiMAE whole-source dropout (default: 0.15).")
+        sp.add_argument("--max-targets", type=int, default=256, help="Maximum MultiMAE spot targets (default: 256).")
+        sp.add_argument(
+            "--telemetry-source",
+            action="append",
+            default=[],
+            metavar="NAME",
+            help="Optional vector source stored as NAME.npz per exposure (repeatable).",
+        )
+        sp.add_argument("--dim", type=int, help="Encoder hidden dimension.")
+        sp.add_argument("--decoder-dim", type=int, help="Optional cross-attention decoder hidden dimension.")
+        sp.add_argument("--heads", type=int, help="Attention head count.")
+        sp.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+        sp.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
+        sp.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
+        sp.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
+        sp.add_argument(
+            "--encoder-lr-scale",
+            type=float,
+            default=1.0,
+            help="Multiplicative learning-rate scale for model.encoder in supervised sweeps (default: 1.0).",
+        )
+        sp.add_argument(
+            "--freeze-encoder-epochs",
+            type=int,
+            default=0,
+            help="Initial sweep passes with DDP-safe frozen encoder weights (default: 0).",
+        )
+        sp.add_argument("--phase-weight", type=float, default=1.0, help="Supervised phase MSE weight (default: 1.0).")
+        sp.add_argument("--shape-weight", type=float, default=1.0, help="Supervised PSF shape weight (default: 1.0).")
+        sp.add_argument("--flux-weight", type=float, default=1.0, help="Supervised PSF flux weight (default: 1.0).")
+        sp.add_argument(
+            "--psf-shape-loss",
+            choices=PSF_SHAPE_LOSS_CHOICES,
+            default="hellinger",
+            help="Unit-flux PSF shape loss objective (default: hellinger).",
+        )
+        sp.add_argument("--consistency-weight", type=float, default=0.0, help="Optical consistency weight (default: 0.0).")
+        sp.add_argument("--val-queries", type=str, default="64", help="Validation field count or 'all' (default: 64).")
+        sp.add_argument("--query-chunk", type=int, default=256, help="Validation query chunk size (default: 256).")
+        sp.add_argument(
+            "--val-windows-per-obs",
+            type=int,
+            default=None,
+            help="Optional deterministic evenly spaced validation windows per run_id.",
+        )
+        sp.add_argument(
+            "--grad-accum",
+            type=int,
+            default=None,
+            help="Microsteps per optimizer update per rank (default: ceil(16 / world_size)).",
+        )
+        sp.add_argument(
+            "--clip-grad",
+            type=float,
+            default=1.0,
+            help="Independent per-pool gradient norm clip bound (default: 1.0).",
+        )
+        sp.add_argument(
+            "--num-workers",
+            type=int,
+            default=None,
+            help="DataLoader worker processes (default: 2 on CUDA, 0 on CPU/MPS).",
+        )
+        sp.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+        sp.add_argument("--device", default="auto", help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).")
+
+    psfr_lr_range = psfr_sub.add_parser(
+        "lr-range",
+        help="Run closed-loop exponential LR-range finder for supervised or MultiMAE pretrain objectives.",
+    )
+    psfr_lr_range.add_argument("manifest", type=Path, help="CSV manifest listing training SPECULA exposures.")
+    psfr_lr_range.add_argument(
+        "--val-manifest",
+        type=Path,
+        default=None,
+        help="Optional held-out CSV manifest for periodic validation during LR-range sweep.",
+    )
+    _add_psfr_sweep_common_args(psfr_lr_range)
+    psfr_lr_range.add_argument("--lr-min", type=float, default=1e-6, help="Minimum sweep LR (default: 1e-6).")
+    psfr_lr_range.add_argument("--lr-max", type=float, default=3e-2, help="Maximum sweep LR (default: 3e-2).")
+    psfr_lr_range.add_argument("--lr-test-steps", type=int, default=200, help="Number of LR-range updates (default: 200).")
+    psfr_lr_range.add_argument("--lr-beta", type=float, default=0.98, help="EMA smoothing factor (default: 0.98).")
+    psfr_lr_range.add_argument("--diverge-factor", type=float, default=4.0, help="Early-stop divergence factor (default: 4.0).")
+    psfr_lr_range.add_argument("--val-every", type=int, default=0, help="Validate every N steps when > 0 (default: 0).")
+    psfr_lr_range.add_argument("--weight-decay", type=float, default=0.05, help="Decoupled weight decay (default: 0.05).")
+    psfr_lr_range.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1 in betas=(beta1, 0.95) (default: 0.9).")
+    psfr_lr_range.add_argument("--muon-momentum", type=float, default=0.95, help="Muon momentum (default: 0.95).")
+    psfr_lr_range.add_argument(
+        "--lr-log-csv",
+        type=str,
+        default="psfr_lr_range.csv",
+        help="Step CSV filename under outdir (default: psfr_lr_range.csv).",
+    )
+    psfr_lr_range.add_argument(
+        "--lr-suggestion-json",
+        type=str,
+        default="psfr_lr_suggestion.json",
+        help="Suggested [lr_low, lr_high] JSON filename under outdir (default: psfr_lr_suggestion.json).",
+    )
+
+    psfr_sobol = psfr_sub.add_parser(
+        "sobol-sweep",
+        help="Run closed-loop 3D scrambled Sobol (lr, beta1, weight_decay) trials (Slurm-array friendly).",
+    )
+    psfr_sobol.add_argument(
+        "manifest",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="CSV manifest listing training SPECULA exposures (required unless --aggregate-only is set).",
+    )
+    psfr_sobol.add_argument(
+        "--val-manifest",
+        type=Path,
+        default=None,
+        help="Held-out validation CSV manifest (required unless --aggregate-only is set).",
+    )
+    _add_psfr_sweep_common_args(psfr_sobol)
+    psfr_sobol.add_argument("--qr-draws", type=int, default=16, help="Number of 3D scrambled Sobol trials (default: 16).")
+    psfr_sobol.add_argument("--sweep-steps", type=int, default=200, help="Optimizer updates per trial (default: 200).")
+    psfr_sobol.add_argument(
+        "--trial-index",
+        type=int,
+        default=None,
+        help="Optional 0-based trial index (e.g. $SLURM_ARRAY_TASK_ID) to run a single Sobol trial atomically.",
+    )
+    psfr_sobol.add_argument(
+        "--aggregate-only",
+        action="store_true",
+        help="Merge existing <outdir>/trials/trial_*.json into psfr_sobol_summary.csv without training.",
+    )
+    psfr_sobol.add_argument("--qr-lr-min", type=float, default=None, help="Optional manual lower LR bound.")
+    psfr_sobol.add_argument("--qr-lr-max", type=float, default=None, help="Optional manual upper LR bound.")
+    psfr_sobol.add_argument(
+        "--lr-suggestion-json",
+        type=Path,
+        default=None,
+        help="Optional path to psfr_lr_suggestion.json (defaults to <outdir>/psfr_lr_suggestion.json).",
+    )
+    psfr_sobol.add_argument(
+        "--lr-log-csv",
+        type=str,
+        default="psfr_lr_range.csv",
+        help="Fallback LR-range CSV filename under outdir (default: psfr_lr_range.csv).",
+    )
+    psfr_sobol.add_argument("--qr-beta1-min", type=float, default=0.85, help="Lower AdamW beta1 bound (default: 0.85).")
+    psfr_sobol.add_argument("--qr-beta1-max", type=float, default=0.98, help="Upper AdamW beta1 bound (default: 0.98).")
+    psfr_sobol.add_argument(
+        "--qr-weight-decay-min",
+        type=float,
+        default=1e-4,
+        help="Lower decoupled weight-decay bound (default: 1e-4).",
+    )
+    psfr_sobol.add_argument(
+        "--qr-weight-decay-max",
+        type=float,
+        default=2e-1,
+        help="Upper decoupled weight-decay bound (default: 2e-1).",
+    )
+    psfr_sobol.add_argument("--muon-momentum", type=float, default=0.95, help="Muon momentum (default: 0.95).")
+    psfr_sobol.add_argument(
+        "--schedule",
+        choices=PSFR_SCHEDULE_CHOICES,
+        default="wsd",
+        help="Per-trial learning-rate schedule (default: wsd).",
+    )
+    psfr_sobol.add_argument("--warmup-fraction", type=float, default=0.05, help="Trial warmup fraction (default: 0.05).")
+    psfr_sobol.add_argument("--cooldown-fraction", type=float, default=0.20, help="Trial cooldown fraction (default: 0.20).")
+    psfr_sobol.add_argument("--min-lr-ratio", type=float, default=0.1, help="Final trial LR ratio (default: 0.1).")
+    psfr_sobol.add_argument("--diverge-factor", type=float, default=4.0, help="Early-stop divergence factor (default: 4.0).")
+    psfr_sobol.add_argument("--val-every", type=int, default=0, help="Periodic mid-trial validation interval (default: 0).")
+    psfr_sobol.add_argument(
+        "--qr-log-csv",
+        type=str,
+        default="psfr_sobol_summary.csv",
+        help="Ranked summary CSV filename under outdir (default: psfr_sobol_summary.csv).",
+    )
 
     probes = psfr_sub.add_parser(
         "probes",
@@ -970,6 +1228,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("save-every-steps must be nonnegative")
         if args.max_steps is not None and args.max_steps < 1:
             parser.error("max-steps must be positive")
+        if not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
+            parser.error("beta1 must be in (0, 1)")
+        if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
+            parser.error("muon-momentum must be in (0, 1)")
         if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
             parser.error("weight-decay and clip-grad must be nonnegative")
         try:
@@ -1036,6 +1298,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("save-every-steps must be nonnegative")
         if args.max_steps is not None and args.max_steps < 1:
             parser.error("max-steps must be positive")
+        if not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
+            parser.error("beta1 must be in (0, 1)")
+        if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
+            parser.error("muon-momentum must be in (0, 1)")
         if not (
             math.isfinite(args.weight_decay)
             and args.weight_decay >= 0.0
@@ -1149,6 +1415,128 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--video-dpi must be at least 72")
         if args.max_video_frames is not None and args.max_video_frames < 1:
             parser.error("--max-video-frames must be positive")
+    elif args.command == "psfr" and args.psfr_command in ("lr-range", "sobol-sweep"):
+        is_agg = args.psfr_command == "sobol-sweep" and bool(args.aggregate_only)
+        if is_agg and args.trial_index is not None:
+            parser.error("--aggregate-only and --trial-index are mutually exclusive")
+        if not is_agg:
+            if args.manifest is None:
+                parser.error(f"psfr {args.psfr_command} requires a training manifest CSV")
+            if args.psfr_command == "sobol-sweep" and args.val_manifest is None:
+                parser.error("psfr sobol-sweep requires --val-manifest unless --aggregate-only is specified")
+            if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
+                parser.error("--cadence-s must be positive")
+            if args.command_delay_steps < 0:
+                parser.error("--command-delay-steps must be nonnegative")
+            if not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0:
+                parser.error("--subaperture-pitch-m must be positive")
+            if not (0.0 < args.mask_fraction < 1.0 and 0.0 <= args.source_dropout <= 1.0):
+                parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+            if args.max_targets < 1:
+                parser.error("--max-targets must be positive")
+            if args.grad_accum is not None and args.grad_accum < 1:
+                parser.error("--grad-accum must be positive")
+            if args.frame_chunk is not None and args.frame_chunk < 1:
+                parser.error("--frame-chunk must be positive")
+            if args.query_chunk < 1:
+                parser.error("--query-chunk must be positive")
+            if args.num_workers is not None and args.num_workers < 0:
+                parser.error("--num-workers must be nonnegative")
+            if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
+                parser.error("--val-windows-per-obs must be positive")
+            if not math.isfinite(args.clip_grad) or args.clip_grad < 0.0:
+                parser.error("--clip-grad must be nonnegative")
+            if not math.isfinite(args.encoder_lr_scale) or args.encoder_lr_scale <= 0.0:
+                parser.error("--encoder-lr-scale must be positive")
+            if args.freeze_encoder_epochs < 0:
+                parser.error("--freeze-encoder-epochs must be nonnegative")
+            if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
+                parser.error("--muon-momentum must be in (0, 1)")
+            if not math.isfinite(args.diverge_factor) or args.diverge_factor <= 1.0:
+                parser.error("--diverge-factor must be > 1.0")
+            if args.val_every < 0:
+                parser.error("--val-every must be nonnegative")
+            weights = (args.phase_weight, args.shape_weight, args.flux_weight, args.consistency_weight)
+            if any(not math.isfinite(w) or w < 0.0 for w in weights) or sum(weights) <= 0.0:
+                parser.error("Loss weights must be finite, nonnegative, and not all zero")
+            val_q_token = str(args.val_queries).strip().lower()
+            if val_q_token != "all":
+                try:
+                    if int(val_q_token) < 1:
+                        parser.error("--val-queries must be a positive integer or 'all'")
+                except ValueError:
+                    parser.error("--val-queries must be a positive integer or 'all'")
+            names = sorted(args.telemetry_source)
+            if (
+                len(set(names)) != len(names)
+                or any(
+                    not name.isidentifier()
+                    or name in {"dm", "spots"}
+                    or hasattr(torch.nn.ModuleDict(), name)
+                    for name in names
+                )
+            ):
+                parser.error("Telemetry source names must be distinct identifiers available as module names")
+            try:
+                cfg_keys = (
+                    ("dim", "heads", "encoder_pairs", "frame_chunk")
+                    if args.objective == "pretrain"
+                    else ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                )
+                ExposureConfig(
+                    **{k: v for k, v in vars(args).items() if k in cfg_keys and v is not None},
+                    encoder_attention=args.encoder_attention,
+                    psf_use_commands=args.psf_use_commands,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+
+            if args.psfr_command == "lr-range":
+                if not (math.isfinite(args.lr_min) and math.isfinite(args.lr_max) and 0.0 < args.lr_min <= args.lr_max):
+                    parser.error("Expected finite 0 < --lr-min <= --lr-max")
+                if args.lr_test_steps < 1:
+                    parser.error("--lr-test-steps must be positive")
+                if not (math.isfinite(args.lr_beta) and 0.0 < args.lr_beta < 1.0):
+                    parser.error("--lr-beta must be in (0, 1)")
+                if not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
+                    parser.error("--beta1 must be in (0, 1)")
+                if not (math.isfinite(args.weight_decay) and args.weight_decay >= 0.0):
+                    parser.error("--weight-decay must be nonnegative")
+            else:
+                if args.qr_draws < 1:
+                    parser.error("--qr-draws must be positive")
+                if args.sweep_steps < 1:
+                    parser.error("--sweep-steps must be positive")
+                if args.trial_index is not None and not (0 <= args.trial_index < args.qr_draws):
+                    parser.error(f"--trial-index must satisfy 0 <= trial-index < qr-draws ({args.qr_draws})")
+                if (args.qr_lr_min is None) != (args.qr_lr_max is None):
+                    parser.error("Specify both --qr-lr-min and --qr-lr-max, or omit both")
+                if args.qr_lr_min is not None and args.qr_lr_max is not None:
+                    if not (
+                        math.isfinite(args.qr_lr_min)
+                        and math.isfinite(args.qr_lr_max)
+                        and 0.0 < args.qr_lr_min <= args.qr_lr_max
+                    ):
+                        parser.error("Expected finite 0 < --qr-lr-min <= --qr-lr-max")
+                if not (0.0 < args.qr_beta1_min < args.qr_beta1_max < 1.0):
+                    parser.error("Expected 0 < --qr-beta1-min < --qr-beta1-max < 1")
+                if not (
+                    math.isfinite(args.qr_weight_decay_min)
+                    and math.isfinite(args.qr_weight_decay_max)
+                    and 0.0 < args.qr_weight_decay_min <= args.qr_weight_decay_max
+                ):
+                    parser.error("Expected finite 0 < --qr-weight-decay-min <= --qr-weight-decay-max")
+                try:
+                    validate_psfr_schedule(
+                        args.schedule,
+                        lr=1e-4,
+                        warmup_fraction=args.warmup_fraction,
+                        cooldown_fraction=args.cooldown_fraction,
+                        min_lr_ratio=args.min_lr_ratio,
+                        warn_on_cosine=False,
+                    )
+                except ValueError as exc:
+                    parser.error(str(exc))
 
     return args
 

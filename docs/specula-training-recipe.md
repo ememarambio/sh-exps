@@ -155,7 +155,7 @@ Supply `--frame-chunk` selected by `psfr profile --cluster-profile` on your targ
 
 | Setting | Starting value |
 |---|---|
-| Optimizer | `Muon` (`match_rms_adamw`, `momentum=0.95`, `nesterov=True`) on hidden 2D linear weights inside all exposure-encoder blocks, `phase_decoder.blocks`, and `psf_decoder.blocks` `[R1, R2, R4]`. Two-group `AdamW` (`betas=(0.9, 0.95)`) on remaining parameters: `weight_decay=0.05` on non-block `Linear`/`Conv2d` boundary & readout weights (`patch_embed`, `command_proj`, `FourierPosEmbed.proj`, `psf_decoder.image`, `phase_head`, `flux.weight`), and `weight_decay=0.0` on `RMSNorm` (including per-head `QK-RMSNorm`), `LayerScale(1e-4)`, `pos_gain=1.0`, biases, and 3D/4D register/slot/modality/query tokens `[R5–R11]`. Shared starting `--lr 2e-4` and `--weight-decay 0.05`. |
+| Optimizer | `Muon` (`match_rms_adamw`, `--muon-momentum 0.95`, `nesterov=True`) on hidden 2D linear weights inside all exposure-encoder blocks, `phase_decoder.blocks`, and `psf_decoder.blocks` `[R1, R2, R4]`. Two-group `AdamW` (`betas=(beta1, 0.95)` via `--beta1 0.9`) on remaining parameters: `weight_decay=0.05` on non-block `Linear`/`Conv2d` boundary & readout weights (`patch_embed`, `command_proj`, `FourierPosEmbed.proj`, `psf_decoder.image`, `phase_head`, `flux.weight`), and `weight_decay=0.0` on `RMSNorm` (including per-head `QK-RMSNorm`), `LayerScale(1e-4)`, `pos_gain=1.0`, biases, and 3D/4D register/slot/modality/query tokens `[R5–R11]`. Shared starting `--lr 2e-4` and `--weight-decay 0.05` (calibrated via `psfr lr-range` and `psfr sobol-sweep`). |
 | Precision | FP32 parameters and optimizer state, BF16 autocast on supported CUDA and validated Apple MPS GPUs; FP32 loss reductions and complex64 optical propagation |
 | Effective batch | 16 independent exposures per optimizer update (`--grad-accum ceil(16 / world_size)`), starting at one complete exposure per GPU per microstep `[R3]` |
 | Schedule & clipping | Default `--schedule wsd`: linear warmup over the first 5% of updates, constant `lr` over the middle 75%, and `1 - sqrt(t)` cooldown over the final 20% to `0.1 * lr` (`2e-5`), auto-saving `<stem>.stable.pt` prior to cooldown `[R12–R14]`. (`--schedule cosine` is supported for ablations and emits a `UserWarning`.) Clip `Muon` and `AdamW` Euclidean gradient norms **independently** at `1.0` (`error_if_nonfinite=True`) after accumulation so boundary readout spikes never attenuate encoder momentum updates. |
@@ -227,10 +227,58 @@ srun python -m ultimate_project psfr pretrain train_pilot.csv --subaperture-pitc
 
 | Allocation from the supplied table | Use |
 |---|---|
-| `any-1gpu`, up to 2 days | Prefer this for the first probe and single-GPU runs that fit on 40 GB. Record the actual GPU since the partition spans nodes. |
-| `ga40-1gpu` or `ga80-1gpu`, up to 7 days | A longer single-GPU pilot, or the first 80 GB comparison when one exposure needs more memory. |
-| `ga40-2gpu` / `ga80-2gpu`, up to 4 days; corresponding 4-GPU queues, up to 2 days | Measure two-GPU DDP throughput with the real loader before choosing four. Use one process per device and different exposures on each rank. |
-| `dgx-full`, up to 8 GPUs for 1 day | Use for a checkpointable production run after measuring scaling. A daily boundary makes reliable resume especially important. |
+| `any-1gpu`, up to 2 days | Prefer this for the first probe and single-GPU runs that fit on 40 GB. Record the actual GPU since the partition spans nodes (`ga[1001-1004]`). Always pass `--time` explicitly (`DefaultTime=1-00:00:00`). |
+| `ga40-1gpu` (`40 GB`) or `ga80-1gpu` (`80 GB`), up to 7 days | Single-GPU pilot, `psfr lr-range`, Slurm-array `psfr sobol-sweep` (`--trial-index $SLURM_ARRAY_TASK_ID`), or 80 GB capacity checks. Always pass `--time` explicitly (`DefaultTime=1-00:00:00`). |
+| `ga40-2gpu` / `ga80-2gpu` (up to 4 days), `ga40-4gpu` / `ga80-4gpu` (up to 2 days), or `rb6k-2gpu` (`2 × 96 GB`, up to 2 days) | Multi-GPU `torchrun` DDP runs with `--num-workers 2` and `--grad-accum ceil(16 / world_size)`. |
+| `dgx-full` (`8 × A100-SXM4-40GB`), up to 1 day (`MaxTime=1-00:00:00`) | High-throughput 8-GPU `torchrun` DDP production runs (`--grad-accum 2`, `--save-every-steps 250`, `#SBATCH --signal=B:USR1@300`) chained across daily boundaries via `--resume`. |
+
+### Stage 0–3 NAOJ CfCA Apptainer & Slurm Workflow (`psfr index` -> `lr-range` -> `sobol-sweep` -> `pretrain` / `train`)
+
+On the NAOJ CfCA GPGPU cluster, bind `/cfca-work` and the repository checkout into the Apptainer image (`PYTHONPATH=/src/src`, `OMP_NUM_THREADS=2`), pass explicit `#SBATCH --time=...` on every job (guarding against `DefaultTime=1-00:00:00`), set `#SBATCH --signal=B:USR1@300` **only** on checkpointing `psfr pretrain` / `psfr train` batch scripts (since untrapped `B:USR1` kills `bash` immediately on non-training jobs), and leave sharded `.tar` observations in place without untarring. For multi-GPU `torchrun` training batch scripts, do **not** `exec apptainer ... torchrun` (because Slurm's `B:` flag sends `SIGUSR1` to the batch process and PyTorch `LocalElasticAgent` has no `SIGUSR1` handler) and do **not** use node-wide `pgrep -f` / `pkill -f` (because `OverSubscribe=FORCE:4` on `ga40`/`ga80`/`any-1gpu` shares the PID namespace across concurrent jobs from the same user); instead, keep the bash batch shell alive, launch `apptainer exec ... torchrun ... &` (`APPTAINER_PID=$!`), `trap` `USR1` and `TERM` in bash to walk strictly `${APPTAINER_PID}`'s descendant PID tree via recursive `pgrep -P` and send `SIGUSR1` exclusively to descendant Python worker ranks (skipping `apptainer` and `torchrun` parent PIDs) so `torchrun` stays up while all DDP ranks finish the active update, synchronize via `dist.all_reduce(..., MAX)`, atomically flush `<stem>.pt` within the `300 s` window, and exit `0`, and loop `wait "${APPTAINER_PID}"` until clean exit:
+
+```sh
+# Stage 0: Zero-untar 80/10/10 stratified indexing + precomputed float64 phase/DM sufficient statistics
+apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr index "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/observations" \
+  --output-dir "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/manifests"
+
+# Stage 1: Exponential LR-range finder (--objective {pretrain,supervised}) suggesting [lr_low, lr_high]
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
+  --objective pretrain --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 \
+  --val-windows-per-obs 2 --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
+  --outdir sweeps/pretrain_lr
+
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
+  --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
+  --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 --outdir sweeps/supervised_lr
+
+# Stage 2: Slurm-array 3D scrambled Sobol sweep (--trial-index 0..15) + summary aggregation
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr sobol-sweep manifests/train.csv --val-manifest manifests/val.csv \
+  --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
+  --qr-draws 16 --sweep-steps 200 --trial-index "$SLURM_ARRAY_TASK_ID" \
+  --outdir sweeps/supervised_lr
+
+apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr sobol-sweep --aggregate-only --outdir sweeps/supervised_lr
+
+# Stage 3: Multi-GPU DDP pretraining & supervised training with calibrated (--lr, --beta1, --weight-decay)
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain manifests/train.csv \
+  --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
+  --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 --grad-accum 2 \
+  --lr 3e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
+  --save-every-steps 250 --max-steps 5000 --checkpoint runs/pretrain_interleaved.pt
+
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  torchrun --standalone --nproc_per_node=4 -m ultimate_project psfr train manifests/train.csv \
+  --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
+  --pretrained-encoder runs/pretrain_interleaved.best.pt --frame-chunk 25 --grad-accum 4 \
+  --lr 2e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
+  --save-every-steps 250 --max-steps 10000 --checkpoint runs/supervised_interleaved.pt
+```
 
 Use the site's current GRES spelling if it differs from `--gres=gpu:1`. The supplied limits include 16 GPUs across all jobs for one user and combined ga40/ga80 simultaneous allocation limits. Size a run from measured **end-to-end** exposures per second. For \(N\) training exposures and \(E\) passes, estimated training hours are \(NE/(3600\,\text{exposures per second})\), plus measured validation and checkpoint time. Because both `psfr pretrain` and `psfr train` persist atomic mid-epoch checkpoints every `--save-every-steps` updates (default `250`) and on Slurm `#SBATCH --signal=B:USR1@300` (`SIGUSR1`/`SIGTERM`, synchronized across DDP ranks via `dist.all_reduce(..., MAX)`) alongside epoch/horizon boundaries, `<stem>.stable.pt` right before WSD cooldown, and `<stem>.best.pt` on validation improvements (with optional `--max-steps N` overriding `total_updates`), multi-day runs chain cleanly across `1`-day `dgx-full` or `2`–`7`-day `ga40`/`ga80` walltime boundaries via `--resume` without losing partial epochs or rescanning `.tar` shards.
 
@@ -264,7 +312,7 @@ srun python -m ultimate_project psfr eval test.csv \
 
 Favor a larger model only when its held-out validation gains over both the `dim=144` baseline and the `--train-manifest` mean-PSF baseline justify its measured GPU-hours while keeping `phase_rms_rad`, `outer_field` anisoplanatism, and `super_nyquist_wings` halo errors well behaved across simulation `run_id`s, then evaluate the selected checkpoint once on `test.csv`.
 
-The [capacity probe](../src/ultimate_project/training/psfr_runners.py) (`ultimate-project psfr profile` / `python -m ultimate_project psfr profile`) exercises the exposure model (including `--decoder-dim` and `--no-psf-commands`), both optimizers (reporting separate `last_muon_grad_norm` and `last_adamw_grad_norm` diagnostics) and the reference supervised losses. The existing top-level `train`/`eval` subcommands of `ultimate-project` target single-frame open-loop models (`vit`, `unet`), while `ultimate-project psfr {pretrain, train, eval, profile, probes, render-paper}` target closed-loop multi-frame SPECULA exposures.
+The [capacity probe](../src/ultimate_project/training/psfr_runners.py) (`ultimate-project psfr profile` / `python -m ultimate_project psfr profile`) exercises the exposure model (including `--decoder-dim` and `--no-psf-commands`), both optimizers (reporting separate `last_muon_grad_norm` and `last_adamw_grad_norm` diagnostics) and the reference supervised losses. The existing top-level `train`/`eval` subcommands of `ultimate-project` target single-frame open-loop models (`vit`, `unet`), while `ultimate-project psfr {index, pretrain, profile, lr-range, sobol-sweep, train, eval, probes, render-paper}` target closed-loop multi-frame SPECULA exposures.
 
 ## Training telemetry, portable probe bundles, and digital-paper figures
 

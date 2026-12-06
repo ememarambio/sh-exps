@@ -491,6 +491,41 @@ def _discover_nearby_index_file(tar_path: Path) -> Path | None:
     return None
 
 
+def _resolve_dataset_shards(
+    dataset_dir: Path,
+    ds_json: Mapping[str, Any] | None,
+) -> list[tuple[Path, int | None, int | None]]:
+    """Resolve ``dataset.json['shards']`` accepting both CfCA dict entries and plain string filenames."""
+    shard_entries = ds_json.get("shards") if isinstance(ds_json, Mapping) else None
+    if isinstance(shard_entries, list) and shard_entries:
+        resolved: list[tuple[Path, int | None, int | None]] = []
+        for entry in shard_entries:
+            if isinstance(entry, Mapping):
+                raw_file = entry.get("file")
+                if not isinstance(raw_file, str) or not raw_file.strip():
+                    raise ValueError(
+                        f"Expected non-empty 'file' string in shard entry {entry!r} under {dataset_dir}"
+                    )
+                exp_samples: int | None = None
+                if "samples" in entry and entry["samples"] is not None:
+                    if isinstance(entry["samples"], bool) or int(entry["samples"]) < 0:
+                        raise ValueError(f"Invalid shard 'samples' in {entry!r} under {dataset_dir}")
+                    exp_samples = int(entry["samples"])
+                exp_bytes: int | None = None
+                if "bytes" in entry and entry["bytes"] is not None:
+                    if isinstance(entry["bytes"], bool) or int(entry["bytes"]) < 0:
+                        raise ValueError(f"Invalid shard 'bytes' in {entry!r} under {dataset_dir}")
+                    exp_bytes = int(entry["bytes"])
+                tar_p = (dataset_dir / raw_file.strip()).resolve()
+                resolved.append((tar_p, exp_samples, exp_bytes))
+            elif isinstance(entry, str) and entry.strip():
+                resolved.append(((dataset_dir / entry.strip()).resolve(), None, None))
+            else:
+                raise ValueError(f"Unsupported shard specification {entry!r} in {dataset_dir / 'dataset.json'}")
+        return resolved
+    return [(p.resolve(), None, None) for p in sorted(dataset_dir.glob("data-*.tar"))]
+
+
 def coerce_exposure_ref(
     entry: ExposureLike | tuple[ExposureLike, float],
     *,
@@ -568,6 +603,13 @@ def coerce_exposure_ref(
             for fn in ("shwfs_frames.npy", "residual_phase.npy", "psf_j.npy", "meta.json", "pupil.npy")
         )
         if not has_loose_files:
+            ds_meta_path = cand_path / "dataset.json"
+            if ds_meta_path.is_file():
+                ds_meta_obj = json.loads(ds_meta_path.read_text(encoding="utf-8"))
+                if isinstance(ds_meta_obj, Mapping):
+                    ds_shards = _resolve_dataset_shards(cand_path, ds_meta_obj)
+                    if len(ds_shards) == 1:
+                        return coerce_exposure_ref(ds_shards[0][0], index_file=index_file)
             tar_candidates = sorted(cand_path.glob("*.tar"))
             if len(tar_candidates) == 1:
                 return coerce_exposure_ref(tar_candidates[0], index_file=index_file)
@@ -1952,12 +1994,8 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
         is_inter = _is_intermediate_campaign(campaign, obs_json)
 
         dataset_dir = obs_dir / "dataset"
-        shard_names = ds_json.get("shards")
-        if isinstance(shard_names, list) and shard_names:
-            tar_files = [(dataset_dir / str(sn)).resolve() for sn in shard_names]
-        else:
-            tar_files = sorted(p.resolve() for p in dataset_dir.glob("data-*.tar"))
-        if not tar_files:
+        tar_specs = _resolve_dataset_shards(dataset_dir, ds_json)
+        if not tar_specs:
             raise ValueError(f"No data-*.tar shards found in {dataset_dir}")
 
         obs_slot = len(obs_records)
@@ -1968,9 +2006,21 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
         obs_dm_cnt = 0
         win_counter = 0
 
-        for tar_path in tar_files:
+        for tar_path, exp_shard_samples, exp_shard_bytes in tar_specs:
+            if not tar_path.is_file():
+                raise FileNotFoundError(f"Shard {tar_path} listed in {dataset_dir / 'dataset.json'} does not exist")
+            if exp_shard_bytes is not None:
+                actual_tar_bytes = int(tar_path.stat().st_size)
+                if actual_tar_bytes != exp_shard_bytes:
+                    raise ValueError(
+                        f"Shard {tar_path} byte size {actual_tar_bytes} != dataset.json bytes={exp_shard_bytes}"
+                    )
             shard_i = _intern_shard(tar_path)
             s_order, arr_map, blob_map = scan_tar_shard(tar_path)
+            if exp_shard_samples is not None and len(s_order) != exp_shard_samples:
+                raise ValueError(
+                    f"Shard {tar_path} contains {len(s_order)} samples != dataset.json samples={exp_shard_samples}"
+                )
             for s_key in s_order:
                 s_arrs = arr_map[s_key]
                 s_blobs = blob_map[s_key]
@@ -2086,10 +2136,29 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
         # Also index dataset/long_exposures/data-*.tar without untarring (excluded from train/val/test CSVs).
         long_dir = dataset_dir / "long_exposures"
         if long_dir.is_dir():
-            long_tars = sorted(p.resolve() for p in long_dir.glob("data-*.tar"))
-            for l_tar in long_tars:
+            long_ds_json: Mapping[str, Any] | None = None
+            if (long_dir / "dataset.json").is_file():
+                loaded_long_ds = json.loads((long_dir / "dataset.json").read_text(encoding="utf-8"))
+                if not isinstance(loaded_long_ds, Mapping):
+                    raise ValueError(f"Expected JSON object in {long_dir / 'dataset.json'}")
+                long_ds_json = loaded_long_ds
+            long_specs = _resolve_dataset_shards(long_dir, long_ds_json)
+            long_sample_total = 0
+            for l_tar, exp_l_samples, exp_l_bytes in long_specs:
+                if not l_tar.is_file():
+                    raise FileNotFoundError(f"Shard {l_tar} listed in {long_dir / 'dataset.json'} does not exist")
+                if exp_l_bytes is not None:
+                    actual_l_bytes = int(l_tar.stat().st_size)
+                    if actual_l_bytes != exp_l_bytes:
+                        raise ValueError(
+                            f"Long-exposure shard {l_tar} byte size {actual_l_bytes} != dataset.json bytes={exp_l_bytes}"
+                        )
                 l_shard_i = _intern_shard(l_tar)
                 l_order, l_arr_map, l_blob_map = scan_tar_shard(l_tar)
+                if exp_l_samples is not None and len(l_order) != exp_l_samples:
+                    raise ValueError(
+                        f"Long-exposure shard {l_tar} contains {len(l_order)} samples != dataset.json samples={exp_l_samples}"
+                    )
                 for l_key in l_order:
                     l_arrs = l_arr_map[l_key]
                     l_blobs = l_blob_map[l_key]
@@ -2120,6 +2189,17 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
                     window_dm_sum_sq.append(np.zeros(inferred_modes, dtype=np.float64))
                     window_dm_frame_count.append(0)
                     _append_sample_members(l_arrs, l_blobs)
+                    long_sample_total += 1
+            if (
+                long_ds_json is not None
+                and "samples" in long_ds_json
+                and long_ds_json["samples"] is not None
+                and int(long_ds_json["samples"]) != long_sample_total
+            ):
+                raise ValueError(
+                    f"long_exposures/dataset.json declares samples={long_ds_json['samples']}, "
+                    f"found {long_sample_total} in {long_dir}"
+                )
 
         assert obs_dm_sq is not None
         obs_records.append(

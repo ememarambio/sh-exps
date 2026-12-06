@@ -293,6 +293,22 @@ def freeze_encoder_for_step(
         param.grad = None
 
 
+def _validate_psfr_optimizer_moments(
+    momentum: float,
+    betas: tuple[float, float],
+) -> tuple[float, tuple[float, float]]:
+    if isinstance(momentum, bool) or not math.isfinite(float(momentum)) or not (0.0 < float(momentum) < 1.0):
+        raise ValueError(f"muon momentum must be in (0, 1), got {momentum!r}")
+    if len(betas) != 2:
+        raise ValueError(f"betas must be a 2-tuple, got {betas!r}")
+    b1, b2 = betas
+    if isinstance(b1, bool) or not math.isfinite(float(b1)) or not (0.0 < float(b1) < 1.0):
+        raise ValueError(f"beta1 must be in (0, 1), got {b1!r}")
+    if isinstance(b2, bool) or not math.isfinite(float(b2)) or not (0.0 < float(b2) < 1.0):
+        raise ValueError(f"beta2 must be in (0, 1), got {b2!r}")
+    return float(momentum), (float(b1), float(b2))
+
+
 def build_exposure_optimizers(
     model: nn.Module,
     *,
@@ -307,6 +323,7 @@ def build_exposure_optimizers(
         raise RuntimeError(
             "Exposure training requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
         )
+    momentum, betas = _validate_psfr_optimizer_moments(momentum, betas)
     if (
         isinstance(encoder_lr_scale, bool)
         or not math.isfinite(float(encoder_lr_scale))
@@ -394,6 +411,7 @@ def build_pretrainer_optimizers(
         raise RuntimeError(
             "Pretraining requires PyTorch 2.7+ with torch.optim.Muon and match_rms_adamw"
         )
+    momentum, betas = _validate_psfr_optimizer_moments(momentum, betas)
     matrices, decay_params, no_decay_params = partition_pretrainer_parameters(trainer)
     muon = torch.optim.Muon(
         matrices,

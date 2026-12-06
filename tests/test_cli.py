@@ -283,6 +283,11 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     new_ckpt = tmp_path / "new.pt"
     manifest = tmp_path / "manifest.csv"
 
+    ns_idx = parse_args(["psfr", "index", str(tmp_path / "obs_root"), "--output-dir", str(tmp_path / "idx_out")])
+    assert ns_idx.command == "psfr"
+    assert ns_idx.psfr_command == "index"
+    assert ns_idx.seed == 20261206
+
     ns_pre = parse_args(
         [
             "psfr",
@@ -301,6 +306,12 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre.command_delay_steps == 1
     assert ns_pre.val_manifest is None
     assert ns_pre.lr == pytest.approx(2e-4)
+    assert ns_pre.beta1 == pytest.approx(0.9)
+    assert ns_pre.muon_momentum == pytest.approx(0.95)
+    assert ns_pre.save_every_steps == 250
+    assert ns_pre.max_steps is None
+    assert ns_pre.num_workers is None
+    assert ns_pre.val_windows_per_obs is None
     assert ns_pre.weight_decay == pytest.approx(0.05)
     assert ns_pre.clip_grad == pytest.approx(1.0)
     assert ns_pre.grad_accum is None
@@ -321,9 +332,81 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             "0.24757",
             "--frame-chunk",
             "50",
+            "--beta1",
+            "0.88",
+            "--muon-momentum",
+            "0.93",
+            "--save-every-steps",
+            "100",
+            "--max-steps",
+            "500",
+            "--num-workers",
+            "2",
+            "--val-windows-per-obs",
+            "2",
         ]
     )
     assert ns_pre_fc.frame_chunk == 50
+    assert ns_pre_fc.beta1 == pytest.approx(0.88)
+    assert ns_pre_fc.muon_momentum == pytest.approx(0.93)
+    assert ns_pre_fc.save_every_steps == 100
+    assert ns_pre_fc.max_steps == 500
+    assert ns_pre_fc.num_workers == 2
+    assert ns_pre_fc.val_windows_per_obs == 2
+
+    ns_psfr_lrr = parse_args(
+        [
+            "psfr",
+            "lr-range",
+            str(manifest),
+            "--objective",
+            "pretrain",
+            "--lr-test-steps",
+            "20",
+            "--outdir",
+            str(tmp_path / "lrr_out"),
+        ]
+    )
+    assert ns_psfr_lrr.psfr_command == "lr-range"
+    assert ns_psfr_lrr.objective == "pretrain"
+    assert ns_psfr_lrr.lr_test_steps == 20
+
+    ns_psfr_sobol = parse_args(
+        [
+            "psfr",
+            "sobol-sweep",
+            str(manifest),
+            "--val-manifest",
+            str(manifest),
+            "--objective",
+            "supervised",
+            "--qr-draws",
+            "8",
+            "--trial-index",
+            "3",
+            "--outdir",
+            str(tmp_path / "sobol_out"),
+        ]
+    )
+    assert ns_psfr_sobol.psfr_command == "sobol-sweep"
+    assert ns_psfr_sobol.trial_index == 3
+    assert ns_psfr_sobol.aggregate_only is False
+
+    ns_psfr_agg = parse_args(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(tmp_path / "sobol_out")])
+    assert ns_psfr_agg.aggregate_only is True
+    assert ns_psfr_agg.manifest is None
+
+    for bad_sweep_argv in (
+        ["psfr", "sobol-sweep", str(manifest)],  # missing --val-manifest without --aggregate-only
+        ["psfr", "sobol-sweep", "--aggregate-only", "--trial-index", "0"],  # mutually exclusive
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--qr-draws", "4", "--trial-index", "4"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--beta1", "1.0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--muon-momentum", "0.0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--save-every-steps", "-1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--max-steps", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(bad_sweep_argv)
 
     ns_prof_cuda = parse_args(["psfr", "profile", "--cluster-profile"])
     assert ns_prof_cuda.command == "psfr"
@@ -963,11 +1046,28 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     for cmd_line in joined_lines:
         normalized_line = cmd_line.replace("ultimate-project psfr ", "ultimate_project psfr ")
         if any(
-            f"ultimate_project psfr {sub} " in normalized_line
-            for sub in ("pretrain", "train", "eval", "profile", "probes", "render-paper")
+            f"ultimate_project psfr {sub}" in normalized_line
+            for sub in (
+                "index",
+                "pretrain",
+                "train",
+                "eval",
+                "profile",
+                "lr-range",
+                "sobol-sweep",
+                "probes",
+                "render-paper",
+            )
         ):
             idx = normalized_line.index("ultimate_project ") + len("ultimate_project ")
-            raw_tail = normalized_line[idx:].rstrip("'").replace("$PITCH_M", "0.24757")
+            raw_tail = (
+                normalized_line[idx:]
+                .rstrip("'")
+                .replace("$PITCH_M", "0.24757")
+                .replace("$SLURM_ARRAY_TASK_ID", "0")
+                .replace("${CFCA_USER:-$USER}", "researcher")
+                .replace("$USER", "researcher")
+            )
             tokens = shlex.split(raw_tail)
             test_tokens = list(tokens)
             if "--checkpoint" in test_tokens and test_tokens[1] in ("pretrain", "train"):
@@ -982,7 +1082,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
                 test_tokens[b_idx] = str(repo_root / "dev.py")
             parse_args(test_tokens)
             checked_cmds += 1
-    assert checked_cmds >= 31
+    assert checked_cmds >= 38
 
     console_script = Path(sys.executable).parent / "ultimate-project"
     if console_script.exists():
@@ -1006,6 +1106,25 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
         for line in (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
     }
     assert "slurm/" in gitignore_lines
+    slurm_dir = repo_root / "slurm"
+    if slurm_dir.is_dir():
+        assert (slurm_dir / "logs").is_dir()
+        slurm_files = sorted(slurm_dir.glob("*.slurm"))
+        assert len(slurm_files) == 7
+        for slurm_file in slurm_files:
+            body = slurm_file.read_text(encoding="utf-8")
+            assert "#SBATCH --output=slurm/logs/" in body
+            assert "#SBATCH --time=" in body
+            is_preemptable_train = slurm_file.name in ("04_pretrain.slurm", "05_train.slurm")
+            assert ("#SBATCH --signal=B:USR1@300" in body) is is_preemptable_train
+            if is_preemptable_train:
+                assert "exec apptainer" not in body
+                assert "pgrep -f" not in body
+                assert "pkill -f" not in body
+                assert "pgrep -P" in body
+                assert "signal_psfr_descendants" in body
+                assert "trap 'forward_preempt' USR1 TERM" in body
+                assert 'wait "${APPTAINER_PID}"' in body
 
     env = os.environ.copy()
     src_str = str(repo_root / "src")
@@ -1030,13 +1149,16 @@ for name in blocked:
 import ultimate_project
 from ultimate_project.optics import SUBARU_DIAMETER_M
 from ultimate_project.cli import main, parse_args
+from ultimate_project.training import sobol_sample_adamw
 import ultimate_project.data.specula
 import ultimate_project.evaluation.psfr_eval
 import ultimate_project.training.psfr_runners
+import ultimate_project.training.psfr_sweep
 import ultimate_project.visualization.psfr_probes
 import ultimate_project.visualization.digital_paper
 
 assert abs(SUBARU_DIAMETER_M - 7.92223) < 1e-9
+assert len(sobol_sample_adamw(2, 1e-5, 1e-3, 0.85, 0.98, 1e-4, 1e-1, seed=7)) == 2
 assert "ultimate_project.data.loaders" not in sys.modules
 assert "ultimate_project.training.trainer" not in sys.modules
 assert "ultimate_project.training.lr_search" not in sys.modules
@@ -1068,4 +1190,190 @@ for name in blocked:
     )
     assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
     assert (demo_bundle / "bundle_manifest.json").is_file()
+
+
+def test_slurm_pid_tree_sigusr1_forwarding_isolates_sibling_jobs(tmp_path: Path) -> None:
+    import signal
+    import time
+
+    try:
+        probe = subprocess.run(["pgrep", "-P", str(os.getpid())], capture_output=True, text=True, check=False)
+        probe_ps = subprocess.run(["ps", "-p", str(os.getpid()), "-o", "args="], capture_output=True, text=True, check=False)
+    except OSError:
+        pytest.skip("Sandbox restricts pgrep/ps process table inspection; runs in unsandboxed pytest")
+    if probe.returncode not in (0, 1) or probe_ps.returncode != 0:
+        pytest.skip("Sandbox restricts pgrep/ps process table inspection; runs in unsandboxed pytest")
+
+    repo_root = Path(__file__).resolve().parents[1]
+    slurm_pre = repo_root / "slurm" / "04_pretrain.slurm"
+    if slurm_pre.is_file():
+        pre_lines = slurm_pre.read_text(encoding="utf-8").splitlines()
+        start_i = next(i for i, l in enumerate(pre_lines) if l.startswith("signal_psfr_descendants()"))
+        end_i = next(i for i, l in enumerate(pre_lines) if l.startswith("trap 'forward_preempt'"))
+        helper_fn_block = "\n".join(pre_lines[start_i : end_i + 1])
+    else:
+        helper_fn_block = """
+signal_psfr_descendants() {
+    local parent="$1" child cmd
+    for child in $(pgrep -P "${parent}" 2>/dev/null || true); do
+        cmd="$(ps -p "${child}" -o args= 2>/dev/null || true)"
+        if [[ -n "${cmd}" && "${cmd}" == *"ultimate_project"* && "${cmd}" != *torchrun* && "${cmd}" != *apptainer* ]]; then
+            kill -USR1 "${child}" 2>/dev/null || true
+        else
+            signal_psfr_descendants "${child}"
+        fi
+    done
+}
+forward_preempt() {
+    if [[ -n "${APPTAINER_PID}" ]]; then
+        signal_psfr_descendants "${APPTAINER_PID}"
+    fi
+}
+trap 'forward_preempt' USR1 TERM
+"""
+
+    dl_child = tmp_path / "mock_dl_child.py"
+    dl_child.write_text(
+        """import signal, sys, time
+from pathlib import Path
+
+p = Path(sys.argv[1])
+signal.signal(signal.SIGUSR1, lambda s, f: p.write_text("dl_usr1\\n", encoding="utf-8"))
+time.sleep(15)
+""",
+        encoding="utf-8",
+    )
+
+    # Mock Python worker script whose argv contains 'ultimate_project psfr train' (without 'torchrun' or 'apptainer').
+    worker_py = tmp_path / "mock_worker.py"
+    worker_py.write_text(
+        f"""import os, signal, subprocess, sys, time
+from pathlib import Path
+
+role = sys.argv[1]
+ready_path = Path(sys.argv[2])
+usr1_path = Path(sys.argv[3])
+stop_path = Path(sys.argv[4])
+dl_usr1_path = Path(sys.argv[5])
+
+got_usr1 = False
+def _on_usr1(signum, _frame):
+    global got_usr1
+    got_usr1 = True
+    usr1_path.write_text(f"usr1:{{os.getpid()}}\\n", encoding="utf-8")
+
+signal.signal(signal.SIGUSR1, _on_usr1)
+
+# Spawn a mock DataLoader child under the rank worker to verify recursion stops at the rank worker!
+dl_proc = subprocess.Popen([{sys.executable!r}, {str(dl_child)!r}, str(dl_usr1_path), "ultimate_project", "dataloader_worker"])
+ready_path.write_text(f"{{os.getpid()}}\\n", encoding="utf-8")
+try:
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if got_usr1 and role == "tree_a":
+            time.sleep(0.1)
+            sys.exit(0)
+        if stop_path.exists():
+            sys.exit(0)
+        time.sleep(0.05)
+    sys.exit(2)
+finally:
+    dl_proc.terminate()
+    try:
+        dl_proc.wait(timeout=2)
+    except Exception:
+        dl_proc.kill()
+""",
+        encoding="utf-8",
+    )
+
+    # Mock launcher chain matching real CfCA argv hierarchy:
+    #   apptainer wrapper ('apptainer ... torchrun ... ultimate_project psfr train')
+    #     -> torchrun wrapper ('torchrun ... -m ultimate_project psfr train')
+    #       -> worker_py ('-m ultimate_project psfr train')
+    mock_torchrun = tmp_path / "mock_torchrun_wrapper.py"
+    mock_torchrun.write_text(
+        f"""import subprocess, sys
+# Default SIGUSR1 disposition (no handler): if forward_preempt mistakenly signals torchrun, this process dies with -SIGUSR1!
+proc = subprocess.Popen([{sys.executable!r}, {str(worker_py)!r}, *sys.argv[1:6], "-m", "ultimate_project", "psfr", "train"])
+sys.exit(proc.wait())
+""",
+        encoding="utf-8",
+    )
+    mock_apptainer = tmp_path / "mock_apptainer_wrapper.py"
+    mock_apptainer.write_text(
+        f"""import subprocess, sys
+# Default SIGUSR1 disposition (no handler): if forward_preempt mistakenly signals apptainer, this process dies with -SIGUSR1!
+proc = subprocess.Popen([{sys.executable!r}, {str(mock_torchrun)!r}, *sys.argv[1:6], "torchrun", "-m", "ultimate_project", "psfr", "train"])
+sys.exit(proc.wait())
+""",
+        encoding="utf-8",
+    )
+
+    def _batch_script_for(prefix: str) -> Path:
+        sh_path = tmp_path / f"batch_{prefix}.sh"
+        sh_path.write_text(
+            f"""#!/bin/bash
+set -euo pipefail
+APPTAINER_PID=""
+{helper_fn_block}
+{sys.executable!r} {str(mock_apptainer)!r} {prefix} \\
+    {str(tmp_path / f"{prefix}_ready")!r} \\
+    {str(tmp_path / f"{prefix}_usr1")!r} \\
+    {str(tmp_path / f"{prefix}_stop")!r} \\
+    {str(tmp_path / f"{prefix}_dl_usr1")!r} \\
+    apptainer ultimate_project psfr train &
+APPTAINER_PID=$!
+
+RC=0
+while kill -0 "${{APPTAINER_PID}}" 2>/dev/null; do
+    set +e
+    wait "${{APPTAINER_PID}}"
+    RC=$?
+    set -e
+    if ! kill -0 "${{APPTAINER_PID}}" 2>/dev/null; then
+        break
+    fi
+done
+exit "${{RC}}"
+""",
+            encoding="utf-8",
+        )
+        return sh_path
+
+    sh_a = _batch_script_for("tree_a")
+    sh_b = _batch_script_for("tree_b")
+
+    proc_b = subprocess.Popen(["bash", str(sh_b)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc_a = subprocess.Popen(["bash", str(sh_a)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (tmp_path / "tree_a_ready").is_file() and (tmp_path / "tree_b_ready").is_file():
+                break
+            time.sleep(0.05)
+        assert (tmp_path / "tree_a_ready").is_file(), "Tree A worker failed to start"
+        assert (tmp_path / "tree_b_ready").is_file(), "Tree B worker failed to start"
+
+        # Deliver Slurm B:USR1 to Tree A's batch bash PID ONLY!
+        os.kill(proc_a.pid, signal.SIGUSR1)
+        out_a, err_a = proc_a.communicate(timeout=10)
+        assert proc_a.returncode == 0, f"Tree A failed rc={proc_a.returncode}: out={out_a} err={err_a}"
+        assert (tmp_path / "tree_a_usr1").is_file(), "Tree A worker did not receive forwarded SIGUSR1"
+        assert not (tmp_path / "tree_a_dl_usr1").exists(), "Tree A DataLoader child should not receive SIGUSR1"
+
+        # Sibling job Tree B on the same node MUST remain running and untouched!
+        time.sleep(0.2)
+        assert proc_b.poll() is None, "Sibling job Tree B exited unexpectedly!"
+        assert not (tmp_path / "tree_b_usr1").exists(), "Cross-job bug: sibling Tree B received Tree A's SIGUSR1!"
+
+        (tmp_path / "tree_b_stop").write_text("stop\n", encoding="utf-8")
+        out_b, err_b = proc_b.communicate(timeout=10)
+        assert proc_b.returncode == 0, f"Tree B clean stop failed rc={proc_b.returncode}: out={out_b} err={err_b}"
+    finally:
+        for p in (proc_a, proc_b):
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
 

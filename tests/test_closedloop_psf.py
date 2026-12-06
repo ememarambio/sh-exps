@@ -4916,6 +4916,7 @@ def _write_synthetic_specula_obs_tree(
     include_long_exposures: bool = True,
     complete: bool = True,
     npy_version: tuple[int, int] = (1, 0),
+    shard_schema: str = "dict",
 ) -> list[Path]:
     import io
     import json
@@ -4954,7 +4955,7 @@ def _write_synthetic_specula_obs_tree(
     off_xy = np.stack((radii * np.cos(angles), radii * np.sin(angles)), axis=-1).astype(np.float64)
     field_xy = np.vstack((np.zeros((1, 2), dtype=np.float64), off_xy))
 
-    shard_names: list[str] = []
+    shard_entries: list[object] = []
     unpacked_dirs: list[Path] = []
     cum_psf_j = np.zeros((n_fields, stamp_side, stamp_side), dtype=np.float64)
     cum_psf_k = np.zeros((n_fields, stamp_side, stamp_side), dtype=np.float64)
@@ -4963,7 +4964,6 @@ def _write_synthetic_specula_obs_tree(
     # Pack 1 window per shard when num_windows >= 2 to exercise multi-shard indexing
     for w_idx in range(num_windows):
         shard_name = f"data-{w_idx:06d}.tar"
-        shard_names.append(shard_name)
         tar_path = ds_dir / shard_name
         sample_key = f"{run_id}_{w_idx:06d}"
 
@@ -5031,6 +5031,17 @@ def _write_synthetic_specula_obs_tree(
                 info.size = len(bpayload)
                 tf.addfile(info, io.BytesIO(bpayload))
 
+        if shard_schema == "dict":
+            shard_entries.append(
+                {
+                    "file": shard_name,
+                    "samples": 1,
+                    "bytes": int(tar_path.stat().st_size),
+                }
+            )
+        else:
+            shard_entries.append(shard_name)
+
         if unpacked_mirror_root is not None:
             u_dir = unpacked_mirror_root / sample_key
             u_dir.mkdir(parents=True, exist_ok=True)
@@ -5041,7 +5052,7 @@ def _write_synthetic_specula_obs_tree(
             unpacked_dirs.append(u_dir)
 
     (ds_dir / "dataset.json").write_text(
-        json.dumps({"run_id": run_id, "samples": num_windows, "shards": shard_names}),
+        json.dumps({"run_id": run_id, "samples": num_windows, "shards": shard_entries}),
         encoding="utf-8",
     )
 
@@ -5057,7 +5068,8 @@ def _write_synthetic_specula_obs_tree(
         }
         long_meta_bytes = json.dumps(long_meta).encode("utf-8")
         long_key = f"{run_id}_long"
-        with tarfile.open(long_dir / "data-000000.tar", mode="w:") as tf:
+        long_tar_path = long_dir / "data-000000.tar"
+        with tarfile.open(long_tar_path, mode="w:") as tf:
             for fname, arr in (
                 ("field_ids.npy", field_ids),
                 ("field_xy_arcsec.npy", field_xy),
@@ -5071,8 +5083,17 @@ def _write_synthetic_specula_obs_tree(
             info = tarfile.TarInfo(name=f"{long_key}.meta.json")
             info.size = len(long_meta_bytes)
             tf.addfile(info, io.BytesIO(long_meta_bytes))
+        long_shard_entry: object = (
+            {
+                "file": "data-000000.tar",
+                "samples": 1,
+                "bytes": int(long_tar_path.stat().st_size),
+            }
+            if shard_schema == "dict"
+            else "data-000000.tar"
+        )
         (long_dir / "dataset.json").write_text(
-            json.dumps({"run_id": run_id, "samples": 1, "shards": ["data-000000.tar"]}),
+            json.dumps({"run_id": run_id, "samples": 1, "shards": [long_shard_entry]}),
             encoding="utf-8",
         )
         if unpacked_mirror_root is not None:
@@ -5132,6 +5153,7 @@ def test_psfr_index_stratified_splits_and_sufficient_stats_without_tar_rescan(tm
                 seed=500 + obs_num,
                 unpacked_mirror_root=unpacked_root,
                 npy_version=(2, 0) if obs_num % 2 == 1 else (1, 0),
+                shard_schema="str" if obs_num == 0 else "dict",
             )
 
     for k in range(10):
@@ -5231,6 +5253,36 @@ def test_psfr_index_stratified_splits_and_sufficient_stats_without_tar_rescan(tm
     assert fast_phase_rms == pytest.approx(full_phase_rms_unpacked, rel=1e-6, abs=1e-7)
     np.testing.assert_allclose(fast_sub_dm["dm"], sub_dm_scales_unpacked["dm"], rtol=1e-6, atol=1e-7)
     assert fast_sub_rms == pytest.approx(sub_phase_rms_unpacked, rel=1e-6, abs=1e-7)
+
+    # Verify CfCA dict shard schema actually populated obs_000001 and rejects mismatched bytes / samples!
+    import json as _json
+
+    obs1_ds_path = obs_root / "reference" / "obs_000001" / "dataset" / "dataset.json"
+    obs1_ds_orig = _json.loads(obs1_ds_path.read_text(encoding="utf-8"))
+    assert isinstance(obs1_ds_orig["shards"][0], dict)
+    assert set(obs1_ds_orig["shards"][0]) == {"file", "samples", "bytes"}
+
+    bad_bytes = dict(obs1_ds_orig)
+    bad_shard_0 = dict(obs1_ds_orig["shards"][0])
+    bad_shard_0["bytes"] = int(bad_shard_0["bytes"]) + 512
+    bad_bytes["shards"] = [bad_shard_0, *obs1_ds_orig["shards"][1:]]
+    obs1_ds_path.write_text(_json.dumps(bad_bytes), encoding="utf-8")
+    try:
+        with pytest.raises(ValueError, match="byte size"):
+            cli_main(["psfr", "index", str(obs_root), "--output-dir", str(tmp_path / "idx_bad_bytes")])
+    finally:
+        obs1_ds_path.write_text(_json.dumps(obs1_ds_orig), encoding="utf-8")
+
+    bad_samples = dict(obs1_ds_orig)
+    bad_shard_s = dict(obs1_ds_orig["shards"][0])
+    bad_shard_s["samples"] = 99
+    bad_samples["shards"] = [bad_shard_s, *obs1_ds_orig["shards"][1:]]
+    obs1_ds_path.write_text(_json.dumps(bad_samples), encoding="utf-8")
+    try:
+        with pytest.raises(ValueError, match="samples"):
+            cli_main(["psfr", "index", str(obs_root), "--output-dir", str(tmp_path / "idx_bad_samples")])
+    finally:
+        obs1_ds_path.write_text(_json.dumps(obs1_ds_orig), encoding="utf-8")
 
 
 def test_tar_parity_memmap_headers_fd_safety_and_long_psf_guards(tmp_path: Path) -> None:
@@ -6190,6 +6242,1044 @@ def test_ddp_sigusr1_mid_epoch_preemption_sync(tmp_path: Path) -> None:
     assert saved["global_step"] == 1
     assert saved["epoch"] == 0
     assert saved["window_cursor"] == 1
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psfr_beta1_muon_momentum_lr_range_and_sobol_sweep_array_parity(
+    tmp_path: Path, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import csv
+    import json
+    import numpy as np
+    import ultimate_project.training.psfr_sweep as psfr_sweep
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_train
+    from ultimate_project.training.psfr_sweep import run_psfr_lr_range
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop sweep tests")
+
+    # Build a miniature indexed .tar dataset (2 train runs x 2 windows = 4 train windows, 1 val run x 2 windows = 2 val windows)
+    obs_root = tmp_path / f"obs_sw_{device}"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"sw_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[10.0, 16.0],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=4100 + k,
+            include_long_exposures=False,
+        )
+    idx_dir = tmp_path / f"idx_sw_{device}"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+
+    # 1. Verify --beta1 and --muon-momentum propagate into AdamW betas=(beta1, 0.95) and Muon momentum,
+    #    persist in checkpoint schedule, and reject mismatched values on --resume!
+    pre_ckpt = tmp_path / f"pre_b1_{device}.pt"
+    pre_base = [
+        "psfr",
+        "pretrain",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--no-probes",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "2",
+        "--beta1",
+        "0.87",
+        "--muon-momentum",
+        "0.92",
+        "--device",
+        device,
+        "--checkpoint",
+        str(pre_ckpt),
+    ]
+    pre_st = run_psfr_pretrain(parse_args(pre_base + ["--max-steps", "1"]))
+    assert pre_st["schedule"]["beta1"] == pytest.approx(0.87)
+    assert pre_st["schedule"]["muon_momentum"] == pytest.approx(0.92)
+    assert pre_st["optimizers"]["adamw"]["param_groups"][0]["betas"] == pytest.approx((0.87, 0.95))
+    assert pre_st["optimizers"]["muon"]["param_groups"][0]["momentum"] == pytest.approx(0.92)
+
+    sup_ckpt = tmp_path / f"sup_b1_{device}.pt"
+    sup_base = [
+        "psfr",
+        "train",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--no-probes",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "2",
+        "--beta1",
+        "0.86",
+        "--muon-momentum",
+        "0.91",
+        "--max-steps",
+        "2",
+        "--save-every-steps",
+        "1",
+        "--device",
+        device,
+        "--checkpoint",
+        str(sup_ckpt),
+    ]
+    sup_st = run_psfr_train(parse_args(sup_base))
+    assert sup_st["schedule"]["beta1"] == pytest.approx(0.86)
+    assert sup_st["schedule"]["muon_momentum"] == pytest.approx(0.91)
+    assert sup_st["optimizers"]["adamw"]["param_groups"][0]["betas"] == pytest.approx((0.86, 0.95))
+    assert sup_st["optimizers"]["muon"]["param_groups"][0]["momentum"] == pytest.approx(0.91)
+
+    if device == "cpu":
+        with pytest.raises(ValueError, match="beta1|muon_momentum"):
+            run_psfr_pretrain(
+                parse_args(
+                    [
+                        x if x != "0.87" else "0.90"
+                        for x in (pre_base + ["--max-steps", "2", "--resume"])
+                    ]
+                )
+            )
+        # Mid-run supervised checkpoint rejects --beta1 change on --resume
+        sup_mid_ckpt = tmp_path / "sup_mid_b1.pt"
+        mid_cli = [x for x in sup_base if x not in (str(sup_ckpt),)]
+        mid_cli[mid_cli.index("--checkpoint") + 1 : mid_cli.index("--checkpoint") + 1] = [str(sup_mid_ckpt)]
+        # Build clean list replacing checkpoint path
+        sup_mid_args = list(sup_base)
+        sup_mid_args[sup_mid_args.index("--checkpoint") + 1] = str(sup_mid_ckpt)
+        run_psfr_train(parse_args(sup_mid_args))
+        # Rewind saved global_step to 1 to test schedule mismatch error on --resume
+        s_tmp = torch.load(sup_mid_ckpt, map_location="cpu", weights_only=True)
+        s_tmp["global_step"] = 1
+        s_tmp["epoch"] = 0
+        s_tmp["window_cursor"] = 2
+        torch.save(s_tmp, sup_mid_ckpt)
+        bad_b1_args = [x if x != "0.86" else "0.90" for x in sup_mid_args] + ["--resume"]
+        with pytest.raises(ValueError, match="schedule"):
+            run_psfr_train(parse_args(bad_b1_args))
+
+    # 2. psfr lr-range for BOTH --objective pretrain and --objective supervised!
+    lrr_pre_dir = tmp_path / f"lrr_pre_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "pretrain",
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--grad-accum",
+                "2",
+                "--lr-min",
+                "1e-5",
+                "--lr-max",
+                "1e-3",
+                "--lr-test-steps",
+                "4",
+                "--val-every",
+                "2",
+                "--device",
+                device,
+                "--outdir",
+                str(lrr_pre_dir),
+            ]
+        )
+        == 0
+    )
+    pre_csv_rows = list(csv.DictReader((lrr_pre_dir / "psfr_lr_range.csv").open(encoding="utf-8")))
+    assert len(pre_csv_rows) == 4
+    for col in ("step", "lr", "train_loss", "smooth_train_loss", "spots_loss", "dm_loss", "muon_grad_norm", "adamw_grad_norm", "val_loss"):
+        assert col in pre_csv_rows[0]
+    pre_sugg = json.loads((lrr_pre_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
+    assert pre_sugg["objective"] == "pretrain"
+    assert 0.0 < pre_sugg["lr_low"] <= pre_sugg["lr_high"]
+
+    lrr_sup_dir = tmp_path / f"lrr_sup_{device}"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "supervised",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--val-queries",
+                "4",
+                "--grad-accum",
+                "2",
+                "--lr-min",
+                "5e-5",
+                "--lr-max",
+                "5e-4",
+                "--lr-test-steps",
+                "4",
+                "--device",
+                device,
+                "--outdir",
+                str(lrr_sup_dir),
+            ]
+        )
+        == 0
+    )
+    sup_csv_rows = list(csv.DictReader((lrr_sup_dir / "psfr_lr_range.csv").open(encoding="utf-8")))
+    assert len(sup_csv_rows) == 4
+    for col in ("step", "lr", "train_loss", "smooth_train_loss", "phase_loss", "shape_loss", "flux_loss", "muon_grad_norm", "adamw_grad_norm"):
+        assert col in sup_csv_rows[0]
+    sup_sugg = json.loads((lrr_sup_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
+    assert 0.0 < sup_sugg["lr_low"] <= sup_sugg["lr_high"]
+
+    if device != "cpu":
+        return
+
+    # 3. Verify graceful early-stop divergence when clip_psfr_grad_norms raises non-finite RuntimeError!
+    orig_clip = psfr_sweep.clip_psfr_grad_norms
+    c_idx = 0
+
+    def _diverge_on_step2(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal c_idx
+        c_idx += 1
+        if c_idx == 3:
+            raise RuntimeError("The total norm of order 2.0 for gradients from `parameters` is non-finite")
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_sweep, "clip_psfr_grad_norms", _diverge_on_step2)
+    div_out = run_psfr_lr_range(
+        parse_args(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--objective",
+                "pretrain",
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--grad-accum",
+                "2",
+                "--lr-test-steps",
+                "5",
+                "--device",
+                "cpu",
+                "--outdir",
+                str(tmp_path / "lrr_div"),
+            ]
+        )
+    )
+    monkeypatch.setattr(psfr_sweep, "clip_psfr_grad_norms", orig_clip)
+    assert div_out["suggestion"]["diverged"] is True
+    assert len(div_out["records"]) == 2
+
+    # 4. psfr sobol-sweep: bitwise draw, trace, and summary parity between all-trial sweep vs Slurm-array --trial-index 0..3 + --aggregate-only!
+    sobol_all_dir = tmp_path / "sobol_all"
+    sobol_arr_dir = tmp_path / "sobol_arr"
+    sobol_all_dir.mkdir()
+    sobol_arr_dir.mkdir()
+    # Seed both outdirs with psfr_lr_suggestion.json produced by psfr lr-range above!
+    sugg_bytes = (lrr_sup_dir / "psfr_lr_suggestion.json").read_bytes()
+    (sobol_all_dir / "psfr_lr_suggestion.json").write_bytes(sugg_bytes)
+    (sobol_arr_dir / "psfr_lr_suggestion.json").write_bytes(sugg_bytes)
+
+    common_sobol = [
+        "psfr",
+        "sobol-sweep",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--objective",
+        "supervised",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "2",
+        "--qr-draws",
+        "4",
+        "--sweep-steps",
+        "3",
+        "--seed",
+        "61",
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(common_sobol + ["--outdir", str(sobol_all_dir)]) == 0
+
+    # Run --trial-index 2 FIRST to verify zero cross-job file contention (only trial_0002 files written, no summary yet!)
+    assert cli_main(common_sobol + ["--trial-index", "2", "--outdir", str(sobol_arr_dir)]) == 0
+    assert [p.name for p in sorted((sobol_arr_dir / "trials").glob("*.json"))] == ["trial_0002.json"]
+    assert [p.name for p in sorted((sobol_arr_dir / "traces").glob("*.csv"))] == ["trial_0002.csv"]
+    assert not (sobol_arr_dir / "psfr_sobol_summary.csv").exists()
+
+    # Complete remaining array indices out of order (3, 0, 1), then run --aggregate-only!
+    for t_idx in (3, 0, 1):
+        assert cli_main(common_sobol + ["--trial-index", str(t_idx), "--outdir", str(sobol_arr_dir)]) == 0
+    assert cli_main(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(sobol_arr_dir)]) == 0
+
+    for k in range(4):
+        j_all = json.loads((sobol_all_dir / "trials" / f"trial_{k:04d}.json").read_text(encoding="utf-8"))
+        j_arr = json.loads((sobol_arr_dir / "trials" / f"trial_{k:04d}.json").read_text(encoding="utf-8"))
+        assert j_all == j_arr
+        tr_all = (sobol_all_dir / "traces" / f"trial_{k:04d}.csv").read_text(encoding="utf-8")
+        tr_arr = (sobol_arr_dir / "traces" / f"trial_{k:04d}.csv").read_text(encoding="utf-8")
+        assert tr_all == tr_arr
+
+    sum_all = (sobol_all_dir / "psfr_sobol_summary.csv").read_text(encoding="utf-8")
+    sum_arr = (sobol_arr_dir / "psfr_sobol_summary.csv").read_text(encoding="utf-8")
+    assert sum_all == sum_arr
+
+
+def test_psfr_cluster_tar_and_sweeps_end_to_end_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    import signal
+    import numpy as np
+    import ultimate_project.training.psfr_runners as psfr_runners
+    from ultimate_project.cli import main as cli_main
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for end-to-end PSFR pipeline integration test")
+
+    obs_root = tmp_path / "obs_e2e"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    # 3 reference + 2 intermediate observations -> disjoint train/val/test .tar manifests + long_exposures .tar
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"e2e_ref_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.0, 14.5],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=5100 + k,
+            include_long_exposures=True,
+        )
+    for k in range(2):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "intermediate" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"e2e_inter_{k}",
+            campaign="intermediate_profile",
+            profile_ids=["good", "moderate"],
+            observation_index=k,
+            zenith_angle_deg=15.0,
+            wind_speed_scale=1.1,
+            wind_speed_m_s=[10.5, 16.5],
+            interpolation_alpha=0.25 + 0.5 * k,
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=5200 + k,
+            include_long_exposures=True,
+        )
+
+    # 1. psfr index
+    idx_dir = tmp_path / "manifests"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+    assert (idx_dir / "obs_stats_and_offsets.npz").is_file()
+
+    # 2. psfr lr-range
+    sweep_dir = tmp_path / "sweeps"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "supervised",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--val-queries",
+                "4",
+                "--grad-accum",
+                "2",
+                "--lr-test-steps",
+                "3",
+                "--device",
+                "cpu",
+                "--outdir",
+                str(sweep_dir),
+            ]
+        )
+        == 0
+    )
+    assert (sweep_dir / "psfr_lr_suggestion.json").is_file()
+
+    # 3. psfr sobol-sweep --trial-index 0 + --aggregate-only
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "sobol-sweep",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "supervised",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--val-queries",
+                "4",
+                "--grad-accum",
+                "2",
+                "--qr-draws",
+                "2",
+                "--sweep-steps",
+                "2",
+                "--trial-index",
+                "0",
+                "--device",
+                "cpu",
+                "--outdir",
+                str(sweep_dir),
+            ]
+        )
+        == 0
+    )
+    assert cli_main(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(sweep_dir)]) == 0
+    assert (sweep_dir / "psfr_sobol_summary.csv").is_file()
+
+    # 4. psfr pretrain (with --num-workers 2, --val-windows-per-obs 1, --beta1, --muon-momentum)
+    pre_ckpt = tmp_path / "runs" / "pretrain.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "pretrain",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--val-windows-per-obs",
+                "1",
+                "--num-workers",
+                "2",
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--grad-accum",
+                "2",
+                "--beta1",
+                "0.89",
+                "--muon-momentum",
+                "0.94",
+                "--max-steps",
+                "2",
+                "--device",
+                "cpu",
+                "--checkpoint",
+                str(pre_ckpt),
+            ]
+        )
+        == 0
+    )
+    assert pre_ckpt.is_file()
+
+    # 5. psfr train --pretrained-encoder with mid-epoch SIGUSR1 preemption + --resume
+    sup_ckpt = tmp_path / "runs" / "supervised.pt"
+    sup_cli = [
+        "psfr",
+        "train",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--val-windows-per-obs",
+        "1",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "2",
+        "--save-every-steps",
+        "1",
+        "--max-steps",
+        "3",
+        "--beta1",
+        "0.89",
+        "--muon-momentum",
+        "0.94",
+        "--device",
+        "cpu",
+        "--checkpoint",
+        str(sup_ckpt),
+    ]
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    calls = 0
+
+    def _preempt_first_step(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", _preempt_first_step)
+    assert cli_main(sup_cli + ["--pretrained-encoder", str(pre_ckpt)]) == 0
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", orig_clip)
+
+    mid_sup = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert mid_sup["global_step"] == 1
+    assert cli_main(sup_cli + ["--resume"]) == 0
+    fin_sup = torch.load(sup_ckpt, map_location="cpu", weights_only=True)
+    assert fin_sup["global_step"] == 3
+
+    # 6. psfr eval
+    eval_dir = tmp_path / "eval_out"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(val_csv),
+                "--checkpoint",
+                str(sup_ckpt),
+                "--train-manifest",
+                str(train_csv),
+                "--output-dir",
+                str(eval_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    eval_summary = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+    assert "by_campaign" in eval_summary["model"]
+
+    # 7. psfr probes (reading .tar exposures AND matching .tar long_exposures!)
+    import csv as _csv
+
+    first_val_row = next(_csv.DictReader(val_csv.open(encoding="utf-8")))
+    probes_dir = tmp_path / "probe_bundle"
+    long_psf_dir = (val_csv.parent / first_val_row["tar_path"]).resolve().parent / "long_exposures"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(sup_ckpt),
+                "--pretrainer-checkpoint",
+                str(pre_ckpt),
+                "--manifest",
+                str(val_csv),
+                "--eval-metrics",
+                str(eval_dir),
+                "--long-psf-dir",
+                str(long_psf_dir),
+                "--max-stack-windows",
+                "2",
+                "--output-dir",
+                str(probes_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    bundle_manifest = json.loads((probes_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert bundle_manifest["is_preview"] is False
+
+    # 8. psfr render-paper
+    figs_dir = tmp_path / "figures"
+    comp_dir = tmp_path / "companion_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(probes_dir),
+                "--output-dir",
+                str(figs_dir),
+                "--companion-dir",
+                str(comp_dir),
+                "--dpi",
+                "72",
+                "--video-dpi",
+                "72",
+                "--max-video-frames",
+                "2",
+            ]
+        )
+        == 0
+    )
+    assert len(list(figs_dir.glob("*.pdf"))) == 7
+    assert len(list(figs_dir.glob("*.png"))) == 7
+    assert (comp_dir / "companion_manifest.json").is_file()
+
+
+def _ddp_reduce_scalar_worker(rank: int, world_size: int, port: int, out_file: Path) -> None:
+    import json
+    import os
+    import torch.distributed as dist
+    from ultimate_project.training.psfr_sweep import _reduce_scalar_mean
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        val = float("inf") if rank == 0 else 1.25
+        res = _reduce_scalar_mean(val, torch.device("cpu"), True, world_size)
+        dist.barrier()
+        if rank == 0:
+            out_file.write_text(json.dumps({"finite": math.isfinite(res)}), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+def test_ddp_sweep_reduce_scalar_mean_nonfinite_asymmetric_ranks(tmp_path: Path) -> None:
+    import json
+    import socket
+    import torch.multiprocessing as mp
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    out_file = tmp_path / "ddp_reduce_out.json"
+    mp.spawn(_ddp_reduce_scalar_worker, args=(2, port, out_file), nprocs=2, join=True)
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["finite"] is False
+
+
+def test_round1_regressions_pretrain_resume_mid_epoch_branch_sobol_pretrain_and_fd_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import json
+    import os
+    import signal
+    import numpy as np
+    import ultimate_project.training.psfr_runners as psfr_runners
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.data.specula import (
+        SpeculaSupervisedDataset,
+        build_specula_dataloader,
+        exposure_pupil,
+        read_exposures,
+        read_supervised_exposures,
+        training_phase_rms,
+        training_scales,
+    )
+    from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_train
+    from ultimate_project.training.psfr_telemetry import companion_history_path
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop regression tests")
+
+    # 1. Zero-tar-touch subset sufficient stats + multi-epoch DataLoader(num_workers=2) FD stability!
+    obs_root = tmp_path / "obs_r1"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"r1_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[10.0, 15.0],
+            num_windows=4,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=6100 + k,
+            include_long_exposures=False,
+        )
+    idx_dir = tmp_path / "idx_r1"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+
+    train_sup_all = read_supervised_exposures(train_csv)
+    pupil_f32 = exposure_pupil(train_sup_all[0])
+
+    # Multi-epoch num_workers=2 FD non-leak check over 5 epochs (1 warmup + 4 measured)
+    def _open_fd_count() -> int:
+        for fd_dir in ("/dev/fd", "/proc/self/fd"):
+            if os.path.isdir(fd_dir):
+                try:
+                    return len(os.listdir(fd_dir))
+                except OSError:
+                    pass
+        return 0
+
+    ds_w = SpeculaSupervisedDataset(train_sup_all[:4], pupil_f32, [], 702, seed=19, epoch=0, num_fields=4)
+    _ = list(build_specula_dataloader(ds_w, num_workers=2, device="cpu"))
+    gc.collect()
+    fd_base = _open_fd_count()
+    for ep in range(1, 5):
+        ds_ep = SpeculaSupervisedDataset(train_sup_all[:4], pupil_f32, [], 702, seed=19, epoch=ep, num_fields=4)
+        items_ep = list(build_specula_dataloader(ds_ep, num_workers=2, device="cpu"))
+        assert len(items_ep) == 4
+        del items_ep, ds_ep
+    gc.collect()
+    fd_after = _open_fd_count()
+    if fd_base > 0:
+        assert fd_after <= fd_base + 2, f"FD leak detected across worker epochs: {fd_base} -> {fd_after}"
+
+    # psfr sobol-sweep --objective pretrain (--trial-index + --aggregate-only vs all-trial bitwise parity)
+    pre_sobol_all = tmp_path / "pre_sobol_all"
+    pre_sobol_arr = tmp_path / "pre_sobol_arr"
+    common_pre_sobol = [
+        "psfr",
+        "sobol-sweep",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--objective",
+        "pretrain",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "2",
+        "--qr-draws",
+        "3",
+        "--sweep-steps",
+        "2",
+        "--qr-lr-min",
+        "5e-5",
+        "--qr-lr-max",
+        "5e-4",
+        "--seed",
+        "71",
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(common_pre_sobol + ["--outdir", str(pre_sobol_all)]) == 0
+    for t_i in (2, 0, 1):
+        assert cli_main(common_pre_sobol + ["--trial-index", str(t_i), "--outdir", str(pre_sobol_arr)]) == 0
+    assert cli_main(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(pre_sobol_arr)]) == 0
+    for t_i in range(3):
+        assert (
+            (pre_sobol_all / "traces" / f"trial_{t_i:04d}.csv").read_text(encoding="utf-8")
+            == (pre_sobol_arr / "traces" / f"trial_{t_i:04d}.csv").read_text(encoding="utf-8")
+        )
+    assert (
+        (pre_sobol_all / "psfr_sobol_summary.csv").read_text(encoding="utf-8")
+        == (pre_sobol_arr / "psfr_sobol_summary.csv").read_text(encoding="utf-8")
+    )
+
+    # Zero-tar-touch check: subset of train.csv computes exact scales & phase_rms AFTER unlinking every .tar shard!
+    subset_pre = read_exposures(train_csv)[:3]
+    subset_sup = read_supervised_exposures(train_csv)[:3]
+    scales_before = training_scales(subset_pre, [], 702)
+    rms_before = training_phase_rms(subset_sup, pupil_f32)
+    unlinked_tars = 0
+    for tar_f in obs_root.rglob("*.tar"):
+        tar_f.unlink()
+        unlinked_tars += 1
+    assert unlinked_tars >= 3
+    scales_after = training_scales(subset_pre, [], 702)
+    rms_after = training_phase_rms(subset_sup, pupil_f32)
+    torch.testing.assert_close(scales_after["dm"], scales_before["dm"], rtol=0.0, atol=0.0)
+    assert rms_after == pytest.approx(rms_before, rel=0.0, abs=1e-12)
+
+    # 2. Item 3 regression: run_psfr_pretrain --resume schedule / grad_accum / world_size / mid-epoch horizon guards!
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    exp_dir = tmp_path / "r1_exps"
+    for i in range(8):
+        _write_mini_supervised_specula_exposure(
+            exp_dir / f"exp_{i}",
+            pupil,
+            seed=6200 + i,
+            run_id=f"r1_exp_{i}",
+            with_probe=False,
+        )
+    _write_mini_supervised_specula_exposure(exp_dir / "val_0", pupil, seed=6300, run_id="r1_val_0", with_probe=False)
+    (exp_dir / "train.csv").write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"exp_{i},12.0" for i in range(8)]) + "\n",
+        encoding="utf-8",
+    )
+    (exp_dir / "val.csv").write_text("exposure_dir,max_wind_mps\nval_0,11.0\n", encoding="utf-8")
+
+    pre_mid_ckpt = tmp_path / "pre_mid_guard.pt"
+    pre_guard_base = [
+        "psfr",
+        "pretrain",
+        str(exp_dir / "train.csv"),
+        "--no-probes",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--device",
+        "cpu",
+        "--checkpoint",
+        str(pre_mid_ckpt),
+    ]
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    calls = 0
+
+    def _sigusr1_step0(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", _sigusr1_step0)
+    run_psfr_pretrain(parse_args(pre_guard_base + ["--grad-accum", "2", "--lr", "2e-4", "--epochs", "2"]))
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", orig_clip)
+
+    saved_mid_pre = torch.load(pre_mid_ckpt, map_location="cpu", weights_only=True)
+    assert saved_mid_pre["epoch"] == 0
+    assert saved_mid_pre["window_cursor"] == 2
+    assert saved_mid_pre["global_step"] == 1
+    assert saved_mid_pre["schedule"]["updates_per_epoch"] == 4
+    assert saved_mid_pre["schedule"]["effective_batch"] == 2
+
+    # Changing --grad-accum, --lr, or mid-epoch --epochs / --max-steps MUST fail fast!
+    for bad_extra in (
+        ["--grad-accum", "4", "--lr", "2e-4", "--epochs", "2", "--resume"],
+        ["--grad-accum", "2", "--lr", "9e-4", "--epochs", "2", "--resume"],
+        ["--grad-accum", "2", "--lr", "2e-4", "--epochs", "3", "--resume"],
+        ["--grad-accum", "2", "--lr", "2e-4", "--max-steps", "10", "--resume"],
+    ):
+        with pytest.raises(ValueError):
+            run_psfr_pretrain(parse_args(pre_guard_base + bad_extra))
+
+    # Simulate world_size change (effective_batch=4 saved vs 2 requested) -> rejected!
+    tampered_ws = tmp_path / "pre_mid_ws.pt"
+    ws_state = dict(saved_mid_pre)
+    ws_sched = dict(saved_mid_pre["schedule"])
+    ws_sched["effective_batch"] = 4
+    ws_state["schedule"] = ws_sched
+    torch.save(ws_state, tampered_ws)
+    ws_base = list(pre_guard_base)
+    ws_base[ws_base.index("--checkpoint") + 1] = str(tampered_ws)
+    with pytest.raises(ValueError, match="world_size|schedule"):
+        run_psfr_pretrain(parse_args(ws_base + ["--grad-accum", "2", "--lr", "2e-4", "--epochs", "2", "--resume"]))
+
+    # 3. Item 4 regression: run_psfr_train --branch-from mid-epoch .stable.pt and mid-epoch --max-steps .pt
+    #    preserves first-half epoch_train_totals and emits exactly ONE epoch_end=True per completed epoch!
+    def _sup_branch_cli(ckpt: Path) -> list[str]:
+        return [
+            "psfr",
+            "train",
+            str(exp_dir / "train.csv"),
+            "--val-manifest",
+            str(exp_dir / "val.csv"),
+            "--no-probes",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--val-queries",
+            "4",
+            "--grad-accum",
+            "2",
+            "--warmup-fraction",
+            "0.0",
+            "--cooldown-fraction",
+            "0.2",
+            "--seed",
+            "53",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+        ]
+
+    # Reference uninterrupted 8-step run (2 complete epochs of 4 updates; cooldown_start = 8 - round(1.6) = 6)
+    ref8_ckpt = tmp_path / "sup_ref8.pt"
+    assert cli_main(_sup_branch_cli(ref8_ckpt) + ["--max-steps", "8"]) == 0
+    ref8_hist = [json.loads(line) for line in companion_history_path(ref8_ckpt).read_text().splitlines() if line.strip()]
+
+    # Case 4a: --max-steps 7 saves .stable.pt mid-epoch at (epoch=1, window_cursor=4, global_step=6); branch to --max-steps 8!
+    src7_ckpt = tmp_path / "sup_src7.pt"
+    assert cli_main(_sup_branch_cli(src7_ckpt) + ["--max-steps", "7"]) == 0
+    src7_stable = companion_checkpoint_path(src7_ckpt, "stable")
+    st_stable = torch.load(src7_stable, map_location="cpu", weights_only=True)
+    assert st_stable["epoch"] == 1
+    assert st_stable["window_cursor"] == 4
+    assert st_stable["global_step"] == 6
+
+    br_from_stable = tmp_path / "sup_br_stable8.pt"
+    assert cli_main(_sup_branch_cli(br_from_stable) + ["--branch-from", str(src7_stable), "--max-steps", "8"]) == 0
+    br_stable_hist = [
+        json.loads(line) for line in companion_history_path(br_from_stable).read_text().splitlines() if line.strip()
+    ]
+    assert [r["global_step"] for r in br_stable_hist] == list(range(8))
+    assert [r["global_step"] for r in br_stable_hist if r.get("epoch_end")] == [3, 7]
+    assert br_stable_hist[7]["train_epoch_losses"] == pytest.approx(ref8_hist[7]["train_epoch_losses"], rel=0.0, abs=1e-12)
+
+    # Case 4b: --max-steps 6 saves mid-epoch horizon end at (epoch=1, window_cursor=4, global_step=6) with horizon_end=True;
+    # branching to --max-steps 8 (with cooldown_fraction=0.0 so both stay on plateau at steps 4..5) strips step 5's
+    # mid-epoch summary and emits a single epoch=2 epoch_end=True at step 7!
+    plateau6_ckpt = tmp_path / "sup_plat6.pt"
+    plat_cli_6 = [x if x != "0.2" else "0.0" for x in _sup_branch_cli(plateau6_ckpt)] + ["--max-steps", "6"]
+    assert cli_main(plat_cli_6) == 0
+    plat6_hist = [json.loads(line) for line in companion_history_path(plateau6_ckpt).read_text().splitlines() if line.strip()]
+    assert plat6_hist[5].get("horizon_end") is True
+    assert "epoch_end" not in plat6_hist[5]
+
+    br_plat8 = tmp_path / "sup_br_plat8.pt"
+    plat_cli_8 = [x if x != "0.2" else "0.0" for x in _sup_branch_cli(br_plat8)] + [
+        "--branch-from",
+        str(plateau6_ckpt),
+        "--max-steps",
+        "8",
+    ]
+    assert cli_main(plat_cli_8) == 0
+    br_plat8_hist = [json.loads(line) for line in companion_history_path(br_plat8).read_text().splitlines() if line.strip()]
+    assert [r["global_step"] for r in br_plat8_hist] == list(range(8))
+    assert "horizon_end" not in br_plat8_hist[5]
+    assert "val_metrics" not in br_plat8_hist[5]
+    assert [r["global_step"] for r in br_plat8_hist if r.get("epoch_end")] == [3, 7]
+    assert sum(1 for r in br_plat8_hist if r["epoch"] == 2 and r.get("epoch_end")) == 1
+
+
+
 
 
 

@@ -120,13 +120,28 @@ def _prepare_history_and_probes(
     resume: bool,
     branch_path: Path | None,
     probes_active: bool,
+    incomplete_epoch_one_based: int | None = None,
 ) -> tuple[Path, Path]:
     """Initialize or truncate ``<stem>.history.jsonl`` and ``<stem>.probes/`` strictly to ``< start_global_step``."""
     history_path = companion_history_path(checkpoint_path)
     probes_dir = companion_probes_dir(checkpoint_path)
 
+    def _sanitize_incomplete_epoch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if incomplete_epoch_one_based is None:
+            return records
+        cleaned: list[dict[str, Any]] = []
+        for rec in records:
+            if int(rec.get("epoch", -1)) == int(incomplete_epoch_one_based):
+                rec_copy = dict(rec)
+                for stale_key in ("epoch_end", "horizon_end", "train_epoch_losses", "val_metrics"):
+                    rec_copy.pop(stale_key, None)
+                cleaned.append(rec_copy)
+            else:
+                cleaned.append(rec)
+        return cleaned
+
     if resume:
-        prefix = _read_history_prefix(history_path, start_global_step)
+        prefix = _sanitize_incomplete_epoch(_read_history_prefix(history_path, start_global_step))
         _atomic_write_history_lines(history_path, prefix)
         if probes_dir.is_dir():
             for p_file in list(probes_dir.glob("step_*.npz")):
@@ -137,7 +152,7 @@ def _prepare_history_and_probes(
             probes_dir.mkdir(parents=True, exist_ok=True)
     elif branch_path is not None:
         parent_hist, parent_probes = _resolve_parent_telemetry_paths(branch_path)
-        prefix = _read_history_prefix(parent_hist, start_global_step)
+        prefix = _sanitize_incomplete_epoch(_read_history_prefix(parent_hist, start_global_step))
         _atomic_write_history_lines(history_path, prefix)
         if probes_dir.is_dir():
             for p_file in list(probes_dir.glob("step_*.npz")):

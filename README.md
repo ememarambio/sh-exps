@@ -149,13 +149,35 @@ ultimate-project sobol-sweep \
   --outdir sweeps/unet_lr
 ```
 
-### 4. Closed-Loop Multi-Frame PSFR (`psfr {index, pretrain, train, eval, profile, probes, render-paper}`)
+### 4. Closed-Loop Multi-Frame PSFR (`psfr {index, pretrain, profile, lr-range, sobol-sweep, train, eval, probes, render-paper}`)
 
 Zero-untar indexing of sharded SPECULA `.tar` observation trees into stratified `80/10/10` `train.csv`, `val.csv`, `test.csv` manifests plus `obs_stats_and_offsets.npz` byte offsets and per-observation `float64` normalization statistics:
 
 ```bash
 ultimate-project psfr index "/cfca-work/${USER}/specula-psfr/observations" \
   --output-dir manifests/specula_600obs
+```
+
+Closed-loop exponential LR-range finder and Slurm-array 3D scrambled Sobol `(lr, beta1, weight_decay)` sweep (`--objective {supervised,pretrain}`, writing `psfr_lr_range.csv`, `psfr_lr_suggestion.json`, atomic per-trial `traces/trial_XXXX.csv` + `trials/trial_XXXX.json`, and ranked `psfr_sobol_summary.csv`):
+
+```bash
+ultimate-project psfr lr-range manifests/specula_600obs/train.csv \
+  --val-manifest manifests/specula_600obs/val.csv \
+  --objective supervised \
+  --val-windows-per-obs 2 \
+  --lr-test-steps 200 \
+  --outdir sweeps/psfr_supervised
+
+ultimate-project psfr sobol-sweep manifests/specula_600obs/train.csv \
+  --val-manifest manifests/specula_600obs/val.csv \
+  --objective supervised \
+  --val-windows-per-obs 2 \
+  --qr-draws 16 \
+  --sweep-steps 200 \
+  --trial-index "${SLURM_ARRAY_TASK_ID:-0}" \
+  --outdir sweeps/psfr_supervised
+
+ultimate-project psfr sobol-sweep --aggregate-only --outdir sweeps/psfr_supervised
 ```
 
 MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest (`wsd` schedule with optional `--max-steps`, hybrid `Muon + AdamW`, DDP / `--grad-accum`, `--save-every-steps` + `SIGUSR1` mid-epoch checkpointing, and `run_id`-disjoint validation):

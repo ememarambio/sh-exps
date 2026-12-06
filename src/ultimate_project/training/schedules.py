@@ -8,7 +8,63 @@ import os
 from typing import Any
 import warnings
 
+import torch
+
 PSFR_SCHEDULE_CHOICES: tuple[str, str] = ("wsd", "cosine")
+
+
+def sobol_sample_adamw(
+    draws: int,
+    lr_low: float,
+    lr_high: float,
+    beta1_low: float,
+    beta1_high: float,
+    weight_decay_low: float,
+    weight_decay_high: float,
+    seed: int,
+) -> list[dict[str, float | int]]:
+    """Sample ``draws`` points from a 3D scrambled Sobol sequence over log-hyperparameters."""
+    if isinstance(draws, bool) or int(draws) <= 0:
+        raise ValueError(f"draws must be positive, got {draws!r}")
+    if not (0.0 < float(lr_low) <= float(lr_high) and math.isfinite(float(lr_low)) and math.isfinite(float(lr_high))):
+        raise ValueError(f"Expected finite 0 < lr_low <= lr_high, got ({lr_low}, {lr_high})")
+    if not (0.0 < float(beta1_low) < float(beta1_high) < 1.0):
+        raise ValueError(f"Expected 0 < beta1_low < beta1_high < 1, got ({beta1_low}, {beta1_high})")
+    if not (
+        0.0 < float(weight_decay_low) <= float(weight_decay_high)
+        and math.isfinite(float(weight_decay_low))
+        and math.isfinite(float(weight_decay_high))
+    ):
+        raise ValueError(
+            f"Expected finite 0 < weight_decay_low <= weight_decay_high, got ({weight_decay_low}, {weight_decay_high})"
+        )
+
+    engine = torch.quasirandom.SobolEngine(dimension=3, scramble=True, seed=int(seed))
+    pts = engine.draw(int(draws)).cpu().numpy()
+
+    log_lr_low = math.log(float(lr_low))
+    log_lr_high = math.log(float(lr_high))
+    log_om_low = math.log(1.0 - float(beta1_high))
+    log_om_high = math.log(1.0 - float(beta1_low))
+    log_wd_low = math.log(float(weight_decay_low))
+    log_wd_high = math.log(float(weight_decay_high))
+
+    configs: list[dict[str, float | int]] = []
+    for trial_idx, (u_lr, u_b1, u_wd) in enumerate(pts):
+        lr = math.exp(log_lr_low + float(u_lr) * (log_lr_high - log_lr_low))
+        one_minus_beta1 = math.exp(log_om_low + float(u_b1) * (log_om_high - log_om_low))
+        beta1 = 1.0 - one_minus_beta1
+        weight_decay = math.exp(log_wd_low + float(u_wd) * (log_wd_high - log_wd_low))
+
+        configs.append(
+            {
+                "trial": trial_idx,
+                "lr": lr,
+                "beta1": beta1,
+                "weight_decay": weight_decay,
+            }
+        )
+    return configs
 
 
 def compute_update_counts(steps_per_epoch: int, epochs: int, grad_accum: int) -> tuple[int, int]:
@@ -289,6 +345,7 @@ __all__ = [
     "load_lr_test_records",
     "psfr_schedule_bounds",
     "psfr_schedule_lr",
+    "sobol_sample_adamw",
     "suggest_lr_window",
     "resolve_qr_lr_bounds",
     "validate_psfr_schedule",
