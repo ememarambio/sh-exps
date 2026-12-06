@@ -399,12 +399,12 @@ def _render_fig01_frame(
         1,
         5,
         figure=fig,
-        width_ratios=[1.0, 1.0, 1.0, 0.30, 1.32],
+        width_ratios=[1.0, 1.0, 1.0, 0.28, 1.32],
         left=0.032,
         right=0.978,
         top=0.882,
         bottom=0.585,
-        wspace=0.16,
+        wspace=0.20,
     )
     gs_bot = GridSpec(
         1,
@@ -450,7 +450,7 @@ def _render_fig01_frame(
     ax_sh.set_title("SHWFS (700 nm)", pad=5)
     ax_sh.set_xticks([])
     ax_sh.set_yticks([])
-    cb_sh = fig.colorbar(im_sh, ax=ax_sh, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
+    cb_sh = fig.colorbar(im_sh, ax=ax_sh, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.76)
     cb_sh.set_ticks([0.0, sh_max])
     cb_sh.set_ticklabels(["0", f"{int(round(math.sinh(sh_max) * 10.0))} e⁻"])
 
@@ -461,12 +461,12 @@ def _render_fig01_frame(
     ph_split = np.concatenate((ph_true[:, :p_half], ph_pred[:, p_half:]), axis=1)
     im_ph = ax_ph.imshow(ph_split, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower", extent=[-1.0, 1.0, -1.0, 1.0])
     ax_ph.axvline(0.0, color=PALETTE["bg"], lw=1.05, ls="--")
-    ax_ph.set_title(r"Truth | PSFR $\phi_J$ (rad)", pad=5)
+    ax_ph.set_title(r"Truth | PSFR $\phi_J$", pad=5)
     ax_ph.set_xticks([])
     ax_ph.set_yticks([])
-    cb_ph = fig.colorbar(im_ph, ax=ax_ph, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
+    cb_ph = fig.colorbar(im_ph, ax=ax_ph, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.74)
     cb_ph.set_ticks([-ph_lim, 0.0, ph_lim])
-    cb_ph.set_ticklabels([f"{-ph_lim:.1f}", "0", f"+{ph_lim:.1f}"])
+    cb_ph.set_ticklabels([f"{-ph_lim:.1f}", "0", f"+{ph_lim:.1f} rad"])
 
     # Row 1, Col 2: Residual Δφ_J
     cmap_res = matplotlib.colormaps["RdBu_r"].with_extremes(bad=PALETTE["outside_pupil"])
@@ -477,9 +477,9 @@ def _render_fig01_frame(
     ax_pd.set_title(rf"$\Delta\phi_J$ ({rms_now:.2f} rad)", pad=5)
     ax_pd.set_xticks([])
     ax_pd.set_yticks([])
-    cb_pd = fig.colorbar(im_pd, ax=ax_pd, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
+    cb_pd = fig.colorbar(im_pd, ax=ax_pd, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.74)
     cb_pd.set_ticks([-diff_lim, 0.0, diff_lim])
-    cb_pd.set_ticklabels([f"{-diff_lim:.2f}", "0", f"+{diff_lim:.2f}"])
+    cb_pd.set_ticklabels([f"{-diff_lim:.2f}", "0", f"+{diff_lim:.2f} rad"])
 
     # Row 1, Col 4 (after spacer col 3): Controller vs Applied DM 1-step (2 ms) lag in nm RMS wavefront OPD
     ax_dm = fig.add_subplot(gs_top[0, 4])
@@ -588,7 +588,7 @@ def _render_fig01_frame(
         ax_conv.axvline(t_int_s, color=PALETTE["navy"], lw=0.95, ls=":")
         ax_conv.set_yscale("log")
         y_lo = min(float(np.min(h_tr)) * 0.65, 3e-3)
-        y_hi = max(float(np.max(h_mean)), float(np.max(h_on)), float(np.max(h_zdm)), 0.15) * 3.2
+        y_hi = max(float(np.max(h_mean)), float(np.max(h_on)), float(np.max(h_zdm)), 0.15) * 9.5
         ax_conv.set_ylim(y_lo, y_hi)
         t_span = max(0.2, float(int_s_arr[-1] - int_s_arr[0]))
         ax_conv.set_xlim(float(int_s_arr[0]) - 0.03 * t_span, float(int_s_arr[-1]) + 0.04 * t_span)
@@ -1050,33 +1050,33 @@ def _render_fig05_frame(
 
     wipe_col = int(round(np.clip(wipe_progress, 0.0, 1.0) * side_px))
     comp_rgb = obs_rgb.copy()
-    if 0 < wipe_col < side_px:
+    if wipe_col > 0:
         comp_rgb[:, :wipe_col, :] = tr_rgb[:, :wipe_col, :]
     ax_obs.imshow(comp_rgb, origin="lower", extent=[0.0, fov_s, 0.0, fov_s])
     if 0 < wipe_col < side_px:
         wipe_x_s = wipe_col * px_mas * 0.001
         ax_obs.axvline(wipe_x_s, color=PALETTE["query"], lw=1.4)
-        if wipe_progress >= 0.22:
-            ax_obs.text(
-                0.04 * fov_s,
-                0.90 * fov_s,
-                "±5σ Res.",
-                fontsize=8.5,
-                fontweight="bold",
-                color=PALETTE["ink"],
-                bbox={"boxstyle": "round,pad=0.10", "facecolor": PALETTE["bg"], "edgecolor": "none", "alpha": 0.88},
-            )
-        if wipe_progress <= 0.78:
-            ax_obs.text(
-                0.96 * fov_s,
-                0.90 * fov_s,
-                "Obs.",
-                fontsize=8.5,
-                fontweight="bold",
-                ha="right",
-                color="#FFFFFF",
-                bbox={"boxstyle": "round,pad=0.10", "facecolor": PALETTE["ink"], "edgecolor": "none", "alpha": 0.75},
-            )
+    if wipe_progress >= 0.22:
+        ax_obs.text(
+            0.04 * fov_s,
+            0.90 * fov_s,
+            "±5σ Res.",
+            fontsize=8.5,
+            fontweight="bold",
+            color=PALETTE["ink"],
+            bbox={"boxstyle": "round,pad=0.10", "facecolor": PALETTE["bg"], "edgecolor": "none", "alpha": 0.88},
+        )
+    if 0.0 < wipe_progress <= 0.78:
+        ax_obs.text(
+            0.96 * fov_s,
+            0.90 * fov_s,
+            "Obs.",
+            fontsize=8.5,
+            fontweight="bold",
+            ha="right",
+            color="#FFFFFF",
+            bbox={"boxstyle": "round,pad=0.10", "facecolor": PALETTE["ink"], "edgecolor": "none", "alpha": 0.75},
+        )
 
     comp_x_s = float(comp_yx[1]) * px_mas * 0.001
     comp_y_s = float(comp_yx[0]) * px_mas * 0.001
@@ -1109,7 +1109,7 @@ def _render_fig05_frame(
         )
         ax_snr.axhline(5.0, color=PALETTE["navy"], lw=0.85, ls=":")
         ax_snr.axvline(t_int_s, color=PALETTE["ink"], lw=0.9, ls=":")
-        snr_top = max(float(np.max(snr_curves)), 10.0) * 1.34
+        snr_top = max(float(np.max(snr_curves)), 10.0) * 1.56
         ax_snr.set_ylim(0.0, snr_top)
         t_span = max(0.2, float(int_s_arr[-1] - int_s_arr[0]))
         ax_snr.set_xlim(float(int_s_arr[0]) - 0.03 * t_span, float(int_s_arr[-1]) + 0.04 * t_span)
@@ -2086,7 +2086,7 @@ def render_paper_suite(
     )
 
     # 5. fig05_science_subtraction: Act 1 (~2.9 s) 0.2->10.0 s integration buildup + Act 2 (~2.5 s) 10 s curtain wipe
-    wipe_vals = np.concatenate((np.linspace(0.0, 1.0, 8), np.linspace(1.0, 0.0, 6))).tolist()
+    wipe_vals = np.concatenate((np.linspace(0.0, 1.0, 8), np.linspace(1.0, 0.0, 6)[1:])).tolist()
 
     def _fig05_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
         n_s = len(d["stack_integration_s"])

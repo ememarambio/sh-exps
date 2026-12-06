@@ -302,53 +302,56 @@ function onConvChartClick(evt) {
     </div>
 
     <div class="toolbar">
-      <button class="ctrl-btn" type="button" :class="{ active: playingMicro }" @click="togglePlayMicro">
-        {{ playingMicro ? "Pause 0.2 s" : "Play 0.2 s Window" }}
-      </button>
-      <div class="ctrl-group" style="flex: 1; min-width: 205px">
-        <label for="f01-scrub">Micro Window:</label>
-        <input
-          id="f01-scrub"
-          v-model.number="slotIdx"
-          class="ctrl-range"
-          type="range"
-          min="0"
-          :max="data.frames.length - 1"
-          style="flex: 1"
-        />
-        <span>{{ curFrame.time_ms.toFixed(1) }} ms (f{{ curFrame.frame_index + 1 }})</span>
-      </div>
-
-      <button
-        v-if="data.stack_milestones.length > 1"
-        class="ctrl-btn"
-        type="button"
-        :class="{ active: playingStack }"
-        @click="togglePlayStack"
-      >
-        {{ playingStack ? "Pause Stack" : `Play ${maxIntegrationS.toFixed(0)} s Stack` }}
-      </button>
-      <div class="ctrl-group" style="flex: 1; min-width: 225px">
-        <label for="f01-stack-scrub">Science Stack:</label>
-        <input
-          id="f01-stack-scrub"
-          v-model.number="stackIdx"
-          class="ctrl-range"
-          type="range"
-          min="0"
-          :max="data.stack_milestones.length - 1"
-          :disabled="data.stack_milestones.length <= 1"
-          style="flex: 1"
-        />
-        <span>
-          T = {{ curStack.integration_s.toFixed(1) }} s ({{ curStack.window_count }}/{{ data.stack_num_windows }} win)
-        </span>
-      </div>
-
-      <div v-if="hasPhaseQ2S" class="ctrl-group">
-        <button class="ctrl-btn" type="button" :class="{ active: showPhaseQ2S }" @click="showPhaseQ2S = !showPhaseQ2S">
-          Phase Q→S (2D-RoPE)
+      <div class="toolbar-row">
+        <button class="ctrl-btn" type="button" :class="{ active: playingMicro }" @click="togglePlayMicro">
+          {{ playingMicro ? "Pause 0.2 s" : "Play 0.2 s Window" }}
         </button>
+        <div class="ctrl-group" style="flex: 1; min-width: 260px">
+          <label for="f01-scrub">Micro Window:</label>
+          <input
+            id="f01-scrub"
+            v-model.number="slotIdx"
+            class="ctrl-range"
+            type="range"
+            min="0"
+            :max="data.frames.length - 1"
+            style="flex: 1"
+          />
+          <span>{{ curFrame.time_ms.toFixed(1) }} ms (f{{ curFrame.frame_index + 1 }})</span>
+        </div>
+        <div v-if="hasPhaseQ2S" class="ctrl-group">
+          <button class="ctrl-btn" type="button" :class="{ active: showPhaseQ2S }" @click="showPhaseQ2S = !showPhaseQ2S">
+            Phase Q→S (2D-RoPE)
+          </button>
+        </div>
+      </div>
+
+      <div class="toolbar-row">
+        <button
+          v-if="data.stack_milestones.length > 1"
+          class="ctrl-btn"
+          type="button"
+          :class="{ active: playingStack }"
+          @click="togglePlayStack"
+        >
+          {{ playingStack ? "Pause Stack" : `Play ${maxIntegrationS.toFixed(0)} s Stack` }}
+        </button>
+        <div class="ctrl-group" style="flex: 1; min-width: 260px">
+          <label for="f01-stack-scrub">Science Stack:</label>
+          <input
+            id="f01-stack-scrub"
+            v-model.number="stackIdx"
+            class="ctrl-range"
+            type="range"
+            min="0"
+            :max="data.stack_milestones.length - 1"
+            :disabled="data.stack_milestones.length <= 1"
+            style="flex: 1"
+          />
+          <span>
+            T = {{ curStack.integration_s.toFixed(1) }} s ({{ curStack.window_count }}/{{ data.stack_num_windows }} win)
+          </span>
+        </div>
       </div>
     </div>
 

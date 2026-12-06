@@ -350,6 +350,9 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
 
     with np.load(demo_dir / "fig01_exposure.npz") as f01:
         assert int(f01["phase_patch_grid"]) == 32
+        assert int(f01["frame_indices"][0]) == 0
+        assert int(f01["frame_indices"][-1]) == 99
+        assert float(f01["time_ms"][-1]) == pytest.approx(200.0)
         assert int(f01["stack_num_windows"]) == 50
         assert int(f01["stack_total_frames"]) == 5000
         assert int(f01["stack_window_counts"][0]) == 1
@@ -586,8 +589,19 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         fig1_s = dp_mod._render_fig01_frame({k: f01_single[k] for k in f01_single.files}, m_single, 0, 0, dpi=100)
         plt.close(fig1_s)
     with np.load(single_out / "fig05_subtraction.npz") as f05_single:
-        fig5_s = dp_mod._render_fig05_frame({k: f05_single[k] for k in f05_single.files}, m_single, 1.0, 0, dpi=100)
-        plt.close(fig5_s)
+        d5_s = {k: f05_single[k] for k in f05_single.files}
+        fig5_s0 = dp_mod._render_fig05_frame(d5_s, m_single, 0.0, 0, dpi=100)
+        fig5_s1 = dp_mod._render_fig05_frame(d5_s, m_single, 1.0, 0, dpi=100)
+        try:
+            obs_ax0 = next(ax for ax in fig5_s0.axes if ax.get_title().startswith("Crowded Field"))
+            obs_ax1 = next(ax for ax in fig5_s1.axes if ax.get_title().startswith("Crowded Field"))
+            img_w0 = np.asarray(obs_ax0.images[0].get_array())[..., :3]
+            img_w1 = np.asarray(obs_ax1.images[0].get_array())[..., :3]
+            assert not np.allclose(img_w0, img_w1)
+            assert any("±5σ Res." in t.get_text() for t in obs_ax1.texts)
+        finally:
+            plt.close(fig5_s0)
+            plt.close(fig5_s1)
     with np.load(single_out / "fig06_multimae.npz") as f06_single:
         assert bool(f06_single["has_pretrained_readout"]) is False
         fig_untrained = dp_mod._render_fig06_frame(

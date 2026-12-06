@@ -157,70 +157,76 @@ function onSnrChartClick(evt) {
     </div>
 
     <div class="toolbar">
-      <button
-        v-if="data.stack_milestones.length > 1"
-        class="ctrl-btn"
-        type="button"
-        :class="{ active: playingStack }"
-        @click="togglePlayStack"
-      >
-        {{ playingStack ? "Pause Buildup" : `Play ${maxIntegrationS.toFixed(0)} s Buildup` }}
-      </button>
-      <div class="ctrl-group" style="flex: 1; min-width: 220px">
-        <label for="f05-stack">Integration Stack:</label>
-        <input
-          id="f05-stack"
-          v-model.number="stackSlot"
-          class="ctrl-range"
-          type="range"
-          min="0"
-          :max="data.stack_milestones.length - 1"
-          :disabled="data.stack_milestones.length <= 1"
-          style="flex: 1"
-        />
-        <span>
-          T = {{ curMilestone.integration_s.toFixed(1) }} s ({{ curMilestone.window_count }}/{{ data.stack_num_windows }}
-          win)
-        </span>
-      </div>
-
-      <div class="ctrl-group" style="flex: 1; min-width: 185px">
-        <label for="f05-wipe">Curtain Wipe:</label>
-        <input id="f05-wipe" v-model.number="wipePct" class="ctrl-range" type="range" min="0" max="100" style="flex: 1" />
-        <span>{{ wipePct }}%</span>
-      </div>
-
-      <div class="ctrl-group">
+      <div class="toolbar-row">
         <button
+          v-if="data.stack_milestones.length > 1"
           class="ctrl-btn"
           type="button"
-          :class="{ active: blinkObserved }"
-          @click="blinkObserved = !blinkObserved"
+          :class="{ active: playingStack }"
+          @click="togglePlayStack"
         >
-          {{ blinkObserved ? "Showing Observed" : "Blink Observed" }}
+          {{ playingStack ? "Pause Buildup" : `Play ${maxIntegrationS.toFixed(0)} s Buildup` }}
         </button>
-        <button
-          class="ctrl-btn"
-          type="button"
-          :class="{ active: showCompanionRing }"
-          @click="showCompanionRing = !showCompanionRing"
-        >
-          Companion Ring
-        </button>
+        <div class="ctrl-group" style="flex: 1.25; min-width: 260px">
+          <label for="f05-stack">Integration Stack:</label>
+          <input
+            id="f05-stack"
+            v-model.number="stackSlot"
+            class="ctrl-range"
+            type="range"
+            min="0"
+            :max="data.stack_milestones.length - 1"
+            :disabled="data.stack_milestones.length <= 1"
+            style="flex: 1"
+          />
+          <span>
+            T = {{ curMilestone.integration_s.toFixed(1) }} s ({{ curMilestone.window_count }}/{{
+              data.stack_num_windows
+            }}
+            win)
+          </span>
+        </div>
+
+        <div class="ctrl-group" style="flex: 0.9; min-width: 200px">
+          <label for="f05-wipe">Curtain Wipe:</label>
+          <input id="f05-wipe" v-model.number="wipePct" class="ctrl-range" type="range" min="0" max="100" style="flex: 1" />
+          <span>{{ wipePct }}%</span>
+        </div>
       </div>
 
-      <div class="ctrl-group" style="width: 100%">
-        <span>Subtraction Model:</span>
-        <button
-          v-for="(mName, mi) in data.method_names"
-          :key="mName"
-          class="ctrl-btn"
-          type="button"
-          :class="{ active: methodIdx === mi }"
-          @click="methodIdx = mi"
-        >
-          {{ mName }}
-        </button>
+      <div class="toolbar-row">
+        <div class="ctrl-group" style="flex-wrap: wrap">
+          <span>Subtraction Model:</span>
+          <button
+            v-for="(mName, mi) in data.method_names"
+            :key="mName"
+            class="ctrl-btn"
+            type="button"
+            :class="{ active: methodIdx === mi }"
+            @click="methodIdx = mi"
+          >
+            {{ mName }}
+          </button>
+        </div>
+
+        <div class="ctrl-group" style="margin-left: auto">
+          <button
+            class="ctrl-btn"
+            type="button"
+            :class="{ active: blinkObserved }"
+            @click="blinkObserved = !blinkObserved"
+          >
+            {{ blinkObserved ? "Showing Observed" : "Blink Observed" }}
+          </button>
+          <button
+            class="ctrl-btn"
+            type="button"
+            :class="{ active: showCompanionRing }"
+            @click="showCompanionRing = !showCompanionRing"
+          >
+            Companion Ring
+          </button>
+        </div>
       </div>
     </div>
 

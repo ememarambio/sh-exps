@@ -1293,8 +1293,7 @@ def _export_demo_probe_bundle(
     cfg = ExposureConfig()
 
     # 1. fig01_exposure.npz: Two-timescale 0.2 s Micro-Window (2 ms cadence) + 10.0 s (50 x 0.2 s) Macro Stack.
-    vis_idx = np.linspace(4, t_full - 1, num=min(20, t_full), dtype=np.int64)
-    vis_idx = np.unique(np.concatenate(([0], vis_idx)))[:20]
+    vis_idx = np.unique(np.linspace(0, t_full - 1, num=min(20, t_full), dtype=np.int64))
     time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * 2.0
 
     psf_true_on_j = integrated_on_axis_psf(
