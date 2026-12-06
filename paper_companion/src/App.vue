@@ -109,7 +109,7 @@ onMounted(async () => {
               <div class="spec-val">100 frames · 2.0 ms cadence · 1-step DM lag</div>
             </div>
             <div class="spec-card">
-              <div class="spec-label">J / K Sampling (0.5 λ/D)</div>
+              <div class="spec-label">J / K Sampling <span class="math-keep">(0.5 λ/D)</span></div>
               <div class="spec-val">
                 {{ manifest.optical_geometry.pixel_scale_j_mas.toFixed(2) }} /
                 {{ manifest.optical_geometry.pixel_scale_k_mas.toFixed(2) }} mas/px
@@ -118,7 +118,7 @@ onMounted(async () => {
             <div class="spec-card">
               <div class="spec-label">Science FoV &amp; Nyquist</div>
               <div class="spec-val">
-                21″ × 21″ · r_Nyq = {{ (manifest.optical_geometry.ao_nyquist_radius_lam_d ?? 16).toFixed(0) }} λ/D
+                21″ × 21″ · r<sub>Nyq</sub> = {{ (manifest.optical_geometry.ao_nyquist_radius_lam_d ?? 16).toFixed(0) }} λ/D
               </div>
             </div>
           </div>
@@ -159,6 +159,7 @@ onMounted(async () => {
           v-if="sections.fig06"
           :data="sections.fig06"
           :media="manifest.figure_media.fig06_multimae_wind_tubes"
+          :is-preview="Boolean(manifest.is_preview)"
           :base-url="bundleBase"
         />
         <Fig07WsdWaterfall

@@ -967,16 +967,11 @@ def _simulate_science_crowded_field(
         "pixel_scale_mas": np.float32(pixel_scale_mas),
         "field_xy_arcsec": np.asarray(field_xy_arcsec, dtype=np.float32),
         "star_yx_px": np.asarray([(s[0], s[1]) for s in stars], dtype=np.float32),
-        "star_flux_electrons": np.asarray([s[2] for s in stars], dtype=np.float32),
         "companion_yx_px": np.asarray(comp_yx, dtype=np.float32),
         "companion_dmag": np.float32(comp_dmag),
-        "companion_flux_ratio": np.float32(comp_ratio),
         "companion_sep_lam_d": np.float32(comp_sep_px * 0.5),
-        "sky_bg_electrons": np.float32(sky_bg_e),
-        "read_noise_electrons": np.float32(read_noise_e),
         "observed_electrons": observed.astype(np.float32),
         "sigma_electrons": sigma_map.astype(np.float32),
-        "companion_clean_electrons": comp_clean.astype(np.float32),
         "method_names": np.asarray([m[0] for m in methods]),
         "residual_electrons": np.stack(residuals, axis=0),
         "photometry_flux_rel_error_pct": np.asarray(rel_err_pct, dtype=np.float32),
@@ -984,6 +979,139 @@ def _simulate_science_crowded_field(
         "astrometry_error_mas": np.asarray(astro_mas, dtype=np.float32),
         "companion_snr": np.asarray(snrs, dtype=np.float32),
     }
+
+
+def _select_representative_pupil_tiles(
+    active_ids: np.ndarray,
+    patch_grid: int,
+    max_tiles: int = MAX_PHASE_SLICED_TILES,
+) -> np.ndarray:
+    """Pick ``<= max_tiles`` diverse illuminated pupil tiles spanning inner ring, quadrants, and outer rim."""
+    ids = np.asarray(active_ids, dtype=np.int64)
+    if len(ids) <= max_tiles:
+        return ids.copy()
+    rows = (ids // patch_grid).astype(np.float64)
+    cols = (ids % patch_grid).astype(np.float64)
+    half = 0.5 * float(patch_grid)
+    xn = (cols + 0.5 - half) / half
+    yn = (rows + 0.5 - half) / half
+    targets = [
+        (0.00, 0.36),
+        (0.48, 0.00),
+        (0.00, -0.48),
+        (-0.48, 0.00),
+        (0.56, 0.56),
+        (-0.56, 0.56),
+        (-0.56, -0.56),
+        (0.84, -0.22),
+    ][:max_tiles]
+    chosen: list[int] = []
+    used: set[int] = set()
+    for tx, ty in targets:
+        d2 = (xn - tx) ** 2 + (yn - ty) ** 2
+        for cand_pos in np.argsort(d2).tolist():
+            tid = int(ids[int(cand_pos)])
+            if tid not in used:
+                used.add(tid)
+                chosen.append(tid)
+                break
+    return np.asarray(chosen, dtype=np.int64)
+
+
+def _demo_phase_query_sliced_attn(
+    active_ids: np.ndarray,
+    tile_indices: np.ndarray,
+    patch_grid: int,
+) -> np.ndarray:
+    """Synthesize normalized ``float32`` 2D-RoPE ``OnAxisPhaseDecoder`` ``Q->S`` weights ``[N_sel, A]``."""
+    ky = (active_ids // patch_grid).astype(np.float64)[None, :]
+    kx = (active_ids % patch_grid).astype(np.float64)[None, :]
+    qy = (tile_indices // patch_grid).astype(np.float64)[:, None]
+    qx = (tile_indices % patch_grid).astype(np.float64)[:, None]
+    d2 = (qx - kx) ** 2 + (qy - ky) ** 2
+    raw = np.exp(-0.5 * d2 / (2.05 ** 2)) + 0.055 * np.exp(-0.5 * d2 / (10.5 ** 2)) + 0.0025
+    probs = raw / np.sum(raw, axis=-1, keepdims=True)
+    return probs.astype(np.float32)
+
+
+def _build_optical_geometry_dict(
+    *,
+    diameter_m: float,
+    subaperture_pitch_m: float,
+    patch_grid: int,
+    frame_size: int,
+    pupil_size: int,
+    fft_size: int,
+    stamp: int,
+    cadence_s: float,
+    command_delay_steps: int,
+    phase_ref_wavelength_nm: float,
+    bands_nm: Sequence[float],
+    field_radius_arcsec: float,
+    pixel_scale_j_mas: float,
+    pixel_scale_k_mas: float,
+) -> dict[str, Any]:
+    return {
+        "diameter_m": float(diameter_m),
+        "subaperture_pitch_m": float(subaperture_pitch_m),
+        "patch_grid": int(patch_grid),
+        "frame_size": int(frame_size),
+        "pupil_size": int(pupil_size),
+        "fft_size": int(fft_size),
+        "stamp": int(stamp),
+        "cadence_s": float(cadence_s),
+        "command_delay_steps": int(command_delay_steps),
+        "wfs_wavelength_nm": 700.0,
+        "phase_ref_wavelength_nm": float(phase_ref_wavelength_nm),
+        "bands_nm": [float(bands_nm[0]), float(bands_nm[1])],
+        "field_radius_arcsec": float(field_radius_arcsec),
+        "fov_width_arcsec": float(2.0 * field_radius_arcsec),
+        "core_radius_lam_d": 2.44,
+        "ao_nyquist_radius_lam_d": 0.5 * float(patch_grid),
+        "pixel_scale_j_mas": float(pixel_scale_j_mas),
+        "pixel_scale_k_mas": float(pixel_scale_k_mas),
+        "dm_command_units": "nm RMS wavefront OPD",
+    }
+
+
+def _finalize_probe_bundle(
+    output_dir: Path,
+    payload_map: Mapping[str, Mapping[str, Any]],
+    *,
+    data_mode: str,
+    is_preview: bool,
+    seed: int,
+    optical_geometry: Mapping[str, Any],
+    available_ablations: Mapping[str, Any],
+    extra_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
+    for fname, p_dict in payload_map.items():
+        n_b, sha = _atomic_write_npz(p_dict, output_dir / fname)
+        files_meta[fname] = {"bytes": n_b, "sha256": sha}
+        total_bytes += n_b
+
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "model_name": MODEL_DISPLAY_NAME,
+        "simulator_name": SIMULATOR_DISPLAY_NAME,
+        "data_mode": data_mode,
+        **(dict(extra_manifest) if extra_manifest is not None else {}),
+        "is_preview": bool(is_preview),
+        "preview_badge_text": "PREVIEW DATA" if is_preview else "",
+        "seed": int(seed),
+        "optical_geometry": dict(optical_geometry),
+        "available_ablations": dict(available_ablations),
+        "files": files_meta,
+        "total_bytes": total_bytes,
+    }
+    _atomic_write_json(manifest, output_dir / "bundle_manifest.json")
+    total_with_manifest = total_bytes + (output_dir / "bundle_manifest.json").stat().st_size
+    if total_with_manifest >= MAX_PROBE_BUNDLE_BYTES:
+        raise ValueError(f"Probe bundle size {total_with_manifest} bytes exceeds 100 MB budget")
+    return manifest
 
 
 def _load_or_synthesize_demo_source(
@@ -1150,9 +1278,9 @@ def _export_demo_probe_bundle(
     rad_true_j = (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
     rad_pred_j = (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
     phase_rms_trace = np.sqrt(np.mean((phase_pred[:, illum] - phase_true[:, illum]) ** 2, axis=-1)).astype(np.float32)
-    target_rms_trace = np.sqrt(np.mean(phase_true[:, illum] ** 2, axis=-1)).astype(np.float32)
-    dm_rms_trace = np.sqrt(np.sum(dm_702[:, :100] ** 2, axis=-1)).astype(np.float32)
-    ctrl_rms_trace = np.sqrt(np.sum(ctrl_702[:, :100] ** 2, axis=-1)).astype(np.float32)
+    active_ids = illuminated_subapertures(torch.from_numpy(pupil), 32).numpy().astype(np.int64)
+    demo_q_tiles = _select_representative_pupil_tiles(active_ids, 32)
+    demo_q2s_attn = _demo_phase_query_sliced_attn(active_ids, demo_q_tiles, 32)
 
     fig01_payload = {
         "pupil": pupil,
@@ -1162,12 +1290,9 @@ def _export_demo_probe_bundle(
         "shwfs_frames_electrons": shwfs[vis_idx].astype(np.float16),
         "dm_applied_opd_nm": dm_702[:, :16].astype(np.float32),
         "dm_controller_opd_nm": ctrl_702[:, :16].astype(np.float32),
-        "dm_total_rms_opd_nm": dm_rms_trace,
-        "controller_total_rms_opd_nm": ctrl_rms_trace,
         "phase_true_j_rad": phase_true[vis_idx].astype(np.float16),
         "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
         "phase_rms_trace_rad": phase_rms_trace,
-        "target_phase_rms_trace_rad": target_rms_trace,
         "running_fraunhofer_psf_j": running_psfs_arr,
         "psf_true_on_axis_j": psf_true_on_j,
         "psf_pred_on_axis_j": psf_pred_on_j,
@@ -1175,6 +1300,10 @@ def _export_demo_probe_bundle(
         "radial_running_j": rad_running,
         "radial_true_j": rad_true_j,
         "radial_pred_j": rad_pred_j,
+        "phase_patch_grid": np.int64(32),
+        "phase_patch_ids": active_ids,
+        "phase_query_tile_indices": demo_q_tiles,
+        "phase_query_sliced_attn": demo_q2s_attn,
     }
 
     # 2. fig02_whiskers.npz: 11x11 wide-field grid across [-10.5", +10.5"]^2 x 3 realizations x (J, K).
@@ -1248,7 +1377,6 @@ def _export_demo_probe_bundle(
             whisk_arrays["wing_transformer_hellinger"][r_idx, b_idx] = wl_scale * (0.015 + 0.008 * r_f)
 
     # 3. fig03_tokens_omega.npz: Top-3 PCA RGB at Pair 1, 6, 12 + 400x400 Omega register attention at stages 2, 6, 10.
-    active_ids = illuminated_subapertures(torch.from_numpy(pupil), 32).numpy()
     tiles_p = phase_true[vis_idx].reshape(len(vis_idx), 32, 8, 32, 8)
     mean_p = tiles_p.mean(axis=(2, 4))  # [T_vis, 32, 32]
     gx_p = np.gradient(mean_p, axis=2)
@@ -1316,9 +1444,6 @@ def _export_demo_probe_bundle(
     pair_ls_rms = (2.5e-3 + 0.048 * (pairs_12 / 12.0) ** 1.25).astype(np.float32)
 
     fig03_payload = {
-        "pupil": pupil,
-        "patch_ids": active_ids.astype(np.int64),
-        "patch_grid": np.int64(32),
         "pair_labels_one_based": np.array([1, 6, 12], dtype=np.int64),
         "time_ms": time_ms_full[vis_idx],
         "pca_rgb_grid": pca_grids.astype(np.float16),
@@ -1428,12 +1553,10 @@ def _export_demo_probe_bundle(
         "walk_pupil_attn": np.stack(w_att, axis=0),
         "walk_spot_fraction": np.asarray(w_spot_f, dtype=np.float32),
         "walk_dm_fraction": np.asarray(w_dm_f, dtype=np.float32),
-        "walk_context_fraction": np.zeros(len(walk_queries), dtype=np.float32),
         "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
         "walk_radial_pred": walk_eval["radial_pred"].astype(np.float32),
         "walk_radial_true": walk_eval["radial_true"].astype(np.float32),
         "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
-        "mtf_passband_mask": geom.mtf_passband_mask,
         "walk_mtf_pred": walk_eval["mtf_pred_radial"].astype(np.float32),
         "walk_mtf_true": walk_eval["mtf_true_radial"].astype(np.float32),
         "grid_xy_arcsec": grid_xy_vals,
@@ -1569,6 +1692,7 @@ def _export_demo_probe_bundle(
         "spots_mse_dmdrop": np.float32(0.026),
         "dm_mse_dirichlet": np.float32(0.031),
         "dm_mse_dmdrop": np.float32(0.058),
+        "has_pretrained_readout": np.bool_(True),
     }
 
     # 7. fig07_wsd_frequency_waterfall: 1000-step WSD schedule + MSE vs Squared Hellinger + .stable.pt branch.
@@ -1646,9 +1770,6 @@ def _export_demo_probe_bundle(
     muon_gn = (0.62 * np.exp(-1.5 * prog) + 0.16 + 0.03 * np.sin(9.0 * prog)).astype(np.float32)
     adamw_gn = (1.85 * np.exp(-2.6 * prog) + 0.28 + 0.06 * np.cos(11.0 * prog)).astype(np.float32)
     ls_wf = (1e-4 + 0.042 * (prog ** 1.15)).astype(np.float32)
-    val_v_hell = (1.45 * np.exp(-3.1 * prog) + 0.18 * cool_drop).astype(np.float32)
-    val_v_mse = (1.48 * np.exp(-2.2 * prog) + 0.34).astype(np.float32)
-    val_v_cons = np.where(wf_steps >= c_start - 1, val_v_hell * (1.0 - 0.09 * cool_prog), np.nan).astype(np.float32)
 
     fig07_payload = {
         "steps": wf_steps,
@@ -1661,16 +1782,12 @@ def _export_demo_probe_bundle(
         "layerscale_rms": ls_wf,
         "radial_centers_lam_d": r_bins.astype(np.float32),
         "mtf_centers_u_norm": u_bins.astype(np.float32),
-        "mtf_passband_mask": geom.mtf_passband_mask,
         "dex_waterfall_hellinger": dex_hell,
         "dex_waterfall_mse": dex_mse,
         "dex_waterfall_consistency": dex_cons,
         "mtf_waterfall_hellinger": mtf_hell,
         "mtf_waterfall_mse": mtf_mse,
         "mtf_waterfall_consistency": mtf_cons,
-        "val_v_ref_hellinger": val_v_hell,
-        "val_v_ref_mse": val_v_mse,
-        "val_v_ref_consistency": val_v_cons,
         "has_mse_comparison": np.bool_(True),
         "has_consistency_branch": np.bool_(True),
     }
@@ -1684,46 +1801,30 @@ def _export_demo_probe_bundle(
         "fig06_multimae.npz": fig06_payload,
         "fig07_waterfall.npz": fig07_payload,
     }
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    files_meta: dict[str, dict[str, Any]] = {}
-    total_bytes = 0
-    for fname, p_dict in payload_map.items():
-        n_b, sha = _atomic_write_npz(p_dict, output_dir / fname)
-        files_meta[fname] = {"bytes": n_b, "sha256": sha}
-        total_bytes += n_b
-
-    manifest = {
-        "schema_version": 1,
-        "model_name": MODEL_DISPLAY_NAME,
-        "simulator_name": SIMULATOR_DISPLAY_NAME,
-        "data_mode": "demo",
-        "demo_source": demo_source,
-        "is_preview": True,
-        "preview_badge_text": "PREVIEW DATA",
-        "seed": int(seed),
-        "optical_geometry": {
-            "diameter_m": SUBARU_DIAMETER_M,
-            "subaperture_pitch_m": 0.2475696875,
-            "patch_grid": 32,
-            "frame_size": 224,
-            "pupil_size": 256,
-            "fft_size": 512,
-            "stamp": 128,
-            "cadence_s": 0.002,
-            "command_delay_steps": 1,
-            "wfs_wavelength_nm": 700.0,
-            "phase_ref_wavelength_nm": 1250.0,
-            "bands_nm": [1250.0, 2200.0],
-            "field_radius_arcsec": 10.5,
-            "fov_width_arcsec": 21.0,
-            "core_radius_lam_d": 2.44,
-            "ao_nyquist_radius_lam_d": 16.0,
-            "pixel_scale_j_mas": j_mas,
-            "pixel_scale_k_mas": k_mas,
-            "dm_command_units": "nm RMS wavefront OPD",
-        },
-        "available_ablations": {
+    return _finalize_probe_bundle(
+        output_dir,
+        payload_map,
+        data_mode="demo",
+        is_preview=True,
+        seed=int(seed),
+        extra_manifest={"demo_source": demo_source},
+        optical_geometry=_build_optical_geometry_dict(
+            diameter_m=SUBARU_DIAMETER_M,
+            subaperture_pitch_m=0.2475696875,
+            patch_grid=32,
+            frame_size=224,
+            pupil_size=256,
+            fft_size=512,
+            stamp=128,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            phase_ref_wavelength_nm=1250.0,
+            bands_nm=(1250.0, 2200.0),
+            field_radius_arcsec=10.5,
+            pixel_scale_j_mas=j_mas,
+            pixel_scale_k_mas=k_mas,
+        ),
+        available_ablations={
             "omega_checkpoint": True,
             "zero_dm_checkpoint": False,
             "zero_dm_mode": "demo_ablation",
@@ -1732,14 +1833,7 @@ def _export_demo_probe_bundle(
             "consistency_run": True,
             "eval_metrics": True,
         },
-        "files": files_meta,
-        "total_bytes": total_bytes,
-    }
-    _atomic_write_json(manifest, output_dir / "bundle_manifest.json")
-    total_with_manifest = total_bytes + (output_dir / "bundle_manifest.json").stat().st_size
-    if total_with_manifest >= MAX_PROBE_BUNDLE_BYTES:
-        raise ValueError(f"Probe bundle size {total_with_manifest} bytes exceeds 100 MB budget")
-    return manifest
+    )
 
 
 def _load_supervised_ckpt_model(
@@ -1799,12 +1893,6 @@ def _load_run_waterfall_from_prefix(
         muon_list = []
         adamw_list = []
         ls_list = []
-        vref_list = []
-        last_ls = 1e-4
-        last_vref = math.nan
-        for r in hist_records:
-            if "layerscale_rms" in r and isinstance(r["layerscale_rms"], Mapping):
-                last_ls = float(r["layerscale_rms"].get("all", last_ls))
         last_ls = 1e-4
         for sf in snap_files:
             with np.load(sf) as npz:
@@ -1820,13 +1908,9 @@ def _load_run_waterfall_from_prefix(
                 adamw_list.append(float(hr.get("adamw_grad_norm", 0.0)))
                 for k_prev in range(st + 1):
                     r_p = hist_by_step.get(k_prev)
-                    if r_p is not None:
-                        if "layerscale_rms" in r_p and isinstance(r_p["layerscale_rms"], Mapping):
-                            last_ls = float(r_p["layerscale_rms"].get("all", last_ls))
-                        if "val_metrics" in r_p and isinstance(r_p["val_metrics"], Mapping):
-                            last_vref = float(r_p["val_metrics"].get("v_ref", last_vref))
+                    if r_p is not None and "layerscale_rms" in r_p and isinstance(r_p["layerscale_rms"], Mapping):
+                        last_ls = float(r_p["layerscale_rms"].get("all", last_ls))
                 ls_list.append(last_ls)
-                vref_list.append(last_vref)
         if steps_list:
             return {
                 "steps": np.asarray(steps_list, dtype=np.int64),
@@ -1836,7 +1920,6 @@ def _load_run_waterfall_from_prefix(
                 "muon": np.asarray(muon_list, dtype=np.float32),
                 "adamw": np.asarray(adamw_list, dtype=np.float32),
                 "ls": np.asarray(ls_list, dtype=np.float32),
-                "v_ref": np.asarray(vref_list, dtype=np.float32),
             }
 
     # History-only fallback when run ran with --no-probes.
@@ -1853,15 +1936,10 @@ def _load_run_waterfall_from_prefix(
     ).astype(np.float32)
     ls_vals = []
     cur_ls = 1e-4
-    vrefs = []
-    cur_vr = math.nan
     for r in hist_records:
         if "layerscale_rms" in r and isinstance(r["layerscale_rms"], Mapping):
             cur_ls = float(r["layerscale_rms"].get("all", cur_ls))
-        if "val_metrics" in r and isinstance(r["val_metrics"], Mapping):
-            cur_vr = float(r["val_metrics"].get("v_ref", cur_vr))
         ls_vals.append(cur_ls)
-        vrefs.append(cur_vr)
     return {
         "steps": steps_arr,
         "dex": dex_approx,
@@ -1870,7 +1948,6 @@ def _load_run_waterfall_from_prefix(
         "muon": np.asarray([float(r.get("muon_grad_norm", 0.0)) for r in hist_records], dtype=np.float32),
         "adamw": np.asarray([float(r.get("adamw_grad_norm", 0.0)) for r in hist_records], dtype=np.float32),
         "ls": np.asarray(ls_vals, dtype=np.float32),
-        "v_ref": np.asarray(vrefs, dtype=np.float32),
     }
 
 
@@ -2021,6 +2098,17 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     psf_true_on_j = psf_j_true_all[on_axis_idx]
     m_vis = min(cfg.modes, 16)
 
+    active_ids_np = active_ids.cpu().numpy().astype(np.int64)
+    sample_tiles = _select_representative_pupil_tiles(active_ids_np, cfg.patch_grid).tolist()
+    phase_sliced = extract_phase_query_sliced_attention(
+        model.phase_decoder,
+        memory.subapertures[:, : min(4, t_full)],
+        model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]],
+        model.pupil,
+        tile_indices=sample_tiles,
+        query_pupil=model.query_pupil,
+    )
+
     fig01_payload = {
         "pupil": pupil_np,
         "frame_indices": vis_idx,
@@ -2029,12 +2117,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "shwfs_frames_electrons": frames[0, vis_idx].cpu().numpy().astype(np.float16),
         "dm_applied_opd_nm": dm_raw_np[:, :m_vis],
         "dm_controller_opd_nm": ctrl_raw_np[:, :m_vis],
-        "dm_total_rms_opd_nm": np.sqrt(np.sum(dm_raw_np ** 2, axis=-1)).astype(np.float32),
-        "controller_total_rms_opd_nm": np.sqrt(np.sum(ctrl_raw_np ** 2, axis=-1)).astype(np.float32),
         "phase_true_j_rad": phase_gt_raw[vis_idx].astype(np.float16),
         "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
         "phase_rms_trace_rad": np.sqrt(np.mean((phase_pred[:, illum] - phase_gt_raw[:, illum]) ** 2, axis=-1)).astype(np.float32),
-        "target_phase_rms_trace_rad": np.sqrt(np.mean(phase_gt_raw[:, illum] ** 2, axis=-1)).astype(np.float32),
         "running_fraunhofer_psf_j": running_arr,
         "psf_true_on_axis_j": psf_true_on_j.astype(np.float32),
         "psf_pred_on_axis_j": psf_pred_on_j.astype(np.float32),
@@ -2042,6 +2127,10 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "radial_running_j": (running_arr.reshape(len(vis_idx), -1) @ geom.radial_proj).astype(np.float32),
         "radial_true_j": (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
         "radial_pred_j": (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
+        "phase_patch_grid": np.int64(cfg.patch_grid),
+        "phase_patch_ids": active_ids_np,
+        "phase_query_tile_indices": phase_sliced["tile_indices"].cpu().numpy().astype(np.int64),
+        "phase_query_sliced_attn": phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32),
     }
 
     # Fig 2: Whisker weather from --eval-metrics if supplied, else directly decoded across manifest_records!
@@ -2137,9 +2226,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     pca_grid_full = pca_grid_full.reshape(n_p_sel, len(vis_idx), cfg.patch_grid, cfg.patch_grid, 3)
 
     fig03_payload = {
-        "pupil": pupil_np,
-        "patch_ids": active_ids.cpu().numpy().astype(np.int64),
-        "patch_grid": np.int64(cfg.patch_grid),
         "pair_labels_one_based": enc_probe["pair_labels_one_based"],
         "time_ms": time_ms_full[vis_idx],
         "pca_rgb_grid": pca_grid_full.astype(np.float16),
@@ -2227,12 +2313,10 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "walk_pupil_attn": walk_out["pupil_attn"][0].cpu().numpy().astype(np.float32),
         "walk_spot_fraction": walk_out["spot_fraction"][0].cpu().numpy().astype(np.float32),
         "walk_dm_fraction": walk_out["dm_fraction"][0].cpu().numpy().astype(np.float32),
-        "walk_context_fraction": walk_out["context_fraction"][0].cpu().numpy().astype(np.float32),
         "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
         "walk_radial_pred": walk_ev["radial_pred"].astype(np.float32),
         "walk_radial_true": walk_ev["radial_true"].astype(np.float32),
         "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
-        "mtf_passband_mask": geom.mtf_passband_mask,
         "walk_mtf_pred": walk_ev["mtf_pred_radial"].astype(np.float32),
         "walk_mtf_true": walk_ev["mtf_true_radial"].astype(np.float32),
         "grid_xy_arcsec": grid_xy_vals,
@@ -2244,21 +2328,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "grid_radial_pred": g_ev["radial_pred"].reshape(5, 5, 3, -1).astype(np.float32),
         "grid_mtf_pred": g_ev["mtf_pred_radial"].reshape(5, 5, 3, -1).astype(np.float32),
     }
-
-    # Also exercise OnAxisPhaseDecoder query-sliced attention (N_sel <= 8 tiles) and store in fig01 for completeness!
-    n_tiles_tot = cfg.patch_grid * cfg.patch_grid
-    sample_tiles = [int(active_ids[i].item()) for i in np.linspace(0, len(active_ids) - 1, num=min(8, len(active_ids)), dtype=np.int64)]
-    del n_tiles_tot
-    phase_sliced = extract_phase_query_sliced_attention(
-        model.phase_decoder,
-        memory.subapertures[:, : min(4, t_full)],
-        model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]],
-        model.pupil,
-        tile_indices=sample_tiles,
-        query_pupil=model.query_pupil,
-    )
-    fig01_payload["phase_query_tile_indices"] = phase_sliced["tile_indices"].cpu().numpy().astype(np.int64)
-    fig01_payload["phase_query_sliced_attn"] = phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32)
 
     # Fig 5: Crowded off-axis field subtraction
     off_idx = int(chosen_fov[-1])
@@ -2381,6 +2450,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "spots_mse_dmdrop": np.float32(mm_out["spots_mse_dmdrop"]),
         "dm_mse_dirichlet": np.float32(mm_out["dm_mse_dirichlet"]),
         "dm_mse_dmdrop": np.float32(mm_out["dm_mse_dmdrop"]),
+        "has_pretrained_readout": np.bool_(pretrainer_available),
     }
 
     # Fig 7: WSD waterfall from primary checkpoint history/probes + optional --mse-run and --consistency-run
@@ -2402,7 +2472,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             "muon": np.array([0.0], dtype=np.float32),
             "adamw": np.array([0.0], dtype=np.float32),
             "ls": np.array([1e-4], dtype=np.float32),
-            "v_ref": np.array([float(saved_raw.get("best_val_loss", math.nan))], dtype=np.float32),
         }
 
     mse_arg = getattr(args, "mse_run", None)
@@ -2434,16 +2503,12 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "layerscale_rms": prim_wf["ls"],
         "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
         "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
-        "mtf_passband_mask": geom.mtf_passband_mask,
         "dex_waterfall_hellinger": prim_wf["dex"],
         "dex_waterfall_mse": _align_wf(mse_wf, "dex", p_steps, prim_wf["dex"].shape),
         "dex_waterfall_consistency": _align_wf(cons_wf, "dex", p_steps, prim_wf["dex"].shape),
         "mtf_waterfall_hellinger": prim_wf["mtf"],
         "mtf_waterfall_mse": _align_wf(mse_wf, "mtf", p_steps, prim_wf["mtf"].shape),
         "mtf_waterfall_consistency": _align_wf(cons_wf, "mtf", p_steps, prim_wf["mtf"].shape),
-        "val_v_ref_hellinger": prim_wf["v_ref"],
-        "val_v_ref_mse": _align_wf(mse_wf, "v_ref", p_steps, prim_wf["v_ref"].shape),
-        "val_v_ref_consistency": _align_wf(cons_wf, "v_ref", p_steps, prim_wf["v_ref"].shape),
         "has_mse_comparison": np.bool_(mse_wf is not None),
         "has_consistency_branch": np.bool_(cons_wf is not None),
     }
@@ -2457,47 +2522,33 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "fig06_multimae.npz": fig06_payload,
         "fig07_waterfall.npz": fig07_payload,
     }
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    files_meta: dict[str, dict[str, Any]] = {}
-    total_bytes = 0
-    for fname, p_dict in payload_map.items():
-        n_b, sha = _atomic_write_npz(p_dict, output_dir / fname)
-        files_meta[fname] = {"bytes": n_b, "sha256": sha}
-        total_bytes += n_b
-
-    manifest = {
-        "schema_version": 1,
-        "model_name": MODEL_DISPLAY_NAME,
-        "simulator_name": SIMULATOR_DISPLAY_NAME,
-        "data_mode": "checkpoint",
-        "checkpoint": str(ckpt_path),
-        "exposure_dir": str(primary_exp),
-        "is_preview": False,
-        "preview_badge_text": "",
-        "seed": seed,
-        "optical_geometry": {
-            "diameter_m": diameter_m,
-            "subaperture_pitch_m": pitch_m,
-            "patch_grid": cfg.patch_grid,
-            "frame_size": cfg.frame_size,
-            "pupil_size": int(pupil_np.shape[0]),
-            "fft_size": cfg.fft_size,
-            "stamp": cfg.stamp,
-            "cadence_s": cadence_s,
-            "command_delay_steps": delay_steps,
-            "wfs_wavelength_nm": 700.0,
-            "phase_ref_wavelength_nm": float(cfg.ref_nm),
-            "bands_nm": [float(bands_nm[0]), float(bands_nm[1])],
-            "field_radius_arcsec": float(cfg.field_radius_arcsec),
-            "fov_width_arcsec": float(2.0 * cfg.field_radius_arcsec),
-            "core_radius_lam_d": 2.44,
-            "ao_nyquist_radius_lam_d": 0.5 * float(cfg.patch_grid),
-            "pixel_scale_j_mas": j_mas,
-            "pixel_scale_k_mas": k_mas,
-            "dm_command_units": "nm RMS wavefront OPD",
+    return _finalize_probe_bundle(
+        output_dir,
+        payload_map,
+        data_mode="checkpoint",
+        is_preview=False,
+        seed=seed,
+        extra_manifest={
+            "checkpoint": str(ckpt_path),
+            "exposure_dir": str(primary_exp),
         },
-        "available_ablations": {
+        optical_geometry=_build_optical_geometry_dict(
+            diameter_m=diameter_m,
+            subaperture_pitch_m=pitch_m,
+            patch_grid=cfg.patch_grid,
+            frame_size=cfg.frame_size,
+            pupil_size=int(pupil_np.shape[0]),
+            fft_size=cfg.fft_size,
+            stamp=cfg.stamp,
+            cadence_s=cadence_s,
+            command_delay_steps=delay_steps,
+            phase_ref_wavelength_nm=float(cfg.ref_nm),
+            bands_nm=bands_nm,
+            field_radius_arcsec=float(cfg.field_radius_arcsec),
+            pixel_scale_j_mas=j_mas,
+            pixel_scale_k_mas=k_mas,
+        ),
+        available_ablations={
             "omega_checkpoint": bool(omega_available),
             "zero_dm_checkpoint": zero_dm_arg is not None,
             "zero_dm_mode": zero_dm_mode,
@@ -2506,14 +2557,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             "consistency_run": cons_wf is not None,
             "eval_metrics": eval_metrics_used,
         },
-        "files": files_meta,
-        "total_bytes": total_bytes,
-    }
-    _atomic_write_json(manifest, output_dir / "bundle_manifest.json")
-    total_with_manifest = total_bytes + (output_dir / "bundle_manifest.json").stat().st_size
-    if total_with_manifest >= MAX_PROBE_BUNDLE_BYTES:
-        raise ValueError(f"Probe bundle size {total_with_manifest} bytes exceeds 100 MB budget")
-    return manifest
+    )
 
 
 def run_psfr_probes(args: Any) -> dict[str, Any]:

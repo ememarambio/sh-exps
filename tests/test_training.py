@@ -136,9 +136,10 @@ def _write_synthetic_shard(
     num_samples: int = 4,
     n_subap: int = 8,
     smooth_target: bool = False,
+    seed: int = 42,
 ) -> None:
     h = 8 * n_subap
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(seed)
     coords = np.linspace(-1.0, 1.0, 320, dtype=np.float32)
     yy, xx = np.meshgrid(coords, coords, indexing="ij")
     pupil = _make_circular_pupil(320)
@@ -549,12 +550,13 @@ def test_run_training_and_resume_cpu(tmp_path: Path, model_type: str) -> None:
 @pytest.mark.parametrize("model_type", ["unet", "vit"])
 def test_single_batch_overfit_reduces_loss(tmp_path: Path, model_type: str) -> None:
     """Both U-Net (AdamW) and ViT (Muon+AdamW) materially decrease pupil-masked MSE on a single batch."""
+    seed_everything(123, rank=0)
     shard_path = tmp_path / "single_batch.tar"
     stats_path = tmp_path / "wds_stats.txt"
     pupil_path = tmp_path / "pupil.npy"
     outdir = tmp_path / f"overfit_{model_type}"
 
-    _write_synthetic_shard(shard_path, num_samples=2, n_subap=8, smooth_target=True)
+    _write_synthetic_shard(shard_path, num_samples=2, n_subap=8, smooth_target=True, seed=123)
     stats_path.write_text("Mean: 140.0, Std: 35.0\n", encoding="utf-8")
     pupil_np = _make_circular_pupil(320)
     np.save(pupil_path, pupil_np)

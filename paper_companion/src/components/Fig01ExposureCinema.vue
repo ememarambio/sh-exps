@@ -1,5 +1,6 @@
 <script setup>
-import { ref, computed, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onMounted, onBeforeUnmount } from "vue";
+import { drawArrayPlusYUp, ylgnbuRgb } from "../utils/colormaps.js";
 
 const props = defineProps({
   data: { type: Object, required: true },
@@ -10,6 +11,9 @@ const props = defineProps({
 const slotIdx = ref(props.data.frames.length - 1);
 const playing = ref(false);
 const psfCompareMode = ref("pred");
+const showPhaseQ2S = ref(true);
+const q2sTileIdx = ref(0);
+const q2sCanvasRef = ref(null);
 let timer = null;
 
 function togglePlay() {
@@ -34,6 +38,60 @@ const curRms = computed(() => {
   const fIdx = Math.min(curFrame.value.frame_index, props.data.phase_rms_trace_rad.length - 1);
   return props.data.phase_rms_trace_rad[fIdx];
 });
+
+const hasPhaseQ2S = computed(
+  () => Boolean(props.data.phase_q2s && Array.isArray(props.data.phase_q2s.tiles) && props.data.phase_q2s.tiles.length > 0)
+);
+const curQ2STile = computed(() => {
+  if (!hasPhaseQ2S.value) return null;
+  const tiles = props.data.phase_q2s.tiles;
+  return tiles[Math.min(q2sTileIdx.value, tiles.length - 1)];
+});
+const q2sBoxStyle = computed(() => {
+  const tile = curQ2STile.value;
+  if (!tile) return {};
+  const g = Math.max(1, props.data.phase_q2s.patch_grid);
+  const cellPct = 100 / g;
+  return {
+    tileLeft: `${tile.col * cellPct}%`,
+    tileTop: `${(g - 1 - tile.row) * cellPct}%`,
+    tileSize: `${cellPct}%`,
+    nbhdLeft: `${Math.max(0, tile.col - 2) * cellPct}%`,
+    nbhdTop: `${Math.max(0, g - 1 - Math.min(g - 1, tile.row + 2)) * cellPct}%`,
+    nbhdWidth: `${(Math.min(g - 1, tile.col + 2) - Math.max(0, tile.col - 2) + 1) * cellPct}%`,
+    nbhdHeight: `${(Math.min(g - 1, tile.row + 2) - Math.max(0, tile.row - 2) + 1) * cellPct}%`,
+  };
+});
+
+function redrawQ2SCanvas() {
+  const tile = curQ2STile.value;
+  if (!tile || !showPhaseQ2S.value || !q2sCanvasRef.value) return;
+  const vmax = Math.max(1e-6, tile.peak_weight);
+  drawArrayPlusYUp(q2sCanvasRef.value, tile.attn_grid, 0.0, vmax, ylgnbuRgb, [217, 224, 228]);
+}
+
+function onQ2SCanvasClick(evt) {
+  if (!hasPhaseQ2S.value || !q2sCanvasRef.value) return;
+  const rect = q2sCanvasRef.value.getBoundingClientRect();
+  const nx = Math.max(0, Math.min(0.9999, (evt.clientX - rect.left) / Math.max(1, rect.width)));
+  const ny = Math.max(0, Math.min(0.9999, (evt.clientY - rect.top) / Math.max(1, rect.height)));
+  const g = Math.max(1, props.data.phase_q2s.patch_grid);
+  const clickCol = nx * g - 0.5;
+  const clickRow = (1 - ny) * g - 0.5;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  props.data.phase_q2s.tiles.forEach((t, idx) => {
+    const d2 = (t.col - clickCol) ** 2 + (t.row - clickRow) ** 2;
+    if (d2 < bestDist) {
+      bestDist = d2;
+      bestIdx = idx;
+    }
+  });
+  q2sTileIdx.value = bestIdx;
+}
+
+watch([curQ2STile, showPhaseQ2S], redrawQ2SCanvas, { flush: "post" });
+onMounted(redrawQ2SCanvas);
 
 // SVG DM Lag Chart (0..200 ms, nm RMS wavefront OPD)
 const dmChart = computed(() => {
@@ -153,6 +211,14 @@ const radChart = computed(() => {
         <button class="ctrl-btn" :class="{ active: psfCompareMode === 'true' }" @click="psfCompareMode = 'true'">
           SPECULA Truth
         </button>
+        <button
+          v-if="hasPhaseQ2S"
+          class="ctrl-btn"
+          :class="{ active: showPhaseQ2S }"
+          @click="showPhaseQ2S = !showPhaseQ2S"
+        >
+          Phase Q→S (2D-RoPE)
+        </button>
       </div>
     </div>
 
@@ -166,32 +232,32 @@ const radChart = computed(() => {
       </div>
       <div class="panel-box">
         <div class="panel-label">
-          <span>SPECULA φ_J</span>
+          <span>SPECULA φ<sub>J</sub></span>
           <span class="unit-tag">±{{ data.phase_lim_rad }} rad</span>
         </div>
         <img class="square-img" :src="baseUrl + curFrame.phase_true_img" alt="Target J-band phase (+y up)" />
       </div>
       <div class="panel-box">
         <div class="panel-label">
-          <span>Transformer φ_J</span>
+          <span>Transformer φ<sub>J</sub></span>
           <span class="unit-tag">1250 nm rad</span>
         </div>
         <img class="square-img" :src="baseUrl + curFrame.phase_pred_img" alt="Predicted J-band phase (+y up)" />
       </div>
       <div class="panel-box">
         <div class="panel-label">
-          <span>Residual Δφ_J</span>
+          <span>Residual Δφ<sub>J</sub></span>
           <span class="unit-tag">RMS {{ curRms.toFixed(3) }} rad</span>
         </div>
         <img class="square-img" :src="baseUrl + curFrame.phase_diff_img" alt="Residual phase error (+y up)" />
       </div>
     </div>
 
-    <div class="grid-3">
+    <div class="grid-3" :style="{ marginBottom: hasPhaseQ2S && showPhaseQ2S ? '0.9rem' : '0' }">
       <div class="panel-box">
         <div class="panel-label">
           <span>Running Fraunhofer Ī₁:ₜ vs 0.2 s PSF</span>
-          <span class="unit-tag">log₁₀(I / I_max)</span>
+          <span class="unit-tag">log₁₀(I / I<sub>max</sub>)</span>
         </div>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.45rem">
           <div>
@@ -247,6 +313,97 @@ const radChart = computed(() => {
           <text x="8" :y="radChart.yNeg5 + 3" font-size="10" fill="var(--muted)">-5.2</text>
           <text x="42" :y="radChart.h - 8" font-size="10" fill="var(--muted)">Radius r (λ/D): 2.44 Core · 16.0 SHWFS Nyquist</text>
         </svg>
+      </div>
+    </div>
+
+    <!-- Interactive OnAxisPhaseDecoder Query-Sliced Q->S (2D-RoPE Local Footprint) Explorer -->
+    <div v-if="hasPhaseQ2S && showPhaseQ2S && curQ2STile" class="panel-box" data-testid="phase-q2s-panel">
+      <div class="panel-label">
+        <span>Phase Decoder Q→S (2D-RoPE Local Footprint)</span>
+        <span class="unit-tag">
+          Query-Sliced float32 · N<sub>sel</sub> = {{ data.phase_q2s.tiles.length }} ≤ 8 Tiles · Σw = {{ curQ2STile.row_sum.toFixed(3) }}
+        </span>
+      </div>
+      <div style="display: grid; grid-template-columns: minmax(175px, 210px) 1fr; gap: 1rem; align-items: center">
+        <div>
+          <div
+            style="position: relative; width: 100%; aspect-ratio: 1 / 1; cursor: pointer"
+            title="Click on pupil to snap to nearest query tile (+y up)"
+            @click="onQ2SCanvasClick"
+          >
+            <canvas
+              ref="q2sCanvasRef"
+              class="square-img"
+              style="image-rendering: pixelated"
+              aria-label="OnAxisPhaseDecoder query-sliced Q to S pupil attention (+y up)"
+            />
+            <div
+              :style="{
+                position: 'absolute',
+                left: q2sBoxStyle.nbhdLeft,
+                top: q2sBoxStyle.nbhdTop,
+                width: q2sBoxStyle.nbhdWidth,
+                height: q2sBoxStyle.nbhdHeight,
+                border: '1.5px dashed #193d51',
+                pointerEvents: 'none',
+              }"
+            />
+            <div
+              :style="{
+                position: 'absolute',
+                left: q2sBoxStyle.tileLeft,
+                top: q2sBoxStyle.tileTop,
+                width: q2sBoxStyle.tileSize,
+                height: q2sBoxStyle.tileSize,
+                border: '2px solid #19272e',
+                background: 'rgba(244, 216, 79, 0.55)',
+                pointerEvents: 'none',
+              }"
+            />
+          </div>
+          <div style="margin-top: 0.35rem">
+            <div style="height: 7px; border-radius: 4px; background: linear-gradient(90deg, #ffffd9, #c7e9b4, #41b6c4, #1d91c0, #081d58)" />
+            <div style="display: flex; justify-content: space-between; font-size: 0.71rem; color: var(--muted); margin-top: 0.1rem">
+              <span>0.0</span>
+              <span>w<sub>max</sub> = {{ curQ2STile.peak_weight.toFixed(3) }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div style="display: flex; flex-wrap: wrap; gap: 0.35rem; margin-bottom: 0.55rem">
+            <button
+              v-for="(tile, ti) in data.phase_q2s.tiles"
+              :key="tile.tile_index"
+              class="ctrl-btn"
+              :class="{ active: q2sTileIdx === ti }"
+              @click="q2sTileIdx = ti"
+            >
+              Tile {{ ti + 1 }} ({{ tile.x_norm >= 0 ? "+" : "" }}{{ tile.x_norm.toFixed(2) }}, {{ tile.y_norm >= 0 ? "+" : "" }}{{ tile.y_norm.toFixed(2) }})
+            </button>
+          </div>
+          <div class="spec-strip" style="margin-bottom: 0.45rem">
+            <div class="spec-card" style="padding: 0.45rem 0.65rem">
+              <div class="spec-label">Pupil Tile (col, row)</div>
+              <div class="spec-val">[{{ curQ2STile.col }}, {{ curQ2STile.row }}] / {{ data.phase_q2s.patch_grid }}×{{ data.phase_q2s.patch_grid }}</div>
+            </div>
+            <div class="spec-card" style="padding: 0.45rem 0.65rem">
+              <div class="spec-label">Local 5×5 RoPE Share</div>
+              <div class="spec-val" style="color: var(--spot-text)">{{ (100 * curQ2STile.local_5x5_share).toFixed(1) }}%</div>
+            </div>
+            <div class="spec-card" style="padding: 0.45rem 0.65rem">
+              <div class="spec-label">Peak Key Weight <span class="math-keep">w<sub>max</sub></span></div>
+              <div class="spec-val">{{ curQ2STile.peak_weight.toFixed(4) }}</div>
+            </div>
+          </div>
+          <p class="fig-desc" style="margin: 0; font-size: 0.84rem">
+            <code>OnAxisPhaseDecoder</code> cross-attends each pupil query tile (gold square) against illuminated SHWFS
+            subaperture keys with axial 2D RoPE, concentrating
+            <strong>{{ (100 * curQ2STile.local_5x5_share).toFixed(1) }}%</strong> of attention mass inside the dashed
+            <code>5×5</code> subaperture neighborhood while integrating global low-order pupil modes without
+            materializing dense <code>[N, N]</code> score matrices.
+          </p>
+        </div>
       </div>
     </div>
   </section>

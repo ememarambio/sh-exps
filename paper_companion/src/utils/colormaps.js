@@ -99,7 +99,7 @@ export function drawWaterfallKymograph(canvas, stepByRadius, radialCenters, rMax
  * Render a 2D numeric array (row 0 = -y physical bottom, matching Matplotlib origin="lower")
  * onto an HTML5 Canvas with +y pointing UP on screen (row r drawn at canvas row H - 1 - r).
  */
-export function drawArrayPlusYUp(canvas, arr2d, vmin, vmax, colorFn) {
+export function drawArrayPlusYUp(canvas, arr2d, vmin, vmax, colorFn, unilluminatedRgb = null) {
   if (!canvas || !arr2d || !arr2d.length) return;
   const h = arr2d.length;
   const w = arr2d[0].length;
@@ -112,8 +112,16 @@ export function drawArrayPlusYUp(canvas, arr2d, vmin, vmax, colorFn) {
     const screenRow = h - 1 - r;
     const rowVals = arr2d[r];
     for (let c = 0; c < w; c++) {
-      const t = (rowVals[c] - vmin) / span;
-      const [red, green, blue] = colorFn(t);
+      const val = rowVals[c];
+      let red;
+      let green;
+      let blue;
+      if (unilluminatedRgb && val < 0) {
+        [red, green, blue] = unilluminatedRgb;
+      } else {
+        const t = (val - vmin) / span;
+        [red, green, blue] = colorFn(t);
+      }
       const off = (screenRow * w + c) * 4;
       img.data[off] = red;
       img.data[off + 1] = green;

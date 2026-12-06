@@ -341,6 +341,15 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     for fname in manifest_demo["files"]:
         assert (demo_dir / fname).is_file()
 
+    with np.load(demo_dir / "fig01_exposure.npz") as f01:
+        assert int(f01["phase_patch_grid"]) == 32
+        assert f01["phase_query_sliced_attn"].dtype == np.float32
+        assert 1 <= len(f01["phase_query_tile_indices"]) <= 8
+        np.testing.assert_allclose(
+            f01["phase_query_sliced_attn"].astype(np.float64).sum(axis=-1),
+            1.0,
+            atol=1e-5,
+        )
     with np.load(demo_dir / "fig03_tokens_omega.npz") as f03:
         assert f03["omega_register_attn"].shape == (3, 400, 400)
         np.testing.assert_allclose(f03["omega_register_attn"].astype(np.float64).sum(axis=-1), 1.0, atol=2e-3)
@@ -356,6 +365,35 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         assert astros[3] < min(float(astros[0]), float(astros[1]))
     with np.load(demo_dir / "fig06_multimae.npz") as f06:
         assert int(f06["tube_frames"]) == 13
+        assert bool(f06["has_pretrained_readout"]) is True
+
+    # Verify zero exported .npz keys are dead weight relative to digital_paper.py!
+    import re
+    import ultimate_project.visualization.digital_paper as dp_mod
+
+    dp_src = Path(dp_mod.__file__).read_text(encoding="utf-8")
+    dp_quoted = set(re.findall(r"[\x27\"]([a-zA-Z0-9_]+)[\x27\"]", dp_src))
+    with np.load(demo_dir / "fig02_whiskers.npz") as f02_check:
+        f02_dynamic = set(f02_check.files)
+    dp_consumed = dp_quoted | {
+        f"{reg}_{suffix}"
+        for reg in ("core", "wing")
+        for suffix in (
+            "true_e1",
+            "true_e2",
+            "mean_psf_e1",
+            "mean_psf_e2",
+            "transformer_e1",
+            "transformer_e2",
+            "mean_psf_hellinger",
+            "transformer_hellinger",
+        )
+    }
+    assert f02_dynamic <= dp_consumed
+    for npz_name in manifest_demo["files"]:
+        with np.load(demo_dir / npz_name) as zf:
+            dead_keys = set(zf.files) - dp_consumed
+            assert not dead_keys, f"{npz_name} exports unread dead-weight keys: {sorted(dead_keys)}"
 
     # Synthetic fallback when specula_insets.npz is absent
     synth_dir = tmp_path / "demo_synth_bundle"
@@ -473,6 +511,23 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     assert m_single["preview_badge_text"] == ""
     assert m_single["available_ablations"]["zero_dm_mode"] == "inference_ablation"
     assert m_single["available_ablations"]["pretrainer_checkpoint"] is False
+    with np.load(single_out / "fig06_multimae.npz") as f06_single:
+        assert bool(f06_single["has_pretrained_readout"]) is False
+        fig_untrained = dp_mod._render_fig06_frame(
+            {k: f06_single[k] for k in f06_single.files},
+            m_single,
+            0,
+            dpi=100,
+        )
+        try:
+            texts_single = [t.get_text() for t in fig_untrained.texts] + [
+                t.get_text() for ax in fig_untrained.axes for t in ax.texts
+            ]
+        finally:
+            import matplotlib.pyplot as plt
+
+            plt.close(fig_untrained)
+        assert any("UNTRAINED READOUT" in txt for txt in texts_single)
 
     # Multi-ablation export (omega + zero-dm + pretrainer + eval-metrics + mse/consistency histories)
     omega_cfg_dict = dict(base_settings["config"], encoder_attention="omega")
@@ -590,6 +645,21 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         "eval_metrics": True,
     }
     assert m_multi["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+    with np.load(multi_out / "fig06_multimae.npz") as f06_multi:
+        assert bool(f06_multi["has_pretrained_readout"]) is True
+        fig_trained = dp_mod._render_fig06_frame(
+            {k: f06_multi[k] for k in f06_multi.files},
+            m_multi,
+            0,
+            dpi=100,
+        )
+        try:
+            texts_multi = [t.get_text() for t in fig_trained.texts] + [
+                t.get_text() for ax in fig_trained.axes for t in ax.texts
+            ]
+        finally:
+            plt.close(fig_trained)
+        assert not any("UNTRAINED READOUT" in txt for txt in texts_multi)
 
     # CLI validation rejects mutually exclusive --demo + --checkpoint
     with pytest.raises(SystemExit):
@@ -703,16 +773,25 @@ def test_render_paper_all_seven_figures_mp4_fallback_and_companion_bundle(
     assert render_manifest["is_preview"] is True
     assert set(render_manifest["figures"]) == set(PAPER_FIGURE_STEMS)
 
-    import imageio_ffmpeg
+    import os
 
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+    except ImportError:
+        imageio_ffmpeg = None
+    ffmpeg_exe = (
+        imageio_ffmpeg.get_ffmpeg_exe()
+        if imageio_ffmpeg is not None and hasattr(imageio_ffmpeg, "get_ffmpeg_exe")
+        else None
+    )
+    if ffmpeg_exe is not None and not Path(ffmpeg_exe).is_file():
+        ffmpeg_exe = None
+
     for stem in PAPER_FIGURE_STEMS:
         pdf_path = figures_dir / f"{stem}.pdf"
         png_path = figures_dir / f"{stem}.png"
-        mp4_path = figures_dir / f"{stem}.mp4"
         assert pdf_path.is_file() and pdf_path.stat().st_size > 1024
         assert png_path.is_file() and png_path.stat().st_size > 1024
-        assert mp4_path.is_file() and mp4_path.stat().st_size > 512
 
         # Check PDF MediaBox physical width == 7.10 in * 72 pt/in == 511.2 pt and Type 42 TrueType font embedding
         pdf_bytes = pdf_path.read_bytes()
@@ -729,16 +808,25 @@ def test_render_paper_all_seven_figures_mp4_fallback_and_companion_bundle(
         assert w_png == 2130
         assert w_png % 2 == 0 and h_png % 2 == 0
 
-        # Probe MP4 stream via ffmpeg -i to verify h264, yuv420p, 20 fps, and even WxH
-        probe_proc = subprocess.run([ffmpeg_exe, "-i", str(mp4_path)], capture_output=True, text=True, check=False)
-        info_txt = probe_proc.stderr
-        assert "h264" in info_txt
-        assert "yuv420p" in info_txt
-        assert "20 fps" in info_txt or "20 tbr" in info_txt
-        dim_match = re.search(r"(\d{3,4})x(\d{3,4})", info_txt)
-        assert dim_match is not None
-        assert int(dim_match.group(1)) % 2 == 0
-        assert int(dim_match.group(2)) % 2 == 0
+        vinfo = render_manifest["figures"][stem]["video"]
+        if ffmpeg_exe is not None:
+            mp4_path = figures_dir / f"{stem}.mp4"
+            assert mp4_path.is_file() and mp4_path.stat().st_size > 512
+            assert vinfo["format"] == "mp4"
+            # Probe MP4 stream via ffmpeg -i to verify h264, yuv420p, 20 fps, and even WxH
+            probe_proc = subprocess.run([ffmpeg_exe, "-i", str(mp4_path)], capture_output=True, text=True, check=False)
+            info_txt = probe_proc.stderr
+            assert "h264" in info_txt
+            assert "yuv420p" in info_txt
+            assert "20 fps" in info_txt or "20 tbr" in info_txt
+            dim_match = re.search(r"(\d{3,4})x(\d{3,4})", info_txt)
+            assert dim_match is not None
+            assert int(dim_match.group(1)) % 2 == 0
+            assert int(dim_match.group(2)) % 2 == 0
+        else:
+            assert vinfo["format"] in ("webp", "gif")
+            assert Path(vinfo["path"]).is_file()
+            assert vinfo["width_px"] % 2 == 0 and vinfo["height_px"] % 2 == 0
 
     # Verify companion_dir JSON + WebP/PNG schema & strict zero-NaN JSON compliance
     def _reject_nan(token: str) -> None:
@@ -755,10 +843,19 @@ def test_render_paper_all_seven_figures_mp4_fallback_and_companion_bundle(
     for sec_key, sec_file in comp_manifest["sections"].items():
         sec_payload = json.loads((companion_dir / sec_file).read_text(encoding="utf-8"), parse_constant=_reject_nan)
         assert isinstance(sec_payload, dict) and sec_payload, f"Empty companion section {sec_key}"
-    for media in comp_manifest["figure_media"].values():
-        assert (companion_dir / media["png"]).is_file()
+    f01_comp = json.loads((companion_dir / "fig01.json").read_text(encoding="utf-8"), parse_constant=_reject_nan)
+    assert len(f01_comp["phase_q2s"]["tiles"]) == 8
+    assert f01_comp["phase_q2s"]["tiles"][0]["row_sum"] == pytest.approx(1.0, abs=1e-4)
+    for stem, media in comp_manifest["figure_media"].items():
+        assert media["png"].startswith("media/")
+        assert media["pdf"].startswith("media/")
+        assert media["video"].startswith("media/")
+        staged_png = companion_dir / media["png"]
+        assert staged_png.is_file()
         assert (companion_dir / media["pdf"]).is_file()
         assert (companion_dir / media["video"]).is_file()
+        assert os.stat(staged_png).st_ino == os.stat(figures_dir / f"{stem}.png").st_ino
+        assert os.stat(staged_png).st_nlink >= 2
 
     # Verify graceful Pillow .webp/.gif fallback when imageio_ffmpeg is absent!
     monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
@@ -787,6 +884,45 @@ def test_render_paper_all_seven_figures_mp4_fallback_and_companion_bundle(
         assert vinfo["format"] in ("webp", "gif")
         assert Path(vinfo["path"]).is_file()
         assert vinfo["width_px"] % 2 == 0 and vinfo["height_px"] % 2 == 0
+
+
+def test_render_paper_cluster_dev_without_imageio_ffmpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cluster `pip install -e '.[dev]'` without `imageio_ffmpeg` runs probes + render-paper + companion cleanly."""
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+    from ultimate_project.visualization.digital_paper import PAPER_FIGURE_STEMS
+
+    bundle_dir = tmp_path / "cluster_bundle"
+    figs_dir = tmp_path / "cluster_figs"
+    comp_dir = tmp_path / "cluster_companion"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(bundle_dir),
+                "--output-dir",
+                str(figs_dir),
+                "--companion-dir",
+                str(comp_dir),
+                "--dpi",
+                "100",
+                "--video-dpi",
+                "80",
+                "--max-video-frames",
+                "2",
+            ]
+        )
+        == 0
+    )
+    rm = json.loads((figs_dir / "render_manifest.json").read_text(encoding="utf-8"))
+    cm = json.loads((comp_dir / "companion_manifest.json").read_text(encoding="utf-8"))
+    for stem in PAPER_FIGURE_STEMS:
+        assert rm["figures"][stem]["video"]["format"] in ("webp", "gif")
+        assert (comp_dir / cm["figure_media"][stem]["video"]).is_file()
 
 
 def _wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
@@ -826,6 +962,15 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
     combined_text = "\n".join(p.read_text(encoding="utf-8") for p in all_src_files)
     assert "PSF-Reconstruction Transformer" in combined_text
     assert "PREVIEW DATA" in combined_text
+    assert "UNTRAINED READOUT — pass --pretrainer-checkpoint" in combined_text
+    assert "Phase Decoder Q→S (2D-RoPE Local Footprint)" in combined_text
+    assert '<span class="math-keep">(0.5 λ/D)</span>' in (comp_root / "src" / "App.vue").read_text(encoding="utf-8")
+    for vue_p in [comp_root / "src" / "App.vue", *component_files]:
+        tmpl_m = re.search(r"<template>(.*)</template>", vue_p.read_text(encoding="utf-8"), flags=re.S)
+        assert tmpl_m is not None
+        vis_txt = re.sub(r"\{\{.*?\}\}", " ", re.sub(r"<[^>]+>", " ", tmpl_m.group(1)), flags=re.S)
+        raw_underscores = [tok for tok in vis_txt.split() if "_" in tok]
+        assert not raw_underscores, f"{vue_p.name} has visible ASCII underscores: {raw_underscores}"
     for forbidden in ("SPECULA Transformer", "SPECULA model", "SPECULA encoder", "SPECULA reconstructor"):
         assert forbidden.lower() not in combined_text.lower()
 
@@ -956,3 +1101,4 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
             assert f'id="{sec_id}"' in dom_html, f"Section #{sec_id} failed to mount in headless browser!"
         assert "PREVIEW DATA" in dom_html
         assert "2D Waterfall" in dom_html
+        assert "Phase Decoder Q→S (2D-RoPE Local Footprint)" in dom_html

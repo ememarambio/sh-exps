@@ -216,7 +216,7 @@ const curvesSvg = computed(() => {
           <div style="height: 8px; border-radius: 4px; background: linear-gradient(90deg, #000004, #320a5e, #781c6d, #bc3754, #f3761b, #fcffa4)" />
           <div style="display: flex; justify-content: space-between; font-size: 0.72rem; color: var(--muted); margin-top: 0.12rem">
             <span>−4.0</span>
-            <span>log₁₀(I / I_max)</span>
+            <span>log₁₀(I / I<sub>max</sub>)</span>
             <span>0.0</span>
           </div>
         </div>

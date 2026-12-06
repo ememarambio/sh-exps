@@ -4,8 +4,13 @@ import { ref, computed } from "vue";
 const props = defineProps({
   data: { type: Object, required: true },
   media: { type: Object, default: null },
+  isPreview: { type: Boolean, default: false },
   baseUrl: { type: String, default: "./bundle/" },
 });
+
+const showUntrainedReadoutWarning = computed(
+  () => !props.isPreview && props.data.has_pretrained_readout === false
+);
 
 const dropoutMode = ref("dirichlet");
 const frameSlot = ref(Math.floor(props.data.frames.length / 2));
@@ -77,11 +82,20 @@ const dmChart = computed(() => {
   <section id="fig06" class="fig-section">
     <div class="fig-header">
       <div>
-        <div class="fig-kicker">Figure 6 · Self-Supervised Cross-Modal Pretraining</div>
+        <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem">
+          <div class="fig-kicker">Figure 6 · Self-Supervised Cross-Modal Pretraining</div>
+          <span
+            v-if="showUntrainedReadoutWarning"
+            class="warn-badge"
+            data-testid="untrained-readout-badge"
+          >
+            UNTRAINED READOUT — pass --pretrainer-checkpoint
+          </span>
+        </div>
         <h2 class="fig-title">Frozen-Flow Wind-Tube MultiMAE & 100% DM Modality Dropout</h2>
         <p class="fig-desc">
           <code>TubeMaskPretrainer</code> masks 75% of SHWFS spots in frozen-flow wind tubes of duration
-          <code>K = {{ data.tube_frames }} frames</code> (<code>v_max = {{ data.wind_mps.toFixed(1) }} m/s</code>,
+          <code>K = {{ data.tube_frames }} frames</code> (<code>v<sub>max</sub> = {{ data.wind_mps.toFixed(1) }} m/s</code>,
           <code>d = {{ data.pitch_m.toFixed(3) }} m</code>) and reconstructs both full-frame detector electrons and
           whole-exposure withheld DM modal commands (<code>nm</code> RMS wavefront OPD).
         </p>

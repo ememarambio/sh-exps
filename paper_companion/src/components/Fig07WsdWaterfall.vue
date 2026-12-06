@@ -262,7 +262,7 @@ const charts = computed(() => {
         <text x="6" :y="charts.schedH - 26" font-size="10.5" fill="var(--navy)">0.0</text>
         <text :x="charts.schedW - 6" y="22" text-anchor="end" font-size="10.5" fill="var(--dm-text)">‖g‖ {{ charts.gTopLabel }}</text>
         <text :x="charts.schedW - 6" :y="charts.schedH - 26" text-anchor="end" font-size="10.5" fill="var(--dm-text)">0.0</text>
-        <text :x="charts.xStable + 5" y="24" font-size="11" fill="var(--omega-text)">.stable.pt (Step {{ data.cooldown_start_step }})</text>
+        <text :x="charts.xStable + 10" y="34" font-size="10.5" fill="var(--omega-text)">.stable.pt (Step {{ data.cooldown_start_step }})</text>
         <text x="44" :y="charts.schedH - 7" font-size="10.5" fill="var(--muted)">
           Update Step (0 → {{ data.total_updates }}) · Navy: LR · Teal: Muon ‖g‖ · Coral: AdamW ‖g‖
         </text>

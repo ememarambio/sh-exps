@@ -114,6 +114,7 @@ def _draw_figure_header(
     subtitle: str,
     *,
     is_preview: bool,
+    warning_badge_text: str | None = None,
 ) -> None:
     fig.text(
         0.020,
@@ -159,8 +160,34 @@ def _draw_figure_header(
             ha="center",
             va="center",
         )
+    elif warning_badge_text:
+        warn_ax = fig.add_axes([0.678, 0.936, 0.302, 0.056])
+        warn_ax.set_xlim(0.0, 1.0)
+        warn_ax.set_ylim(0.0, 1.0)
+        warn_ax.axis("off")
+        warn_pill = mpatches.FancyBboxPatch(
+            (0.01, 0.05),
+            0.98,
+            0.90,
+            boxstyle="round,pad=0.0,rounding_size=0.18",
+            facecolor="#FEF3C7",
+            edgecolor="#B45309",
+            linewidth=1.1,
+        )
+        warn_ax.add_patch(warn_pill)
+        warn_ax.text(
+            0.50,
+            0.50,
+            warning_badge_text.replace(" — ", "\n"),
+            fontsize=8.5,
+            fontweight="bold",
+            color="#92400E",
+            ha="center",
+            va="center",
+            linespacing=1.12,
+        )
 
-    line_ax = fig.add_axes([0.020, 0.932, 0.960, 0.004])
+    line_ax = fig.add_axes([0.020, 0.931, 0.960, 0.004])
     line_ax.plot([0.0, 1.0], [0.5, 0.5], color=PALETTE["navy"], lw=1.15)
     line_ax.set_xlim(0.0, 1.0)
     line_ax.set_ylim(0.0, 1.0)
@@ -1059,11 +1086,16 @@ def _render_fig06_frame(
     tube_k = int(data["tube_frames"])
     v_max = float(data["wind_mps"])
 
+    has_pretrained_readout = bool(data.get("has_pretrained_readout", True))
+    show_untrained_warn = not is_preview and not has_pretrained_readout
     _draw_figure_header(
         fig,
-        f"{MODEL_DISPLAY_NAME} — Wind-Tube MultiMAE & DM Dropout",
+        f"{MODEL_DISPLAY_NAME} — {'MultiMAE & DM Dropout' if show_untrained_warn else 'Wind-Tube MultiMAE & DM Dropout'}",
         f"75% Spot Tubes (K = {tube_k} frames @ {v_max:.1f} m/s)  |  t = {t_ms:5.1f} ms",
         is_preview=is_preview,
+        warning_badge_text=(
+            "UNTRAINED READOUT — pass --pretrainer-checkpoint" if show_untrained_warn else None
+        ),
     )
 
     gs_top = GridSpec(1, 4, figure=fig, left=0.085, right=0.896, top=0.875, bottom=0.550, wspace=0.25)
@@ -1258,7 +1290,12 @@ def _render_fig07_frame(
         float(np.nanpercentile(dex_h, 97.0)),
         float(np.nanpercentile(dex_m, 97.0)) if has_mse else 0.0,
     )
-    ext_wf = [float(steps[0]), float(max(steps[-1], 1)), float(r_bins[0]), float(min(32.0, r_bins[-1]))]
+    ext_wf = [
+        float(steps[0]),
+        max(float(steps[-1]), float(steps[0]) + 1.0),
+        float(r_bins[0]),
+        float(min(32.0, r_bins[-1])),
+    ]
     r_sel = r_bins <= 32.0
 
     ax_w1 = fig.add_subplot(gs_mid[0, 0])
@@ -1373,6 +1410,18 @@ def _colormapped_rgb(
     return np.round(rgba[..., :3] * 255.0).astype(np.uint8)
 
 
+def _link_or_copy_file(src: Path, dst: Path) -> None:
+    """Stage ``src`` at ``dst`` via hardlink (``os.link``) with ``shutil.copy2`` fallback."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() and os.path.samefile(src, dst):
+        return
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def export_web_companion_bundle(
     bundle_dir: Path,
     render_dir: Path,
@@ -1380,25 +1429,28 @@ def export_web_companion_bundle(
     render_manifest: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Export compact JSON + crisp WebP/PNG interactive slices for ``paper_companion/``."""
+    del render_dir
     companion_dir.mkdir(parents=True, exist_ok=True)
     assets_dir = companion_dir / "assets"
     assets_dir.mkdir(parents=True, exist_ok=True)
+    media_dir = companion_dir / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
 
     bundle_manifest = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
 
-    # Copy static PNG twins & rendered animations (.mp4/.webp) for direct figure download/playback fallback
+    # Stage static PNG/PDF twins & rendered animations (.mp4/.webp) into media/ via hardlinks (copy fallback)
     figure_media: dict[str, dict[str, str]] = {}
     for stem, info in render_manifest["figures"].items():
         png_src = Path(info["png"])
         pdf_src = Path(info["pdf"])
         vid_src = Path(info["video"]["path"])
-        shutil.copy2(png_src, assets_dir / png_src.name)
-        shutil.copy2(pdf_src, assets_dir / pdf_src.name)
-        shutil.copy2(vid_src, assets_dir / vid_src.name)
+        _link_or_copy_file(png_src, media_dir / png_src.name)
+        _link_or_copy_file(pdf_src, media_dir / pdf_src.name)
+        _link_or_copy_file(vid_src, media_dir / vid_src.name)
         figure_media[stem] = {
-            "png": f"assets/{png_src.name}",
-            "pdf": f"assets/{pdf_src.name}",
-            "video": f"assets/{vid_src.name}",
+            "png": f"media/{png_src.name}",
+            "pdf": f"media/{pdf_src.name}",
+            "video": f"media/{vid_src.name}",
             "video_format": str(info["video"]["format"]),
         }
 
@@ -1442,6 +1494,35 @@ def export_web_companion_bundle(
             )
         psf_pred_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_pred_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_pred')}"
         psf_true_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_true_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_true')}"
+
+        p_grid = int(f01["phase_patch_grid"])
+        p_ids = f01["phase_patch_ids"].astype(np.int64)
+        q_tiles = f01["phase_query_tile_indices"].astype(np.int64)
+        q_attn = f01["phase_query_sliced_attn"].astype(np.float32)
+        key_rows = p_ids // p_grid
+        key_cols = p_ids % p_grid
+        q2s_tiles: list[dict[str, Any]] = []
+        for qi, tid in enumerate(q_tiles.tolist()):
+            q_row = int(tid // p_grid)
+            q_col = int(tid % p_grid)
+            w_row = q_attn[qi]
+            grid_2d = np.full((p_grid, p_grid), -1.0, dtype=np.float32)
+            grid_2d[key_rows, key_cols] = w_row
+            local_mask = (np.abs(key_rows - q_row) <= 2) & (np.abs(key_cols - q_col) <= 2)
+            q2s_tiles.append(
+                {
+                    "tile_index": int(tid),
+                    "row": q_row,
+                    "col": q_col,
+                    "x_norm": round(((q_col + 0.5) / float(p_grid)) * 2.0 - 1.0, 3),
+                    "y_norm": round(((q_row + 0.5) / float(p_grid)) * 2.0 - 1.0, 3),
+                    "row_sum": round(float(np.sum(w_row, dtype=np.float64)), 6),
+                    "peak_weight": round(float(np.max(w_row)), 5),
+                    "local_5x5_share": round(float(np.sum(w_row[local_mask], dtype=np.float64)), 4),
+                    "attn_grid": np.round(grid_2d, 5).tolist(),
+                }
+            )
+
         fig01_json = {
             "frames": f01_frames,
             "psf_pred_img": psf_pred_img,
@@ -1455,6 +1536,10 @@ def export_web_companion_bundle(
             "radial_centers_lam_d": np.round(f01["radial_centers_lam_d"], 3).tolist(),
             "radial_true_log10": np.round(np.log10(np.maximum(f01["radial_true_j"], 1e-11)), 4).tolist(),
             "radial_pred_log10": np.round(np.log10(np.maximum(f01["radial_pred_j"], 1e-11)), 4).tolist(),
+            "phase_q2s": {
+                "patch_grid": p_grid,
+                "tiles": q2s_tiles,
+            },
         }
     (companion_dir / "fig01.json").write_text(json.dumps(fig01_json), encoding="utf-8")
 
@@ -1612,6 +1697,7 @@ def export_web_companion_bundle(
                 }
             )
         fig06_json = {
+            "has_pretrained_readout": bool(f06["has_pretrained_readout"]),
             "tube_frames": int(f06["tube_frames"]),
             "wind_mps": round(float(f06["wind_mps"]), 2),
             "pitch_m": round(float(f06["pitch_m"]), 4),
