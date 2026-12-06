@@ -166,7 +166,8 @@ ultimate-project psfr lr-range manifests/specula_600obs/train.csv \
   --objective supervised \
   --val-windows-per-obs 2 \
   --lr-test-steps 200 \
-  --outdir sweeps/psfr_supervised
+  --outdir sweeps/psfr_supervised \
+  --tb-logdir runs/tb/lr_range_supervised
 
 ultimate-project psfr sobol-sweep manifests/specula_600obs/train.csv \
   --val-manifest manifests/specula_600obs/val.csv \
@@ -175,7 +176,8 @@ ultimate-project psfr sobol-sweep manifests/specula_600obs/train.csv \
   --qr-draws 16 \
   --sweep-steps 200 \
   --trial-index "${SLURM_ARRAY_TASK_ID:-0}" \
-  --outdir sweeps/psfr_supervised
+  --outdir sweeps/psfr_supervised \
+  --tb-logdir runs/tb/sobol_supervised
 
 ultimate-project psfr sobol-sweep --aggregate-only --outdir sweeps/psfr_supervised
 ```
@@ -190,10 +192,11 @@ ultimate-project psfr pretrain train.csv \
   --frame-chunk 50 \
   --save-every-steps 250 \
   --epochs 10 \
-  --checkpoint checkpoints/psfr_interleaved.pt
+  --checkpoint checkpoints/psfr_interleaved.pt \
+  --tb-logdir runs/tb/psfr_interleaved
 ```
 
-Supervised wide-field PSF and J-band residual phase training (with optional `--pretrained-encoder` transfer, `--save-every-steps` / `SIGUSR1` mid-epoch `--resume`, `--max-steps` WSD horizons, and `--branch-from <stem>.stable.pt` optical consistency branching):
+Supervised wide-field PSF and J-band residual phase training (with optional `--pretrained-encoder` transfer, `--save-every-steps` / `SIGUSR1` mid-epoch `--resume`, `--max-steps` WSD horizons, `--tb-logdir` rank-0 TensorBoard streaming, and `--branch-from <stem>.stable.pt` optical consistency branching):
 
 ```bash
 ultimate-project psfr train train.csv \
@@ -202,7 +205,19 @@ ultimate-project psfr train train.csv \
   --frame-chunk 25 \
   --save-every-steps 250 \
   --epochs 20 \
-  --checkpoint checkpoints/psfr_supervised.pt
+  --checkpoint checkpoints/psfr_supervised.pt \
+  --tb-logdir runs/tb/psfr_supervised
+```
+
+Live TensorBoard monitoring over SSH localhost port-forwarding from NAOJ CfCA `g00` (binding strictly to `127.0.0.1` with bounded `OMP_NUM_THREADS=1`, 30 s Lustre polling, `ssh -t` disconnect teardown, and a 2-hour auto-timeout—never persistent login-node daemons):
+
+```bash
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 \
+  -L 6006:127.0.0.1:16006 "${CFCA_USER:-$USER}@g00.cfca.nao.ac.jp" \
+  'OMP_NUM_THREADS=1 exec timeout 2h "/cfca-work/${USER}/.venvs/tb/bin/tensorboard" \
+    --logdir "/cfca-work/${USER}/specula-psfr/runs/tb" \
+    --host 127.0.0.1 --port 16006 --reload_interval 30 \
+    --samples_per_plugin "images=8,scalars=1000" --load_fast=false'
 ```
 
 Wide-field `2,050`-query J/K wing (`dex`), 2D zone Hellinger, quadrupole ellipticity, radial MTF, and ground-truth Fraunhofer propagation evaluation:

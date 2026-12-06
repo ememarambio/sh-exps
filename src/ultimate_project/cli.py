@@ -249,6 +249,12 @@ def _configure_sobol_sweep_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--trial-seed", type=int, default=None, help="Optional per-trial seed override.")
 
 
+def _optional_nonempty_path(raw: str) -> Path:
+    if not raw or not raw.strip():
+        raise argparse.ArgumentTypeError("path must be non-empty")
+    return Path(raw)
+
+
 def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     psfr_sub = parser.add_subparsers(dest="psfr_command", required=True)
 
@@ -313,6 +319,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "--no-probes",
         action="store_true",
         help="Disable automatic <stem>.probes/step_XXXXXX.npz snapshot capture.",
+    )
+    pretrain.add_argument(
+        "--tb-logdir",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional TensorBoard event directory (rank 0 only; lazy-imports tensorboard).",
     )
     pretrain.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
     pretrain.add_argument(
@@ -463,6 +475,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "--no-probes",
         action="store_true",
         help="Disable automatic <stem>.probes/step_XXXXXX.npz snapshot capture.",
+    )
+    psfr_train.add_argument(
+        "--tb-logdir",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional TensorBoard event directory (rank 0 only; lazy-imports tensorboard).",
     )
     psfr_train.add_argument("--checkpoint", required=True, type=Path, help="Checkpoint path to write or resume.")
     psfr_train.add_argument(
@@ -790,6 +808,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
             type=Path,
             default=Path("psfr_sweep"),
             help="Output directory for sweep CSV/JSON artifacts (default: psfr_sweep).",
+        )
+        sp.add_argument(
+            "--tb-logdir",
+            type=_optional_nonempty_path,
+            default=None,
+            help="Optional TensorBoard event directory (rank 0 only; lazy-imports tensorboard).",
         )
         sp.add_argument(
             "--pretrained-encoder",
@@ -1637,6 +1661,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_sobol_sweep(args)
         return 0
     if args.command == "psfr":
+        if getattr(args, "tb_logdir", None) is not None:
+            from ultimate_project.training.psfr_telemetry import ensure_tensorboard_available
+
+            ensure_tensorboard_available()
         if args.psfr_command == "index":
             from ultimate_project.data.specula import run_psfr_index
 

@@ -247,19 +247,20 @@ apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/s
   python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
   --objective pretrain --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 \
   --val-windows-per-obs 2 --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
-  --outdir sweeps/pretrain_lr
+  --outdir sweeps/pretrain_lr --tb-logdir runs/tb/lr_range_pretrain
 
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
   --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
-  --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 --outdir sweeps/supervised_lr
+  --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
+  --outdir sweeps/supervised_lr --tb-logdir runs/tb/lr_range_supervised
 
 # Stage 2: Slurm-array 3D scrambled Sobol sweep (--trial-index 0..15) + summary aggregation
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr sobol-sweep manifests/train.csv --val-manifest manifests/val.csv \
   --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
   --qr-draws 16 --sweep-steps 200 --trial-index "$SLURM_ARRAY_TASK_ID" \
-  --outdir sweeps/supervised_lr
+  --outdir sweeps/supervised_lr --tb-logdir runs/tb/sobol_supervised
 
 apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr sobol-sweep --aggregate-only --outdir sweeps/supervised_lr
@@ -270,14 +271,16 @@ apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/s
   --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
   --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 --grad-accum 2 \
   --lr 3e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
-  --save-every-steps 250 --max-steps 5000 --checkpoint runs/pretrain_interleaved.pt
+  --save-every-steps 250 --max-steps 5000 \
+  --checkpoint runs/pretrain_interleaved.pt --tb-logdir runs/tb/pretrain_interleaved
 
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   torchrun --standalone --nproc_per_node=4 -m ultimate_project psfr train manifests/train.csv \
   --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
   --pretrained-encoder runs/pretrain_interleaved.best.pt --frame-chunk 25 --grad-accum 4 \
   --lr 2e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
-  --save-every-steps 250 --max-steps 10000 --checkpoint runs/supervised_interleaved.pt
+  --save-every-steps 250 --max-steps 10000 \
+  --checkpoint runs/supervised_interleaved.pt --tb-logdir runs/tb/supervised_interleaved
 ```
 
 Use the site's current GRES spelling if it differs from `--gres=gpu:1`. The supplied limits include 16 GPUs across all jobs for one user and combined ga40/ga80 simultaneous allocation limits. Size a run from measured **end-to-end** exposures per second. For \(N\) training exposures and \(E\) passes, estimated training hours are \(NE/(3600\,\text{exposures per second})\), plus measured validation and checkpoint time. Because both `psfr pretrain` and `psfr train` persist atomic mid-epoch checkpoints every `--save-every-steps` updates (default `250`) and on Slurm `#SBATCH --signal=B:USR1@300` (`SIGUSR1`/`SIGTERM`, synchronized across DDP ranks via `dist.all_reduce(..., MAX)`) alongside epoch/horizon boundaries, `<stem>.stable.pt` right before WSD cooldown, and `<stem>.best.pt` on validation improvements (with optional `--max-steps N` overriding `total_updates`), multi-day runs chain cleanly across `1`-day `dgx-full` or `2`–`7`-day `ga40`/`ga80` walltime boundaries via `--resume` without losing partial epochs or rescanning `.tar` shards.
@@ -322,6 +325,29 @@ Both `ultimate-project psfr pretrain` and `ultimate-project psfr train` emit ran
 
 - **Step history (`<stem>.history.jsonl`):** One post-step JSONL record per optimizer update `s = 0, 1, ...` with unique monotonically increasing `global_step`, `epoch`, scheduled `lr`, post-accumulation pre-clip `muon_grad_norm` and `adamw_grad_norm`, per-term `train_losses`, periodic `layerscale_rms` (every `50` updates plus step `0` and the final step), and epoch-closing `train_epoch_losses` + `val_metrics` folded onto the epoch-closing update. On `--resume` or `--branch-from <stem>.stable.pt`, parent records strictly satisfying `global_step < start_global_step` are retained/copied before appending new updates without mutating parent files.
 - **WSD probe snapshots (`<stem>.probes/step_XXXXXX.npz`, `< 25 MB` total, `<= 1 MB`/snapshot):** Active whenever `--val-manifest` or `--probe-exposure <dir>` is supplied and `--no-probes` is not set (skipped cleanly when neither `--val-manifest` nor `--probe-exposure` is given). Captures up to `24` post-step snapshots (log-spaced in warmup, sparse on the constant plateau, and dense across the `1 - sqrt(t)` WSD cooldown) on `--probe-exposure` or `val_records[0]` under `torch.inference_mode()` on the unwrapped rank-0 model without DDP `all_reduce` barriers. `psfr train` records `float16` phase residuals plus `float32` 1D radial `dex` and radial MTF curves; `psfr pretrain` records full-frame `sinh`-inverted `electrons` SHWFS spot reconstructions alongside `nm` RMS wavefront OPD DM modal reconstructions.
+
+### Opt-in rank-0 TensorBoard (`--tb-logdir`) and CfCA `g00` SSH port-forwarding
+
+Pass `--tb-logdir <dir>` to `psfr pretrain`, `psfr train`, `psfr lr-range`, or `psfr sobol-sweep` to stream compact (`< ~10 MB`/run), SSH-friendly TensorBoard event files alongside `.history.jsonl` and `.probes/`:
+
+- **Lazy import & DDP rank-0 isolation:** When `--tb-logdir` is omitted, `tensorboard` is never imported. When `--tb-logdir` is passed, all DDP ranks validate `tensorboard` availability at startup (failing fast with `ImportError` if missing inside `.sif`; if an immutable `.sif` image omits `tensorboard`, install it once onto Lustre via `apptainer exec --bind /cfca-work --env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local" "$SIF" pip install --user tensorboard` and pass `--env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local"` without rebuilding `.sif`) while only rank 0 creates directories and opens event files. Parameter and gradient histograms are intentionally omitted (`LayerScale` RMS is logged as lightweight `model/layerscale_rms*` scalars).
+- **Zero-extra-forward WSD probe figures & `SIGUSR1` continuity:** `psfr pretrain` and `psfr train` render headless `Agg` (`dpi=110`, `float32`) diagnostic figures (`probes/multimae_spots_and_dm` and `probes/phase_psf_mtf`) directly from the in-memory WSD probe dict with zero extra GPU forward passes (`--no-probes` streams scalars only). On `--resume` past step `0`, `SummaryWriter(..., purge_step=start_global_step)` discards uncommitted steps `>= start_global_step` after `SIGUSR1` preemption; on `--branch-from <stem>.stable.pt`, pass a new `--tb-logdir` so steps `>= start_global_step` fork cleanly without mutating parent event files.
+- **Sweep curves & Slurm-array `HParams`:** `psfr lr-range` logs `lr_range/*` step curves and suggested `[lr_low, lr_high]` bounds (`lr_range/suggested_lr_low`, `lr_range/suggested_lr_high`, `lr_range/anchor_lr`). `psfr sobol-sweep` isolates each trial `k` into `<tb_logdir>/trial_{k:04d}/` (collision-free across concurrent Slurm `--array` tasks) and records finite-sanitized `HParams` (`lr`, `beta1`, `weight_decay`, `objective` -> `hparam/best_val_loss`, `hparam/final_train_loss`, `hparam/diverged`, `run_name="."`), while `--aggregate-only` leaves trial event files untouched.
+- **CfCA `g00` login-node etiquette & localhost SSH tunnel:** Because `g00.cfca.nao.ac.jp` lacks `squashfuse` (cannot execute Apptainer `.sif` images) and is shared by all cluster users, install `tensorboard` once into a small login-node virtualenv (`/cfca-work/${CFCA_USER:-$USER}/.venvs/tb`), bind strictly to loopback `--host 127.0.0.1` on an unallocated high port (`16006`, checking availability via Python `socket` first), cap CPU/RAM and Lustre metadata load (`OMP_NUM_THREADS=1`, `--reload_interval 30`, `--samples_per_plugin "images=8,scalars=1000"`, `--load_fast=false`), and run in the foreground under `ssh -t` + `timeout 2h` (never persistent `nohup`/`tmux` daemons) so `Ctrl+C`, VPN disconnect (`SIGHUP`), or idle timeout cleanly reaps the server:
+
+```sh
+# One-time setup on g00.cfca.nao.ac.jp (only needed if .venvs/tb does not exist yet):
+python3 -m venv "/cfca-work/${CFCA_USER:-$USER}/.venvs/tb"
+"/cfca-work/${CFCA_USER:-$USER}/.venvs/tb/bin/pip" install --upgrade pip tensorboard
+
+# From your local macOS/Linux terminal, forward localhost:6006 -> g00 127.0.0.1:16006 (auto-exits on Ctrl+C or after 2h):
+ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 \
+  -L 6006:127.0.0.1:16006 "${CFCA_USER:-$USER}@g00.cfca.nao.ac.jp" \
+  'OMP_NUM_THREADS=1 exec timeout 2h "/cfca-work/${USER}/.venvs/tb/bin/tensorboard" \
+    --logdir "/cfca-work/${USER}/specula-psfr/runs/tb" \
+    --host 127.0.0.1 --port 16006 --reload_interval 30 \
+    --samples_per_plugin "images=8,scalars=1000" --load_fast=false'
+```
 
 ### Cluster-safe probe bundle export (`psfr probes`) and local 7-figure rendering (`psfr render-paper`)
 

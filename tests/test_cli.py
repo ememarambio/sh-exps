@@ -320,6 +320,7 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre.warmup_fraction == pytest.approx(0.05)
     assert ns_pre.cooldown_fraction == pytest.approx(0.20)
     assert ns_pre.min_lr_ratio == pytest.approx(0.1)
+    assert ns_pre.tb_logdir is None
 
     ns_pre_fc = parse_args(
         [
@@ -344,6 +345,8 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             "2",
             "--val-windows-per-obs",
             "2",
+            "--tb-logdir",
+            str(tmp_path / "tb_pre"),
         ]
     )
     assert ns_pre_fc.frame_chunk == 50
@@ -353,6 +356,7 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre_fc.max_steps == 500
     assert ns_pre_fc.num_workers == 2
     assert ns_pre_fc.val_windows_per_obs == 2
+    assert ns_pre_fc.tb_logdir == tmp_path / "tb_pre"
 
     ns_psfr_lrr = parse_args(
         [
@@ -370,6 +374,17 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_lrr.psfr_command == "lr-range"
     assert ns_psfr_lrr.objective == "pretrain"
     assert ns_psfr_lrr.lr_test_steps == 20
+    assert ns_psfr_lrr.tb_logdir is None
+    ns_psfr_lrr_tb = parse_args(
+        [
+            "psfr",
+            "lr-range",
+            str(manifest),
+            "--tb-logdir",
+            str(tmp_path / "tb_lrr"),
+        ]
+    )
+    assert ns_psfr_lrr_tb.tb_logdir == tmp_path / "tb_lrr"
 
     ns_psfr_sobol = parse_args(
         [
@@ -391,6 +406,19 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_sobol.psfr_command == "sobol-sweep"
     assert ns_psfr_sobol.trial_index == 3
     assert ns_psfr_sobol.aggregate_only is False
+    assert ns_psfr_sobol.tb_logdir is None
+    ns_psfr_sobol_tb = parse_args(
+        [
+            "psfr",
+            "sobol-sweep",
+            str(manifest),
+            "--val-manifest",
+            str(manifest),
+            "--tb-logdir",
+            str(tmp_path / "tb_sobol"),
+        ]
+    )
+    assert ns_psfr_sobol_tb.tb_logdir == tmp_path / "tb_sobol"
 
     ns_psfr_agg = parse_args(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(tmp_path / "sobol_out")])
     assert ns_psfr_agg.aggregate_only is True
@@ -448,6 +476,34 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_train.command == "psfr"
     assert ns_psfr_train.psfr_command == "train"
     assert ns_psfr_train.command_mode == "real"
+    assert ns_psfr_train.tb_logdir is None
+    ns_psfr_train_tb = parse_args(
+        [
+            "psfr",
+            "train",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--tb-logdir",
+            str(tmp_path / "tb_train"),
+        ]
+    )
+    assert ns_psfr_train_tb.tb_logdir == tmp_path / "tb_train"
+
+    # Reject empty/whitespace --tb-logdir and reject --tb-logdir on non-training/non-sweep psfr subcommands.
+    for bad_tb_argv in (
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--tb-logdir", ""],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--tb-logdir", "   "],
+        ["psfr", "lr-range", str(manifest), "--tb-logdir", ""],
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--tb-logdir", ""],
+        ["psfr", "index", str(tmp_path / "obs_root"), "--tb-logdir", str(tmp_path / "tb")],
+        ["psfr", "profile", "--cpu-smoke", "--tb-logdir", str(tmp_path / "tb")],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--tb-logdir", str(tmp_path / "tb")],
+        ["psfr", "probes", "--demo", "--tb-logdir", str(tmp_path / "tb")],
+        ["psfr", "render-paper", str(tmp_path / "bundle"), "--tb-logdir", str(tmp_path / "tb")],
+    ):
+        with pytest.raises(SystemExit):
+            parse_args(bad_tb_argv)
     assert ns_psfr_train.psf_use_commands is True
     assert ns_psfr_train.encoder_lr_scale == pytest.approx(1.0)
     assert ns_psfr_train.freeze_encoder_epochs == 0
@@ -1125,6 +1181,22 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
                 assert "signal_psfr_descendants" in body
                 assert "trap 'forward_preempt' USR1 TERM" in body
                 assert 'wait "${APPTAINER_PID}"' in body
+            is_tb_slurm = slurm_file.name in (
+                "02_lr_range.slurm",
+                "03_sobol_sweep.slurm",
+                "04_pretrain.slurm",
+                "05_train.slurm",
+            )
+            if is_tb_slurm:
+                assert 'TB_ROOT="${TB_ROOT:-${DATA_ROOT}/runs/tb}"' in body
+                assert 'ENABLE_TB="${ENABLE_TB:-1}"' in body
+                assert 'PYTHONUSERBASE=/cfca-work/${CFCA_USER}/.local' in body
+                assert "--tb-logdir" in body
+            if slurm_file.name == "03_sobol_sweep.slurm":
+                agg_block = body.split("if [[ \"${AGGREGATE_ONLY:-0}\" == \"1\" ]]; then", 1)[1].split("fi", 1)[0]
+                assert "--tb-logdir" not in agg_block
+            chk = subprocess.run(["bash", "-n", str(slurm_file)], capture_output=True, text=True, check=False)
+            assert chk.returncode == 0, chk.stderr
 
     env = os.environ.copy()
     src_str = str(repo_root / "src")
@@ -1179,6 +1251,34 @@ assert main([
 
 for name in blocked:
     assert sys.modules.get(name) is None
+
+from ultimate_project.training.psfr_telemetry import create_psfr_summary_writer
+assert create_psfr_summary_writer(None, is_rank_zero=True) is None
+assert create_psfr_summary_writer(None, is_rank_zero=False) is None
+for name in blocked:
+    assert sys.modules.get(name) is None
+
+missing_tb_dir = {str(tmp_path / "blocked_tb_dir")!r}
+for is_r0 in (True, False):
+    try:
+        create_psfr_summary_writer(missing_tb_dir, is_rank_zero=is_r0)
+    except ImportError:
+        pass
+    else:
+        raise AssertionError(f"Expected ImportError for is_rank_zero={{is_r0}} when tensorboard is blocked")
+
+for tb_cli in (
+    ["psfr", "pretrain", {str(tmp_path / "m.csv")!r}, "--checkpoint", {str(tmp_path / "c1.pt")!r}, "--subaperture-pitch-m", "0.24757", "--tb-logdir", missing_tb_dir],
+    ["psfr", "train", {str(tmp_path / "m.csv")!r}, "--checkpoint", {str(tmp_path / "c2.pt")!r}, "--tb-logdir", missing_tb_dir],
+    ["psfr", "lr-range", {str(tmp_path / "m.csv")!r}, "--tb-logdir", missing_tb_dir],
+    ["psfr", "sobol-sweep", {str(tmp_path / "m.csv")!r}, "--val-manifest", {str(tmp_path / "v.csv")!r}, "--tb-logdir", missing_tb_dir],
+):
+    try:
+        main(tb_cli)
+    except ImportError:
+        pass
+    else:
+        raise AssertionError(f"Expected ImportError for {{tb_cli}}")
 """
     proc = subprocess.run(
         [sys.executable, "-c", script],
@@ -1375,5 +1475,259 @@ exit "${{RC}}"
             if p.poll() is None:
                 p.kill()
                 p.wait()
+
+
+def test_tb_g00_and_tb_tunnel_scripts_port_collision_timeout_and_username_hygiene(
+    tmp_path: Path,
+) -> None:
+    import json
+    import shutil
+    import socket
+    import stat
+
+    repo_root = Path(__file__).resolve().parents[1]
+
+    # 1. Zero personal CfCA usernames in tracked non-archived source/test/doc/spec files!
+    personal_token = "marambio" + "mt"
+    checked_tracked = 0
+    for target in (
+        *(repo_root / "src").rglob("*.py"),
+        *(repo_root / "tests").rglob("*.py"),
+        *(repo_root / "docs").rglob("*.md"),
+        repo_root / "README.md",
+        *(repo_root / "openspec" / "specs").rglob("*.md"),
+        *(repo_root / "openspec" / "changes").rglob("*.md"),
+    ):
+        if not target.is_file():
+            continue
+        rel = target.relative_to(repo_root).as_posix()
+        if rel.startswith("openspec/changes/archive/"):
+            continue
+        text = target.read_text(encoding="utf-8")
+        assert personal_token not in text, f"Found personal username in tracked file {rel}"
+        checked_tracked += 1
+    assert checked_tracked >= 20
+    assert '"${CFCA_USER:-$USER}@g00.cfca.nao.ac.jp"' in (repo_root / "README.md").read_text(encoding="utf-8")
+
+    # 2. Verify slurm/tb_g00.sh and slurm/tb_tunnel.sh syntax, permissions, and live mock behavior
+    tb_g00 = repo_root / "slurm" / "tb_g00.sh"
+    tb_tunnel = repo_root / "slurm" / "tb_tunnel.sh"
+    if not tb_g00.is_file() or not tb_tunnel.is_file():
+        pytest.skip("Gitignored slurm/tb_g00.sh and slurm/tb_tunnel.sh absent on clean checkout")
+
+    for script_path in (tb_g00, tb_tunnel):
+        assert os.access(script_path, os.X_OK), f"{script_path} must be executable"
+        syn = subprocess.run(["bash", "-n", str(script_path)], capture_output=True, text=True, check=False)
+        assert syn.returncode == 0, syn.stderr
+
+    g00_body = tb_g00.read_text(encoding="utf-8")
+    tunnel_body = tb_tunnel.read_text(encoding="utf-8")
+    forbidden_public_flag = "--bind" + "_all"
+    assert forbidden_public_flag not in g00_body
+    assert forbidden_public_flag not in tunnel_body
+    assert "--host 127.0.0.1" in g00_body
+    assert "SO_REUSEADDR" in g00_body
+    assert "connect_ex" in g00_body
+    assert "OMP_NUM_THREADS=1" in g00_body
+    assert "--reload_interval" in g00_body
+    assert 'images=8,scalars=1000' in g00_body
+    assert "--load_fast=false" in g00_body
+    assert "ssh -t" in tunnel_body
+    assert "ExitOnForwardFailure=yes" in tunnel_body
+    assert "ServerAliveInterval=60" in tunnel_body
+    assert "127.0.0.1:" in tunnel_body
+
+    # Prepare a mock TB_VENV with mock tensorboard executable + symlinked python
+    mock_venv = tmp_path / "mock_tb_venv"
+    (mock_venv / "bin").mkdir(parents=True)
+    os.symlink(sys.executable, mock_venv / "bin" / "python")
+    tb_record_json = tmp_path / "mock_tb_invocation.json"
+    mock_tb_bin = mock_venv / "bin" / "tensorboard"
+    mock_tb_bin.write_text(
+        f"""#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+
+Path(os.environ["MOCK_TB_RECORD"]).write_text(
+    json.dumps({{"argv": sys.argv[1:], "omp": os.environ.get("OMP_NUM_THREADS")}}),
+    encoding="utf-8",
+)
+if os.environ.get("MOCK_TB_SLEEP") == "1":
+    time.sleep(30.0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_tb_bin.chmod(mock_tb_bin.stat().st_mode | stat.S_IXUSR)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as free_sock:
+        free_sock.bind(("127.0.0.1", 0))
+        free_port = int(free_sock.getsockname()[1])
+
+    tb_logs_dir = tmp_path / "tb_logs"
+    base_env = os.environ.copy()
+    base_env.update(
+        {
+            "TB_VENV": str(mock_venv),
+            "TB_ROOT": str(tb_logs_dir),
+            "TB_REMOTE_PORT": str(free_port),
+            "TB_RELOAD_SEC": "30",
+            "TB_MAX_HOURS": "2",
+            "TB_PYTHON": sys.executable,
+            "MOCK_TB_RECORD": str(tb_record_json),
+        }
+    )
+
+    # 2a. Clean launch passes exact loopback & memory-bounded flags with OMP_NUM_THREADS=1
+    res_ok = subprocess.run(
+        ["bash", str(tb_g00)],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res_ok.returncode == 0, f"STDOUT:\\n{res_ok.stdout}\\nSTDERR:\\n{res_ok.stderr}"
+    recorded = json.loads(tb_record_json.read_text(encoding="utf-8"))
+    assert recorded["omp"] == "1"
+    assert recorded["argv"] == [
+        "--logdir",
+        str(tb_logs_dir),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(free_port),
+        "--reload_interval",
+        "30",
+        "--samples_per_plugin",
+        "images=8,scalars=1000",
+        "--load_fast=false",
+    ]
+
+    # 2b. Loopback port collision (active listener) fails fast BEFORE launching tensorboard,
+    #     whereas a closed TIME_WAIT socket after client disconnect is NOT falsely rejected!
+    collision_json = tmp_path / "collision_should_not_exist.json"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as held_sock:
+        held_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        held_sock.bind(("127.0.0.1", 0))
+        held_sock.listen(1)
+        held_port = int(held_sock.getsockname()[1])
+        coll_env = dict(base_env)
+        coll_env["TB_REMOTE_PORT"] = str(held_port)
+        coll_env["MOCK_TB_RECORD"] = str(collision_json)
+        res_coll = subprocess.run(
+            ["bash", str(tb_g00)],
+            env=coll_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    assert res_coll.returncode == 98
+    assert "already in use" in res_coll.stderr
+    assert not collision_json.exists()
+
+    tw_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    tw_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    tw_srv.bind(("127.0.0.1", 0))
+    tw_srv.listen(1)
+    tw_port = int(tw_srv.getsockname()[1])
+    try:
+        with socket.create_connection(("127.0.0.1", tw_port), timeout=0.5) as tw_cli:
+            tw_conn, _ = tw_srv.accept()
+            # Server closes first so 127.0.0.1:tw_port enters kernel TIME_WAIT!
+            tw_conn.close()
+            tw_srv.close()
+            tw_cli.close()
+    except OSError:
+        tw_srv.close()
+
+    tw_record_json = tmp_path / "tw_tb_invocation.json"
+    tw_env = dict(base_env)
+    tw_env["TB_REMOTE_PORT"] = str(tw_port)
+    tw_env["MOCK_TB_RECORD"] = str(tw_record_json)
+    res_tw = subprocess.run(
+        ["bash", str(tb_g00)],
+        env=tw_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res_tw.returncode == 0, f"TIME_WAIT port falsely rejected: {res_tw.stderr}"
+    assert tw_record_json.is_file()
+
+    # 2c. Portable TB_MAX_HOURS timeout reaps sleeping tensorboard with exit code 124
+    #     both with system PATH AND with timeout binary stripped (exercising Python fallback)!
+    no_timeout_bin = tmp_path / "no_timeout_bin"
+    no_timeout_bin.mkdir()
+    for tool_name in ("bash", "mkdir", "dirname"):
+        resolved = shutil.which(tool_name)
+        if resolved is not None:
+            os.symlink(resolved, no_timeout_bin / tool_name)
+
+    for path_override in (base_env.get("PATH", ""), str(no_timeout_bin)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_to:
+            s_to.bind(("127.0.0.1", 0))
+            to_port = int(s_to.getsockname()[1])
+        to_record = tmp_path / f"to_rec_{to_port}.json"
+        to_env = dict(base_env)
+        to_env.update(
+            {
+                "PATH": path_override,
+                "TB_REMOTE_PORT": str(to_port),
+                "TB_MAX_HOURS": "0.0001",
+                "MOCK_TB_SLEEP": "1",
+                "MOCK_TB_RECORD": str(to_record),
+            }
+        )
+        bash_exe = shutil.which("bash") or "/bin/bash"
+        res_to = subprocess.run(
+            [bash_exe, str(tb_g00)],
+            env=to_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_to.returncode == 124, f"Expected timeout rc=124, got {res_to.returncode}: {res_to.stderr}"
+        assert to_record.is_file()
+
+    # 2d. Verify slurm/tb_tunnel.sh SSH command-line flags via mock ssh executable
+    mock_ssh_dir = tmp_path / "mock_ssh_bin"
+    mock_ssh_dir.mkdir()
+    ssh_record = tmp_path / "mock_ssh_record.json"
+    mock_ssh = mock_ssh_dir / "ssh"
+    mock_ssh.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+Path(os.environ["MOCK_SSH_RECORD"]).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_ssh.chmod(mock_ssh.stat().st_mode | stat.S_IXUSR)
+    tunnel_env = os.environ.copy()
+    tunnel_env["PATH"] = f"{mock_ssh_dir}{os.pathsep}{tunnel_env.get('PATH', '')}"
+    tunnel_env["CFCA_USER"] = "researcher"
+    tunnel_env["MOCK_SSH_RECORD"] = str(ssh_record)
+    res_tun = subprocess.run(
+        ["bash", str(tb_tunnel)],
+        env=tunnel_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res_tun.returncode == 0, res_tun.stderr
+    ssh_argv = json.loads(ssh_record.read_text(encoding="utf-8"))
+    assert "-t" in ssh_argv
+    assert "ExitOnForwardFailure=yes" in ssh_argv
+    assert "ServerAliveInterval=60" in ssh_argv
+    assert "6006:127.0.0.1:16006" in ssh_argv
+    assert "researcher@g00.cfca.nao.ac.jp" in ssh_argv
+    assert "tb_g00.sh" in ssh_argv[-1]
 
 

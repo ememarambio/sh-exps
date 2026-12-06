@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
+import tempfile
 from typing import Any, Mapping
 
 import numpy as np
@@ -32,10 +34,35 @@ from ultimate_project.evaluation.psfr_eval import (
 from ultimate_project.models import PSFReconstructionTransformer, TubeMaskPretrainer
 from ultimate_project.models.densevit import LayerScale
 from ultimate_project.models.psfr import illuminated_subapertures, select_rows
+from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
 
 LAYERSCALE_LOG_INTERVAL: int = 50
 MAX_PROBE_SNAPSHOT_BYTES: int = 1 * 1024 * 1024
 MAX_PROBES_DIR_BYTES: int = 25 * 1024 * 1024
+PSFR_TB_FIGURE_DPI: int = 110
+PSFR_TB_LOG10_EPS: float = 1e-12
+SUPERVISED_PROBE_FIGURE_TAG: str = "probes/phase_psf_mtf"
+PRETRAIN_PROBE_FIGURE_TAG: str = "probes/multimae_spots_and_dm"
+
+_SUPERVISED_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
+    ("probe/phase_rms_rad", "phase_rms_rad"),
+    ("probe/signed_piston_rad", "signed_piston_rad"),
+    ("probe/hellinger_j", "hellinger_j"),
+    ("probe/hellinger_k", "hellinger_k"),
+    ("probe/flux_abs_error_j", "flux_abs_error_j"),
+    ("probe/flux_abs_error_k", "flux_abs_error_k"),
+    ("probe/radial_dex_core_j", "radial_dex_core_j"),
+    ("probe/radial_dex_ao_control_j", "radial_dex_ao_control_j"),
+    ("probe/radial_dex_super_nyquist_wings_j", "radial_dex_super_nyquist_wings_j"),
+    ("probe/mtf_rel_error_passband_j", "mtf_rel_error_passband_j"),
+)
+
+_PRETRAIN_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
+    ("probe/spots_mse", "spots_mse"),
+    ("probe/dm_mse", "dm_mse"),
+    ("probe/dm_dropout_mse", "dm_dropout_mse"),
+    ("probe/tube_frames", "tube_frames"),
+)
 
 
 def companion_history_path(checkpoint_path: Path) -> Path:
@@ -609,3 +636,563 @@ def _capture_pretrain_probe(
     finally:
         if was_training:
             base_trainer.train()
+
+
+def ensure_tensorboard_available() -> Any:
+    """Import and return TensorBoard ``SummaryWriter`` or fail fast with ``ImportError``."""
+    try:
+        import tensorboard as _tb  # noqa: F401
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError as exc:
+        raise ImportError(
+            "TensorBoard logging requested via --tb-logdir, but 'tensorboard' is unavailable "
+            "in this Python environment. Install 'tensorboard' or omit --tb-logdir."
+        ) from exc
+    return SummaryWriter
+
+
+def resolve_psfr_purge_step(*, resume: bool, start_global_step: int) -> int | None:
+    """Return ``int(start_global_step)`` strictly when resuming past step 0, else ``None``."""
+    if isinstance(start_global_step, bool) or int(start_global_step) < 0:
+        raise ValueError("start_global_step must be a nonnegative integer")
+    step = int(start_global_step)
+    if bool(resume) and step > 0:
+        return step
+    return None
+
+
+def create_psfr_summary_writer(
+    tb_logdir: str | os.PathLike[str] | None,
+    *,
+    is_rank_zero: bool = True,
+    purge_step: int | None = None,
+    resume: bool = False,
+    start_global_step: int = 0,
+) -> Any:
+    """Lazily initialize a rank-0 ``SummaryWriter`` when ``tb_logdir`` is provided.
+
+    All ranks check ``tensorboard`` availability so DDP workers fail fast together
+    with ``ImportError`` if ``tensorboard`` is missing, while only rank 0 creates
+    ``tb_logdir`` and opens event files. ``purge_step`` is passed to ``SummaryWriter``
+    strictly when positive (never ``purge_step=0`` on fresh step-0 runs).
+    """
+    if tb_logdir is None:
+        return None
+    log_dir_str = os.fspath(tb_logdir)
+    if not str(log_dir_str).strip():
+        raise ValueError("tb_logdir must be a non-empty path")
+
+    summary_writer_cls = ensure_tensorboard_available()
+
+    if purge_step is not None:
+        if isinstance(purge_step, bool) or int(purge_step) < 0:
+            raise ValueError("purge_step must be a nonnegative integer")
+        effective_purge: int | None = int(purge_step) if int(purge_step) > 0 else None
+    else:
+        effective_purge = resolve_psfr_purge_step(
+            resume=resume,
+            start_global_step=start_global_step,
+        )
+
+    if not is_rank_zero:
+        return None
+
+    os.makedirs(log_dir_str, exist_ok=True)
+    if effective_purge is not None:
+        return summary_writer_cls(log_dir=log_dir_str, purge_step=effective_purge)
+    return summary_writer_cls(log_dir=log_dir_str)
+
+
+def _default_mplconfigdir() -> str:
+    uid_token = getattr(os, "getuid", os.getpid)()
+    return str(Path(tempfile.gettempdir()) / f"mpl_psfr_tb_{uid_token}")
+
+
+def _import_agg_figure_tools() -> tuple[Any, Any, Any, Any]:
+    os.environ.setdefault("MPLCONFIGDIR", _default_mplconfigdir())
+    import matplotlib
+
+    if "matplotlib.pyplot" not in sys.modules:
+        matplotlib.use("Agg")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import matplotlib.pyplot as plt
+
+    return matplotlib, Figure, FigureCanvasAgg, plt
+
+
+def _as_float32_array(arr: Any, *, name: str) -> np.ndarray:
+    out = np.asarray(arr, dtype=np.float32)
+    if not np.all(np.isfinite(out)):
+        out = np.nan_to_num(out, nan=0.0, posinf=65504.0, neginf=-65504.0).astype(
+            np.float32, copy=False
+        )
+    if out.dtype != np.float32:
+        raise TypeError(f"{name} could not be converted to float32")
+    return out
+
+
+def _scalar_float_or_none(value: Any) -> float | None:
+    arr = np.asarray(value)
+    if arr.ndim != 0:
+        if arr.size != 1:
+            return None
+        arr = arr.reshape(())
+    val = float(arr.item())
+    return val if math.isfinite(val) else None
+
+
+def extract_supervised_probe_scalars(probe: Mapping[str, Any]) -> dict[str, float]:
+    """Extract finite ``probe/*`` scalar metrics from a supervised WSD probe dict."""
+    scalars: dict[str, float] = {}
+    for tag, src_key in _SUPERVISED_PROBE_SCALAR_KEYS:
+        if src_key in probe:
+            val = _scalar_float_or_none(probe[src_key])
+            if val is not None:
+                scalars[tag] = val
+    return scalars
+
+
+def extract_pretrain_probe_scalars(probe: Mapping[str, Any]) -> dict[str, float]:
+    """Extract finite ``probe/*`` scalar metrics from a MultiMAE pretrain WSD probe dict."""
+    scalars: dict[str, float] = {}
+    for tag, src_key in _PRETRAIN_PROBE_SCALAR_KEYS:
+        if src_key in probe:
+            val = _scalar_float_or_none(probe[src_key])
+            if val is not None:
+                scalars[tag] = val
+    for key in sorted(probe):
+        if key.startswith("telemetry_") and key.endswith("_mse"):
+            val = _scalar_float_or_none(probe[key])
+            if val is not None:
+                scalars[f"probe/{key}"] = val
+    return scalars
+
+
+def render_supervised_probe_figure(
+    probe: Mapping[str, Any],
+    *,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> Any:
+    """Render an ``Agg``-safe 2x3 Matplotlib figure for ``probes/phase_psf_mtf``.
+
+    Casts all ``float16`` arrays to ``float32``, clamps PSF intensities at
+    ``eps = 1e-12`` before ``log10``, labels exact physical units (``1250 nm``,
+    ``2200 nm``, ``rad``, ``0.5 lam/D``, ``D = 7.92223 m``, ``lam/D``, ``dex``,
+    ``u/(D/lam)``), and closes the figure on error so no figure handles leak.
+    """
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    phase_true = _as_float32_array(probe["phase_true_mid_j_rad"], name="phase_true_mid_j_rad")
+    phase_pred = _as_float32_array(probe["phase_pred_mid_j_rad"], name="phase_pred_mid_j_rad")
+    if phase_true.ndim != 2 or phase_pred.shape != phase_true.shape:
+        raise ValueError(
+            f"Expected matching 2D pupil phase maps, got {phase_true.shape} and {phase_pred.shape}"
+        )
+    phase_res = (phase_pred - phase_true).astype(np.float32, copy=False)
+
+    psf_true = _as_float32_array(probe["psf_true_panel"], name="psf_true_panel")
+    psf_pred = _as_float32_array(probe["psf_pred_panel"], name="psf_pred_panel")
+    if (
+        psf_true.ndim != 4
+        or psf_pred.shape != psf_true.shape
+        or psf_true.shape[0] < 1
+        or psf_true.shape[1] < 2
+    ):
+        raise ValueError(
+            f"Expected matching [K, 2, S, S] PSF panels, got {psf_true.shape} and {psf_pred.shape}"
+        )
+
+    r_lam_d = _as_float32_array(probe["radial_bin_centers_lam_d"], name="radial_bin_centers_lam_d")
+    dex_j = _as_float32_array(probe["radial_dex_j"], name="radial_dex_j")
+    dex_k = _as_float32_array(probe["radial_dex_k"], name="radial_dex_k")
+    u_norm = _as_float32_array(probe["mtf_bin_centers_u_norm"], name="mtf_bin_centers_u_norm")
+    mtf_true_j = _as_float32_array(probe["mtf_true_on_axis_j"], name="mtf_true_on_axis_j")
+    mtf_pred_j = _as_float32_array(probe["mtf_pred_on_axis_j"], name="mtf_pred_on_axis_j")
+    mtf_rel_j = _as_float32_array(probe["mtf_rel_error_j"], name="mtf_rel_error_j")
+    if r_lam_d.ndim != 1 or dex_j.shape != r_lam_d.shape or dex_k.shape != r_lam_d.shape:
+        raise ValueError("Radial dex arrays must be 1D with matching lengths")
+    if u_norm.ndim != 1 or mtf_true_j.shape != u_norm.shape or mtf_pred_j.shape != u_norm.shape or mtf_rel_j.shape != u_norm.shape:
+        raise ValueError("MTF radial arrays must be 1D with matching lengths")
+
+    bands_nm = _as_float32_array(probe.get("bands_nm", [1250.0, 2200.0]), name="bands_nm").reshape(-1)
+    j_nm = float(bands_nm[0]) if bands_nm.size >= 1 else 1250.0
+    k_nm = float(bands_nm[1]) if bands_nm.size >= 2 else 2200.0
+
+    field_xy = _as_float32_array(
+        probe.get("panel_field_xy_arcsec", np.zeros((psf_true.shape[0], 2), dtype=np.float32)),
+        name="panel_field_xy_arcsec",
+    )
+    step_idx = int(np.asarray(probe.get("global_step", 0)).item())
+    epoch = int(np.asarray(probe.get("epoch", 1)).item())
+    lr_val = _scalar_float_or_none(probe.get("lr", 0.0)) or 0.0
+    sched_phase = str(np.asarray(probe.get("schedule_phase", "wsd")).item())
+    phase_rms = _scalar_float_or_none(probe.get("phase_rms_rad", 0.0)) or 0.0
+    hell_j = _scalar_float_or_none(probe.get("hellinger_j", 0.0)) or 0.0
+    hell_k = _scalar_float_or_none(probe.get("hellinger_k", 0.0)) or 0.0
+    mtf_err_j = _scalar_float_or_none(probe.get("mtf_rel_error_passband_j", 0.0)) or 0.0
+
+    eps_f32 = np.float32(PSFR_TB_LOG10_EPS)
+    psf_true_log10 = np.log10(np.maximum(psf_true, eps_f32)).astype(np.float32, copy=False)
+    psf_pred_log10 = np.log10(np.maximum(psf_pred, eps_f32)).astype(np.float32, copy=False)
+
+    n_slots = min(2, int(psf_true_log10.shape[0]))
+    stamp_h, stamp_w = int(psf_true_log10.shape[2]), int(psf_true_log10.shape[3])
+    psf_rows = [
+        np.concatenate(
+            [
+                psf_true_log10[slot_i, 0],
+                psf_pred_log10[slot_i, 0],
+                psf_true_log10[slot_i, 1],
+                psf_pred_log10[slot_i, 1],
+            ],
+            axis=1,
+        )
+        for slot_i in range(n_slots)
+    ]
+    psf_mosaic = np.concatenate(psf_rows, axis=0).astype(np.float32, copy=False)
+
+    phase_vmax = max(
+        float(np.percentile(np.abs(np.concatenate([phase_true.ravel(), phase_pred.ravel()])), 99.0)),
+        1e-4,
+    )
+    res_vmax = max(float(np.percentile(np.abs(phase_res.ravel()), 99.0)), 1e-4)
+    psf_vmax = float(np.max(psf_mosaic))
+    psf_vmin = max(psf_vmax - 5.5, float(np.log10(PSFR_TB_LOG10_EPS)))
+    if psf_vmax <= psf_vmin:
+        psf_vmin = psf_vmax - 1.0
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.5,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "legend.fontsize": 7.0,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(12.0, 6.8), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(2, 3)
+        try:
+            im_t = axes[0, 0].imshow(
+                phase_true,
+                cmap="RdBu_r",
+                vmin=-phase_vmax,
+                vmax=phase_vmax,
+                origin="lower",
+                interpolation="nearest",
+            )
+            axes[0, 0].set_title(f"Ground-Truth Phase ({j_nm:.0f} nm, rad)")
+            axes[0, 0].set_xlabel("Pupil x (px)")
+            axes[0, 0].set_ylabel("Pupil y (px)")
+            fig.colorbar(im_t, ax=axes[0, 0], fraction=0.046, pad=0.03, label="Phase (rad)")
+
+            im_p = axes[0, 1].imshow(
+                phase_pred,
+                cmap="RdBu_r",
+                vmin=-phase_vmax,
+                vmax=phase_vmax,
+                origin="lower",
+                interpolation="nearest",
+            )
+            axes[0, 1].set_title(f"PSFR Pred Phase ({j_nm:.0f} nm, rad)")
+            axes[0, 1].set_xlabel("Pupil x (px)")
+            axes[0, 1].set_ylabel("Pupil y (px)")
+            fig.colorbar(im_p, ax=axes[0, 1], fraction=0.046, pad=0.03, label="Phase (rad)")
+
+            im_r = axes[0, 2].imshow(
+                phase_res,
+                cmap="RdBu_r",
+                vmin=-res_vmax,
+                vmax=res_vmax,
+                origin="lower",
+                interpolation="nearest",
+            )
+            axes[0, 2].set_title(
+                f"Phase Residual Pred - True ({j_nm:.0f} nm, RMS={phase_rms:.3f} rad)"
+            )
+            axes[0, 2].set_xlabel("Pupil x (px)")
+            axes[0, 2].set_ylabel("Pupil y (px)")
+            fig.colorbar(im_r, ax=axes[0, 2], fraction=0.046, pad=0.03, label="Residual (rad)")
+
+            im_psf = axes[1, 0].imshow(
+                psf_mosaic,
+                cmap="magma",
+                vmin=psf_vmin,
+                vmax=psf_vmax,
+                origin="lower",
+                interpolation="nearest",
+            )
+            for col_sep in (1, 2, 3):
+                axes[1, 0].axvline(col_sep * stamp_w - 0.5, color="#FFFFFF", linewidth=0.8, alpha=0.85)
+            if n_slots > 1:
+                axes[1, 0].axhline(stamp_h - 0.5, color="#FFFFFF", linewidth=0.8, alpha=0.85)
+            axes[1, 0].set_xticks([0.5 * stamp_w, 1.5 * stamp_w, 2.5 * stamp_w, 3.5 * stamp_w])
+            axes[1, 0].set_xticklabels(
+                [
+                    f"GT J\n({j_nm:.0f} nm)",
+                    f"PSFR J\n({j_nm:.0f} nm)",
+                    f"GT K\n({k_nm:.0f} nm)",
+                    f"PSFR K\n({k_nm:.0f} nm)",
+                ]
+            )
+            y_ticks = [(row_i + 0.5) * stamp_h for row_i in range(n_slots)]
+            y_labels: list[str] = []
+            for row_i in range(n_slots):
+                role = "On-axis" if row_i == 0 else "Outer"
+                if field_xy.ndim == 2 and row_i < field_xy.shape[0] and field_xy.shape[1] >= 2:
+                    fx, fy = float(field_xy[row_i, 0]), float(field_xy[row_i, 1])
+                    y_labels.append(f"{role}\n({fx:+.1f},{fy:+.1f})\"")
+                else:
+                    y_labels.append(role)
+            axes[1, 0].set_yticks(y_ticks)
+            axes[1, 0].set_yticklabels(y_labels)
+            axes[1, 0].set_title(
+                f"log10 J/K PSFs (0.5 lam/D, D={SUBARU_DIAMETER_M:.5f} m)"
+            )
+            axes[1, 0].set_xlabel("Band / Source (0.5 lam/D grid)")
+            fig.colorbar(im_psf, ax=axes[1, 0], fraction=0.046, pad=0.03, label="log10 PSF (eps=1e-12)")
+
+            axes[1, 1].plot(r_lam_d, dex_j, color="#193D51", linewidth=1.5, label=f"J ({j_nm:.0f} nm)")
+            axes[1, 1].plot(r_lam_d, dex_k, color="#CF7970", linewidth=1.4, label=f"K ({k_nm:.0f} nm)")
+            axes[1, 1].axvline(2.44, color="#697276", linestyle="--", linewidth=0.9, label="2.44 lam/D core")
+            axes[1, 1].axvline(16.0, color="#5B4685", linestyle=":", linewidth=1.0, label="16.0 lam/D Nyquist")
+            axes[1, 1].set_title("1D Radial PSF Wing Error (dex)")
+            axes[1, 1].set_xlabel("Angular radius (lam/D)")
+            axes[1, 1].set_ylabel("Radial error (dex)")
+            axes[1, 1].grid(True, alpha=0.25, linewidth=0.5)
+            axes[1, 1].legend(loc="upper right", frameon=False)
+
+            axes[1, 2].plot(u_norm, mtf_true_j, color="#19272E", linewidth=1.5, label=f"GT MTF ({j_nm:.0f} nm)")
+            axes[1, 2].plot(
+                u_norm,
+                mtf_pred_j,
+                color="#48B0DA",
+                linestyle="--",
+                linewidth=1.5,
+                label=f"PSFR MTF ({j_nm:.0f} nm)",
+            )
+            axes[1, 2].plot(
+                u_norm,
+                np.clip(mtf_rel_j, 0.0, 1.5),
+                color="#CF7970",
+                linestyle=":",
+                linewidth=1.2,
+                label="|dMTF|/MTF (J)",
+            )
+            axes[1, 2].axvline(1.0, color="#697276", linestyle="--", linewidth=0.8)
+            axes[1, 2].set_ylim(-0.02, 1.08)
+            axes[1, 2].set_title(f"Radial MTF (passband err={mtf_err_j:.3f})")
+            axes[1, 2].set_xlabel("Spatial frequency u/(D/lam)")
+            axes[1, 2].set_ylabel("MTF / relative error")
+            axes[1, 2].grid(True, alpha=0.25, linewidth=0.5)
+            axes[1, 2].legend(loc="upper right", frameon=False)
+
+            fig.suptitle(
+                "PSF-Reconstruction Transformer WSD Probe | "
+                f"step {step_idx} (epoch {epoch}, {sched_phase}, lr={lr_val:.2e}) | "
+                f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f}",
+                fontsize=9.0,
+                fontweight="bold",
+            )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def render_pretrain_probe_figure(
+    probe: Mapping[str, Any],
+    *,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> Any:
+    """Render an ``Agg``-safe 2x2 Matplotlib figure for ``probes/multimae_spots_and_dm``.
+
+    Casts all ``float16`` arrays to ``float32``, labels ``700 nm`` ``electrons``
+    SHWFS detector frames and ``100%`` DM-dropout ``nm`` OPD spectrograms, and
+    closes the figure on error so no figure handles leak.
+    """
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    vis_mask = _as_float32_array(probe["visible_spot_mask_mid"], name="visible_spot_mask_mid")
+    spot_true_e = _as_float32_array(probe["spot_frame_true_electrons"], name="spot_frame_true_electrons")
+    spot_recon_e = _as_float32_array(probe["spot_frame_recon_electrons"], name="spot_frame_recon_electrons")
+    dm_true_nm = _as_float32_array(probe["dm_true_opd_nm"], name="dm_true_opd_nm")
+    dm_recon_nm = _as_float32_array(probe["dm_recon_dropout_opd_nm"], name="dm_recon_dropout_opd_nm")
+
+    if vis_mask.ndim != 2:
+        raise ValueError(f"Expected 2D visible_spot_mask_mid, got {vis_mask.shape}")
+    if spot_true_e.ndim != 2 or spot_recon_e.shape != spot_true_e.shape:
+        raise ValueError(
+            f"Expected matching 2D spot frames in electrons, got {spot_true_e.shape} and {spot_recon_e.shape}"
+        )
+    if dm_true_nm.ndim != 2 or dm_recon_nm.shape != dm_true_nm.shape:
+        raise ValueError(
+            f"Expected matching 2D DM OPD arrays in nm, got {dm_true_nm.shape} and {dm_recon_nm.shape}"
+        )
+
+    step_idx = int(np.asarray(probe.get("global_step", 0)).item())
+    epoch = int(np.asarray(probe.get("epoch", 1)).item())
+    lr_val = _scalar_float_or_none(probe.get("lr", 0.0)) or 0.0
+    sched_phase = str(np.asarray(probe.get("schedule_phase", "wsd")).item())
+    tube_frames = int(np.asarray(probe.get("tube_frames", 1)).item())
+    spots_mse = _scalar_float_or_none(probe.get("spots_mse", 0.0)) or 0.0
+    dm_drop_mse = _scalar_float_or_none(probe.get("dm_dropout_mse", 0.0)) or 0.0
+
+    spot_pair_asinh = np.arcsinh(
+        np.concatenate([spot_true_e, spot_recon_e], axis=1)
+    ).astype(np.float32, copy=False)
+    spot_vmin = float(np.min(spot_pair_asinh))
+    spot_vmax = float(np.max(spot_pair_asinh))
+    if spot_vmax <= spot_vmin:
+        spot_vmax = spot_vmin + 1.0
+
+    dm_vmax = max(
+        float(np.percentile(np.abs(np.concatenate([dm_true_nm.ravel(), dm_recon_nm.ravel()])), 99.0)),
+        1e-4,
+    )
+    w_frame = int(spot_true_e.shape[1])
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.5,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(10.5, 6.6), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(2, 2)
+        try:
+            im_mask = axes[0, 0].imshow(
+                vis_mask,
+                cmap="Blues",
+                vmin=0.0,
+                vmax=1.0,
+                origin="lower",
+                interpolation="nearest",
+            )
+            axes[0, 0].set_title(f"Visible SHWFS Mask (700 nm, tube={tube_frames} frames)")
+            axes[0, 0].set_xlabel("Subaperture x")
+            axes[0, 0].set_ylabel("Subaperture y")
+            fig.colorbar(im_mask, ax=axes[0, 0], fraction=0.046, pad=0.03, label="Visible (1=unmasked)")
+
+            im_spots = axes[0, 1].imshow(
+                spot_pair_asinh,
+                cmap="viridis",
+                vmin=spot_vmin,
+                vmax=spot_vmax,
+                origin="lower",
+                interpolation="nearest",
+            )
+            axes[0, 1].axvline(w_frame - 0.5, color="#FFFFFF", linewidth=0.9, alpha=0.9)
+            axes[0, 1].set_xticks([0.5 * w_frame, 1.5 * w_frame])
+            axes[0, 1].set_xticklabels(
+                ["Ground Truth\n(700 nm electrons)", "PSFR MultiMAE\n(sinh electrons)"]
+            )
+            axes[0, 1].set_ylabel("Detector y (px)")
+            axes[0, 1].set_title(f"SHWFS Spots (700 nm, electrons, MSE={spots_mse:.4f})")
+            fig.colorbar(
+                im_spots,
+                ax=axes[0, 1],
+                fraction=0.046,
+                pad=0.03,
+                label="asinh(electrons) at 700 nm",
+            )
+
+            im_dm_t = axes[1, 0].imshow(
+                dm_true_nm,
+                cmap="RdBu_r",
+                vmin=-dm_vmax,
+                vmax=dm_vmax,
+                origin="lower",
+                aspect="auto",
+                interpolation="nearest",
+            )
+            axes[1, 0].set_title(f"Applied DM Commands GT ({dm_true_nm.shape[1]} modes, nm OPD)")
+            axes[1, 0].set_xlabel("DM mode index")
+            axes[1, 0].set_ylabel("Frame t")
+            fig.colorbar(im_dm_t, ax=axes[1, 0], fraction=0.046, pad=0.03, label="OPD (nm)")
+
+            im_dm_r = axes[1, 1].imshow(
+                dm_recon_nm,
+                cmap="RdBu_r",
+                vmin=-dm_vmax,
+                vmax=dm_vmax,
+                origin="lower",
+                aspect="auto",
+                interpolation="nearest",
+            )
+            axes[1, 1].set_title(
+                f"100% DM-Dropout PSFR Recon (MSE={dm_drop_mse:.4f}, nm OPD)"
+            )
+            axes[1, 1].set_xlabel("DM mode index")
+            axes[1, 1].set_ylabel("Frame t")
+            fig.colorbar(im_dm_r, ax=axes[1, 1], fraction=0.046, pad=0.03, label="OPD (nm)")
+
+            fig.suptitle(
+                "TubeMaskPretrainer WSD Probe | "
+                f"step {step_idx} (epoch {epoch}, {sched_phase}, lr={lr_val:.2e})",
+                fontsize=9.0,
+                fontweight="bold",
+            )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def log_supervised_probe_to_tensorboard(
+    writer: Any,
+    probe: Mapping[str, Any],
+    *,
+    step_idx: int | None = None,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> None:
+    """Log supervised WSD probe scalars and ``probes/phase_psf_mtf`` figure cleanly."""
+    if writer is None:
+        return
+    step = int(np.asarray(probe["global_step"]).item()) if step_idx is None else int(step_idx)
+    for tag, val in extract_supervised_probe_scalars(probe).items():
+        writer.add_scalar(tag, float(val), global_step=step)
+    _, _, _, plt = _import_agg_figure_tools()
+    fig = render_supervised_probe_figure(probe, dpi=dpi)
+    try:
+        writer.add_figure(SUPERVISED_PROBE_FIGURE_TAG, fig, global_step=step, close=True)
+    finally:
+        plt.close(fig)
+
+
+def log_pretrain_probe_to_tensorboard(
+    writer: Any,
+    probe: Mapping[str, Any],
+    *,
+    step_idx: int | None = None,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> None:
+    """Log MultiMAE pretrain WSD probe scalars and ``probes/multimae_spots_and_dm`` figure cleanly."""
+    if writer is None:
+        return
+    step = int(np.asarray(probe["global_step"]).item()) if step_idx is None else int(step_idx)
+    for tag, val in extract_pretrain_probe_scalars(probe).items():
+        writer.add_scalar(tag, float(val), global_step=step)
+    _, _, _, plt = _import_agg_figure_tools()
+    fig = render_pretrain_probe_figure(probe, dpi=dpi)
+    try:
+        writer.add_figure(PRETRAIN_PROBE_FIGURE_TAG, fig, global_step=step, close=True)
+    finally:
+        plt.close(fig)

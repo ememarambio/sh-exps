@@ -6173,6 +6173,23 @@ def test_mid_epoch_checkpoint_sigusr1_resume_and_max_steps_wsd_parity(
     assert [r["global_step"] for r in hist_pre_b] == [0, 1, 2, 3, 4, 5]
 
 
+def _require_loopback_tcp_port() -> int:
+    import socket
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            probe_port = int(srv.getsockname()[1])
+            with socket.create_connection(("127.0.0.1", probe_port), timeout=0.5):
+                pass
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+    except OSError:
+        pytest.skip("Sandbox restricts loopback TCP connect for 2-rank gloo DDP; runs in unsandboxed pytest")
+
+
 def test_ddp_sigusr1_mid_epoch_preemption_sync(tmp_path: Path) -> None:
     import socket
     import torch.multiprocessing as mp
@@ -6198,10 +6215,7 @@ def test_ddp_sigusr1_mid_epoch_preemption_sync(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     ckpt = tmp_path / "ddp_sig_pretrain.pt"
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = _require_loopback_tcp_port()
 
     args_dict: dict[str, object] = dict(
         manifest=train_csv,
@@ -6954,12 +6968,9 @@ def _ddp_reduce_scalar_worker(rank: int, world_size: int, port: int, out_file: P
 
 def test_ddp_sweep_reduce_scalar_mean_nonfinite_asymmetric_ranks(tmp_path: Path) -> None:
     import json
-    import socket
     import torch.multiprocessing as mp
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = _require_loopback_tcp_port()
 
     out_file = tmp_path / "ddp_reduce_out.json"
     mp.spawn(_ddp_reduce_scalar_worker, args=(2, port, out_file), nprocs=2, join=True)
@@ -7277,6 +7288,1533 @@ def test_round1_regressions_pretrain_resume_mid_epoch_branch_sobol_pretrain_and_
     assert "val_metrics" not in br_plat8_hist[5]
     assert [r["global_step"] for r in br_plat8_hist if r.get("epoch_end")] == [3, 7]
     assert sum(1 for r in br_plat8_hist if r["epoch"] == 2 and r.get("epoch_end")) == 1
+
+
+def test_psfr_summary_writer_and_probe_figures_unit_and_leak_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import matplotlib.image as mimage
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import os
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    import torch.utils.tensorboard as torch_tb
+    from ultimate_project.training.psfr_telemetry import (
+        PRETRAIN_PROBE_FIGURE_TAG,
+        PSFR_TB_LOG10_EPS,
+        SUPERVISED_PROBE_FIGURE_TAG,
+        _capture_pretrain_probe,
+        _capture_supervised_probe,
+        create_psfr_summary_writer,
+        extract_pretrain_probe_scalars,
+        extract_supervised_probe_scalars,
+        log_pretrain_probe_to_tensorboard,
+        log_supervised_probe_to_tensorboard,
+        render_pretrain_probe_figure,
+        render_supervised_probe_figure,
+        resolve_psfr_purge_step,
+    )
+
+    # 1. Lazy import & fail-fast ImportError on all ranks when tensorboard is blocked
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setitem(sys.modules, "tensorboard", None)
+        mp_ctx.setitem(sys.modules, "torch.utils.tensorboard", None)
+        assert create_psfr_summary_writer(None, is_rank_zero=True) is None
+        assert create_psfr_summary_writer(None, is_rank_zero=False) is None
+        blocked_dir = tmp_path / "tb_blocked"
+        for is_r0 in (True, False):
+            with pytest.raises(ImportError, match="tensorboard"):
+                create_psfr_summary_writer(blocked_dir, is_rank_zero=is_r0)
+        assert not blocked_dir.exists()
+
+    # 2. Rank-0-only directory/file creation & strict purge_step gating (never purge_step=0!)
+    assert resolve_psfr_purge_step(resume=False, start_global_step=0) is None
+    assert resolve_psfr_purge_step(resume=True, start_global_step=0) is None
+    assert resolve_psfr_purge_step(resume=False, start_global_step=8) is None
+    assert resolve_psfr_purge_step(resume=True, start_global_step=8) == 8
+    with pytest.raises(ValueError):
+        resolve_psfr_purge_step(resume=True, start_global_step=-1)
+
+    rank1_dir = tmp_path / "tb_rank1_untouched"
+    assert create_psfr_summary_writer(rank1_dir, is_rank_zero=False, resume=True, start_global_step=5) is None
+    assert not rank1_dir.exists()
+
+    recorded_kwargs: list[dict[str, object]] = []
+
+    class _SpyWriter:
+        def __init__(self, **kwargs: object) -> None:
+            recorded_kwargs.append(dict(kwargs))
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(torch_tb, "SummaryWriter", _SpyWriter)
+        create_psfr_summary_writer(tmp_path / "s_fresh", is_rank_zero=True)
+        create_psfr_summary_writer(tmp_path / "s_res0", is_rank_zero=True, resume=True, start_global_step=0)
+        create_psfr_summary_writer(tmp_path / "s_branch", is_rank_zero=True, resume=False, start_global_step=6)
+        create_psfr_summary_writer(tmp_path / "s_p0", is_rank_zero=True, purge_step=0)
+        create_psfr_summary_writer(tmp_path / "s_res6", is_rank_zero=True, resume=True, start_global_step=6)
+        create_psfr_summary_writer(tmp_path / "s_p9", is_rank_zero=True, purge_step=9)
+
+    assert recorded_kwargs == [
+        {"log_dir": str(tmp_path / "s_fresh")},
+        {"log_dir": str(tmp_path / "s_res0")},
+        {"log_dir": str(tmp_path / "s_branch")},
+        {"log_dir": str(tmp_path / "s_p0")},
+        {"log_dir": str(tmp_path / "s_res6"), "purge_step": 6},
+        {"log_dir": str(tmp_path / "s_p9"), "purge_step": 9},
+    ]
+
+    # 3. Capture genuine miniature supervised and pretrain probes and verify figure dtypes, units, eps=1e-12, and leak safety
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    probe_exp = tmp_path / "probe_exp"
+    _write_mini_supervised_specula_exposure(
+        probe_exp,
+        pupil,
+        seed=7401,
+        run_id="probe_fig_run",
+        with_probe=True,
+    )
+    cfg = ExposureConfig(
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+    )
+    sup_model = PSFReconstructionTransformer(
+        pupil,
+        cfg,
+        telemetry_adapters={"probe": TelemetryAdapter(3, cfg.dim)},
+    )
+    pre_model = TubeMaskPretrainer(PSFReconstructionTransformer(pupil, cfg), command_scale=1.0)
+    pupil_np = pupil.numpy()
+
+    sup_probe = _capture_supervised_probe(
+        sup_model,
+        probe_exp,
+        pupil_np,
+        ["probe"],
+        cfg.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        step_idx=12,
+        epoch_one_based=2,
+        lr=1.5e-4,
+        schedule_phase="cooldown",
+        device=torch.device("cpu"),
+    )
+    pre_probe = _capture_pretrain_probe(
+        pre_model,
+        probe_exp,
+        14.0,
+        pupil_np,
+        [],
+        cfg.modes,
+        subaperture_pitch_m=0.24757,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        mask_fraction=0.75,
+        source_dropout=0.15,
+        max_targets=4,
+        seed=19,
+        step_idx=7,
+        epoch_one_based=1,
+        lr=2.0e-4,
+        schedule_phase="warmup",
+        device=torch.device("cpu"),
+    )
+    assert sup_probe["phase_pred_mid_j_rad"].dtype == np.float16
+    assert sup_probe["psf_pred_panel"].dtype == np.float16
+    assert pre_probe["spot_frame_true_electrons"].dtype == np.float16
+    assert pre_probe["dm_true_opd_nm"].dtype == np.float16
+
+    def _collect_fig_strings(fig_obj) -> str:
+        chunks: list[str] = []
+        if getattr(fig_obj, "_suptitle", None) is not None:
+            chunks.append(fig_obj._suptitle.get_text())
+        for ax in fig_obj.axes:
+            chunks.append(ax.get_title())
+            chunks.append(ax.get_xlabel())
+            chunks.append(ax.get_ylabel())
+            chunks.extend(t.get_text() for t in ax.get_xticklabels())
+            chunks.extend(t.get_text() for t in ax.get_yticklabels())
+            chunks.extend(t.get_text() for t in ax.texts)
+            leg = ax.get_legend()
+            if leg is not None:
+                chunks.extend(t.get_text() for t in leg.get_texts())
+        return "\n".join(chunks)
+
+    fignums_before = list(plt.get_fignums())
+
+    # Supervised figure inspection + zero/negative float16 PSF log10 eps=1e-12 guard
+    sup_zero_psf = dict(sup_probe)
+    sup_zero_psf["psf_pred_panel"] = np.zeros_like(sup_probe["psf_pred_panel"], dtype=np.float16)
+    sup_zero_psf["psf_true_panel"] = np.full_like(sup_probe["psf_true_panel"], -1e-4, dtype=np.float16)
+    fig_sup = render_supervised_probe_figure(sup_zero_psf)
+    try:
+        assert isinstance(fig_sup.canvas, FigureCanvasAgg)
+        sup_text = _collect_fig_strings(fig_sup)
+        for token in ("1250 nm", "2200 nm", "rad", "lam/D", "2.44", "16.0", "dex", "u/(D/lam)", "7.92223"):
+            assert token in sup_text, f"Missing physical label {token!r} in supervised figure"
+        assert "SPECULA" not in sup_text
+        sup_images = [child for ax in fig_sup.axes for child in ax.get_children() if isinstance(child, mimage.AxesImage)]
+        assert len(sup_images) == 4
+        for img in sup_images:
+            arr = np.asarray(img.get_array())
+            assert arr.dtype == np.float32
+            assert np.all(np.isfinite(arr))
+        # PSF mosaic panel (4th AxesImage) clamped cleanly to log10(1e-12) == -12.0
+        psf_arr = np.asarray(sup_images[3].get_array())
+        assert np.allclose(psf_arr, math.log10(PSFR_TB_LOG10_EPS), atol=1e-5)
+    finally:
+        plt.close(fig_sup)
+    assert list(plt.get_fignums()) == fignums_before
+
+    # Pretrain figure inspection
+    fig_pre = render_pretrain_probe_figure(pre_probe)
+    try:
+        assert isinstance(fig_pre.canvas, FigureCanvasAgg)
+        pre_text = _collect_fig_strings(fig_pre)
+        for token in ("700 nm", "electrons", "nm", "OPD", "100%"):
+            assert token in pre_text, f"Missing physical label {token!r} in pretrain figure"
+        assert "SPECULA" not in pre_text
+        pre_images = [child for ax in fig_pre.axes for child in ax.get_children() if isinstance(child, mimage.AxesImage)]
+        assert len(pre_images) == 4
+        for img in pre_images:
+            arr = np.asarray(img.get_array())
+            assert arr.dtype == np.float32
+            assert np.all(np.isfinite(arr))
+    finally:
+        plt.close(fig_pre)
+    assert list(plt.get_fignums()) == fignums_before
+
+    # 4. EventAccumulator round-trip via create_psfr_summary_writer + figure leak safety on error!
+    tb_dir = tmp_path / "tb_unit_events"
+    writer = create_psfr_summary_writer(tb_dir, is_rank_zero=True)
+    assert writer is not None
+    try:
+        log_supervised_probe_to_tensorboard(writer, sup_probe)
+        log_pretrain_probe_to_tensorboard(writer, pre_probe)
+        writer.flush()
+    finally:
+        writer.close()
+    assert list(plt.get_fignums()) == fignums_before
+
+    ea = EventAccumulator(str(tb_dir), size_guidance={"images": 0, "scalars": 0})
+    ea.Reload()
+    tags = ea.Tags()
+    assert SUPERVISED_PROBE_FIGURE_TAG in tags["images"]
+    assert PRETRAIN_PROBE_FIGURE_TAG in tags["images"]
+    assert tags["histograms"] == []
+    assert tags.get("distributions", []) == []
+    assert tags.get("compressedHistograms", []) == []
+    for tag in extract_supervised_probe_scalars(sup_probe):
+        assert tag in tags["scalars"]
+        events = ea.Scalars(tag)
+        assert len(events) == 1 and events[0].step == 12 and math.isfinite(events[0].value)
+    for tag in extract_pretrain_probe_scalars(pre_probe):
+        assert tag in tags["scalars"]
+        events = ea.Scalars(tag)
+        assert len(events) == 1 and events[0].step == 7 and math.isfinite(events[0].value)
+
+    # Error leak safety: raising inside writer.add_figure AND raising inside render_*_probe_figure!
+    class _FailingAddFigureWriter:
+        def add_scalar(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def add_figure(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("simulated add_figure failure")
+
+    for fn, payload in (
+        (log_supervised_probe_to_tensorboard, sup_probe),
+        (log_pretrain_probe_to_tensorboard, pre_probe),
+    ):
+        with pytest.raises(RuntimeError, match="simulated add_figure failure"):
+            fn(_FailingAddFigureWriter(), payload)
+        assert list(plt.get_fignums()) == fignums_before
+
+    bad_sup = dict(sup_probe)
+    bad_sup["phase_pred_mid_j_rad"] = np.zeros((8, 8), dtype=np.float16)
+    with pytest.raises(ValueError):
+        render_supervised_probe_figure(bad_sup)
+    assert list(plt.get_fignums()) == fignums_before
+
+    def _fail_suptitle(_self: object, *_a: object, **_k: object) -> None:
+        raise RuntimeError("mid-render suptitle failure")
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(Figure, "suptitle", _fail_suptitle)
+        with pytest.raises(RuntimeError, match="mid-render suptitle failure"):
+            render_supervised_probe_figure(sup_probe)
+        assert list(plt.get_fignums()) == fignums_before
+        with pytest.raises(RuntimeError, match="mid-render suptitle failure"):
+            render_pretrain_probe_figure(pre_probe)
+        assert list(plt.get_fignums()) == fignums_before
+
+    # Subprocess check: pre-imported matplotlib.pyplot + unset MPLCONFIGDIR still yields FigureCanvasAgg & per-UID MPLCONFIGDIR!
+    sub_env = os.environ.copy()
+    sub_env.pop("MPLCONFIGDIR", None)
+    src_str = str(REPO_ROOT / "src")
+    sub_env["PYTHONPATH"] = (
+        f"{src_str}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_str
+    )
+    sub_code = """
+import os
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from ultimate_project.training.psfr_telemetry import (
+    _default_mplconfigdir,
+    render_pretrain_probe_figure,
+    render_supervised_probe_figure,
+)
+
+uid_str = str(getattr(os, "getuid", os.getpid)())
+expected_mpl = _default_mplconfigdir()
+assert expected_mpl.endswith(f"mpl_psfr_tb_{uid_str}")
+
+pre_fig = render_pretrain_probe_figure({
+    "visible_spot_mask_mid": np.ones((4, 4), dtype=np.uint8),
+    "spot_frame_true_electrons": np.zeros((28, 28), dtype=np.float16),
+    "spot_frame_recon_electrons": np.zeros((28, 28), dtype=np.float16),
+    "dm_true_opd_nm": np.zeros((4, 8), dtype=np.float16),
+    "dm_recon_dropout_opd_nm": np.zeros((4, 8), dtype=np.float16),
+})
+assert os.environ.get("MPLCONFIGDIR") == expected_mpl
+assert isinstance(pre_fig.canvas, FigureCanvasAgg)
+plt.close(pre_fig)
+
+sup_fig = render_supervised_probe_figure({
+    "phase_true_mid_j_rad": np.zeros((16, 16), dtype=np.float16),
+    "phase_pred_mid_j_rad": np.zeros((16, 16), dtype=np.float16),
+    "psf_true_panel": np.zeros((2, 2, 16, 16), dtype=np.float16),
+    "psf_pred_panel": np.zeros((2, 2, 16, 16), dtype=np.float16),
+    "radial_bin_centers_lam_d": np.linspace(0.5, 20.0, 8, dtype=np.float32),
+    "radial_dex_j": np.zeros(8, dtype=np.float32),
+    "radial_dex_k": np.zeros(8, dtype=np.float32),
+    "mtf_bin_centers_u_norm": np.linspace(0.0, 1.0, 8, dtype=np.float32),
+    "mtf_true_on_axis_j": np.ones(8, dtype=np.float32),
+    "mtf_pred_on_axis_j": np.ones(8, dtype=np.float32),
+    "mtf_rel_error_j": np.zeros(8, dtype=np.float32),
+})
+assert isinstance(sup_fig.canvas, FigureCanvasAgg)
+plt.close(sup_fig)
+assert list(plt.get_fignums()) == []
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", sub_code],
+        cwd=REPO_ROOT,
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+
+
+def _ddp_tb_runner_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    mode: str,
+    args_dict: dict[str, object],
+    per_rank_tb_root: Path | None,
+) -> None:
+    import argparse
+    import os
+    import ultimate_project.training.psfr_runners as psfr_runners
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    local_args = dict(args_dict)
+    if per_rank_tb_root is not None:
+        local_args["tb_logdir"] = per_rank_tb_root / f"rank_{rank}"
+    try:
+        ns = argparse.Namespace(**local_args)
+        if mode == "pretrain":
+            psfr_runners.run_psfr_pretrain(ns)
+        else:
+            psfr_runners.run_psfr_train(ns)
+    finally:
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+def test_psfr_pretrain_and_train_tensorboard_streaming_resume_branch_and_zero_extra_forwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import json
+    import os
+    import signal
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from torch.utils.tensorboard import SummaryWriter
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.models.psfr import FieldPSFDecoder, InterleavedExposureEncoder
+    import ultimate_project.training.psfr_runners as psfr_runners
+    from ultimate_project.training.psfr_telemetry import (
+        PRETRAIN_PROBE_FIGURE_TAG,
+        SUPERVISED_PROBE_FIGURE_TAG,
+        companion_history_path,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop TensorBoard runner tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    exp_root = tmp_path / "tb_runner_exps"
+    for idx in range(4):
+        _write_mini_supervised_specula_exposure(
+            exp_root / f"train_{idx}",
+            pupil,
+            seed=8100 + idx,
+            run_id=f"tb_train_run_{idx}",
+            with_probe=True,
+        )
+    for v_idx in range(3):
+        _write_mini_supervised_specula_exposure(
+            exp_root / f"val_{v_idx}",
+            pupil,
+            seed=8200 + v_idx,
+            run_id=f"tb_val_run_{v_idx}",
+            with_probe=True,
+        )
+    pre_train_csv = exp_root / "pre_train.csv"
+    pre_train_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"train_{i},14.0" for i in range(4)]) + "\n",
+        encoding="utf-8",
+    )
+    pre_val_csv = exp_root / "pre_val.csv"
+    pre_val_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"val_{i},13.0" for i in range(3)]) + "\n",
+        encoding="utf-8",
+    )
+    sup_train_csv = exp_root / "sup_train.csv"
+    sup_train_csv.write_text(
+        "\n".join(["exposure_dir"] + [f"train_{i}" for i in range(4)]) + "\n",
+        encoding="utf-8",
+    )
+    sup_val_csv = exp_root / "sup_val.csv"
+    sup_val_csv.write_text("exposure_dir\nval_0\nval_1\n", encoding="utf-8")
+
+    def _reload_ea(logdir: Path) -> EventAccumulator:
+        ea = EventAccumulator(str(logdir), size_guidance={"images": 0, "scalars": 0})
+        ea.Reload()
+        return ea
+
+    def _assert_zero_histograms_or_param_grad_tags(ea: EventAccumulator) -> None:
+        tags = ea.Tags()
+        assert tags["histograms"] == []
+        assert tags.get("distributions", []) == []
+        assert tags.get("compressedHistograms", []) == []
+        for cat_values in tags.values():
+            if isinstance(cat_values, list):
+                for tag_name in cat_values:
+                    assert not str(tag_name).startswith(("params/", "grads/"))
+
+    def _dir_sha256_snapshot(directory: Path) -> dict[str, str]:
+        return {
+            p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(directory.rglob("*"))
+            if p.is_file()
+        }
+
+    # ------------------------------------------------------------------
+    # 1. Zero extra forward passes check (psfr pretrain & psfr train with probes ON: no-TB vs with-TB)
+    # ------------------------------------------------------------------
+    def _pre_cli(ckpt: Path, tb_dir: Path | None = None, *, no_probes: bool = False) -> list[str]:
+        cmd = [
+            "psfr",
+            "pretrain",
+            str(pre_train_csv),
+            "--val-manifest",
+            str(pre_val_csv),
+            "--telemetry-source",
+            "probe",
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--max-targets",
+            "4",
+            "--grad-accum",
+            "2",
+            "--epochs",
+            "2",
+            "--warmup-fraction",
+            "0.25",
+            "--cooldown-fraction",
+            "0.5",
+            "--seed",
+            "31",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+        ]
+        if no_probes:
+            cmd.append("--no-probes")
+        if tb_dir is not None:
+            cmd.extend(["--tb-logdir", str(tb_dir)])
+        return cmd
+
+    def _sup_cli(
+        ckpt: Path,
+        tb_dir: Path | None = None,
+        *,
+        no_probes: bool = False,
+        consistency_weight: float = 0.0,
+    ) -> list[str]:
+        cmd = [
+            "psfr",
+            "train",
+            str(sup_train_csv),
+            "--val-manifest",
+            str(sup_val_csv),
+            "--telemetry-source",
+            "probe",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--val-queries",
+            "4",
+            "--grad-accum",
+            "2",
+            "--epochs",
+            "2",
+            "--warmup-fraction",
+            "0.25",
+            "--cooldown-fraction",
+            "0.5",
+            "--consistency-weight",
+            str(consistency_weight),
+            "--seed",
+            "41",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+        ]
+        if no_probes:
+            cmd.append("--no-probes")
+        if tb_dir is not None:
+            cmd.extend(["--tb-logdir", str(tb_dir)])
+        return cmd
+
+    enc_calls: list[int] = [0]
+    orig_enc_forward = InterleavedExposureEncoder.forward
+
+    def _counting_enc_forward(self, *f_args, **f_kwargs):  # type: ignore[no-untyped-def]
+        enc_calls[0] += 1
+        return orig_enc_forward(self, *f_args, **f_kwargs)
+
+    psf_dec_calls: list[int] = [0]
+    orig_psf_dec_forward = FieldPSFDecoder.forward
+
+    def _counting_psf_dec_forward(self, *f_args, **f_kwargs):  # type: ignore[no-untyped-def]
+        psf_dec_calls[0] += 1
+        return orig_psf_dec_forward(self, *f_args, **f_kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(InterleavedExposureEncoder, "forward", _counting_enc_forward)
+        mp_ctx.setattr(FieldPSFDecoder, "forward", _counting_psf_dec_forward)
+
+        enc_calls[0] = 0
+        assert cli_main(_pre_cli(tmp_path / "pre_notb.pt")) == 0
+        pre_enc_notb = enc_calls[0]
+
+        enc_calls[0] = 0
+        pre_tb_dir = tmp_path / "tb_pre_full"
+        assert cli_main(_pre_cli(tmp_path / "pre_withtb.pt", pre_tb_dir)) == 0
+        pre_enc_withtb = enc_calls[0]
+        assert pre_enc_withtb == pre_enc_notb
+
+        enc_calls[0] = 0
+        psf_dec_calls[0] = 0
+        assert cli_main(_sup_cli(tmp_path / "sup_notb.pt")) == 0
+        sup_enc_notb, sup_psf_notb = enc_calls[0], psf_dec_calls[0]
+
+        enc_calls[0] = 0
+        psf_dec_calls[0] = 0
+        sup_tb_dir = tmp_path / "tb_sup_full"
+        assert cli_main(_sup_cli(tmp_path / "sup_withtb.pt", sup_tb_dir)) == 0
+        sup_enc_withtb, sup_psf_withtb = enc_calls[0], psf_dec_calls[0]
+        assert sup_enc_withtb == sup_enc_notb
+        assert sup_psf_withtb == sup_psf_notb
+
+    # Verify saved checkpoint schema keys are completely unchanged when --tb-logdir is enabled
+    assert set(torch.load(tmp_path / "pre_withtb.pt", map_location="cpu", weights_only=True).keys()) == set(
+        torch.load(tmp_path / "pre_notb.pt", map_location="cpu", weights_only=True).keys()
+    )
+    assert set(torch.load(tmp_path / "sup_withtb.pt", map_location="cpu", weights_only=True).keys()) == set(
+        torch.load(tmp_path / "sup_notb.pt", map_location="cpu", weights_only=True).keys()
+    )
+
+    # ------------------------------------------------------------------
+    # 2. Verify EventAccumulator tags & step parity on psfr pretrain and psfr train
+    # ------------------------------------------------------------------
+    ea_pre = _reload_ea(pre_tb_dir)
+    _assert_zero_histograms_or_param_grad_tags(ea_pre)
+    pre_scalars = set(ea_pre.Tags()["scalars"])
+    for req_tag in (
+        "train/loss_total",
+        "train/loss_spots",
+        "train/loss_dm",
+        "train/loss_probe",
+        "optim/lr",
+        "optim/muon_grad_norm",
+        "optim/adamw_grad_norm",
+        "model/layerscale_rms",
+        "val/loss_mean",
+        "val/loss_spots",
+        "val/loss_dm",
+        "val/loss_probe",
+        "probe/spots_mse",
+        "probe/dm_dropout_mse",
+        "probe/tube_frames",
+    ):
+        assert req_tag in pre_scalars, f"Missing pretrain scalar tag {req_tag!r}"
+    assert PRETRAIN_PROBE_FIGURE_TAG in ea_pre.Tags()["images"]
+    assert [e.step for e in ea_pre.Scalars("train/loss_total")] == [0, 1, 2, 3]
+    assert [e.step for e in ea_pre.Scalars("val/loss_mean")] == [1, 3]
+    assert [e.step for e in ea_pre.Scalars("model/layerscale_rms")] == [0, 3]
+
+    ea_sup = _reload_ea(sup_tb_dir)
+    _assert_zero_histograms_or_param_grad_tags(ea_sup)
+    sup_scalars = set(ea_sup.Tags()["scalars"])
+    for req_tag in (
+        "train/loss_total",
+        "train/loss_phase",
+        "train/loss_shape",
+        "train/loss_flux",
+        "train/loss_consistency",
+        "optim/lr",
+        "optim/muon_grad_norm",
+        "optim/adamw_grad_norm",
+        "model/layerscale_rms",
+        "val/loss_ref_total",
+        "val/loss_phase",
+        "val/loss_hellinger",
+        "val/loss_flux",
+        "probe/phase_rms_rad",
+        "probe/signed_piston_rad",
+        "probe/hellinger_j",
+        "probe/hellinger_k",
+        "probe/flux_abs_error_j",
+        "probe/flux_abs_error_k",
+        "probe/radial_dex_core_j",
+        "probe/radial_dex_ao_control_j",
+        "probe/radial_dex_super_nyquist_wings_j",
+        "probe/mtf_rel_error_passband_j",
+    ):
+        assert req_tag in sup_scalars, f"Missing supervised scalar tag {req_tag!r}"
+    assert SUPERVISED_PROBE_FIGURE_TAG in ea_sup.Tags()["images"]
+    assert [e.step for e in ea_sup.Scalars("train/loss_total")] == [0, 1, 2, 3]
+    assert [e.step for e in ea_sup.Scalars("val/loss_ref_total")] == [1, 3]
+    assert [e.step for e in ea_sup.Scalars("model/layerscale_rms")] == [0, 3]
+
+    # ------------------------------------------------------------------
+    # 3. --branch-from <stem>.stable.pt logs >= start_global_step without mutating parent --tb-logdir
+    # ------------------------------------------------------------------
+    parent_snapshot_before = _dir_sha256_snapshot(sup_tb_dir)
+    stable_src = companion_checkpoint_path(tmp_path / "sup_withtb.pt", "stable")
+    assert stable_src.is_file()
+    branch_ckpt = tmp_path / "sup_branched_cons.pt"
+    branch_tb_dir = tmp_path / "tb_sup_branch"
+    assert (
+        cli_main(
+            _sup_cli(branch_ckpt, branch_tb_dir, consistency_weight=0.1)
+            + ["--branch-from", str(stable_src)]
+        )
+        == 0
+    )
+    assert _dir_sha256_snapshot(sup_tb_dir) == parent_snapshot_before
+    ea_branch = _reload_ea(branch_tb_dir)
+    _assert_zero_histograms_or_param_grad_tags(ea_branch)
+    assert [e.step for e in ea_branch.Scalars("train/loss_total")] == [2, 3]
+    assert all(e.step >= 2 for tag in ea_branch.Tags()["scalars"] for e in ea_branch.Scalars(tag))
+    assert all(e.value > 0.0 for e in ea_branch.Scalars("train/loss_consistency"))
+    assert SUPERVISED_PROBE_FIGURE_TAG in ea_branch.Tags()["images"]
+
+    # ------------------------------------------------------------------
+    # 4. SIGUSR1 + --resume purge_step continuity on BOTH pretrain and train (matching .history.jsonl!)
+    # ------------------------------------------------------------------
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    for kind, builder in (("pre", _pre_cli), ("sup", _sup_cli)):
+        res_ckpt = tmp_path / f"{kind}_sigusr1_res.pt"
+        res_tb = tmp_path / f"tb_{kind}_sigusr1_res"
+        call_counter = [0]
+
+        def _preempt_step0(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+            call_counter[0] += 1
+            if call_counter[0] == 1:
+                os.kill(os.getpid(), signal.SIGUSR1)
+            return orig_clip(*c_args, **c_kwargs)
+
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(psfr_runners, "clip_psfr_grad_norms", _preempt_step0)
+            assert cli_main(builder(res_ckpt, res_tb)) == 0
+
+        mid_saved = torch.load(res_ckpt, map_location="cpu", weights_only=True)
+        assert mid_saved["global_step"] == 1
+
+        # Simulate stale uncommitted crash events at steps 1 and 2 written after checkpoint save at step 1
+        stale_writer = SummaryWriter(log_dir=str(res_tb))
+        stale_writer.add_scalar("optim/lr", 999.0, global_step=1)
+        stale_writer.add_scalar("optim/lr", 999.0, global_step=2)
+        stale_writer.flush()
+        stale_writer.close()
+
+        assert cli_main(builder(res_ckpt, res_tb) + ["--resume"]) == 0
+        hist_rows = [
+            json.loads(line)
+            for line in companion_history_path(res_ckpt).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        ea_res = _reload_ea(res_tb)
+        lr_events = ea_res.Scalars("optim/lr")
+        assert [e.step for e in lr_events] == [r["global_step"] for r in hist_rows] == [0, 1, 2, 3]
+        for ev, rec in zip(lr_events, hist_rows, strict=True):
+            assert ev.value == pytest.approx(float(rec["lr"]), rel=1e-6, abs=1e-9)
+
+    # ------------------------------------------------------------------
+    # 5. --no-probes scalar-only mode + try...finally flush()/close() on exception
+    # ------------------------------------------------------------------
+    nopr_pre_tb = tmp_path / "tb_pre_noprobes"
+    assert cli_main(_pre_cli(tmp_path / "pre_noprobes.pt", nopr_pre_tb, no_probes=True)) == 0
+    ea_nopr_pre = _reload_ea(nopr_pre_tb)
+    assert ea_nopr_pre.Tags()["images"] == []
+    assert not any(t.startswith("probe/") for t in ea_nopr_pre.Tags()["scalars"])
+    assert "train/loss_total" in ea_nopr_pre.Tags()["scalars"]
+
+    nopr_sup_tb = tmp_path / "tb_sup_noprobes"
+    assert cli_main(_sup_cli(tmp_path / "sup_noprobes.pt", nopr_sup_tb, no_probes=True)) == 0
+    ea_nopr_sup = _reload_ea(nopr_sup_tb)
+    assert ea_nopr_sup.Tags()["images"] == []
+    assert not any(t.startswith("probe/") for t in ea_nopr_sup.Tags()["scalars"])
+    assert "train/loss_total" in ea_nopr_sup.Tags()["scalars"]
+
+    lifecycle_events: list[str] = []
+    real_create_writer = psfr_runners.create_psfr_summary_writer
+
+    def _LifecycleWriter(*w_args, **w_kwargs):  # type: ignore[no-untyped-def]
+        inner = real_create_writer(*w_args, **w_kwargs)
+        assert inner is not None
+        orig_flush = inner.flush
+        orig_close = inner.close
+
+        def _wrapped_flush() -> None:
+            lifecycle_events.append("flush")
+            orig_flush()
+
+        def _wrapped_close() -> None:
+            lifecycle_events.append("close")
+            orig_close()
+
+        inner.flush = _wrapped_flush
+        inner.close = _wrapped_close
+        return inner
+
+    def _boom_clip(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise RuntimeError("simulated optimizer clip error")
+
+    for kind, runner_fn, builder in (
+        ("pre", psfr_runners.run_psfr_pretrain, _pre_cli),
+        ("sup", psfr_runners.run_psfr_train, _sup_cli),
+    ):
+        lifecycle_events.clear()
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(psfr_runners, "create_psfr_summary_writer", _LifecycleWriter)
+            mp_ctx.setattr(psfr_runners, "clip_psfr_grad_norms", _boom_clip)
+            with pytest.raises(RuntimeError, match="simulated optimizer clip error"):
+                runner_fn(
+                    parse_args(
+                        builder(
+                            tmp_path / f"{kind}_err.pt",
+                            tmp_path / f"tb_{kind}_err",
+                            no_probes=True,
+                        )
+                    )
+                )
+        assert "flush" in lifecycle_events
+        assert lifecycle_events[-1] == "close"
+
+
+def test_ddp_psfr_pretrain_and_train_rank0_only_tensorboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch.multiprocessing as mp
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import parse_args
+    import ultimate_project.training.psfr_runners as psfr_runners
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for DDP TensorBoard tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    exp_dir = tmp_path / "ddp_tb_exps"
+    for idx in range(2):
+        _write_mini_supervised_specula_exposure(
+            exp_dir / f"exp_{idx}",
+            pupil,
+            seed=8400 + idx,
+            run_id=f"ddp_tb_run_{idx}",
+            with_probe=False,
+        )
+    pre_csv = exp_dir / "pre.csv"
+    pre_csv.write_text("exposure_dir,max_wind_mps\nexp_0,11.0\nexp_1,12.0\n", encoding="utf-8")
+    sup_csv = exp_dir / "sup.csv"
+    sup_csv.write_text("exposure_dir\nexp_0\nexp_1\n", encoding="utf-8")
+
+    # 1. Always-on non-zero rank check (runs even inside network-isolated sandboxes):
+    #    rank=1 must create ZERO directories and ZERO event files for both pretrain and train!
+    rank1_pre_tb = tmp_path / "inproc_rank1_pre_tb"
+    rank1_sup_tb = tmp_path / "inproc_rank1_sup_tb"
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            psfr_runners,
+            "setup_distributed",
+            lambda _dev="auto": (False, 1, 1, 1, torch.device("cpu")),
+        )
+        psfr_runners.run_psfr_pretrain(
+            parse_args(
+                [
+                    "psfr",
+                    "pretrain",
+                    str(pre_csv),
+                    "--no-probes",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--max-steps",
+                    "1",
+                    "--device",
+                    "cpu",
+                    "--checkpoint",
+                    str(tmp_path / "rank1_pre.pt"),
+                    "--tb-logdir",
+                    str(rank1_pre_tb),
+                ]
+            )
+        )
+        psfr_runners.run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(sup_csv),
+                    "--no-probes",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--grad-accum",
+                    "1",
+                    "--max-steps",
+                    "1",
+                    "--device",
+                    "cpu",
+                    "--checkpoint",
+                    str(tmp_path / "rank1_sup.pt"),
+                    "--tb-logdir",
+                    str(rank1_sup_tb),
+                ]
+            )
+        )
+    assert not rank1_pre_tb.exists()
+    assert not rank1_sup_tb.exists()
+
+    # 2. Live 2-rank gloo DDP execution across rank 0 and rank 1
+    port_pre = _require_loopback_tcp_port()
+    pre_ns = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            str(pre_csv),
+            "--no-probes",
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--max-targets",
+            "4",
+            "--grad-accum",
+            "1",
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(tmp_path / "ddp2_pre.pt"),
+            "--tb-logdir",
+            str(tmp_path / "ddp2_pre_tb_placeholder"),
+        ]
+    )
+    pre_rank_root = tmp_path / "ddp2_pre_ranks"
+    mp.spawn(
+        _ddp_tb_runner_worker,
+        args=(2, port_pre, "pretrain", vars(pre_ns), pre_rank_root),
+        nprocs=2,
+        join=True,
+    )
+    assert (pre_rank_root / "rank_0").is_dir()
+    assert len(list((pre_rank_root / "rank_0").glob("events.out.tfevents.*"))) == 1
+    assert not (pre_rank_root / "rank_1").exists()
+    ea_ddp_pre = EventAccumulator(str(pre_rank_root / "rank_0"))
+    ea_ddp_pre.Reload()
+    assert "train/loss_total" in ea_ddp_pre.Tags()["scalars"]
+
+    port_sup = _require_loopback_tcp_port()
+    sup_ns = parse_args(
+        [
+            "psfr",
+            "train",
+            str(sup_csv),
+            "--no-probes",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--grad-accum",
+            "1",
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(tmp_path / "ddp2_sup.pt"),
+            "--tb-logdir",
+            str(tmp_path / "ddp2_sup_tb_placeholder"),
+        ]
+    )
+    sup_rank_root = tmp_path / "ddp2_sup_ranks"
+    mp.spawn(
+        _ddp_tb_runner_worker,
+        args=(2, port_sup, "train", vars(sup_ns), sup_rank_root),
+        nprocs=2,
+        join=True,
+    )
+    assert (sup_rank_root / "rank_0").is_dir()
+    assert len(list((sup_rank_root / "rank_0").glob("events.out.tfevents.*"))) == 1
+    assert not (sup_rank_root / "rank_1").exists()
+    ea_ddp_sup = EventAccumulator(str(sup_rank_root / "rank_0"))
+    ea_ddp_sup.Reload()
+    assert "train/loss_total" in ea_ddp_sup.Tags()["scalars"]
+
+
+def test_psfr_lr_range_and_sobol_sweep_tensorboard_hparams_divergence_and_aggregate_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main, parse_args
+    import ultimate_project.training.psfr_sweep as psfr_sweep
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop sweep TensorBoard tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    exp_dir = tmp_path / "sweep_tb_exps"
+    for idx in range(3):
+        _write_mini_supervised_specula_exposure(
+            exp_dir / f"tr_{idx}",
+            pupil,
+            seed=9100 + idx,
+            run_id=f"sw_tb_tr_{idx}",
+            with_probe=False,
+        )
+    _write_mini_supervised_specula_exposure(
+        exp_dir / "val_0",
+        pupil,
+        seed=9200,
+        run_id="sw_tb_val_0",
+        with_probe=False,
+    )
+    pre_train_csv = exp_dir / "pre_tr.csv"
+    pre_train_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"tr_{i},12.0" for i in range(3)]) + "\n",
+        encoding="utf-8",
+    )
+    pre_val_csv = exp_dir / "pre_val.csv"
+    pre_val_csv.write_text("exposure_dir,max_wind_mps\nval_0,11.0\n", encoding="utf-8")
+    sup_train_csv = exp_dir / "sup_tr.csv"
+    sup_train_csv.write_text(
+        "\n".join(["exposure_dir"] + [f"tr_{i}" for i in range(3)]) + "\n",
+        encoding="utf-8",
+    )
+    sup_val_csv = exp_dir / "sup_val.csv"
+    sup_val_csv.write_text("exposure_dir\nval_0\n", encoding="utf-8")
+
+    def _reload_ea(logdir: Path) -> EventAccumulator:
+        ea = EventAccumulator(str(logdir), size_guidance={"scalars": 0, "tensors": 0})
+        ea.Reload()
+        return ea
+
+    def _dir_fingerprint(root: Path) -> dict[str, tuple[int, str]]:
+        return {
+            p.relative_to(root).as_posix(): (
+                p.stat().st_mtime_ns,
+                hashlib.sha256(p.read_bytes()).hexdigest(),
+            )
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    # 1. Fail-fast ImportError on direct runner invocation when tensorboard is blocked
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setitem(sys.modules, "tensorboard", None)
+        mp_ctx.setitem(sys.modules, "torch.utils.tensorboard", None)
+        with pytest.raises(ImportError, match="tensorboard"):
+            psfr_sweep.run_psfr_lr_range(
+                parse_args(
+                    [
+                        "psfr",
+                        "lr-range",
+                        str(sup_train_csv),
+                        "--outdir",
+                        str(tmp_path / "blocked_lrr_out"),
+                        "--tb-logdir",
+                        str(tmp_path / "blocked_lrr_tb"),
+                    ]
+                )
+            )
+        with pytest.raises(ImportError, match="tensorboard"):
+            psfr_sweep.run_psfr_sobol_sweep(
+                parse_args(
+                    [
+                        "psfr",
+                        "sobol-sweep",
+                        str(sup_train_csv),
+                        "--val-manifest",
+                        str(sup_val_csv),
+                        "--outdir",
+                        str(tmp_path / "blocked_sob_out"),
+                        "--tb-logdir",
+                        str(tmp_path / "blocked_sob_tb"),
+                    ]
+                )
+            )
+
+    # 2. psfr lr-range healthy (supervised + pretrain) AND immediate step-0 early divergence!
+    lrr_sup_out = tmp_path / "lrr_sup_out"
+    lrr_sup_tb = tmp_path / "lrr_sup_tb"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                str(sup_train_csv),
+                "--val-manifest",
+                str(sup_val_csv),
+                "--objective",
+                "supervised",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--val-queries",
+                "4",
+                "--grad-accum",
+                "1",
+                "--lr-min",
+                "1e-5",
+                "--lr-max",
+                "5e-4",
+                "--lr-test-steps",
+                "3",
+                "--val-every",
+                "2",
+                "--device",
+                "cpu",
+                "--outdir",
+                str(lrr_sup_out),
+                "--tb-logdir",
+                str(lrr_sup_tb),
+            ]
+        )
+        == 0
+    )
+    ea_lrr = _reload_ea(lrr_sup_tb)
+    assert ea_lrr.Tags()["histograms"] == []
+    lrr_scalars = set(ea_lrr.Tags()["scalars"])
+    for req_tag in (
+        "lr_range/lr",
+        "lr_range/raw_train_loss",
+        "lr_range/smooth_train_loss",
+        "lr_range/loss_phase",
+        "lr_range/loss_shape",
+        "lr_range/loss_flux",
+        "lr_range/muon_grad_norm",
+        "lr_range/adamw_grad_norm",
+        "lr_range/val_loss",
+        "lr_range/suggested_lr_low",
+        "lr_range/suggested_lr_high",
+        "lr_range/anchor_lr",
+        "lr_range/diverged",
+    ):
+        assert req_tag in lrr_scalars, f"Missing lr-range scalar tag {req_tag!r}"
+        assert all(math.isfinite(e.value) for e in ea_lrr.Scalars(req_tag))
+    assert [e.step for e in ea_lrr.Scalars("lr_range/raw_train_loss")] == [0, 1, 2]
+    assert [e.step for e in ea_lrr.Scalars("lr_range/val_loss")] == [0, 2]
+    assert ea_lrr.Scalars("lr_range/diverged")[-1].value == pytest.approx(0.0)
+    assert "lr_range/suggestion/text_summary" in ea_lrr.Tags()["tensors"]
+
+    # Immediate step-0 divergence in lr-range still logs finite suggested [lr_low, lr_high] window!
+    lrr_div_out = tmp_path / "lrr_div_out"
+    lrr_div_tb = tmp_path / "lrr_div_tb"
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            psfr_sweep,
+            "_run_accumulated_step",
+            lambda *_a, **_k: {
+                "diverged": True,
+                "train_loss": math.nan,
+                "term_losses": {},
+                "muon_grad_norm": math.inf,
+                "adamw_grad_norm": math.nan,
+            },
+        )
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "lr-range",
+                    str(pre_train_csv),
+                    "--objective",
+                    "pretrain",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--lr-min",
+                    "2e-5",
+                    "--lr-max",
+                    "2e-3",
+                    "--lr-test-steps",
+                    "4",
+                    "--device",
+                    "cpu",
+                    "--outdir",
+                    str(lrr_div_out),
+                    "--tb-logdir",
+                    str(lrr_div_tb),
+                ]
+            )
+            == 0
+        )
+    ea_lrr_div = _reload_ea(lrr_div_tb)
+    for req_tag in (
+        "lr_range/lr",
+        "lr_range/suggested_lr_low",
+        "lr_range/suggested_lr_high",
+        "lr_range/anchor_lr",
+        "lr_range/diverged",
+    ):
+        assert req_tag in ea_lrr_div.Tags()["scalars"]
+        assert all(math.isfinite(e.value) for e in ea_lrr_div.Scalars(req_tag))
+    assert ea_lrr_div.Scalars("lr_range/diverged")[-1].value == pytest.approx(1.0)
+    assert ea_lrr_div.Scalars("lr_range/suggested_lr_low")[-1].value == pytest.approx(5e-6)
+    assert ea_lrr_div.Scalars("lr_range/suggested_lr_high")[-1].value == pytest.approx(2e-5)
+
+    # 3. psfr sobol-sweep Slurm-array (--trial-index) isolation, run_name=".", and --aggregate-only non-mutation!
+    sobol_arr_out = tmp_path / "sobol_arr_out"
+    sobol_arr_tb = tmp_path / "sobol_arr_tb"
+    base_sobol_cli = [
+        "psfr",
+        "sobol-sweep",
+        str(sup_train_csv),
+        "--val-manifest",
+        str(sup_val_csv),
+        "--objective",
+        "supervised",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "1",
+        "--qr-draws",
+        "3",
+        "--sweep-steps",
+        "2",
+        "--qr-lr-min",
+        "2e-5",
+        "--qr-lr-max",
+        "2e-4",
+        "--device",
+        "cpu",
+        "--outdir",
+        str(sobol_arr_out),
+        "--tb-logdir",
+        str(sobol_arr_tb),
+    ]
+    for idx in (2, 0, 1):
+        assert cli_main(base_sobol_cli + ["--trial-index", str(idx)]) == 0
+
+    # Strictly disjoint <tb_logdir>/trial_{idx:04d}/ directories, zero top-level event files, zero nested subdirs!
+    assert [p.name for p in sorted(sobol_arr_tb.iterdir())] == ["trial_0000", "trial_0001", "trial_0002"]
+    for idx in range(3):
+        t_dir = sobol_arr_tb / f"trial_{idx:04d}"
+        assert t_dir.is_dir()
+        assert [p.name for p in t_dir.iterdir() if p.is_dir()] == []
+        ea_t = _reload_ea(t_dir)
+        assert ea_t.Tags()["histograms"] == []
+        t_scalars = set(ea_t.Tags()["scalars"])
+        for req_tag in (
+            "sweep/lr",
+            "sweep/train_loss",
+            "sweep/smooth_train_loss",
+            "sweep/muon_grad_norm",
+            "sweep/adamw_grad_norm",
+            "sweep/val_loss",
+            "hparam/best_val_loss",
+            "hparam/final_train_loss",
+            "hparam/diverged",
+        ):
+            assert req_tag in t_scalars, f"Missing Sobol trial_{idx:04d} scalar tag {req_tag!r}"
+            assert all(math.isfinite(e.value) for e in ea_t.Scalars(req_tag))
+        assert ea_t.Scalars("hparam/diverged")[-1].value == pytest.approx(0.0)
+        hp_tags = set(ea_t.PluginTagToContent("hparams").keys())
+        assert {"_hparams_/experiment", "_hparams_/session_start_info", "_hparams_/session_end_info"}.issubset(
+            hp_tags
+        )
+
+    # --aggregate-only (with and without --tb-logdir) MUST NOT touch any trial event files!
+    fp_before_agg = _dir_fingerprint(sobol_arr_tb)
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "sobol-sweep",
+                "--aggregate-only",
+                "--outdir",
+                str(sobol_arr_out),
+                "--tb-logdir",
+                str(sobol_arr_tb),
+            ]
+        )
+        == 0
+    )
+    assert _dir_fingerprint(sobol_arr_tb) == fp_before_agg
+
+    # 4. Multi-trial Sobol sweep with diverged trials (NaN/Inf step-0 crash + NaN validation) + non-zero rank silence!
+    sobol_div_out = tmp_path / "sobol_div_out"
+    sobol_div_tb = tmp_path / "sobol_div_tb"
+    real_acc_step = psfr_sweep._run_accumulated_step
+    real_eval_val = psfr_sweep._evaluate_sweep_validation
+    trial_step_calls = [0]
+    val_calls = [0]
+
+    def _mixed_divergence_step(*s_args, **s_kwargs):  # type: ignore[no-untyped-def]
+        trial_step_calls[0] += 1
+        # Trial 0 step 0 (call 1) diverges immediately with NaN/Inf!
+        if trial_step_calls[0] == 1:
+            return {
+                "diverged": True,
+                "train_loss": math.nan,
+                "term_losses": {},
+                "muon_grad_norm": math.inf,
+                "adamw_grad_norm": math.nan,
+            }
+        return real_acc_step(*s_args, **s_kwargs)
+
+    def _mixed_divergence_val(*v_args, **v_kwargs):  # type: ignore[no-untyped-def]
+        val_calls[0] += 1
+        # First validation call (Trial 1 final step) returns NaN! Trial 2 succeeds!
+        if val_calls[0] == 1:
+            return math.nan
+        return real_eval_val(*v_args, **v_kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_sweep, "_run_accumulated_step", _mixed_divergence_step)
+        mp_ctx.setattr(psfr_sweep, "_evaluate_sweep_validation", _mixed_divergence_val)
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "sobol-sweep",
+                    str(pre_train_csv),
+                    "--val-manifest",
+                    str(pre_val_csv),
+                    "--objective",
+                    "pretrain",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--qr-draws",
+                    "3",
+                    "--sweep-steps",
+                    "2",
+                    "--qr-lr-min",
+                    "2e-5",
+                    "--qr-lr-max",
+                    "2e-4",
+                    "--device",
+                    "cpu",
+                    "--outdir",
+                    str(sobol_div_out),
+                    "--tb-logdir",
+                    str(sobol_div_tb),
+                ]
+            )
+            == 0
+        )
+
+    for idx, expected_div in ((0, 1.0), (1, 1.0), (2, 0.0)):
+        t_dir = sobol_div_tb / f"trial_{idx:04d}"
+        assert t_dir.is_dir()
+        assert [p.name for p in t_dir.iterdir() if p.is_dir()] == []
+        ea_d = _reload_ea(t_dir)
+        hp_tags = set(ea_d.PluginTagToContent("hparams").keys())
+        assert {"_hparams_/experiment", "_hparams_/session_start_info", "_hparams_/session_end_info"}.issubset(
+            hp_tags
+        )
+        for tag_name in ea_d.Tags()["scalars"]:
+            assert all(math.isfinite(e.value) for e in ea_d.Scalars(tag_name))
+        assert ea_d.Scalars("hparam/diverged")[-1].value == pytest.approx(expected_div)
+        best_v = ea_d.Scalars("hparam/best_val_loss")[-1].value
+        final_tr = ea_d.Scalars("hparam/final_train_loss")[-1].value
+        assert math.isfinite(best_v) and math.isfinite(final_tr)
+        if expected_div == 1.0:
+            assert best_v == pytest.approx(psfr_sweep.SOBOL_DIVERGED_METRIC_SENTINEL)
+        else:
+            assert best_v < psfr_sweep.SOBOL_DIVERGED_METRIC_SENTINEL
+
+    # 4b. Mid-trial divergence under --val-every 1 (step 0 healthy with finite val_loss < 1e5 -> step 1 diverges)
+    #     must record hparam/best_val_loss == SOBOL_DIVERGED_METRIC_SENTINEL (1e5), never step 0's pre-explosion val_loss!
+    mid_div_out = tmp_path / "sobol_mid_val_div_out"
+    mid_div_tb = tmp_path / "sobol_mid_val_div_tb"
+    mid_step_calls = [0]
+
+    def _step0_healthy_step1_diverged(*s_args, **s_kwargs):  # type: ignore[no-untyped-def]
+        mid_step_calls[0] += 1
+        if mid_step_calls[0] == 2:
+            return {
+                "diverged": True,
+                "train_loss": math.nan,
+                "term_losses": {},
+                "muon_grad_norm": math.inf,
+                "adamw_grad_norm": math.nan,
+            }
+        return real_acc_step(*s_args, **s_kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_sweep, "_run_accumulated_step", _step0_healthy_step1_diverged)
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "sobol-sweep",
+                    str(pre_train_csv),
+                    "--val-manifest",
+                    str(pre_val_csv),
+                    "--objective",
+                    "pretrain",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--qr-draws",
+                    "1",
+                    "--trial-index",
+                    "0",
+                    "--sweep-steps",
+                    "2",
+                    "--val-every",
+                    "1",
+                    "--qr-lr-min",
+                    "2e-5",
+                    "--qr-lr-max",
+                    "2e-4",
+                    "--device",
+                    "cpu",
+                    "--outdir",
+                    str(mid_div_out),
+                    "--tb-logdir",
+                    str(mid_div_tb),
+                ]
+            )
+            == 0
+        )
+
+    ea_mid_div = _reload_ea(mid_div_tb / "trial_0000")
+    step0_vals = ea_mid_div.Scalars("sweep/val_loss")
+    assert len(step0_vals) == 1 and step0_vals[0].step == 0 and step0_vals[0].value < 1e3
+    assert ea_mid_div.Scalars("hparam/diverged")[-1].value == pytest.approx(1.0)
+    assert ea_mid_div.Scalars("hparam/best_val_loss")[-1].value == pytest.approx(
+        psfr_sweep.SOBOL_DIVERGED_METRIC_SENTINEL
+    )
+
+    # Non-zero DDP rank silence on both run_psfr_lr_range and run_psfr_sobol_sweep
+    rank1_lrr_tb = tmp_path / "rank1_lrr_tb"
+    rank1_sob_tb = tmp_path / "rank1_sob_tb"
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            psfr_sweep,
+            "setup_distributed",
+            lambda _dev="auto": (False, 1, 1, 1, torch.device("cpu")),
+        )
+        psfr_sweep.run_psfr_lr_range(
+            parse_args(
+                [
+                    "psfr",
+                    "lr-range",
+                    str(pre_train_csv),
+                    "--objective",
+                    "pretrain",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--lr-test-steps",
+                    "1",
+                    "--device",
+                    "cpu",
+                    "--outdir",
+                    str(tmp_path / "rank1_lrr_out"),
+                    "--tb-logdir",
+                    str(rank1_lrr_tb),
+                ]
+            )
+        )
+        psfr_sweep.run_psfr_sobol_sweep(
+            parse_args(
+                [
+                    "psfr",
+                    "sobol-sweep",
+                    str(pre_train_csv),
+                    "--val-manifest",
+                    str(pre_val_csv),
+                    "--objective",
+                    "pretrain",
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "1",
+                    "--qr-draws",
+                    "2",
+                    "--trial-index",
+                    "0",
+                    "--sweep-steps",
+                    "1",
+                    "--qr-lr-min",
+                    "2e-5",
+                    "--qr-lr-max",
+                    "2e-4",
+                    "--device",
+                    "cpu",
+                    "--outdir",
+                    str(tmp_path / "rank1_sob_out"),
+                    "--tb-logdir",
+                    str(rank1_sob_tb),
+                ]
+            )
+        )
+    assert not rank1_lrr_tb.exists()
+    assert not rank1_sob_tb.exists()
 
 
 

@@ -54,6 +54,10 @@ from ultimate_project.training.optimizers import (
     zero_optimizers,
 )
 from ultimate_project.training.psfr_losses import PSF_SHAPE_LOSS_CHOICES, supervised_losses
+from ultimate_project.training.psfr_telemetry import (
+    create_psfr_summary_writer,
+    ensure_tensorboard_available,
+)
 from ultimate_project.training.psfr_runners import (
     COMMAND_MODE_CHOICES,
     _evaluate_pretrain_validation,
@@ -77,6 +81,24 @@ from ultimate_project.training.schedules import (
 )
 
 PSFR_SWEEP_OBJECTIVES: tuple[str, str] = ("supervised", "pretrain")
+SOBOL_DIVERGED_METRIC_SENTINEL: float = 1e5
+
+
+def _is_tb_finite_f32(value: float | None) -> bool:
+    return value is not None and math.isfinite(float(value)) and abs(float(value)) <= 1e30
+
+
+def _sanitize_hparam_metric(
+    value: float | None,
+    *,
+    fallback: float = SOBOL_DIVERGED_METRIC_SENTINEL,
+) -> float:
+    if value is None:
+        return float(fallback)
+    vf = float(value)
+    if not math.isfinite(vf):
+        return float(fallback)
+    return float(max(min(vf, 1e30), -1e30))
 
 
 def _atomic_write_json(payload: dict[str, Any], path: Path) -> None:
@@ -857,6 +879,11 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
         raise ValueError("clip-grad must be nonnegative")
     if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
         raise ValueError("grad-accum must be positive")
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
 
     ctx = _prepare_closedloop_context(args, objective, require_val=False)
     outdir = Path(getattr(args, "outdir", "psfr_sweep"))
@@ -867,6 +894,7 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
 
     distributed, rank, local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
+    tb_writer: Any = None
     try:
         if device.type == "mps":
             check_mps_bf16()
@@ -915,6 +943,7 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
         diverged = False
         records: list[dict[str, Any]] = []
         min_diverge_step = min(10, max(1, lr_test_steps // 4))
+        tb_writer = create_psfr_summary_writer(tb_logdir, is_rank_zero=main_process)
 
         try:
             for step in range(lr_test_steps):
@@ -936,6 +965,8 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
                 )
                 if step_out["diverged"]:
                     diverged = True
+                    if tb_writer is not None and _is_tb_finite_f32(lr):
+                        tb_writer.add_scalar("lr_range/lr", float(lr), global_step=step)
                     if main_process:
                         print(
                             f"Stopping psfr lr-range at step={step} (lr={lr:.3e}): non-finite loss or gradient norm.",
@@ -976,6 +1007,34 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
                     row[f"{k_term}_loss"] = step_out["term_losses"].get(k_term)
                 records.append(row)
 
+                if tb_writer is not None:
+                    if _is_tb_finite_f32(lr):
+                        tb_writer.add_scalar("lr_range/lr", float(lr), global_step=step)
+                    if _is_tb_finite_f32(raw_loss):
+                        tb_writer.add_scalar("lr_range/raw_train_loss", float(raw_loss), global_step=step)
+                    if _is_tb_finite_f32(smooth):
+                        tb_writer.add_scalar("lr_range/smooth_train_loss", float(smooth), global_step=step)
+                    for k_term in ctx["term_keys"]:
+                        term_v = step_out["term_losses"].get(k_term)
+                        if _is_tb_finite_f32(term_v):
+                            assert term_v is not None
+                            tb_writer.add_scalar(f"lr_range/loss_{k_term}", float(term_v), global_step=step)
+                    if _is_tb_finite_f32(step_out["muon_grad_norm"]):
+                        tb_writer.add_scalar(
+                            "lr_range/muon_grad_norm",
+                            float(step_out["muon_grad_norm"]),
+                            global_step=step,
+                        )
+                    if _is_tb_finite_f32(step_out["adamw_grad_norm"]):
+                        tb_writer.add_scalar(
+                            "lr_range/adamw_grad_norm",
+                            float(step_out["adamw_grad_norm"]),
+                            global_step=step,
+                        )
+                    if _is_tb_finite_f32(val_loss):
+                        assert val_loss is not None
+                        tb_writer.add_scalar("lr_range/val_loss", float(val_loss), global_step=step)
+
                 stop_spike = (not math.isfinite(smooth)) or (
                     step >= min_diverge_step and smooth > diverge_factor * best_smooth
                 )
@@ -999,6 +1058,34 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
         if main_process:
             _atomic_write_csv(records, fieldnames, csv_path)
             _atomic_write_json(suggestion, json_path)
+            if tb_writer is not None:
+                summary_step = int(records[-1]["step"]) if records else 0
+                tb_writer.add_scalar(
+                    "lr_range/suggested_lr_low",
+                    float(suggestion["lr_low"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/suggested_lr_high",
+                    float(suggestion["lr_high"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/anchor_lr",
+                    float(suggestion["anchor_lr"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/diverged",
+                    float(1.0 if suggestion.get("diverged", False) else 0.0),
+                    global_step=summary_step,
+                )
+                tb_writer.add_text(
+                    "lr_range/suggestion",
+                    json.dumps(suggestion, sort_keys=True),
+                    global_step=summary_step,
+                )
+                tb_writer.flush()
             print(
                 f"Saved PSFR LR-range CSV to {csv_path} and suggestion JSON to {json_path} "
                 f"(lr_low={suggestion['lr_low']:.3e}, lr_high={suggestion['lr_high']:.3e})",
@@ -1015,6 +1102,11 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
             "suggestion": suggestion,
         }
     finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
         cleanup_distributed(distributed)
 
 
@@ -1062,6 +1154,11 @@ def run_psfr_sobol_sweep(args: Any) -> list[dict[str, Any]]:
     """Run 3D scrambled Sobol ``(lr, beta1, weight_decay)`` trials for closed-loop PSFR (single-trial or all-trials)."""
     outdir = Path(getattr(args, "outdir", "psfr_sweep"))
     summary_csv_name = str(getattr(args, "qr_log_csv", "psfr_sobol_summary.csv"))
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
 
     if bool(getattr(args, "aggregate_only", False)):
         if getattr(args, "trial_index", None) is not None:
@@ -1200,129 +1297,191 @@ def run_psfr_sobol_sweep(args: Any) -> list[dict[str, Any]]:
 
             ema = 0.0
             best_smooth = math.inf
+            best_val_loss_seen = math.inf
             diverged = False
             steps_completed = 0
             trace_rows: list[dict[str, Any]] = []
             final_val_loss: float | None = None
+            trial_tb_dir = (Path(tb_logdir) / f"trial_{k_idx:04d}") if tb_logdir is not None else None
+            trial_writer = create_psfr_summary_writer(trial_tb_dir, is_rank_zero=main_process)
 
             try:
-                for step in range(sweep_steps):
-                    step_lr = psfr_schedule_lr(
-                        step,
-                        sweep_steps,
-                        lr=target_lr,
-                        schedule=schedule_mode,
-                        warmup_fraction=warmup_fraction,
-                        cooldown_fraction=cooldown_fraction,
-                        min_lr_ratio=min_lr_ratio,
-                        warn_on_cosine=False,
-                    )
-                    step_out = _run_accumulated_step(
-                        ctx,
-                        stream,
-                        base_model,
-                        forward_model,
-                        muon,
-                        adamw,
-                        lr=step_lr,
-                        grad_accum=grad_accum,
-                        clip_grad=clip_grad,
-                        use_bf16=use_bf16,
-                        device=device,
-                        distributed=distributed,
-                        world_size=world_size,
-                    )
-                    if step_out["diverged"]:
-                        diverged = True
-                        final_val_loss = 1e5
-                        break
-
-                    steps_completed = step + 1
-                    raw_loss = float(step_out["train_loss"])
-                    ema = ema_beta * ema + (1.0 - ema_beta) * raw_loss
-                    smooth = ema / (1.0 - ema_beta ** (step + 1))
-                    best_smooth = min(best_smooth, smooth)
-
-                    stop_spike = (not math.isfinite(smooth)) or (
-                        step >= min_diverge_step and smooth > diverge_factor * best_smooth
-                    )
-                    spike_synced = _sync_flag_max(stop_spike, device, distributed)
-
-                    val_loss: float | None = None
-                    should_val = (not spike_synced) and (
-                        step == sweep_steps - 1 or (val_every > 0 and (step + 1) % val_every == 0)
-                    )
-                    if should_val:
-                        val_loss = _evaluate_sweep_validation(
+                try:
+                    for step in range(sweep_steps):
+                        step_lr = psfr_schedule_lr(
+                            step,
+                            sweep_steps,
+                            lr=target_lr,
+                            schedule=schedule_mode,
+                            warmup_fraction=warmup_fraction,
+                            cooldown_fraction=cooldown_fraction,
+                            min_lr_ratio=min_lr_ratio,
+                            warn_on_cosine=False,
+                        )
+                        step_out = _run_accumulated_step(
                             ctx,
+                            stream,
                             base_model,
-                            seed=trial_seed,
+                            forward_model,
+                            muon,
+                            adamw,
+                            lr=step_lr,
+                            grad_accum=grad_accum,
+                            clip_grad=clip_grad,
                             use_bf16=use_bf16,
                             device=device,
-                            rank=rank,
-                            world_size=world_size,
                             distributed=distributed,
+                            world_size=world_size,
                         )
-                        final_val_loss = val_loss
-                        if val_loss is None or not math.isfinite(val_loss):
-                            spike_synced = True
+                        if step_out["diverged"]:
+                            diverged = True
+                            final_val_loss = SOBOL_DIVERGED_METRIC_SENTINEL
+                            if trial_writer is not None and _is_tb_finite_f32(step_lr):
+                                trial_writer.add_scalar("sweep/lr", float(step_lr), global_step=step)
+                            break
 
-                    row_t: dict[str, Any] = {
-                        "step": step,
-                        "lr": step_lr,
-                        "target_lr": target_lr,
-                        "beta1": beta1_val,
-                        "muon_momentum": muon_momentum,
-                        "weight_decay": wd_val,
-                        "train_loss": raw_loss,
-                        "smooth_train_loss": smooth,
-                        "muon_grad_norm": step_out["muon_grad_norm"],
-                        "adamw_grad_norm": step_out["adamw_grad_norm"],
-                        "val_loss": val_loss,
-                    }
-                    for k_term in ctx["term_keys"]:
-                        row_t[f"{k_term}_loss"] = step_out["term_losses"].get(k_term)
-                    trace_rows.append(row_t)
+                        steps_completed = step + 1
+                        raw_loss = float(step_out["train_loss"])
+                        ema = ema_beta * ema + (1.0 - ema_beta) * raw_loss
+                        smooth = ema / (1.0 - ema_beta ** (step + 1))
+                        best_smooth = min(best_smooth, smooth)
 
-                    if spike_synced:
-                        diverged = True
-                        final_val_loss = 1e5
-                        break
+                        stop_spike = (not math.isfinite(smooth)) or (
+                            step >= min_diverge_step and smooth > diverge_factor * best_smooth
+                        )
+                        spike_synced = _sync_flag_max(stop_spike, device, distributed)
+
+                        val_loss: float | None = None
+                        should_val = (not spike_synced) and (
+                            step == sweep_steps - 1 or (val_every > 0 and (step + 1) % val_every == 0)
+                        )
+                        if should_val:
+                            val_loss = _evaluate_sweep_validation(
+                                ctx,
+                                base_model,
+                                seed=trial_seed,
+                                use_bf16=use_bf16,
+                                device=device,
+                                rank=rank,
+                                world_size=world_size,
+                                distributed=distributed,
+                            )
+                            final_val_loss = val_loss
+                            if val_loss is not None and math.isfinite(val_loss):
+                                best_val_loss_seen = min(best_val_loss_seen, float(val_loss))
+                            else:
+                                spike_synced = True
+
+                        row_t: dict[str, Any] = {
+                            "step": step,
+                            "lr": step_lr,
+                            "target_lr": target_lr,
+                            "beta1": beta1_val,
+                            "muon_momentum": muon_momentum,
+                            "weight_decay": wd_val,
+                            "train_loss": raw_loss,
+                            "smooth_train_loss": smooth,
+                            "muon_grad_norm": step_out["muon_grad_norm"],
+                            "adamw_grad_norm": step_out["adamw_grad_norm"],
+                            "val_loss": val_loss,
+                        }
+                        for k_term in ctx["term_keys"]:
+                            row_t[f"{k_term}_loss"] = step_out["term_losses"].get(k_term)
+                        trace_rows.append(row_t)
+
+                        if trial_writer is not None:
+                            if _is_tb_finite_f32(step_lr):
+                                trial_writer.add_scalar("sweep/lr", float(step_lr), global_step=step)
+                            if _is_tb_finite_f32(raw_loss):
+                                trial_writer.add_scalar("sweep/train_loss", float(raw_loss), global_step=step)
+                            if _is_tb_finite_f32(smooth):
+                                trial_writer.add_scalar("sweep/smooth_train_loss", float(smooth), global_step=step)
+                            if _is_tb_finite_f32(step_out["muon_grad_norm"]):
+                                trial_writer.add_scalar(
+                                    "sweep/muon_grad_norm",
+                                    float(step_out["muon_grad_norm"]),
+                                    global_step=step,
+                                )
+                            if _is_tb_finite_f32(step_out["adamw_grad_norm"]):
+                                trial_writer.add_scalar(
+                                    "sweep/adamw_grad_norm",
+                                    float(step_out["adamw_grad_norm"]),
+                                    global_step=step,
+                                )
+                            if _is_tb_finite_f32(val_loss):
+                                assert val_loss is not None
+                                trial_writer.add_scalar("sweep/val_loss", float(val_loss), global_step=step)
+
+                        if spike_synced:
+                            diverged = True
+                            final_val_loss = SOBOL_DIVERGED_METRIC_SENTINEL
+                            break
+                finally:
+                    stream.close()
+                    del base_model, forward_model, muon, adamw
+
+                smooth_final = (
+                    trace_rows[-1]["smooth_train_loss"]
+                    if trace_rows and math.isfinite(float(trace_rows[-1]["smooth_train_loss"]))
+                    else None
+                )
+                trial_summary = {
+                    "trial": k_idx,
+                    "objective": objective,
+                    "lr": target_lr,
+                    "beta1": beta1_val,
+                    "muon_momentum": muon_momentum,
+                    "weight_decay": wd_val,
+                    "steps_completed": steps_completed,
+                    "diverged": diverged,
+                    "train_loss_ema": smooth_final,
+                    "val_loss": final_val_loss,
+                }
+                trial_summaries.append(trial_summary)
+
+                if main_process:
+                    _atomic_write_csv(
+                        trace_rows,
+                        trace_fieldnames,
+                        traces_dir / f"trial_{k_idx:04d}.csv",
+                    )
+                    _atomic_write_json(
+                        trial_summary,
+                        trials_dir / f"trial_{k_idx:04d}.json",
+                    )
+                    if trial_writer is not None:
+                        best_val_metric = (
+                            float(SOBOL_DIVERGED_METRIC_SENTINEL)
+                            if diverged
+                            else _sanitize_hparam_metric(
+                                best_val_loss_seen if math.isfinite(best_val_loss_seen) else final_val_loss
+                            )
+                        )
+                        final_train_metric = _sanitize_hparam_metric(smooth_final)
+                        trial_writer.flush()
+                        trial_writer.add_hparams(
+                            {
+                                "lr": float(target_lr),
+                                "beta1": float(beta1_val),
+                                "weight_decay": float(wd_val),
+                                "objective": str(objective),
+                            },
+                            {
+                                "hparam/best_val_loss": best_val_metric,
+                                "hparam/final_train_loss": final_train_metric,
+                                "hparam/diverged": float(1.0 if diverged else 0.0),
+                            },
+                            run_name=".",
+                            global_step=max(0, steps_completed - 1),
+                        )
+                if distributed:
+                    dist.barrier()
             finally:
-                stream.close()
-                del base_model, forward_model, muon, adamw
-
-            smooth_final = (
-                trace_rows[-1]["smooth_train_loss"]
-                if trace_rows and math.isfinite(float(trace_rows[-1]["smooth_train_loss"]))
-                else None
-            )
-            trial_summary = {
-                "trial": k_idx,
-                "objective": objective,
-                "lr": target_lr,
-                "beta1": beta1_val,
-                "muon_momentum": muon_momentum,
-                "weight_decay": wd_val,
-                "steps_completed": steps_completed,
-                "diverged": diverged,
-                "train_loss_ema": smooth_final,
-                "val_loss": final_val_loss,
-            }
-            trial_summaries.append(trial_summary)
-
-            if main_process:
-                _atomic_write_csv(
-                    trace_rows,
-                    trace_fieldnames,
-                    traces_dir / f"trial_{k_idx:04d}.csv",
-                )
-                _atomic_write_json(
-                    trial_summary,
-                    trials_dir / f"trial_{k_idx:04d}.json",
-                )
-            if distributed:
-                dist.barrier()
+                if trial_writer is not None:
+                    try:
+                        trial_writer.flush()
+                    finally:
+                        trial_writer.close()
 
         if trial_index is None:
             if main_process:

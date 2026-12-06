@@ -78,6 +78,10 @@ from ultimate_project.training.psfr_telemetry import (
     companion_history_path,
     companion_probes_dir,
     compute_layerscale_rms,
+    create_psfr_summary_writer,
+    ensure_tensorboard_available,
+    log_pretrain_probe_to_tensorboard,
+    log_supervised_probe_to_tensorboard,
 )
 from ultimate_project.training.schedules import (
     psfr_schedule_bounds,
@@ -288,6 +292,60 @@ def _move_telemetry_to_device(
     }
 
 
+def _log_layerscale_tb(tb_writer: Any, ls_rms: dict[str, float], step_s: int) -> None:
+    if "all" in ls_rms and math.isfinite(float(ls_rms["all"])):
+        tb_writer.add_scalar("model/layerscale_rms", float(ls_rms["all"]), global_step=step_s)
+    for stage, val in sorted(ls_rms.items()):
+        if stage != "all" and math.isfinite(float(val)):
+            tb_writer.add_scalar(f"model/layerscale_rms_{stage}", float(val), global_step=step_s)
+
+
+def _log_pretrain_step_tb(
+    tb_writer: Any,
+    update_rec: dict[str, Any],
+    *,
+    loss_total: float,
+) -> None:
+    if tb_writer is None:
+        return
+    step_s = int(update_rec["global_step"])
+    if math.isfinite(loss_total):
+        tb_writer.add_scalar("train/loss_total", float(loss_total), global_step=step_s)
+    for src_name, src_val in sorted(dict(update_rec.get("train_losses", {})).items()):
+        if math.isfinite(float(src_val)):
+            tb_writer.add_scalar(f"train/loss_{src_name}", float(src_val), global_step=step_s)
+    tb_writer.add_scalar("optim/lr", float(update_rec["lr"]), global_step=step_s)
+    tb_writer.add_scalar("optim/muon_grad_norm", float(update_rec["muon_grad_norm"]), global_step=step_s)
+    tb_writer.add_scalar("optim/adamw_grad_norm", float(update_rec["adamw_grad_norm"]), global_step=step_s)
+    if "layerscale_rms" in update_rec:
+        _log_layerscale_tb(tb_writer, dict(update_rec["layerscale_rms"]), step_s)
+
+
+def _log_supervised_step_tb(
+    tb_writer: Any,
+    update_rec: dict[str, Any],
+    *,
+    loss_total: float,
+) -> None:
+    if tb_writer is None:
+        return
+    step_s = int(update_rec["global_step"])
+    train_losses = dict(update_rec.get("train_losses", {}))
+    if math.isfinite(loss_total):
+        tb_writer.add_scalar("train/loss_total", float(loss_total), global_step=step_s)
+    for key in ("phase", "shape", "flux"):
+        if key in train_losses and math.isfinite(float(train_losses[key])):
+            tb_writer.add_scalar(f"train/loss_{key}", float(train_losses[key]), global_step=step_s)
+    cons_val = float(train_losses.get("consistency", 0.0))
+    if math.isfinite(cons_val):
+        tb_writer.add_scalar("train/loss_consistency", cons_val, global_step=step_s)
+    tb_writer.add_scalar("optim/lr", float(update_rec["lr"]), global_step=step_s)
+    tb_writer.add_scalar("optim/muon_grad_norm", float(update_rec["muon_grad_norm"]), global_step=step_s)
+    tb_writer.add_scalar("optim/adamw_grad_norm", float(update_rec["adamw_grad_norm"]), global_step=step_s)
+    if "layerscale_rms" in update_rec:
+        _log_layerscale_tb(tb_writer, dict(update_rec["layerscale_rms"]), step_s)
+
+
 def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
     if args.epochs < 1 or args.max_targets < 1:
@@ -320,6 +378,11 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     val_manifest_arg = getattr(args, "val_manifest", None)
     probe_exposure_arg = getattr(args, "probe_exposure", None)
     no_probes = bool(getattr(args, "no_probes", False))
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
 
     if not math.isfinite(weight_decay) or weight_decay < 0.0:
         raise ValueError("weight-decay must be finite and nonnegative")
@@ -419,6 +482,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             probe_pretrain_target = val_records[0]
     distributed, rank, local_rank, world_size, device = setup_distributed(args.device)
     main_process = is_main_process(rank)
+    tb_writer: Any = None
     try:
         with _PreemptionCatcher() as preempt:
             if device.type == "mps":
@@ -688,6 +752,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     probes_active=probes_active,
                     incomplete_epoch_one_based=(start_epoch + 1 if start_window_cursor > 0 else None),
                 )
+            tb_writer = create_psfr_summary_writer(
+                tb_logdir,
+                is_rank_zero=main_process,
+                resume=bool(args.resume),
+                start_global_step=global_step,
+            )
             if distributed:
                 dist.barrier()
 
@@ -815,6 +885,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                         is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
                         window_totals: Counter[str] = Counter()
                         window_counts: Counter[str] = Counter()
+                        window_loss_sum = 0.0
                         zero_optimizers(muon, adamw)
 
                         for micro_idx in range(k_window):
@@ -849,6 +920,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                                     )
                                 scaled_loss = result["loss"] / float(k_window)
                                 scaled_loss.backward()
+                            window_loss_sum += float(result["loss"].item())
 
                             for name, value in result["losses"].items():
                                 val_f = float(value.item())
@@ -897,6 +969,11 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                             }
                             if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
                                 update_rec["layerscale_rms"] = compute_layerscale_rms(base_trainer)
+                            _log_pretrain_step_tb(
+                                tb_writer,
+                                update_rec,
+                                loss_total=window_loss_sum / float(k_window),
+                            )
                             if is_closing_window:
                                 pending_epoch_rec = update_rec
                             else:
@@ -926,6 +1003,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                                     device=device,
                                 )
                                 _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
+                                if tb_writer is not None:
+                                    log_pretrain_probe_to_tensorboard(
+                                        tb_writer,
+                                        probe_payload,
+                                        step_idx=step_s,
+                                    )
                             if distributed:
                                 dist.barrier()
 
@@ -954,6 +1037,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                             mid_state = _make_state(epoch, next_cursor, mid_reduced)
                             if main_process:
                                 _atomic_save_checkpoint(mid_state, checkpoint_path)
+                                if tb_writer is not None:
+                                    tb_writer.flush()
                             if distributed:
                                 dist.barrier()
                             last_state = mid_state
@@ -1018,6 +1103,14 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                                 for name, (loss_sum, cnt) in sorted(reduced_val.items())
                             },
                         }
+                        if tb_writer is not None:
+                            val_step = int(pending_epoch_rec["global_step"])
+                            if math.isfinite(mean_val_loss):
+                                tb_writer.add_scalar("val/loss_mean", float(mean_val_loss), global_step=val_step)
+                            for name, (loss_sum, cnt) in sorted(reduced_val.items()):
+                                val_src = float(loss_sum / cnt)
+                                if math.isfinite(val_src):
+                                    tb_writer.add_scalar(f"val/loss_{name}", val_src, global_step=val_step)
                     _append_history_line(history_path, pending_epoch_rec)
 
                 closing_running = reduced_train if closing_next_cursor > 0 else None
@@ -1039,6 +1132,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     _atomic_save_checkpoint(state, checkpoint_path)
                     if improved_best:
                         _atomic_save_checkpoint(state, best_path)
+                    if tb_writer is not None:
+                        tb_writer.flush()
                     metrics = ", ".join(
                         f"{name}={loss_sum / cnt:.6g} ({cnt} exposures)"
                         for name, (loss_sum, cnt) in sorted(reduced_train.items())
@@ -1056,6 +1151,11 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
 
             return last_state
     finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
         cleanup_distributed(distributed)
 
 
@@ -1348,6 +1448,11 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
     names = _validate_telemetry_names(getattr(args, "telemetry_source", []))
     psf_use_commands = _resolve_psf_use_commands(args)
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
 
     resume = bool(getattr(args, "resume", False))
     branch_from_arg = getattr(args, "branch_from", None)
@@ -1526,6 +1631,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
     distributed, rank, local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
+    tb_writer: Any = None
     try:
         with _PreemptionCatcher() as preempt:
             if device.type == "mps":
@@ -1790,6 +1896,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     probes_active=probes_active,
                     incomplete_epoch_one_based=(start_epoch + 1 if start_window_cursor > 0 else None),
                 )
+            tb_writer = create_psfr_summary_writer(
+                tb_logdir,
+                is_rank_zero=main_process,
+                resume=resume,
+                start_global_step=global_step,
+            )
             if distributed:
                 dist.barrier()
 
@@ -1910,6 +2022,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                         is_epoch_last_window = (window_start + grad_accum) >= len(rank_indices)
                         window_totals: Counter[str] = Counter()
                         window_counts: Counter[str] = Counter()
+                        window_loss_sum = 0.0
                         zero_optimizers(muon, adamw)
 
                         for micro_idx in range(k_window):
@@ -1957,6 +2070,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                     window_totals["consistency"] += cons_f
                                     window_counts["consistency"] += 1
                                 (micro_loss / float(k_window)).backward()
+                            window_loss_sum += float(micro_loss.item())
 
                             lp_f = float(loss_phase.item())
                             ls_f = float(loss_shape.item())
@@ -2016,6 +2130,11 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                             }
                             if step_s == 0 or step_s % LAYERSCALE_LOG_INTERVAL == 0 or step_s == total_updates - 1:
                                 update_rec["layerscale_rms"] = compute_layerscale_rms(base_model)
+                            _log_supervised_step_tb(
+                                tb_writer,
+                                update_rec,
+                                loss_total=window_loss_sum / float(k_window),
+                            )
                             if is_closing_window:
                                 pending_epoch_rec = update_rec
                             else:
@@ -2040,6 +2159,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                     device=device,
                                 )
                                 _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
+                                if tb_writer is not None:
+                                    log_supervised_probe_to_tensorboard(
+                                        tb_writer,
+                                        probe_payload,
+                                        step_idx=step_s,
+                                    )
                             if distributed:
                                 dist.barrier()
 
@@ -2068,6 +2193,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                             mid_state = _make_state(epoch, next_cursor, mid_reduced)
                             if main_process:
                                 _atomic_save_checkpoint(mid_state, checkpoint_path)
+                                if tb_writer is not None:
+                                    tb_writer.flush()
                             if distributed:
                                 dist.barrier()
                             last_state = mid_state
@@ -2130,6 +2257,15 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                 for name, (loss_sum, cnt) in sorted(reduced_val.items())
                             },
                         }
+                        if tb_writer is not None:
+                            val_step = int(pending_epoch_rec["global_step"])
+                            if math.isfinite(v_ref):
+                                tb_writer.add_scalar("val/loss_ref_total", float(v_ref), global_step=val_step)
+                            for name in ("phase", "hellinger", "flux"):
+                                if name in reduced_val:
+                                    val_term = float(reduced_val[name][0] / reduced_val[name][1])
+                                    if math.isfinite(val_term):
+                                        tb_writer.add_scalar(f"val/loss_{name}", val_term, global_step=val_step)
                     _append_history_line(history_path, pending_epoch_rec)
 
                 closing_running = reduced_train if closing_next_cursor > 0 else None
@@ -2151,6 +2287,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     _atomic_save_checkpoint(state, checkpoint_path)
                     if improved_best:
                         _atomic_save_checkpoint(state, best_path)
+                    if tb_writer is not None:
+                        tb_writer.flush()
                     train_parts = ", ".join(
                         f"{name}={loss_sum / cnt:.6g}"
                         for name, (loss_sum, cnt) in reduced_train.items()
@@ -2169,6 +2307,11 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
             return last_state
     finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
         cleanup_distributed(distributed)
 
 
