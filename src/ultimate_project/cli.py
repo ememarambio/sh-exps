@@ -412,6 +412,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Optional deterministic evenly spaced validation windows per run_id.",
     )
     pretrain.add_argument(
+        "--save-every-steps",
+        type=int,
+        default=250,
+        help="Mid-epoch checkpoint save interval in optimizer updates; 0 saves only at epoch/horizon boundaries (default: 250).",
+    )
+    pretrain.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional total optimizer updates override for WSD schedule and early stopping.",
+    )
+    pretrain.add_argument(
         "--device",
         default="auto",
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
@@ -593,6 +605,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=None,
         help="Optional deterministic evenly spaced validation windows per run_id.",
+    )
+    psfr_train.add_argument(
+        "--save-every-steps",
+        type=int,
+        default=250,
+        help="Mid-epoch checkpoint save interval in optimizer updates; 0 saves only at epoch/horizon boundaries (default: 250).",
+    )
+    psfr_train.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional total optimizer updates override for WSD schedule and early stopping.",
     )
     psfr_train.add_argument(
         "--device",
@@ -942,6 +966,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("num-workers must be nonnegative")
         if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
             parser.error("val-windows-per-obs must be positive")
+        if args.save_every_steps < 0:
+            parser.error("save-every-steps must be nonnegative")
+        if args.max_steps is not None and args.max_steps < 1:
+            parser.error("max-steps must be positive")
         if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
             parser.error("weight-decay and clip-grad must be nonnegative")
         try:
@@ -1004,6 +1032,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("num-workers must be nonnegative")
         if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
             parser.error("val-windows-per-obs must be positive")
+        if args.save_every_steps < 0:
+            parser.error("save-every-steps must be nonnegative")
+        if args.max_steps is not None and args.max_steps < 1:
+            parser.error("max-steps must be positive")
         if not (
             math.isfinite(args.weight_decay)
             and args.weight_decay >= 0.0

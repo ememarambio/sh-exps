@@ -158,7 +158,7 @@ ultimate-project psfr index "/cfca-work/${USER}/specula-psfr/observations" \
   --output-dir manifests/specula_600obs
 ```
 
-MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest (`wsd` schedule, hybrid `Muon + AdamW`, DDP / `--grad-accum`, and `run_id`-disjoint validation):
+MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest (`wsd` schedule with optional `--max-steps`, hybrid `Muon + AdamW`, DDP / `--grad-accum`, `--save-every-steps` + `SIGUSR1` mid-epoch checkpointing, and `run_id`-disjoint validation):
 
 ```bash
 ultimate-project psfr pretrain train.csv \
@@ -166,17 +166,19 @@ ultimate-project psfr pretrain train.csv \
   --encoder-attention interleaved \
   --subaperture-pitch-m 0.24757 \
   --frame-chunk 50 \
+  --save-every-steps 250 \
   --epochs 10 \
   --checkpoint checkpoints/psfr_interleaved.pt
 ```
 
-Supervised wide-field PSF and J-band residual phase training (with optional `--pretrained-encoder` transfer and `--branch-from <stem>.stable.pt` optical consistency branching):
+Supervised wide-field PSF and J-band residual phase training (with optional `--pretrained-encoder` transfer, `--save-every-steps` / `SIGUSR1` mid-epoch `--resume`, `--max-steps` WSD horizons, and `--branch-from <stem>.stable.pt` optical consistency branching):
 
 ```bash
 ultimate-project psfr train train.csv \
   --val-manifest val.csv \
   --pretrained-encoder checkpoints/psfr_interleaved.best.pt \
   --frame-chunk 25 \
+  --save-every-steps 250 \
   --epochs 20 \
   --checkpoint checkpoints/psfr_supervised.pt
 ```

@@ -5778,5 +5778,420 @@ def test_num_workers_determinism_val_windows_subsampling_and_campaign_eval(
     assert math.isfinite(summary["model"]["by_campaign"]["intermediate_profile"]["phase"]["phase_rms_rad"])
 
 
+def _ddp_sigusr1_worker(rank: int, world_size: int, port: int, args_dict: dict[str, object]) -> None:
+    import argparse
+    import os
+    import signal
+    import ultimate_project.training.psfr_runners as psfr_runners
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    calls = 0
+
+    def _wrapped_clip(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal calls
+        calls += 1
+        if rank == 1 and calls == 1:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    psfr_runners.clip_psfr_grad_norms = _wrapped_clip  # type: ignore[assignment]
+    try:
+        psfr_runners.run_psfr_pretrain(argparse.Namespace(**args_dict))
+    finally:
+        psfr_runners.clip_psfr_grad_norms = orig_clip  # type: ignore[assignment]
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+def _assert_optimizer_state_close(
+    opt_a: dict[str, object],
+    opt_b: dict[str, object],
+    *,
+    rtol: float,
+    atol: float,
+) -> None:
+    state_a = opt_a["state"]  # type: ignore[index]
+    state_b = opt_b["state"]  # type: ignore[index]
+    assert set(state_a.keys()) == set(state_b.keys())  # type: ignore[attr-defined]
+    for param_id in state_a:  # type: ignore[attr-defined]
+        entry_a = state_a[param_id]  # type: ignore[index]
+        entry_b = state_b[param_id]  # type: ignore[index]
+        assert set(entry_a.keys()) == set(entry_b.keys())
+        for k, val_a in entry_a.items():
+            val_b = entry_b[k]
+            if isinstance(val_a, torch.Tensor):
+                torch.testing.assert_close(val_a, val_b, rtol=rtol, atol=atol)
+            else:
+                assert val_a == val_b
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_mid_epoch_checkpoint_sigusr1_resume_and_max_steps_wsd_parity(
+    tmp_path: Path, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    import shutil
+    import signal
+    import ultimate_project.training.psfr_runners as psfr_runners
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.training.psfr_telemetry import companion_history_path
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for mid-epoch checkpoint parity tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    # 8 exposures with --grad-accum 2 -> 4 updates/epoch; --max-steps 6 spans epoch 0 (steps 0..3) + half of epoch 1 (steps 4..5)!
+    exp_root_a = tmp_path / f"sup_a_{device}"
+    exp_root_b = tmp_path / f"sup_b_{device}"
+    for idx in range(8):
+        _write_mini_supervised_specula_exposure(
+            exp_root_a / f"exp_{idx}",
+            pupil,
+            seed=3100 + idx,
+            run_id=f"mid_sup_run_{idx}",
+            with_probe=(idx % 2 == 0),
+        )
+    _write_mini_supervised_specula_exposure(
+        exp_root_a / "val_0",
+        pupil,
+        seed=3200,
+        run_id="mid_sup_val_0",
+        with_probe=True,
+    )
+    train_rows = ["exposure_dir,max_wind_mps"] + [f"exp_{i},{10.0 + i}" for i in range(8)]
+    (exp_root_a / "train.csv").write_text("\n".join(train_rows) + "\n", encoding="utf-8")
+    (exp_root_a / "val.csv").write_text("exposure_dir,max_wind_mps\nval_0,11.0\n", encoding="utf-8")
+    shutil.copytree(exp_root_a, exp_root_b)
+
+    seed = 41
+    order_0 = torch.randperm(8, generator=torch.Generator().manual_seed(seed + 0)).tolist()
+    order_1 = torch.randperm(8, generator=torch.Generator().manual_seed(seed + 1)).tolist()
+    # Indices completed in epoch 0 before window_cursor=6 and never visited in epoch 0 tail [6:] or epoch 1 prefix [:4]
+    completed_only = sorted(set(order_0[:6]) - set(order_0[6:]) - set(order_1[:4]))
+    assert len(completed_only) >= 2
+
+    def _sup_cli(manifest_dir: Path, ckpt: Path) -> list[str]:
+        return [
+            "psfr",
+            "train",
+            str(manifest_dir / "train.csv"),
+            "--val-manifest",
+            str(manifest_dir / "val.csv"),
+            "--no-probes",
+            "--telemetry-source",
+            "probe",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--val-queries",
+            "4",
+            "--grad-accum",
+            "2",
+            "--save-every-steps",
+            "2",
+            "--max-steps",
+            "6",
+            "--warmup-fraction",
+            "0.17",
+            "--cooldown-fraction",
+            "0.34",
+            "--seed",
+            str(seed),
+            "--device",
+            device,
+            "--checkpoint",
+            str(ckpt),
+        ]
+
+    # 1. Supervised Run A: uninterrupted 6 updates (--epochs left at default 1, overridden by --max-steps 6)
+    ckpt_a = tmp_path / f"ckpt_sup_a_{device}.pt"
+    prev_usr1 = signal.getsignal(signal.SIGUSR1)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    assert cli_main(_sup_cli(exp_root_a, ckpt_a)) == 0
+    assert signal.getsignal(signal.SIGUSR1) == prev_usr1
+    assert signal.getsignal(signal.SIGTERM) == prev_term
+
+    saved_a = torch.load(ckpt_a, map_location="cpu", weights_only=True)
+    stable_a_path = companion_checkpoint_path(ckpt_a, "stable")
+    assert stable_a_path.is_file()
+    stable_a = torch.load(stable_a_path, map_location="cpu", weights_only=True)
+    assert stable_a["global_step"] == 4
+    assert saved_a["global_step"] == 6
+    assert saved_a["epoch"] == 1
+    assert saved_a["window_cursor"] == 4
+    assert companion_checkpoint_path(ckpt_a, "best").is_file()
+
+    # 2. Supervised Run B: SIGUSR1 delivered during step 2 (3rd update -> global_step=3, window_cursor=6), then --resume!
+    ckpt_b = tmp_path / f"ckpt_sup_b_{device}.pt"
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    clip_calls = 0
+
+    def _sigusr1_on_step2(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal clip_calls
+        clip_calls += 1
+        if clip_calls == 3:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", _sigusr1_on_step2)
+    assert cli_main(_sup_cli(exp_root_b, ckpt_b)) == 0
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", orig_clip)
+    assert signal.getsignal(signal.SIGUSR1) == prev_usr1
+    assert signal.getsignal(signal.SIGTERM) == prev_term
+
+    mid_b = torch.load(ckpt_b, map_location="cpu", weights_only=True)
+    assert mid_b["global_step"] == 3
+    assert mid_b["epoch"] == 0
+    assert mid_b["window_cursor"] == 6
+    assert mid_b["saved_stable"] is False
+    assert not companion_checkpoint_path(ckpt_b, "stable").exists()
+
+    # Delete residual_phase.npy and dm_commands.npy of completed-only exposure on disk to prove zero rescan on --resume!
+    dead_idx = next(i for i in completed_only if i != 0)
+    (exp_root_b / f"exp_{dead_idx}" / "residual_phase.npy").unlink()
+    (exp_root_b / f"exp_{dead_idx}" / "dm_commands.npy").unlink()
+    # Even exp_0's residual_phase.npy is never rescanned on --resume if exp_0 was completed-only!
+    for i_done in completed_only:
+        rp = exp_root_b / f"exp_{i_done}" / "residual_phase.npy"
+        if rp.exists():
+            rp.unlink()
+
+    assert cli_main(_sup_cli(exp_root_b, ckpt_b) + ["--resume"]) == 0
+    saved_b = torch.load(ckpt_b, map_location="cpu", weights_only=True)
+    stable_b = torch.load(companion_checkpoint_path(ckpt_b, "stable"), map_location="cpu", weights_only=True)
+    assert stable_b["global_step"] == 4
+    assert saved_b["global_step"] == 6
+    assert saved_b["epoch"] == 1
+    assert saved_b["window_cursor"] == 4
+
+    tol = 0.0 if device == "cpu" else 1e-5
+    for k in saved_a["model"]:
+        torch.testing.assert_close(saved_a["model"][k], saved_b["model"][k], rtol=tol, atol=tol)
+        torch.testing.assert_close(stable_a["model"][k], stable_b["model"][k], rtol=tol, atol=tol)
+    _assert_optimizer_state_close(saved_a["optimizers"]["muon"], saved_b["optimizers"]["muon"], rtol=tol, atol=tol)
+    _assert_optimizer_state_close(saved_a["optimizers"]["adamw"], saved_b["optimizers"]["adamw"], rtol=tol, atol=tol)
+
+    hist_a = [json.loads(line) for line in companion_history_path(ckpt_a).read_text().splitlines() if line.strip()]
+    hist_b = [json.loads(line) for line in companion_history_path(ckpt_b).read_text().splitlines() if line.strip()]
+    assert [r["global_step"] for r in hist_a] == [0, 1, 2, 3, 4, 5]
+    assert [r["global_step"] for r in hist_b] == [0, 1, 2, 3, 4, 5]
+    assert [r["schedule_phase"] for r in hist_b] == ["warmup", "stable", "stable", "stable", "cooldown", "cooldown"]
+    assert [r["lr"] for r in hist_a] == pytest.approx([r["lr"] for r in hist_b], rel=0.0, abs=1e-12)
+    if device == "cpu":
+        assert hist_a[3]["train_epoch_losses"] == pytest.approx(hist_b[3]["train_epoch_losses"], rel=0.0, abs=1e-12)
+        assert hist_a[3]["val_metrics"] == pytest.approx(hist_b[3]["val_metrics"], rel=0.0, abs=1e-12)
+        assert hist_a[5]["val_metrics"] == pytest.approx(hist_b[5]["val_metrics"], rel=0.0, abs=1e-12)
+
+    if device != "cpu":
+        return
+
+    # 3. CPU-only: simulated hard crash after --save-every-steps 2 (global_step=2) + stale history tail -> --resume bitwise parity,
+    #    PLUS MultiMAE psfr pretrain SIGTERM mid-epoch --resume bitwise parity!
+    class _SimulatedCrash(RuntimeError):
+        pass
+
+    ckpt_c = tmp_path / "ckpt_sup_c_cpu.pt"
+    crash_calls = 0
+
+    def _crash_on_step2(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal crash_calls
+        crash_calls += 1
+        if crash_calls == 3:
+            raise _SimulatedCrash("hard kill during step 2 after save-every-steps=2 saved step 1")
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", _crash_on_step2)
+    with pytest.raises(_SimulatedCrash):
+        cli_main(_sup_cli(exp_root_a, ckpt_c))
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", orig_clip)
+    assert signal.getsignal(signal.SIGUSR1) == prev_usr1
+    assert signal.getsignal(signal.SIGTERM) == prev_term
+
+    mid_c = torch.load(ckpt_c, map_location="cpu", weights_only=True)
+    assert mid_c["global_step"] == 2
+    assert mid_c["epoch"] == 0
+    assert mid_c["window_cursor"] == 4
+    # Append stale post-checkpoint line to .history.jsonl to verify truncation on mid-epoch --resume
+    with companion_history_path(ckpt_c).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"global_step": 2, "epoch": 1, "lr": 999.0}) + "\n")
+
+    assert cli_main(_sup_cli(exp_root_a, ckpt_c) + ["--resume"]) == 0
+    saved_c = torch.load(ckpt_c, map_location="cpu", weights_only=True)
+    for k in saved_a["model"]:
+        torch.testing.assert_close(saved_a["model"][k], saved_c["model"][k], rtol=0.0, atol=0.0)
+    hist_c = [json.loads(line) for line in companion_history_path(ckpt_c).read_text().splitlines() if line.strip()]
+    assert [r["global_step"] for r in hist_c] == [0, 1, 2, 3, 4, 5]
+    assert [r["lr"] for r in hist_c] == pytest.approx([r["lr"] for r in hist_a], rel=0.0, abs=1e-12)
+
+    # 4. MultiMAE psfr pretrain: uninterrupted 6 updates vs SIGTERM during step 2 + deleted completed-window dm_commands -> --resume!
+    exp_pre_b = tmp_path / "pre_b_cpu"
+    shutil.copytree(exp_root_a, exp_pre_b)
+
+    def _pre_cli(manifest_dir: Path, ckpt: Path) -> list[str]:
+        return [
+            "psfr",
+            "pretrain",
+            str(manifest_dir / "train.csv"),
+            "--val-manifest",
+            str(manifest_dir / "val.csv"),
+            "--no-probes",
+            "--telemetry-source",
+            "probe",
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--max-targets",
+            "4",
+            "--grad-accum",
+            "2",
+            "--save-every-steps",
+            "2",
+            "--max-steps",
+            "6",
+            "--warmup-fraction",
+            "0.17",
+            "--cooldown-fraction",
+            "0.34",
+            "--seed",
+            str(seed),
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+        ]
+
+    pre_a = tmp_path / "ckpt_pre_a.pt"
+    pre_b = tmp_path / "ckpt_pre_b.pt"
+    assert cli_main(_pre_cli(exp_root_a, pre_a)) == 0
+
+    term_calls = 0
+
+    def _sigterm_on_step2(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal term_calls
+        term_calls += 1
+        if term_calls == 3:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return orig_clip(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", _sigterm_on_step2)
+    assert cli_main(_pre_cli(exp_pre_b, pre_b)) == 0
+    monkeypatch.setattr(psfr_runners, "clip_psfr_grad_norms", orig_clip)
+    assert signal.getsignal(signal.SIGTERM) == prev_term
+
+    mid_pre_b = torch.load(pre_b, map_location="cpu", weights_only=True)
+    assert mid_pre_b["global_step"] == 3
+    assert mid_pre_b["epoch"] == 0
+    assert mid_pre_b["window_cursor"] == 6
+    (exp_pre_b / f"exp_{dead_idx}" / "dm_commands.npy").unlink()
+    (exp_pre_b / f"exp_{dead_idx}" / "shwfs_frames.npy").unlink()
+
+    assert cli_main(_pre_cli(exp_pre_b, pre_b) + ["--resume"]) == 0
+    st_pre_a = torch.load(pre_a, map_location="cpu", weights_only=True)
+    st_pre_b = torch.load(pre_b, map_location="cpu", weights_only=True)
+    st_pre_stable_a = torch.load(companion_checkpoint_path(pre_a, "stable"), map_location="cpu", weights_only=True)
+    st_pre_stable_b = torch.load(companion_checkpoint_path(pre_b, "stable"), map_location="cpu", weights_only=True)
+    assert st_pre_stable_a["global_step"] == 4
+    assert st_pre_stable_b["global_step"] == 4
+    for k in st_pre_a["pretrainer"]:
+        torch.testing.assert_close(st_pre_a["pretrainer"][k], st_pre_b["pretrainer"][k], rtol=0.0, atol=0.0)
+    _assert_optimizer_state_close(st_pre_a["optimizers"]["muon"], st_pre_b["optimizers"]["muon"], rtol=0.0, atol=0.0)
+    _assert_optimizer_state_close(st_pre_a["optimizers"]["adamw"], st_pre_b["optimizers"]["adamw"], rtol=0.0, atol=0.0)
+    hist_pre_b = [json.loads(line) for line in companion_history_path(pre_b).read_text().splitlines() if line.strip()]
+    assert [r["global_step"] for r in hist_pre_b] == [0, 1, 2, 3, 4, 5]
+
+
+def test_ddp_sigusr1_mid_epoch_preemption_sync(tmp_path: Path) -> None:
+    import socket
+    import torch.multiprocessing as mp
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop DDP SIGUSR1 tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    # 4 exposures across 2 ranks with grad_accum=1 -> 2 updates/epoch; rank 1 receives SIGUSR1 on step 0!
+    for idx in range(4):
+        _write_mini_specula_exposure(
+            tmp_path / f"ddp_sig_{idx}",
+            pupil,
+            seed=3300 + idx,
+            run_id=f"ddp_sig_run_{idx}",
+            with_probe=False,
+        )
+    train_csv = tmp_path / "ddp_sig_train.csv"
+    train_csv.write_text(
+        "exposure_dir,max_wind_mps\nddp_sig_0,10.0\nddp_sig_1,11.0\nddp_sig_2,12.0\nddp_sig_3,13.0\n",
+        encoding="utf-8",
+    )
+    ckpt = tmp_path / "ddp_sig_pretrain.pt"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    args_dict: dict[str, object] = dict(
+        manifest=train_csv,
+        val_manifest=None,
+        no_probes=True,
+        checkpoint=ckpt,
+        encoder_attention="interleaved",
+        max_wind_mps=None,
+        subaperture_pitch_m=0.24757,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        mask_fraction=0.75,
+        source_dropout=0.15,
+        telemetry_source=[],
+        max_targets=4,
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        epochs=2,
+        max_steps=None,
+        save_every_steps=0,
+        lr=2e-4,
+        weight_decay=0.05,
+        clip_grad=1.0,
+        grad_accum=1,
+        schedule="wsd",
+        warmup_fraction=0.0,
+        cooldown_fraction=0.5,
+        min_lr_ratio=0.1,
+        seed=19,
+        device="cpu",
+        resume=False,
+    )
+    mp.spawn(_ddp_sigusr1_worker, args=(2, port, args_dict), nprocs=2, join=True)
+
+    assert ckpt.is_file()
+    saved = torch.load(ckpt, map_location="cpu", weights_only=True)
+    assert saved["global_step"] == 1
+    assert saved["epoch"] == 0
+    assert saved["window_cursor"] == 1
+
+
+
 
 
