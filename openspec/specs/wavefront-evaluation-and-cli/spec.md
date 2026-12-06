@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines vectorized piston-removed wavefront evaluation metrics, dynamic-length RMSE, noise-decomposition, and modal residual variance benchmarks, attention map diagnostics, src-layout packaging, and subcommand CLI execution.
+Defines vectorized piston-removed wavefront evaluation metrics, dynamic-length RMSE and modal residual variance benchmarks, attention map diagnostics, src-layout packaging, and subcommand CLI execution.
 
 ## Requirements
 

@@ -25,16 +25,18 @@ Research codebase for the PhD project of **Matias Marambio-Jimenez** ([more info
 
 ```text
 dev.py                    # Thin Marimo walkthrough notebook for closed-loop PSFR
+paper_companion/          # Standalone Vite + Vue 3 interactive digital-paper companion
+presentation/             # 60-minute Slidev AO seminar deck & reproducible figure scripts
 src/ultimate_project/
 ├── __init__.py
 ├── __main__.py           # `python -m ultimate_project` entry point
-├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {pretrain, profile}`)
+├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {pretrain, train, eval, profile, probes, render-paper}`)
 ├── optics/               # Subaru pupil, Nyström+QR von Kármán KL modes, Fraunhofer propagation (`propagation.py`)
 ├── data/                 # Two-tuple WebDataset loaders (`loaders.py`) & SPECULA exposure/timestamp readers (`specula.py`)
 ├── models/               # `denseViT5`, `DensePhaseUNet`, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
-├── training/             # Single-frame loop, block-scoped Muon+AdamW, supervised PSFR losses (`psfr_losses.py`), PSFR runners (`psfr_runners.py`)
-├── evaluation/           # Pupil-masked/piston-removed metrics, `rmse` & `klvariance` runners
-└── visualization/        # Training progress plots & ViT attention rollout / Q2S maps
+├── training/             # Single-frame loop, hybrid Muon+2-group AdamW, WSD schedules (`schedules.py`), PSFR losses/runners/telemetry
+├── evaluation/           # Single-frame `rmse`/`klvariance` (`runners.py`) & closed-loop 2,050-query wing/MTF suite (`psfr_eval.py`)
+└── visualization/        # ViT attention rollout, query-sliced probe bundles (`psfr_probes.py`), 7-figure PDF/PNG/MP4 renderer (`digital_paper.py`)
 ```
 
 ## Installation
@@ -45,10 +47,11 @@ Install in editable mode from the repository root (Python `>= 3.11`; `torch.opti
 pip install -e ".[dev]"
 ```
 
-To open or run the interactive Marimo walkthrough notebook [`dev.py`](dev.py), also install the optional notebook extra:
+Optional extras cover the interactive Marimo walkthrough notebook [`dev.py`](dev.py) and local digital-paper `.mp4`/image rendering (`psfr render-paper`):
 
 ```bash
-pip install -e ".[notebook]"
+pip install -e ".[notebook]"   # marimo
+pip install -e ".[paper]"      # pillow, imageio-ffmpeg
 ```
 
 This exposes both `ultimate-project` and `python -m ultimate_project`.
@@ -146,16 +149,39 @@ ultimate-project sobol-sweep \
   --outdir sweeps/unet_lr
 ```
 
-### 4. Closed-Loop Multi-Frame PSFR (`psfr pretrain` & `psfr profile`)
+### 4. Closed-Loop Multi-Frame PSFR (`psfr {pretrain, train, eval, profile, probes, render-paper}`)
 
-MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest:
+MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest (`wsd` schedule, hybrid `Muon + AdamW`, DDP / `--grad-accum`, and `run_id`-disjoint validation):
 
 ```bash
 ultimate-project psfr pretrain train.csv \
+  --val-manifest val.csv \
   --encoder-attention interleaved \
   --subaperture-pitch-m 0.24757 \
+  --frame-chunk 50 \
   --epochs 10 \
   --checkpoint checkpoints/psfr_interleaved.pt
+```
+
+Supervised wide-field PSF and J-band residual phase training (with optional `--pretrained-encoder` transfer and `--branch-from <stem>.stable.pt` optical consistency branching):
+
+```bash
+ultimate-project psfr train train.csv \
+  --val-manifest val.csv \
+  --pretrained-encoder checkpoints/psfr_interleaved.best.pt \
+  --frame-chunk 25 \
+  --epochs 20 \
+  --checkpoint checkpoints/psfr_supervised.pt
+```
+
+Wide-field `2,050`-query J/K wing (`dex`), 2D zone Hellinger, quadrupole ellipticity, radial MTF, and ground-truth Fraunhofer propagation evaluation:
+
+```bash
+ultimate-project psfr eval val.csv \
+  --checkpoint checkpoints/psfr_supervised.best.pt \
+  --train-manifest train.csv \
+  --check-gt-propagation \
+  --output-dir psfr_eval_results/val
 ```
 
 Exposure capacity profiling (`--cpu-smoke`, `--mps-bf16`, or `--cluster-profile` on CUDA):
@@ -164,6 +190,20 @@ Exposure capacity profiling (`--cpu-smoke`, `--mps-bf16`, or `--cluster-profile`
 ultimate-project psfr profile --cpu-smoke --dim 16 --heads 2 --encoder-pairs 1 --phase-depth 1 --psf-depth 1 --steps 1 --consistency
 python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 100
 ```
+
+Cluster-safe (`< 100 MB`, zero-FFmpeg/Node) query-sliced probe bundle export and local 7-figure journal `.pdf`/`.png`/`.mp4` + Vue 3 web companion rendering:
+
+```bash
+ultimate-project psfr probes --demo --output-dir probe_bundle
+ultimate-project psfr render-paper probe_bundle \
+  --output-dir paper_output/figures \
+  --companion-dir paper_companion/public/bundle
+```
+
+## Companion Web App & Seminar Deck
+
+- **Digital-Paper Web Companion ([`paper_companion/`](paper_companion))**: Standalone Vite + Vue 3 interactive article consuming `paper_companion/public/bundle` (`cd paper_companion && npm install && npm run dev`).
+- **AO Team Seminar ([`presentation/`](presentation/README.md))**: 60-minute Slidev deck and reproducible 300 DPI figure scripts (`cd presentation && npm install && npm run dev`).
 
 ## Running Tests
 

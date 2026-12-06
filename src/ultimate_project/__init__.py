@@ -1,4 +1,4 @@
-"""Single-frame Shack-Hartmann wavefront sensor reconstruction and evaluation."""
+"""Shack-Hartmann wavefront sensor reconstruction and closed-loop multi-frame PSF reconstruction."""
 
 from __future__ import annotations
 

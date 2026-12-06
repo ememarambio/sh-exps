@@ -7,14 +7,21 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+.venv/
 
-# OS / editor artifacts
+# OS / editor / agent artifacts
 .DS_Store
 .vscode/
+.agents/
 
 # Notebooks & local datasets / outputs
 *.ipynb
+__marimo__/
 32x32_shwfs/
+output/
+docs/cfca-cluster.md
+docs/exposure-notebook-audit.md
+docs/marimo-editor-recovery.md
 checkpoints/
 test_results/
 *.history.jsonl

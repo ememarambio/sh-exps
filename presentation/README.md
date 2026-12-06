@@ -17,9 +17,7 @@ presentation/
 
 ## Skill Stack
 
-This presentation is designed for agentic generation using:
-- Project-local skill: `../.agents/skills/psfr-presentation/SKILL.md`
-- Global Stack B skills: `scientific-visualization`, `canvas-design`, and `slidev`
+This presentation is designed for agentic generation using the `scientific-visualization`, `canvas-design`, and `slidev` skills.
 
 ## Workflow
 

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ultimate_project"
 version = "0.1.0"
-description = "Single-frame Shack-Hartmann wavefront sensor reconstruction and evaluation"
+description = "Shack-Hartmann wavefront sensor reconstruction and closed-loop multi-frame PSF reconstruction"
 requires-python = ">=3.11"
 dependencies = [
     "torch",
