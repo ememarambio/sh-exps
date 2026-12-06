@@ -14,10 +14,17 @@ import torch
 import torch.distributed as dist
 
 from ultimate_project.data.specula import (
+    ExposureLike,
     batch_tensor,
+    coerce_exposure_ref,
     exposure_bands_nm,
+    exposure_field_catalog,
     exposure_frames,
+    exposure_meta,
+    exposure_psf_stamps,
+    exposure_pupil,
     exposure_readings,
+    exposure_residual_phase,
     exposure_run_id,
     read_supervised_exposures,
     streaming_mean_psf_baseline,
@@ -27,8 +34,8 @@ from ultimate_project.models import (
     PSFReconstructionTransformer,
     TelemetryAdapter,
 )
+from ultimate_project.optics import SUBARU_DIAMETER_M
 from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
-from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
 from ultimate_project.training.distributed import (
     cleanup_distributed,
     is_main_process,
@@ -270,7 +277,7 @@ def analytical_pixel_scale_mas(
 
 
 def resolve_exposure_pixel_scales_mas(
-    directory: Path | str,
+    directory: ExposureLike,
     bands_nm: tuple[float, float] = (1250.0, 2200.0),
     *,
     pupil_diameter_px: int = 256,
@@ -278,11 +285,10 @@ def resolve_exposure_pixel_scales_mas(
     diameter_m: float = SUBARU_DIAMETER_M,
 ) -> tuple[float, float]:
     """Read ``(j_mas, k_mas)`` from ``meta.json['pixel_scale_mas']`` with ``0.5 * lambda / D`` fallback."""
-    exp_dir = Path(directory)
-    meta_path = exp_dir / "meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        raw = meta.get("pixel_scale_mas") if isinstance(meta, dict) else None
+    ref = coerce_exposure_ref(directory)
+    meta = exposure_meta(ref)
+    if meta:
+        raw = meta.get("pixel_scale_mas")
         if raw is not None:
             if isinstance(raw, Mapping):
                 lowered = {str(k).lower(): v for k, v in raw.items()}
@@ -291,13 +297,13 @@ def resolve_exposure_pixel_scales_mas(
                 elif "psf_j" in lowered and "psf_k" in lowered:
                     pair = (lowered["psf_j"], lowered["psf_k"])
                 else:
-                    raise ValueError(f"Expected J and K keys in meta.json pixel_scale_mas in {exp_dir}")
+                    raise ValueError(f"Expected J and K keys in meta.json pixel_scale_mas in {ref}")
             elif isinstance(raw, (list, tuple)) and len(raw) == 2:
                 pair = (raw[0], raw[1])
             else:
-                raise ValueError(f"Unsupported meta.json pixel_scale_mas={raw!r} in {exp_dir}")
+                raise ValueError(f"Unsupported meta.json pixel_scale_mas={raw!r} in {ref}")
             if any(isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0.0 for v in pair):
-                raise ValueError(f"Nonpositive or invalid pixel_scale_mas={raw!r} in {exp_dir}")
+                raise ValueError(f"Nonpositive or invalid pixel_scale_mas={raw!r} in {ref}")
             return (float(pair[0]), float(pair[1]))
 
     return (
@@ -895,63 +901,52 @@ def _atomic_write_npz(arrays: Mapping[str, np.ndarray], path: Path) -> None:
 
 
 def _load_eval_stamps_and_phase(
-    exp_dir: Path,
+    exp_dir: ExposureLike,
     pupil_np: np.ndarray,
     *,
     flux_atol: float = 1e-4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
     """Load and validate pupil, residual_phase, field catalog, and step-mean [N_fields, 2, S, S] stamps."""
-    if not np.array_equal(np.load(exp_dir / "pupil.npy"), pupil_np):
-        raise ValueError(f"The registered pupil differs in {exp_dir}")
+    ref = coerce_exposure_ref(exp_dir)
+    loaded_p = calibrated_amplitude(exposure_pupil(ref)).numpy()
+    if loaded_p.shape != pupil_np.shape or not np.allclose(loaded_p, pupil_np, rtol=0.0, atol=1e-7):
+        raise ValueError(f"The registered pupil differs in {ref}")
 
-    phase = np.array(np.load(exp_dir / "residual_phase.npy", mmap_mode="r"), dtype=np.float32, copy=True)
+    phase = exposure_residual_phase(ref, dtype=np.float32)
     if phase.ndim != 3 or len(phase) < 1 or phase.shape[1:] != pupil_np.shape:
-        raise ValueError(f"Expected [T, {pupil_np.shape[0]}, {pupil_np.shape[1]}] residual_phase in {exp_dir}")
+        raise ValueError(f"Expected [T, {pupil_np.shape[0]}, {pupil_np.shape[1]}] residual_phase in {ref}")
     n_frames = int(len(phase))
-    meta_path = exp_dir / "meta.json"
-    if meta_path.exists():
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if not isinstance(meta, dict):
-            raise ValueError(f"Expected JSON object in {meta_path}")
-        if "n_frames" in meta and meta["n_frames"] is not None and int(meta["n_frames"]) != n_frames:
-            raise ValueError(f"meta.json n_frames={meta['n_frames']} disagrees with {n_frames} in {exp_dir}")
+    meta = exposure_meta(ref)
+    if meta:
+        if "n_frames" in meta and meta["n_frames"] is not None and int(meta["n_frames"]) != n_frames:  # type: ignore[arg-type]
+            raise ValueError(f"meta.json n_frames={meta['n_frames']} disagrees with {n_frames} in {ref}")
         if "phase_wavelength_nm" in meta and meta["phase_wavelength_nm"] is not None:
             wl = meta["phase_wavelength_nm"]
-            if isinstance(wl, bool) or not math.isclose(float(wl), 1250.0, rel_tol=0.0, abs_tol=1e-3):
-                raise ValueError(f"Expected residual_phase at 1250 nm in {exp_dir}, got {wl!r}")
+            if isinstance(wl, bool) or not math.isclose(float(wl), 1250.0, rel_tol=0.0, abs_tol=1e-3):  # type: ignore[arg-type]
+                raise ValueError(f"Expected residual_phase at 1250 nm in {ref}, got {wl!r}")
         if "phase_unit" in meta and meta["phase_unit"] is not None and meta["phase_unit"] != "rad":
-            raise ValueError(f"Expected residual_phase in 'rad' in {exp_dir}, got {meta['phase_unit']!r}")
+            raise ValueError(f"Expected residual_phase in 'rad' in {ref}, got {meta['phase_unit']!r}")
 
-    field_ids = np.load(exp_dir / "field_ids.npy")
-    field_xy = np.load(exp_dir / "field_xy_arcsec.npy")
-    if field_ids.ndim != 1 or len(field_ids) < 1 or len(np.unique(field_ids)) != len(field_ids):
-        raise ValueError(f"Invalid field_ids in {exp_dir}")
+    field_ids, field_xy = exposure_field_catalog(ref)
     on_axis_rows = np.flatnonzero(field_ids == -1)
-    if len(on_axis_rows) != 1:
-        raise ValueError(f"Expected exactly one field_id == -1 in {exp_dir}")
-    if field_xy.shape != (len(field_ids), 2) or not np.isfinite(field_xy).all():
-        raise ValueError(f"Invalid field_xy_arcsec in {exp_dir}")
-    if not np.allclose(field_xy[int(on_axis_rows[0])], 0.0, rtol=0.0, atol=1e-6):
-        raise ValueError(f"On-axis field must lie within 1e-6 arcsec of (0, 0) in {exp_dir}")
 
-    psf_j_mmap = np.load(exp_dir / "psf_j.npy", mmap_mode="r")
-    psf_k_mmap = np.load(exp_dir / "psf_k.npy", mmap_mode="r")
+    psf_j_raw, psf_k_raw = exposure_psf_stamps(ref, dtype=np.float64)
     if (
-        psf_j_mmap.ndim != 3
-        or psf_k_mmap.shape != psf_j_mmap.shape
-        or psf_j_mmap.shape[0] != len(field_ids)
-        or psf_j_mmap.shape[1] != psf_j_mmap.shape[2]
-        or psf_j_mmap.shape[1] < 2
+        psf_j_raw.ndim != 3
+        or psf_k_raw.shape != psf_j_raw.shape
+        or psf_j_raw.shape[0] != len(field_ids)
+        or psf_j_raw.shape[1] != psf_j_raw.shape[2]
+        or psf_j_raw.shape[1] < 2
     ):
-        raise ValueError(f"Invalid psf_j.npy / psf_k.npy shapes in {exp_dir}")
+        raise ValueError(f"Invalid psf_j.npy / psf_k.npy shapes in {ref}")
 
     j_norm = normalize_psf_stamps(
-        torch.from_numpy(np.array(psf_j_mmap, dtype=np.float64, copy=True)),
+        torch.from_numpy(psf_j_raw),
         n_frames=n_frames,
         flux_atol=flux_atol,
     ).numpy()
     k_norm = normalize_psf_stamps(
-        torch.from_numpy(np.array(psf_k_mmap, dtype=np.float64, copy=True)),
+        torch.from_numpy(psf_k_raw),
         n_frames=n_frames,
         flux_atol=flux_atol,
     ).numpy()
@@ -1003,7 +998,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     train_manifest_path = Path(train_manifest_arg) if train_manifest_arg is not None else None
 
     eval_records = read_supervised_exposures(manifest_path, reject_long_psf=(checkpoint_path is not None))
-    pupil_np = calibrated_amplitude(np.load(eval_records[0] / "pupil.npy")).numpy()
+    pupil_np = calibrated_amplitude(exposure_pupil(eval_records[0])).numpy()
 
     baseline_stamps: np.ndarray | None = None
     baseline_field_ids: np.ndarray | None = None
@@ -1011,11 +1006,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     if train_manifest_path is not None:
         train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
         for tr_dir in train_records:
-            if not np.array_equal(np.load(tr_dir / "pupil.npy"), pupil_np):
+            tr_p = calibrated_amplitude(exposure_pupil(tr_dir)).numpy()
+            if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
                 raise ValueError(f"Training baseline pupil in {tr_dir} differs from evaluation pupil")
         baseline_stamps = streaming_mean_psf_baseline(train_records)
-        baseline_field_ids = np.load(train_records[0] / "field_ids.npy")
-        baseline_field_xy = np.load(train_records[0] / "field_xy_arcsec.npy")
+        baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
 
     distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
@@ -1056,11 +1051,10 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         else:
             # Infer stamp & fft_size from exposure metadata; never read meta['grid_size'] as patch_grid
             # because SPECULA meta['grid_size'] is the science-field PSF grid, not the SHWFS subaperture grid!
-            meta0_path = eval_records[0] / "meta.json"
-            meta0 = json.loads(meta0_path.read_text(encoding="utf-8")) if meta0_path.exists() else {}
-            psf0_shape = np.load(eval_records[0] / "psf_j.npy", mmap_mode="r").shape
-            stamp_side = int(meta0.get("stamp_size", psf0_shape[1]))
-            fft_side = int(meta0.get("full_psf_size", max(512, pupil_np.shape[0] * 2)))
+            meta0 = exposure_meta(eval_records[0])
+            psf0_j, _ = exposure_psf_stamps(eval_records[0], indices=slice(0, 1), dtype=np.float32)
+            stamp_side = int(meta0.get("stamp_size", psf0_j.shape[1]))  # type: ignore[arg-type]
+            fft_side = int(meta0.get("full_psf_size", max(512, pupil_np.shape[0] * 2)))  # type: ignore[arg-type]
             grid_subap = patch_grid_arg
             frame_side = 7 * grid_subap
             cfg = ExposureConfig(
@@ -1106,7 +1100,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     np.array([j_mas, k_mas], dtype=np.float64)[None, :],
                     (n_fields, 2),
                 ).reshape(-1)
-                run_id = exposure_run_id(exp_dir) or exp_dir.name
+                exp_ref = coerce_exposure_ref(exp_dir)
+                run_id = exposure_run_id(exp_ref) or exp_ref.name
 
                 item: dict[str, Any] = {
                     "exp_idx": exp_idx,
@@ -1158,7 +1153,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     phase_pred_np = phase_pred_t[0].cpu().numpy()
 
                     if save_predictions:
-                        pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_dir.name}.npz"
+                        pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_ref.safe_name}.npz"
                         _atomic_write_npz(
                             {
                                 "psf_j": psf_pred_np[:, 0].astype(np.float32),

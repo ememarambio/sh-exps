@@ -14,8 +14,10 @@ import torch
 import torch.nn.functional as F
 
 from ultimate_project.data.specula import (
+    ExposureLike,
     batch_tensor,
     exposure_bands_nm,
+    exposure_field_catalog,
     exposure_frames,
     exposure_phase_and_psf_queries,
     exposure_readings,
@@ -266,7 +268,7 @@ def _atomic_save_probe_npz(probes_dir: Path, step_idx: int, payload: Mapping[str
 
 
 def _load_exposure_inputs(
-    path: Path,
+    path: ExposureLike,
     pupil: np.ndarray,
     names: list[str],
     modes: int,
@@ -294,7 +296,7 @@ def _load_exposure_inputs(
 @torch.no_grad()
 def _capture_supervised_probe(
     base_model: PSFReconstructionTransformer,
-    probe_dir: Path,
+    probe_dir: ExposureLike,
     pupil: np.ndarray,
     names: list[str],
     modes: int,
@@ -324,8 +326,7 @@ def _capture_supervised_probe(
             )
             if command_mode == "zero":
                 commands = torch.zeros_like(commands)
-            field_ids = np.load(probe_dir / "field_ids.npy")
-            field_xy = np.load(probe_dir / "field_xy_arcsec.npy")
+            field_ids, field_xy = exposure_field_catalog(probe_dir)
             n_panel = min(16, len(field_ids))
             target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
                 probe_dir,
@@ -438,7 +439,7 @@ def _capture_supervised_probe(
 @torch.no_grad()
 def _capture_pretrain_probe(
     base_trainer: TubeMaskPretrainer,
-    probe_dir: Path,
+    probe_dir: ExposureLike,
     probe_wind: float,
     pupil: np.ndarray,
     names: list[str],

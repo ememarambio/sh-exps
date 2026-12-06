@@ -31,3 +31,4 @@ paper_output/
 paper_companion/node_modules/
 paper_companion/dist/
 paper_companion/public/bundle/
+slurm/

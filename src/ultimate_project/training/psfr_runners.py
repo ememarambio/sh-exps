@@ -19,7 +19,12 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from ultimate_project.data.specula import (
+    ExposureLike,
+    coerce_exposure_ref,
+    exposure_field_catalog,
+    exposure_meta,
     exposure_phase_and_psf_queries,
+    exposure_pupil,
     read_exposures,
     read_supervised_exposures,
     select_stratified_field_indices,
@@ -278,29 +283,33 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
         raise ValueError("Checkpoint already exists. Choose a new path or use --resume.")
 
     records = read_exposures(manifest_path, args.max_wind_mps)
-    val_records: list[tuple[Path, float]] | None = None
+    val_records: list[tuple[ExposureLike, float]] | None = None
     if val_manifest_arg is not None:
         val_records = read_exposures(Path(val_manifest_arg), args.max_wind_mps)
         validate_disjoint_exposure_splits(records, val_records)
 
-    pupil = np.load(records[0][0] / "pupil.npy")
-    probe_pretrain_target: tuple[Path, float] | None = None
+    pupil = exposure_pupil(records[0][0])
+    probe_pretrain_target: tuple[ExposureLike, float] | None = None
     if not no_probes:
         if probe_exposure_arg is not None:
-            p_dir = Path(probe_exposure_arg).resolve()
-            if not np.array_equal(np.load(p_dir / "pupil.npy"), pupil):
-                raise ValueError(f"Probe exposure pupil in {p_dir} differs from training manifest pupil")
-            meta_p_path = p_dir / "meta.json"
-            meta_p = json.loads(meta_p_path.read_text(encoding="utf-8")) if meta_p_path.exists() else {}
-            raw_p_wind = meta_p.get("max_wind_mps") if isinstance(meta_p, dict) else None
+            p_ref = coerce_exposure_ref(probe_exposure_arg)
+            p_pupil = exposure_pupil(p_ref)
+            if p_pupil.shape != pupil.shape or not np.allclose(p_pupil, pupil, rtol=0.0, atol=1e-7):
+                raise ValueError(f"Probe exposure pupil in {p_ref} differs from training manifest pupil")
+            meta_p = exposure_meta(p_ref)
+            if meta_p.get("sample_kind") == "long_psf":
+                raise ValueError(f"Probe exposure {p_ref} has sample_kind='long_psf'")
+            raw_p_wind = meta_p.get("max_wind_mps")
+            if raw_p_wind is None:
+                raw_p_wind = p_ref.max_wind_mps
             if raw_p_wind is None:
                 raw_p_wind = getattr(args, "max_wind_mps", None)
             if raw_p_wind is None:
                 raw_p_wind = records[0][1]
-            p_wind = float(raw_p_wind)
+            p_wind = float(raw_p_wind)  # type: ignore[arg-type]
             if not math.isfinite(p_wind) or p_wind < 0.0:
-                raise ValueError(f"Invalid max_wind_mps={raw_p_wind!r} for probe exposure {p_dir}")
-            probe_pretrain_target = (p_dir, p_wind)
+                raise ValueError(f"Invalid max_wind_mps={raw_p_wind!r} for probe exposure {p_ref}")
+            probe_pretrain_target = (p_ref, p_wind)
         elif val_records is not None:
             probe_pretrain_target = val_records[0]
     distributed, rank, local_rank, world_size, device = setup_distributed(args.device)
@@ -1027,36 +1036,29 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     val_manifest_arg = getattr(args, "val_manifest", None)
     probe_exposure_arg = getattr(args, "probe_exposure", None)
     no_probes = bool(getattr(args, "no_probes", False))
-    val_records: list[Path] | None = None
+    val_records: list[ExposureLike] | None = None
     if val_manifest_arg is not None:
         val_records = read_supervised_exposures(Path(val_manifest_arg), reject_long_psf=True)
         validate_disjoint_exposure_splits(records, val_records)
 
-    pupil = np.load(records[0] / "pupil.npy")
+    pupil = exposure_pupil(records[0])
     if val_records is not None:
-        select_stratified_field_indices(
-            np.load(val_records[0] / "field_ids.npy"),
-            np.load(val_records[0] / "field_xy_arcsec.npy"),
-            val_queries,
-        )
+        v_ids, v_xy = exposure_field_catalog(val_records[0])
+        select_stratified_field_indices(v_ids, v_xy, val_queries)
 
-    probe_supervised_dir: Path | None = None
+    probe_supervised_dir: ExposureLike | None = None
     if not no_probes:
         if probe_exposure_arg is not None:
-            p_dir = Path(probe_exposure_arg).resolve()
-            meta_p_path = p_dir / "meta.json"
-            if meta_p_path.exists():
-                meta_p = json.loads(meta_p_path.read_text(encoding="utf-8"))
-                if isinstance(meta_p, dict) and meta_p.get("sample_kind") == "long_psf":
-                    raise ValueError(f"Probe exposure {p_dir} has sample_kind='long_psf'")
-            if not np.array_equal(np.load(p_dir / "pupil.npy"), pupil):
-                raise ValueError(f"Probe exposure pupil in {p_dir} differs from training manifest pupil")
-            select_stratified_field_indices(
-                np.load(p_dir / "field_ids.npy"),
-                np.load(p_dir / "field_xy_arcsec.npy"),
-                1,
-            )
-            probe_supervised_dir = p_dir
+            p_ref = coerce_exposure_ref(probe_exposure_arg)
+            meta_p = exposure_meta(p_ref)
+            if meta_p.get("sample_kind") == "long_psf":
+                raise ValueError(f"Probe exposure {p_ref} has sample_kind='long_psf'")
+            p_pupil = exposure_pupil(p_ref)
+            if p_pupil.shape != pupil.shape or not np.allclose(p_pupil, pupil, rtol=0.0, atol=1e-7):
+                raise ValueError(f"Probe exposure pupil in {p_ref} differs from training manifest pupil")
+            p_ids, p_xy = exposure_field_catalog(p_ref)
+            select_stratified_field_indices(p_ids, p_xy, 1)
+            probe_supervised_dir = p_ref
         elif val_records is not None:
             probe_supervised_dir = val_records[0]
 

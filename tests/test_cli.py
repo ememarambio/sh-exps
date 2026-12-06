@@ -997,3 +997,75 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
         assert proc_bin.returncode == 0, proc_bin.stderr
         assert "eval" in proc_bin.stdout
         assert "psfr" in proc_bin.stdout
+
+
+def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    gitignore_lines = {
+        line.strip()
+        for line in (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    }
+    assert "slurm/" in gitignore_lines
+
+    env = os.environ.copy()
+    src_str = str(repo_root / "src")
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing_pp}" if existing_pp else src_str
+    env["MPLCONFIGDIR"] = str(tmp_path / "mpl")
+
+    demo_bundle = tmp_path / "isolated_demo_bundle"
+    script = f"""
+import sys
+blocked = (
+    "webdataset",
+    "poppy",
+    "tensorboard",
+    "torch.utils.tensorboard",
+    "marimo",
+    "imageio_ffmpeg",
+)
+for name in blocked:
+    sys.modules[name] = None
+
+import ultimate_project
+from ultimate_project.optics import SUBARU_DIAMETER_M
+from ultimate_project.cli import main, parse_args
+import ultimate_project.data.specula
+import ultimate_project.evaluation.psfr_eval
+import ultimate_project.training.psfr_runners
+import ultimate_project.visualization.psfr_probes
+import ultimate_project.visualization.digital_paper
+
+assert abs(SUBARU_DIAMETER_M - 7.92223) < 1e-9
+assert "ultimate_project.data.loaders" not in sys.modules
+assert "ultimate_project.training.trainer" not in sys.modules
+assert "ultimate_project.training.lr_search" not in sys.modules
+assert "ultimate_project.evaluation.runners" not in sys.modules
+
+assert main(["psfr", "profile", "--cpu-smoke", "--dim", "16", "--heads", "2", "--encoder-pairs", "1", "--steps", "1"]) == 0
+assert main([
+    "psfr",
+    "probes",
+    "--demo",
+    "--insets-path",
+    {str(tmp_path / "nonexistent_insets.npz")!r},
+    "--max-stack-windows",
+    "2",
+    "--output-dir",
+    {str(demo_bundle)!r},
+]) == 0
+
+for name in blocked:
+    assert sys.modules.get(name) is None
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
+    assert (demo_bundle / "bundle_manifest.json").is_file()
+

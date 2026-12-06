@@ -10,25 +10,15 @@ from typing import Sequence
 import torch
 from tqdm.auto import tqdm
 
-from ultimate_project.evaluation.psfr_eval import run_psfr_eval
-from ultimate_project.evaluation.runners import EVAL_MODES, run_evaluation
-from ultimate_project.models import ExposureConfig, MODEL_CHOICES, build_model
-from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, load_or_generate_pupil
-from ultimate_project.training.checkpoints import load_checkpoint
-from ultimate_project.training.distributed import resolve_device
-from ultimate_project.training.lr_search import run_lr_range_test, run_sobol_sweep
+from ultimate_project.models.psfr import ExposureConfig
+from ultimate_project.optics import SUBARU_DIAMETER_M
 from ultimate_project.training.psfr_losses import PSF_SHAPE_LOSS_CHOICES
-from ultimate_project.training.psfr_runners import (
-    COMMAND_MODE_CHOICES,
-    run_psfr_pretrain,
-    run_psfr_profile,
-    run_psfr_train,
-)
 from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_psfr_schedule
-from ultimate_project.training.trainer import run_training
-from ultimate_project.visualization.digital_paper import run_psfr_render_paper
-from ultimate_project.visualization.psfr_probes import run_psfr_probes
 
+MODEL_CHOICES = ("vit", "unet")
+EVAL_MODES = ("rmse", "klvariance")
+COMMAND_MODE_CHOICES = ("real", "zero")
+PSFR_OBJECTIVE_CHOICES = ("supervised", "pretrain")
 NSUBAP_CHOICES = (8, 16, 20, 32)
 PRECISION_CHOICES = ("fp32", "fp16", "bf16")
 
@@ -261,6 +251,46 @@ def _configure_sobol_sweep_parser(parser: argparse.ArgumentParser) -> None:
 
 def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     psfr_sub = parser.add_subparsers(dest="psfr_command", required=True)
+
+    psfr_index = psfr_sub.add_parser(
+        "index",
+        help="Scan sharded SPECULA .tar observation trees without untarring and emit 80/10/10 splits + offsets.",
+    )
+    psfr_index.add_argument(
+        "observations_root",
+        type=Path,
+        help="Root directory containing completed SPECULA observation trees (DATASET_COMPLETE).",
+    )
+    psfr_index.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("specula_index"),
+        help="Directory to write train.csv, val.csv, test.csv, and obs_stats_and_offsets.npz (default: specula_index).",
+    )
+    psfr_index.add_argument(
+        "--seed",
+        type=int,
+        default=20261206,
+        help="Deterministic seed for stratified 80/10/10 observation splitting (default: 20261206).",
+    )
+    psfr_index.add_argument(
+        "--cadence-s",
+        type=float,
+        default=0.002,
+        help="Expected detector/command frame cadence in seconds (default: 0.002).",
+    )
+    psfr_index.add_argument(
+        "--command-delay-steps",
+        type=int,
+        default=1,
+        help="Expected applied DM command lag relative to SHWFS timestamps in steps (default: 1).",
+    )
+    psfr_index.add_argument(
+        "--modes",
+        type=int,
+        default=None,
+        help="Optional expected DM mode count override (inferred from dataset when omitted).",
+    )
 
     pretrain = psfr_sub.add_parser(
         "pretrain",
@@ -866,7 +896,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if args.command == "psfr" and args.psfr_command == "pretrain":
+    if args.command == "psfr" and args.psfr_command == "index":
+        if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
+            parser.error("--cadence-s must be positive")
+        if args.command_delay_steps < 0:
+            parser.error("--command-delay-steps must be nonnegative")
+        if args.modes is not None and args.modes < 1:
+            parser.error("--modes must be positive")
+    elif args.command == "psfr" and args.psfr_command == "pretrain":
         if args.epochs < 1 or args.max_targets < 1:
             parser.error("epochs and max-targets must be positive")
         if args.command_delay_steps < 0:
@@ -1065,6 +1102,12 @@ def _has_custom_arch_overrides(args: argparse.Namespace) -> bool:
 
 
 def _run_eval_cli(args: argparse.Namespace) -> dict:
+    from ultimate_project.evaluation.runners import run_evaluation
+    from ultimate_project.models import build_model
+    from ultimate_project.optics.pupil import load_or_generate_pupil
+    from ultimate_project.training.checkpoints import load_checkpoint
+    from ultimate_project.training.distributed import resolve_device
+
     model = None
     pupil = None
     if _has_custom_arch_overrides(args):
@@ -1124,34 +1167,67 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
 
     if args.command == "train":
+        from ultimate_project.training.trainer import run_training
+
         run_training(args)
         return 0
     if args.command == "eval":
         _run_eval_cli(args)
         return 0
     if args.command == "lr-range":
+        from ultimate_project.training.lr_search import run_lr_range_test
+
         run_lr_range_test(args)
         return 0
     if args.command == "sobol-sweep":
+        from ultimate_project.training.lr_search import run_sobol_sweep
+
         run_sobol_sweep(args)
         return 0
     if args.command == "psfr":
+        if args.psfr_command == "index":
+            from ultimate_project.data.specula import run_psfr_index
+
+            run_psfr_index(args)
+            return 0
         if args.psfr_command == "pretrain":
+            from ultimate_project.training.psfr_runners import run_psfr_pretrain
+
             run_psfr_pretrain(args)
             return 0
         if args.psfr_command == "train":
+            from ultimate_project.training.psfr_runners import run_psfr_train
+
             run_psfr_train(args)
             return 0
         if args.psfr_command == "eval":
+            from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+
             run_psfr_eval(args)
             return 0
         if args.psfr_command == "profile":
+            from ultimate_project.training.psfr_runners import run_psfr_profile
+
             run_psfr_profile(args)
             return 0
+        if args.psfr_command == "lr-range":
+            from ultimate_project.training.psfr_sweep import run_psfr_lr_range
+
+            run_psfr_lr_range(args)
+            return 0
+        if args.psfr_command == "sobol-sweep":
+            from ultimate_project.training.psfr_sweep import run_psfr_sobol_sweep
+
+            run_psfr_sobol_sweep(args)
+            return 0
         if args.psfr_command == "probes":
+            from ultimate_project.visualization.psfr_probes import run_psfr_probes
+
             run_psfr_probes(args)
             return 0
         if args.psfr_command == "render-paper":
+            from ultimate_project.visualization.digital_paper import run_psfr_render_paper
+
             run_psfr_render_paper(args)
             return 0
         raise ValueError(f"Unknown psfr subcommand: {args.psfr_command!r}")

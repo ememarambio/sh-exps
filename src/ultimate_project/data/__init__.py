@@ -1,58 +1,61 @@
 """WebDataset transforms, statistics, loader builders, and SPECULA readers."""
 
-from ultimate_project.data.loaders import (
-    build_epoch_train_loader,
-    build_test_loader,
-    build_train_loader,
-    build_val_loader,
-)
-from ultimate_project.data.specula import (
-    batch_tensor,
-    exposure_bands_nm,
-    exposure_frames,
-    exposure_phase_and_psf_queries,
-    exposure_readings,
-    exposure_run_id,
-    read_exposures,
-    read_supervised_exposures,
-    sample_training_field_indices,
-    select_stratified_field_indices,
-    streaming_mean_psf_baseline,
-    training_phase_rms,
-    training_scales,
-    validate_command_timestamps,
-    validate_disjoint_exposure_splits,
-)
-from ultimate_project.data.stats import WAVELENGTH_UM, DatasetStats
-from ultimate_project.data.transforms import (
-    PhaseRadToMicrons,
-    StandardizeFrame,
-    TupleTransform,
-)
+from __future__ import annotations
 
-__all__ = [
-    "DatasetStats",
-    "PhaseRadToMicrons",
-    "StandardizeFrame",
-    "TupleTransform",
-    "WAVELENGTH_UM",
-    "batch_tensor",
-    "build_epoch_train_loader",
-    "build_test_loader",
-    "build_train_loader",
-    "build_val_loader",
-    "exposure_bands_nm",
-    "exposure_frames",
-    "exposure_phase_and_psf_queries",
-    "exposure_readings",
-    "exposure_run_id",
-    "read_exposures",
-    "read_supervised_exposures",
-    "sample_training_field_indices",
-    "select_stratified_field_indices",
-    "streaming_mean_psf_baseline",
-    "training_phase_rms",
-    "training_scales",
-    "validate_command_timestamps",
-    "validate_disjoint_exposure_splits",
-]
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, str] = {
+    "DatasetStats": "ultimate_project.data.stats",
+    "ExposureSampleRef": "ultimate_project.data.specula",
+    "PhaseRadToMicrons": "ultimate_project.data.transforms",
+    "StandardizeFrame": "ultimate_project.data.transforms",
+    "TarArraySlice": "ultimate_project.data.specula",
+    "TupleTransform": "ultimate_project.data.transforms",
+    "WAVELENGTH_UM": "ultimate_project.data.stats",
+    "batch_tensor": "ultimate_project.data.specula",
+    "build_epoch_train_loader": "ultimate_project.data.loaders",
+    "build_test_loader": "ultimate_project.data.loaders",
+    "build_train_loader": "ultimate_project.data.loaders",
+    "build_val_loader": "ultimate_project.data.loaders",
+    "coerce_exposure_ref": "ultimate_project.data.specula",
+    "exposure_bands_nm": "ultimate_project.data.specula",
+    "exposure_campaign": "ultimate_project.data.specula",
+    "exposure_controller_commands": "ultimate_project.data.specula",
+    "exposure_field_catalog": "ultimate_project.data.specula",
+    "exposure_frames": "ultimate_project.data.specula",
+    "exposure_meta": "ultimate_project.data.specula",
+    "exposure_phase_and_psf_queries": "ultimate_project.data.specula",
+    "exposure_psf_stamps": "ultimate_project.data.specula",
+    "exposure_pupil": "ultimate_project.data.specula",
+    "exposure_readings": "ultimate_project.data.specula",
+    "exposure_residual_phase": "ultimate_project.data.specula",
+    "exposure_run_id": "ultimate_project.data.specula",
+    "exposure_window_sort_key": "ultimate_project.data.specula",
+    "read_exposures": "ultimate_project.data.specula",
+    "read_supervised_exposures": "ultimate_project.data.specula",
+    "run_psfr_index": "ultimate_project.data.specula",
+    "sample_training_field_indices": "ultimate_project.data.specula",
+    "select_stratified_field_indices": "ultimate_project.data.specula",
+    "streaming_mean_psf_baseline": "ultimate_project.data.specula",
+    "training_phase_rms": "ultimate_project.data.specula",
+    "training_scales": "ultimate_project.data.specula",
+    "validate_command_timestamps": "ultimate_project.data.specula",
+    "validate_disjoint_exposure_splits": "ultimate_project.data.specula",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(module_name)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

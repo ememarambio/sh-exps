@@ -30,7 +30,7 @@ presentation/             # 60-minute Slidev AO seminar deck & reproducible figu
 src/ultimate_project/
 ├── __init__.py
 ├── __main__.py           # `python -m ultimate_project` entry point
-├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {pretrain, train, eval, profile, probes, render-paper}`)
+├── cli.py                # Subcommand CLI (`train`, `eval`, `lr-range`, `sobol-sweep`, `psfr {index, pretrain, train, eval, profile, lr-range, sobol-sweep, probes, render-paper}`)
 ├── optics/               # Subaru pupil, Nyström+QR von Kármán KL modes, Fraunhofer propagation (`propagation.py`)
 ├── data/                 # Two-tuple WebDataset loaders (`loaders.py`) & SPECULA exposure/timestamp readers (`specula.py`)
 ├── models/               # `denseViT5`, `DensePhaseUNet`, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
@@ -149,7 +149,14 @@ ultimate-project sobol-sweep \
   --outdir sweeps/unet_lr
 ```
 
-### 4. Closed-Loop Multi-Frame PSFR (`psfr {pretrain, train, eval, profile, probes, render-paper}`)
+### 4. Closed-Loop Multi-Frame PSFR (`psfr {index, pretrain, train, eval, profile, probes, render-paper}`)
+
+Zero-untar indexing of sharded SPECULA `.tar` observation trees into stratified `80/10/10` `train.csv`, `val.csv`, `test.csv` manifests plus `obs_stats_and_offsets.npz` byte offsets and per-observation `float64` normalization statistics:
+
+```bash
+ultimate-project psfr index "/cfca-work/${USER}/specula-psfr/observations" \
+  --output-dir manifests/specula_600obs
+```
 
 MultiMAE frozen-flow wind-tube pretraining on a SPECULA exposure CSV manifest (`wsd` schedule, hybrid `Muon + AdamW`, DDP / `--grad-accum`, and `run_id`-disjoint validation):
 

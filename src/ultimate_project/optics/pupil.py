@@ -5,9 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Union
 
-import astropy.units as u
 import numpy as np
-import poppy
 import torch
 
 SUBARU_DIAMETER_M = 7.92223
@@ -41,6 +39,9 @@ def generate_subaru_pupil(
     """Generate the analytic Subaru AO188+IRCS pupil amplitude map via poppy."""
     if npix <= 0:
         raise ValueError(f"npix must be positive, got {npix}.")
+
+    import astropy.units as u
+    import poppy
 
     ap = poppy.CircularAperture(radius=(SUBARU_DIAMETER_M / 2.0) * u.m)
     sec = poppy.AsymmetricSecondaryObscuration(

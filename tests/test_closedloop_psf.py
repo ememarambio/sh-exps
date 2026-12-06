@@ -4879,3 +4879,640 @@ def test_history_jsonl_and_wsd_probes_monotonicity_resume_and_branch(tmp_path: P
     assert 2 in branch_probe_steps and 5 in branch_probe_steps
 
 
+def _npy_bytes_versioned(arr: "np.ndarray", *, version: tuple[int, int] = (1, 0), fortran: bool = False) -> bytes:
+    import io
+    import numpy as np
+    import numpy.lib.format as npfmt
+
+    buf = io.BytesIO()
+    data = np.asfortranarray(arr) if fortran else np.ascontiguousarray(arr)
+    if version == (1, 0):
+        npfmt.write_array(buf, data, version=(1, 0), allow_pickle=False)
+    else:
+        npfmt.write_array(buf, data, version=version, allow_pickle=False)
+    return buf.getvalue()
+
+
+def _write_synthetic_specula_obs_tree(
+    obs_dir: Path,
+    pupil_f64: "np.ndarray",
+    *,
+    run_id: str,
+    campaign: str,
+    profile_ids: list[str],
+    observation_index: int,
+    zenith_angle_deg: float,
+    wind_speed_scale: float,
+    wind_speed_m_s: list[float],
+    interpolation_alpha: float | None = None,
+    num_windows: int = 2,
+    t_steps: int = 3,
+    modes: int = 6,
+    n_fields: int = 8,
+    seed: int = 100,
+    unpacked_mirror_root: Path | None = None,
+    include_long_exposures: bool = True,
+    complete: bool = True,
+    npy_version: tuple[int, int] = (1, 0),
+) -> list[Path]:
+    import io
+    import json
+    import tarfile
+    import numpy as np
+
+    obs_dir.mkdir(parents=True, exist_ok=True)
+    if complete:
+        (obs_dir / "DATASET_COMPLETE").write_text("ok\n", encoding="utf-8")
+
+    obs_meta: dict[str, object] = {
+        "campaign": campaign,
+        "observation_index": observation_index,
+        "observation_id": obs_dir.name,
+        "profile_ids": profile_ids,
+        "interpolation_alpha": interpolation_alpha,
+        "zenith_angle_deg": zenith_angle_deg,
+        "wind_speed_scale": wind_speed_scale,
+        "wind_speed_m_s": wind_speed_m_s,
+    }
+    (obs_dir / "observation.json").write_text(json.dumps(obs_meta), encoding="utf-8")
+
+    ds_dir = obs_dir / "dataset"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+
+    rng = np.random.default_rng(seed)
+    step_ns = 2_000_000
+    p_side = pupil_f64.shape[0]
+    patch_grid = p_side // 8
+    frame_side = 7 * patch_grid
+    stamp_side = 128
+
+    field_ids = np.concatenate((np.array([-1], dtype=np.int64), np.arange(n_fields - 1, dtype=np.int64)))
+    angles = np.linspace(0.0, 2.0 * math.pi, max(n_fields - 1, 1), endpoint=False)
+    radii = np.linspace(1.5, 10.5, max(n_fields - 1, 1))
+    off_xy = np.stack((radii * np.cos(angles), radii * np.sin(angles)), axis=-1).astype(np.float64)
+    field_xy = np.vstack((np.zeros((1, 2), dtype=np.float64), off_xy))
+
+    shard_names: list[str] = []
+    unpacked_dirs: list[Path] = []
+    cum_psf_j = np.zeros((n_fields, stamp_side, stamp_side), dtype=np.float64)
+    cum_psf_k = np.zeros((n_fields, stamp_side, stamp_side), dtype=np.float64)
+    cum_frames = 0
+
+    # Pack 1 window per shard when num_windows >= 2 to exercise multi-shard indexing
+    for w_idx in range(num_windows):
+        shard_name = f"data-{w_idx:06d}.tar"
+        shard_names.append(shard_name)
+        tar_path = ds_dir / shard_name
+        sample_key = f"{run_id}_{w_idx:06d}"
+
+        frames = rng.uniform(0.5, 25.0, size=(t_steps, frame_side, frame_side)).astype(np.float64)
+        dm_cmds = rng.normal(0.0, 0.6, size=(t_steps, modes)).astype(np.float64)
+        ctrl_cmds = np.roll(dm_cmds, -1, axis=0)
+        ticks = (np.arange(t_steps, dtype=np.int64) + w_idx * t_steps + 5) * step_ns
+        dm_ticks = ticks - step_ns
+
+        phase = (
+            rng.normal(0.0, 0.35, size=(t_steps, p_side, p_side)).astype(np.float32) * (pupil_f64 > 0)
+            + rng.normal(0.0, 0.5, size=(t_steps, 1, 1)).astype(np.float32) * (pupil_f64 > 0)
+        ).astype(np.float32)
+
+        j_step = rng.uniform(0.05, 1.0, size=(n_fields, stamp_side, stamp_side)).astype(np.float32)
+        j_step = (j_step / j_step.sum(axis=(-1, -2), keepdims=True) * 0.78).astype(np.float32)
+        k_step = rng.uniform(0.05, 1.0, size=(n_fields, stamp_side, stamp_side)).astype(np.float32)
+        k_step = (k_step / k_step.sum(axis=(-1, -2), keepdims=True) * 0.84).astype(np.float32)
+        psf_j_sum = (j_step * t_steps).astype(np.float32)
+        psf_k_sum = (k_step * t_steps).astype(np.float32)
+        cum_psf_j += psf_j_sum.astype(np.float64)
+        cum_psf_k += psf_k_sum.astype(np.float64)
+        cum_frames += t_steps
+
+        meta = {
+            "run_id": run_id,
+            "campaign": campaign,
+            "sample_kind": "training",
+            "window_index": w_idx,
+            "n_frames": t_steps,
+            "applied_command_delay_steps": 1,
+            "bands_nm": {"J": 1250.0, "K": 2200.0},
+            "phase_wavelength_nm": 1250.0,
+            "phase_unit": "rad",
+        }
+        meta_bytes = json.dumps(meta).encode("utf-8")
+
+        probe_buf = io.BytesIO()
+        probe_vals = rng.normal(0.0, 1.1, size=(2, 3)).astype(np.float32)
+        probe_pos = np.array([0.25, float(t_steps - 1) - 0.25], dtype=np.float32)
+        np.savez(probe_buf, values=probe_vals, frame_positions=probe_pos)
+        probe_bytes = probe_buf.getvalue()
+
+        arrays_dict = {
+            "shwfs_frames.npy": frames,
+            "dm_commands.npy": dm_cmds,
+            "controller_commands.npy": ctrl_cmds,
+            "time_ticks.npy": ticks,
+            "dm_command_time_ticks.npy": dm_ticks,
+            "pupil.npy": pupil_f64,
+            "residual_phase.npy": phase,
+            "psf_j.npy": psf_j_sum,
+            "psf_k.npy": psf_k_sum,
+            "field_ids.npy": field_ids,
+            "field_xy_arcsec.npy": field_xy,
+        }
+        with tarfile.open(tar_path, mode="w:") as tf:
+            for fname, arr in arrays_dict.items():
+                payload = _npy_bytes_versioned(arr, version=npy_version)
+                info = tarfile.TarInfo(name=f"{sample_key}.{fname}")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            for bname, bpayload in (("meta.json", meta_bytes), ("probe.npz", probe_bytes)):
+                info = tarfile.TarInfo(name=f"{sample_key}.{bname}")
+                info.size = len(bpayload)
+                tf.addfile(info, io.BytesIO(bpayload))
+
+        if unpacked_mirror_root is not None:
+            u_dir = unpacked_mirror_root / sample_key
+            u_dir.mkdir(parents=True, exist_ok=True)
+            for fname, arr in arrays_dict.items():
+                np.save(u_dir / fname, arr)
+            (u_dir / "meta.json").write_bytes(meta_bytes)
+            (u_dir / "probe.npz").write_bytes(probe_bytes)
+            unpacked_dirs.append(u_dir)
+
+    (ds_dir / "dataset.json").write_text(
+        json.dumps({"run_id": run_id, "samples": num_windows, "shards": shard_names}),
+        encoding="utf-8",
+    )
+
+    if include_long_exposures:
+        long_dir = ds_dir / "long_exposures"
+        long_dir.mkdir(parents=True, exist_ok=True)
+        long_meta = {
+            "run_id": run_id,
+            "campaign": campaign,
+            "sample_kind": "long_psf",
+            "n_frames": cum_frames,
+            "bands_nm": {"J": 1250.0, "K": 2200.0},
+        }
+        long_meta_bytes = json.dumps(long_meta).encode("utf-8")
+        long_key = f"{run_id}_long"
+        with tarfile.open(long_dir / "data-000000.tar", mode="w:") as tf:
+            for fname, arr in (
+                ("field_ids.npy", field_ids),
+                ("field_xy_arcsec.npy", field_xy),
+                ("psf_j.npy", cum_psf_j.astype(np.float32)),
+                ("psf_k.npy", cum_psf_k.astype(np.float32)),
+            ):
+                payload = _npy_bytes_versioned(arr, version=npy_version)
+                info = tarfile.TarInfo(name=f"{long_key}.{fname}")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            info = tarfile.TarInfo(name=f"{long_key}.meta.json")
+            info.size = len(long_meta_bytes)
+            tf.addfile(info, io.BytesIO(long_meta_bytes))
+        (long_dir / "dataset.json").write_text(
+            json.dumps({"run_id": run_id, "samples": 1, "shards": ["data-000000.tar"]}),
+            encoding="utf-8",
+        )
+        if unpacked_mirror_root is not None:
+            u_long = unpacked_mirror_root / f"{run_id}_long_unpacked"
+            u_long.mkdir(parents=True, exist_ok=True)
+            np.save(u_long / "field_ids.npy", field_ids)
+            np.save(u_long / "field_xy_arcsec.npy", field_xy)
+            np.save(u_long / "psf_j.npy", cum_psf_j.astype(np.float32))
+            np.save(u_long / "psf_k.npy", cum_psf_k.astype(np.float32))
+            (u_long / "meta.json").write_bytes(long_meta_bytes)
+
+    return unpacked_dirs
+
+
+def test_psfr_index_stratified_splits_and_sufficient_stats_without_tar_rescan(tmp_path: Path) -> None:
+    import csv
+    import shutil
+    import numpy as np
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import (
+        read_exposures,
+        read_supervised_exposures,
+        training_phase_rms,
+        training_scales,
+    )
+
+    obs_root = tmp_path / "observations"
+    unpacked_root = tmp_path / "unpacked"
+    # Non-dyadic float64 pupil values to test float64 -> float32 consistency
+    pupil_f64 = np.zeros((32, 32), dtype=np.float64)
+    pupil_f64[8:24, 8:24] = 0.85
+
+    unpacked_by_run: dict[str, list[Path]] = {}
+    expected_winds: dict[str, float] = {}
+
+    # 10 reference_profile observations in 2 cells of 5 + 10 intermediate_profile in 1 pair of 10 = 20 completed obs
+    for c_idx, z_deg in enumerate((0.0, 30.0)):
+        for k in range(5):
+            obs_num = c_idx * 5 + k
+            rid = f"ref_run_{obs_num:03d}"
+            winds = [4.2 + obs_num, 11.75 + 0.5 * obs_num, 7.1]
+            expected_winds[rid] = max(winds)
+            unpacked_by_run[rid] = _write_synthetic_specula_obs_tree(
+                obs_root / "reference" / f"obs_{obs_num:06d}",
+                pupil_f64,
+                run_id=rid,
+                campaign="reference_profile",
+                profile_ids=["moderate"],
+                observation_index=obs_num,
+                zenith_angle_deg=z_deg,
+                wind_speed_scale=1.0,
+                wind_speed_m_s=winds,
+                num_windows=2,
+                t_steps=3,
+                modes=6,
+                n_fields=6,
+                seed=500 + obs_num,
+                unpacked_mirror_root=unpacked_root,
+                npy_version=(2, 0) if obs_num % 2 == 1 else (1, 0),
+            )
+
+    for k in range(10):
+        rid = f"inter_run_{k:03d}"
+        winds = [6.0, 18.25 + 0.25 * k]
+        expected_winds[rid] = max(winds)
+        unpacked_by_run[rid] = _write_synthetic_specula_obs_tree(
+            obs_root / "intermediate" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=rid,
+            campaign="intermediate_profile",
+            profile_ids=["good", "moderate"],
+            observation_index=k,
+            zenith_angle_deg=15.0 + k,
+            wind_speed_scale=1.2,
+            wind_speed_m_s=winds,
+            interpolation_alpha=(k + 0.5) / 10.0,
+            num_windows=2,
+            t_steps=3,
+            modes=6,
+            n_fields=6,
+            seed=800 + k,
+            unpacked_mirror_root=unpacked_root,
+        )
+
+    # Incomplete observation lacking DATASET_COMPLETE must be ignored cleanly
+    _write_synthetic_specula_obs_tree(
+        obs_root / "reference" / "obs_999999",
+        pupil_f64,
+        run_id="incomplete_run",
+        campaign="reference_profile",
+        profile_ids=["bad"],
+        observation_index=999,
+        zenith_angle_deg=60.0,
+        wind_speed_scale=2.0,
+        wind_speed_m_s=[25.0],
+        complete=False,
+    )
+
+    idx_dir_a = tmp_path / "index_a"
+    idx_dir_b = tmp_path / "index_b"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_a), "--seed", "20261206"]) == 0
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_b), "--seed", "20261206"]) == 0
+
+    for name in ("train.csv", "val.csv", "test.csv"):
+        assert (idx_dir_a / name).read_text(encoding="utf-8") == (idx_dir_b / name).read_text(encoding="utf-8")
+
+    split_runs: dict[str, set[str]] = {}
+    split_camps: dict[str, set[str]] = {}
+    for split_name, expected_obs_cnt in (("train", 16), ("val", 2), ("test", 2)):
+        with (idx_dir_a / f"{split_name}.csv").open(newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == expected_obs_cnt * 2
+        rids = {r["run_id"] for r in rows}
+        assert len(rids) == expected_obs_cnt
+        split_runs[split_name] = rids
+        split_camps[split_name] = {r["campaign"] for r in rows}
+        for r in rows:
+            assert float(r["max_wind_mps"]) == pytest.approx(expected_winds[r["run_id"]], rel=0.0, abs=1e-7)
+            assert "incomplete_run" != r["run_id"]
+
+    # Disjoint run_ids and both campaigns represented in every split (8/1/1 per 10-obs campaign!)
+    assert split_runs["train"].isdisjoint(split_runs["val"])
+    assert split_runs["train"].isdisjoint(split_runs["test"])
+    assert split_runs["val"].isdisjoint(split_runs["test"])
+    for split_name in ("train", "val", "test"):
+        assert split_camps[split_name] == {"reference_profile", "intermediate_profile"}
+
+    # Compare precomputed sufficient statistics on full train.csv AND arbitrary window subset against unpacked dirs
+    train_pre_refs = read_exposures(idx_dir_a / "train.csv")
+    train_sup_refs = read_supervised_exposures(idx_dir_a / "train.csv")
+    unpacked_train_dirs = [
+        unpacked_root / ref.sample_key  # type: ignore[union-attr]
+        for ref in train_sup_refs
+    ]
+    subset_sup_refs = train_sup_refs[:5]  # odd partial-observation window slice!
+    subset_unpacked_dirs = unpacked_train_dirs[:5]
+
+    pupil_f32 = pupil_f64.astype(np.float32)
+    full_dm_scales_unpacked = training_scales(unpacked_train_dirs, [], modes=6, cadence_s=0.002, delay_steps=1)
+    full_phase_rms_unpacked = training_phase_rms(unpacked_train_dirs, pupil_f32)
+    sub_dm_scales_unpacked = training_scales(subset_unpacked_dirs, [], modes=6, cadence_s=0.002, delay_steps=1)
+    sub_phase_rms_unpacked = training_phase_rms(subset_unpacked_dirs, pupil_f32)
+
+    # Move observations directory away temporarily to PROVE zero .tar payload rescanning!
+    moved_obs = tmp_path / "observations_hidden"
+    shutil.move(str(obs_root), str(moved_obs))
+    try:
+        fast_dm_scales = training_scales(train_pre_refs, [], modes=6, cadence_s=0.002, delay_steps=1)
+        fast_phase_rms = training_phase_rms(train_sup_refs, pupil_f32)
+        fast_sub_dm = training_scales(subset_sup_refs, [], modes=6, cadence_s=0.002, delay_steps=1)
+        fast_sub_rms = training_phase_rms(subset_sup_refs, pupil_f32)
+    finally:
+        shutil.move(str(moved_obs), str(obs_root))
+
+    np.testing.assert_allclose(fast_dm_scales["dm"], full_dm_scales_unpacked["dm"], rtol=1e-6, atol=1e-7)
+    assert fast_phase_rms == pytest.approx(full_phase_rms_unpacked, rel=1e-6, abs=1e-7)
+    np.testing.assert_allclose(fast_sub_dm["dm"], sub_dm_scales_unpacked["dm"], rtol=1e-6, atol=1e-7)
+    assert fast_sub_rms == pytest.approx(sub_phase_rms_unpacked, rel=1e-6, abs=1e-7)
+
+
+def test_tar_parity_memmap_headers_fd_safety_and_long_psf_guards(tmp_path: Path) -> None:
+    import gzip
+    import io
+    import json
+    import pickle
+    import tarfile
+    import numpy as np
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.data.specula import (
+        TarArraySlice,
+        _read_tar_npy,
+        coerce_exposure_ref,
+        exposure_frames,
+        exposure_phase_and_psf_queries,
+        exposure_pupil,
+        exposure_readings,
+        read_exposures,
+        read_supervised_exposures,
+        scan_tar_shard,
+        streaming_mean_psf_baseline,
+    )
+    from ultimate_project.training.psfr_runners import run_psfr_pretrain, run_psfr_train
+
+    obs_root = tmp_path / "obs_root"
+    unpacked_root = tmp_path / "unpacked"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0  # 4 illuminated subapertures on 32x32 grid
+
+    for obs_i in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / f"obs_{obs_i:06d}",
+            pupil_f64,
+            run_id=f"parity_run_{obs_i}",
+            campaign="reference_profile" if obs_i < 2 else "intermediate_profile",
+            profile_ids=["good"] if obs_i < 2 else ["good", "moderate"],
+            observation_index=obs_i,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[8.0, 14.5],
+            interpolation_alpha=(0.4 if obs_i == 2 else None),
+            num_windows=2,
+            t_steps=3,
+            modes=702,
+            n_fields=18,
+            seed=1200 + obs_i,
+            unpacked_mirror_root=unpacked_root,
+        )
+
+    idx_dir = tmp_path / "idx"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+
+    train_refs = read_supervised_exposures(idx_dir / "train.csv")
+    val_refs = read_supervised_exposures(idx_dir / "val.csv")
+    pupil_f32 = exposure_pupil(train_refs[0])
+    assert len(pickle.dumps(train_refs[0])) > 0
+
+    # 1. Exact bitwise parity (rtol=0, atol=0) between .tar memmap loads and unpacked directories
+    for ref in train_refs:
+        u_dir = unpacked_root / ref.sample_key  # type: ignore[union-attr]
+        torch.testing.assert_close(
+            exposure_frames(ref, pupil_f32, 0.002),
+            exposure_frames(u_dir, pupil_f32, 0.002),
+            rtol=0.0,
+            atol=0.0,
+        )
+        r_tar = exposure_readings(ref, ["probe"], 702, 3, cadence_s=0.002, delay_steps=1)
+        r_dir = exposure_readings(u_dir, ["probe"], 702, 3, cadence_s=0.002, delay_steps=1)
+        np.testing.assert_array_equal(r_tar["dm"][0], r_dir["dm"][0])
+        np.testing.assert_array_equal(r_tar["probe"][0], r_dir["probe"][0])
+        np.testing.assert_array_equal(r_tar["probe"][1], r_dir["probe"][1])
+
+        ph_t, q_t, st_t = exposure_phase_and_psf_queries(
+            ref,
+            pupil_f32,
+            mode="train",
+            num_fields=16,
+            generator=torch.Generator().manual_seed(42),
+        )
+        ph_d, q_d, st_d = exposure_phase_and_psf_queries(
+            u_dir,
+            pupil_f32,
+            mode="train",
+            num_fields=16,
+            generator=torch.Generator().manual_seed(42),
+        )
+        torch.testing.assert_close(ph_t, ph_d, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(q_t, q_d, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(st_t, st_d, rtol=0.0, atol=0.0)
+
+    unpacked_train = [unpacked_root / r.sample_key for r in train_refs]  # type: ignore[union-attr]
+    np.testing.assert_array_equal(
+        streaming_mean_psf_baseline(train_refs),
+        streaming_mean_psf_baseline(unpacked_train),
+    )
+
+    # 2. Unaligned byte offset + FD leak check across 150 repeated transient memmap reads
+    unaligned_file = tmp_path / "unaligned_raw.bin"
+    arr_orig = np.linspace(-3.5, 9.25, 35, dtype=np.float64).reshape(5, 7)
+    unaligned_file.write_bytes(b"XYZ" + arr_orig.tobytes() + b"TAIL")
+    sl_unaligned = TarArraySlice(offset=3, size=arr_orig.nbytes, dtype_str="<f8", shape=(5, 7))
+    sliced = _read_tar_npy(unaligned_file, sl_unaligned, indices=[1, 3], out_dtype=np.float32)
+    np.testing.assert_array_equal(sliced, arr_orig[[1, 3]].astype(np.float32))
+
+    fd_dir = Path("/dev/fd")
+    fds_before = len(list(fd_dir.iterdir())) if fd_dir.is_dir() else 0
+    for _ in range(150):
+        _ = exposure_frames(train_refs[0], pupil_f32, 0.002)
+        _ = exposure_phase_and_psf_queries(
+            train_refs[0],
+            pupil_f32,
+            mode="train",
+            num_fields=4,
+            generator=torch.Generator().manual_seed(7),
+        )
+    if fd_dir.is_dir():
+        fds_after = len(list(fd_dir.iterdir()))
+        assert fds_after - fds_before <= 2
+
+    # 3. Reject fortran_order=True .npy and compressed .tar.gz / gzip-magic .tar
+    bad_fortran_tar = tmp_path / "fortran.tar"
+    with tarfile.open(bad_fortran_tar, mode="w:") as tf:
+        f_bytes = _npy_bytes_versioned(np.ones((4, 4), dtype=np.float32), fortran=True)
+        ti = tarfile.TarInfo("s0.pupil.npy")
+        ti.size = len(f_bytes)
+        tf.addfile(ti, io.BytesIO(f_bytes))
+    with pytest.raises(ValueError, match="Fortran-ordered"):
+        scan_tar_shard(bad_fortran_tar)
+
+    gz_tar = tmp_path / "compressed.tar.gz"
+    gz_tar.write_bytes(gzip.compress(b"hello"))
+    with pytest.raises(ValueError, match="Compressed"):
+        scan_tar_shard(gz_tar)
+
+    disguised_gz = tmp_path / "disguised.tar"
+    disguised_gz.write_bytes(gzip.compress(b"hello"))
+    with pytest.raises(ValueError, match="Compressed"):
+        scan_tar_shard(disguised_gz)
+
+    # 4. Reject sample_kind == "long_psf" in read_exposures / psfr pretrain
+    long_tar_path = obs_root / "obs_000000" / "dataset" / "long_exposures" / "data-000000.tar"
+    bad_pre_csv = tmp_path / "bad_pretrain_long.csv"
+    bad_pre_csv.write_text(
+        f"exposure_dir,max_wind_mps\n{long_tar_path}#parity_run_0_long,12.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="long_psf"):
+        read_exposures(bad_pre_csv)
+
+    bad_unpacked_pre_csv = tmp_path / "bad_unpacked_long.csv"
+    bad_unpacked_pre_csv.write_text(
+        f"exposure_dir,max_wind_mps\n{unpacked_root / 'parity_run_0_long_unpacked'},12.0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="long_psf"):
+        read_exposures(bad_unpacked_pre_csv)
+
+    # 5. End-to-end psfr pretrain, psfr train, psfr eval, and psfr probes --long-psf-dir on .tar vs unpacked
+    if hasattr(torch.optim, "Muon"):
+        pre_ckpt = tmp_path / "tar_pre.pt"
+        run_psfr_pretrain(
+            parse_args(
+                [
+                    "psfr",
+                    "pretrain",
+                    str(idx_dir / "train.csv"),
+                    "--val-manifest",
+                    str(idx_dir / "val.csv"),
+                    "--no-probes",
+                    "--checkpoint",
+                    str(pre_ckpt),
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--max-targets",
+                    "4",
+                    "--epochs",
+                    "1",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+        sup_ckpt = tmp_path / "tar_sup.pt"
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(idx_dir / "train.csv"),
+                    "--val-manifest",
+                    str(idx_dir / "val.csv"),
+                    "--pretrained-encoder",
+                    str(pre_ckpt),
+                    "--checkpoint",
+                    str(sup_ckpt),
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--val-queries",
+                    "4",
+                    "--epochs",
+                    "1",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+        assert cli_main(
+            [
+                "psfr",
+                "eval",
+                str(idx_dir / "val.csv"),
+                "--checkpoint",
+                str(sup_ckpt),
+                "--train-manifest",
+                str(idx_dir / "train.csv"),
+                "--output-dir",
+                str(tmp_path / "tar_eval"),
+                "--device",
+                "cpu",
+            ]
+        ) == 0
+
+        val_rid = str(coerce_exposure_ref(val_refs[0]).run_id)
+        val_obs_idx = int(val_rid.split("_")[-1])
+        val_long_dir = obs_root / f"obs_{val_obs_idx:06d}" / "dataset" / "long_exposures"
+        val_long_unpacked = unpacked_root / f"{val_rid}_long_unpacked"
+
+        bundle_tar = tmp_path / "bundle_tar"
+        bundle_dir = tmp_path / "bundle_dir"
+        assert cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(sup_ckpt),
+                "--manifest",
+                str(idx_dir / "val.csv"),
+                "--long-psf-dir",
+                str(val_long_dir),
+                "--output-dir",
+                str(bundle_tar),
+                "--device",
+                "cpu",
+            ]
+        ) == 0
+        assert cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(sup_ckpt),
+                "--manifest",
+                str(idx_dir / "val.csv"),
+                "--long-psf-dir",
+                str(val_long_unpacked),
+                "--output-dir",
+                str(bundle_dir),
+                "--device",
+                "cpu",
+            ]
+        ) == 0
+        f01_tar = np.load(bundle_tar / "fig01_exposure.npz")
+        f01_dir = np.load(bundle_dir / "fig01_exposure.npz")
+        np.testing.assert_array_equal(
+            f01_tar["stack_psf_true_on_axis_j"],
+            f01_dir["stack_psf_true_on_axis_j"],
+        )
+        bm_tar = json.loads((bundle_tar / "bundle_manifest.json").read_text(encoding="utf-8"))
+        assert bm_tar["stacking_summary"]["long_psf_available"] is True
+
+
+

@@ -20,11 +20,19 @@ import torch
 import torch.nn.functional as F
 
 from ultimate_project.data.specula import (
+    ExposureLike,
     batch_tensor,
+    coerce_exposure_ref,
     exposure_bands_nm,
+    exposure_controller_commands,
+    exposure_field_catalog,
     exposure_frames,
+    exposure_meta,
+    exposure_psf_stamps,
     exposure_readings,
+    exposure_residual_phase,
     exposure_run_id,
+    exposure_window_sort_key,
     read_supervised_exposures,
     streaming_mean_psf_baseline,
 )
@@ -1162,7 +1170,13 @@ def _load_or_synthesize_demo_source(
             return {k: np.array(data[k], copy=True) for k in data.files}, "specula_insets"
 
     rng = np.random.default_rng(seed)
-    pupil = generate_subaru_pupil(256, dtype=torch.float32).numpy()
+    try:
+        pupil = generate_subaru_pupil(256, dtype=torch.float32).numpy()
+    except (ImportError, ModuleNotFoundError):
+        coords = np.linspace(-1.0, 1.0, 256, dtype=np.float32)
+        yy_f, xx_f = np.meshgrid(coords, coords, indexing="ij")
+        rr_f = np.hypot(xx_f, yy_f)
+        pupil = ((rr_f >= (2.59767 / SUBARU_DIAMETER_M)) & (rr_f <= 1.0)).astype(np.float32)
     t_steps = 100
     yy, xx = np.meshgrid(
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),
@@ -2106,58 +2120,43 @@ def _load_run_waterfall_from_prefix(
     }
 
 
-def _window_sort_key(exp_dir: Path, order_fallback: int) -> tuple[int, int, int]:
-    meta_p = exp_dir / "meta.json"
-    if meta_p.is_file():
-        meta = json.loads(meta_p.read_text(encoding="utf-8"))
-        if isinstance(meta, Mapping):
-            if "window_index" in meta and meta["window_index"] is not None:
-                return (0, int(meta["window_index"]), order_fallback)
-            if "start_tick" in meta and meta["start_tick"] is not None:
-                return (1, int(meta["start_tick"]), order_fallback)
-    ticks_p = exp_dir / "time_ticks.npy"
-    if ticks_p.is_file():
-        ticks = np.load(ticks_p, mmap_mode="r").reshape(-1)
-        if len(ticks) > 0:
-            return (2, int(ticks[0]), order_fallback)
-    return (3, order_fallback, order_fallback)
+def _window_sort_key(exp_dir: ExposureLike, order_fallback: int) -> tuple[int, int, int]:
+    return exposure_window_sort_key(exp_dir, order_fallback)
 
 
 def _load_long_psf_reference(
-    long_psf_dir: Path,
+    long_psf_dir: ExposureLike,
     *,
     primary_run_id: str | None,
     field_ids: np.ndarray,
     field_xy: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Validate and normalize a ``SPECULA`` ``meta.json['sample_kind'] == 'long_psf'`` J/K reference directory."""
-    lp_dir = Path(long_psf_dir).resolve()
-    meta_path = lp_dir / "meta.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    if not isinstance(meta, Mapping):
-        raise ValueError(f"Expected JSON object in {meta_path}")
+    """Validate and normalize a ``SPECULA`` ``meta.json['sample_kind'] == 'long_psf'`` J/K reference dir or ``.tar``."""
+    lp_ref = coerce_exposure_ref(long_psf_dir)
+    meta = exposure_meta(lp_ref)
     if "sample_kind" in meta and meta["sample_kind"] != "long_psf":
-        raise ValueError(f"Expected meta.json sample_kind='long_psf' in {lp_dir}, got {meta['sample_kind']!r}")
-    lp_run_id = exposure_run_id(lp_dir)
+        raise ValueError(f"Expected meta.json sample_kind='long_psf' in {lp_ref}, got {meta['sample_kind']!r}")
+    lp_run_id = exposure_run_id(lp_ref)
     if primary_run_id is not None and lp_run_id is not None and lp_run_id != primary_run_id:
         raise ValueError(
             f"--long-psf-dir run_id {lp_run_id!r} disagrees with primary exposure run_id {primary_run_id!r}"
         )
-    lp_ids = np.load(lp_dir / "field_ids.npy")
-    lp_xy = np.load(lp_dir / "field_xy_arcsec.npy").astype(np.float32)
+    lp_ids, lp_xy_raw = exposure_field_catalog(lp_ref)
+    lp_xy = lp_xy_raw.astype(np.float32)
     if not np.array_equal(lp_ids, field_ids) or not np.allclose(lp_xy, field_xy, rtol=0.0, atol=1e-5):
-        raise ValueError(f"Field grid mismatch between primary exposure and --long-psf-dir {lp_dir}")
+        raise ValueError(f"Field grid mismatch between primary exposure and --long-psf-dir {lp_ref}")
 
     raw_nf = meta.get("n_frames", 5000)
-    if isinstance(raw_nf, bool) or int(raw_nf) < 1:
-        raise ValueError(f"Invalid meta.json n_frames={raw_nf!r} in {lp_dir}")
-    n_frames_long = int(raw_nf)
+    if isinstance(raw_nf, bool) or int(raw_nf) < 1:  # type: ignore[arg-type]
+        raise ValueError(f"Invalid meta.json n_frames={raw_nf!r} in {lp_ref}")
+    n_frames_long = int(raw_nf)  # type: ignore[arg-type]
+    j_raw, k_raw = exposure_psf_stamps(lp_ref, dtype=np.float32)
     psf_j_long = normalize_psf_stamps(
-        torch.from_numpy(np.array(np.load(lp_dir / "psf_j.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        torch.from_numpy(j_raw),
         n_frames=n_frames_long,
     ).numpy()
     psf_k_long = normalize_psf_stamps(
-        torch.from_numpy(np.array(np.load(lp_dir / "psf_k.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        torch.from_numpy(k_raw),
         n_frames=n_frames_long,
     ).numpy()
     return psf_j_long, psf_k_long, n_frames_long
@@ -2190,10 +2189,10 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     manifest_arg = getattr(args, "manifest", None)
     if exp_dir_arg is None and manifest_arg is None:
         raise ValueError("Checkpoint mode requires --exposure-dir or --manifest")
-    manifest_records: list[Path] = []
+    manifest_records: list[ExposureLike] = []
     if manifest_arg is not None:
-        manifest_records = read_supervised_exposures(Path(manifest_arg), reject_long_psf=True)
-    primary_exp = Path(exp_dir_arg).resolve() if exp_dir_arg is not None else manifest_records[0]
+        manifest_records = list(read_supervised_exposures(Path(manifest_arg), reject_long_psf=True))
+    primary_exp = coerce_exposure_ref(exp_dir_arg) if exp_dir_arg is not None else coerce_exposure_ref(manifest_records[0])
     if not manifest_records:
         manifest_records = [primary_exp]
 
@@ -2207,12 +2206,8 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         delay_steps=delay_steps,
     )
     dm_raw_np = np.array(readings.pop("dm")[0], dtype=np.float32, copy=True)
-    ctrl_path = primary_exp / "controller_commands.npy"
-    ctrl_raw_np = (
-        np.array(np.load(ctrl_path), dtype=np.float32, copy=True)
-        if ctrl_path.is_file()
-        else np.roll(dm_raw_np, -1, axis=0)
-    )
+    ctrl_loaded = exposure_controller_commands(primary_exp, dtype=np.float32)
+    ctrl_raw_np = ctrl_loaded if ctrl_loaded is not None else np.roll(dm_raw_np, -1, axis=0)
     commands_real = batch_tensor(dm_raw_np, device)
     commands_in = torch.zeros_like(commands_real) if command_mode == "zero" else commands_real
     telemetry = {
@@ -2260,15 +2255,15 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
 
     with torch.inference_mode():
         phase_pred = model.decode_phase(memory).float()[0].cpu().numpy()
-    phase_gt_raw = np.array(np.load(primary_exp / "residual_phase.npy", mmap_mode="r"), dtype=np.float32, copy=True)
+    phase_gt_raw = exposure_residual_phase(primary_exp, dtype=np.float32)
     for t_i in range(t_full):
         phase_gt_raw[t_i, illum] = phase_gt_raw[t_i, illum] - float(np.mean(phase_gt_raw[t_i, illum]))
         phase_gt_raw[t_i, ~illum] = 0.0
         phase_pred[t_i, illum] = phase_pred[t_i, illum] - float(np.mean(phase_pred[t_i, illum]))
         phase_pred[t_i, ~illum] = 0.0
 
-    field_ids = np.load(primary_exp / "field_ids.npy")
-    field_xy = np.load(primary_exp / "field_xy_arcsec.npy").astype(np.float32)
+    field_ids, field_xy_raw = exposure_field_catalog(primary_exp)
+    field_xy = field_xy_raw.astype(np.float32)
     on_axis_idx = int(np.flatnonzero(field_ids == -1)[0])
     bands_nm = exposure_bands_nm(primary_exp)
     diameter_m = float(getattr(args, "diameter_m", SUBARU_DIAMETER_M))
@@ -2286,12 +2281,13 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         patch_grid=cfg.patch_grid,
     )
 
+    psf_j_raw_all, psf_k_raw_all = exposure_psf_stamps(primary_exp, dtype=np.float32)
     psf_j_true_all = normalize_psf_stamps(
-        torch.from_numpy(np.array(np.load(primary_exp / "psf_j.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        torch.from_numpy(psf_j_raw_all),
         n_frames=t_full,
     ).numpy()
     psf_k_true_all = normalize_psf_stamps(
-        torch.from_numpy(np.array(np.load(primary_exp / "psf_k.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        torch.from_numpy(psf_k_raw_all),
         n_frames=t_full,
     ).numpy()
 
@@ -2516,9 +2512,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     mean_off_j = streaming_mean_psf_baseline(manifest_records)[off_idx, 0].astype(np.float32)
 
     primary_run_id = exposure_run_id(primary_exp)
-    candidate_dirs = list(dict.fromkeys([primary_exp, *manifest_records]))
+    candidate_refs = list(dict.fromkeys([primary_exp, *(coerce_exposure_ref(m) for m in manifest_records)]))
     if primary_run_id is not None:
-        matched_dirs = [d for d in candidate_dirs if exposure_run_id(d) == primary_run_id]
+        matched_dirs = [d for d in candidate_refs if exposure_run_id(d) == primary_run_id]
     else:
         matched_dirs = [primary_exp]
     ordered_dirs = [
@@ -2531,7 +2527,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     n_frames_long: int | None = None
     if long_psf_arg is not None:
         long_psf_j_ref, _long_psf_k_ref, n_frames_long = _load_long_psf_reference(
-            Path(long_psf_arg),
+            long_psf_arg,
             primary_run_id=primary_run_id,
             field_ids=field_ids,
             field_xy=field_xy,
@@ -2584,7 +2580,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
 
     try:
         for w_idx, w_dir in enumerate(ordered_dirs):
-            if w_dir.resolve() == primary_exp.resolve():
+            if coerce_exposure_ref(w_dir).canonical_id == primary_exp.canonical_id:
                 n_fw = t_full
                 w_true_on = psf_true_on_j
                 w_true_off = psf_j_true_all[off_idx]
@@ -2614,8 +2610,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                     name: (batch_tensor(vals, device), batch_tensor(ts, device))
                     for name, (vals, ts) in readings_w.items()
                 }
+                w_pair_j, _ = exposure_psf_stamps(w_dir, indices=[on_axis_idx, off_idx], dtype=np.float32)
                 psf_j_w = normalize_psf_stamps(
-                    torch.from_numpy(np.array(np.load(w_dir / "psf_j.npy", mmap_mode="r")[[on_axis_idx, off_idx]], dtype=np.float32, copy=True)),
+                    torch.from_numpy(w_pair_j),
                     n_frames=n_fw,
                 ).numpy()
                 w_true_on = psf_j_w[0]
@@ -2737,9 +2734,11 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
 
     # Fig 6: MultiMAE wind-tube spot + 100% DM dropout reconstruction
     pretrainer_arg = getattr(args, "pretrainer_checkpoint", None)
-    meta_exp_path = primary_exp / "meta.json"
-    meta_exp = json.loads(meta_exp_path.read_text(encoding="utf-8")) if meta_exp_path.is_file() else {}
-    wind_mps = float(meta_exp.get("max_wind_mps", getattr(args, "max_wind_mps", 19.06) or 19.06))
+    meta_exp = exposure_meta(primary_exp)
+    raw_wind_val = meta_exp.get("max_wind_mps", primary_exp.max_wind_mps)
+    if raw_wind_val is None:
+        raw_wind_val = getattr(args, "max_wind_mps", 19.06) or 19.06
+    wind_mps = float(raw_wind_val)  # type: ignore[arg-type]
     pitch_m = float(getattr(args, "subaperture_pitch_m", diameter_m / float(cfg.patch_grid)))
 
     if pretrainer_arg is not None:
