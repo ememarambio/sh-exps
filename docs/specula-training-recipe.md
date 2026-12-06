@@ -283,6 +283,7 @@ On a headless GPU cluster (pure PyTorch + NumPy on `cpu`/`mps`/`cuda`, zero FFmp
 # 1. Cluster export from a single supervised checkpoint (progressively adding optional ablations as runs finish)
 srun python -m ultimate_project psfr probes \
   --checkpoint runs/base_real.best.pt --manifest val.csv \
+  --max-stack-windows 50 --long-psf-dir data/specula_val_run01_long_psf \
   --omega-checkpoint runs/omega_real.best.pt \
   --zero-dm-checkpoint runs/base_zero.best.pt \
   --pretrainer-checkpoint runs/interleaved.best.pt \

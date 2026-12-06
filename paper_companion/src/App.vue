@@ -92,9 +92,12 @@ onMounted(async () => {
           </h1>
           <p class="hero-sub">
             Interactive digital-paper companion for the <strong>PSF-Reconstruction Transformer</strong>
-            (<code>PSFReconstructionTransformer</code> &amp; <code>TubeMaskPretrainer</code>) evaluated on 100-frame
-            (<code>0.2 s</code> at <code>500 Hz</code>) closed-loop <strong>SPECULA</strong> adaptive-optics exposures
-            on the Subaru <code>D = {{ manifest.optical_geometry.diameter_m.toFixed(2) }} m</code> aperture.
+            (<code>PSFReconstructionTransformer</code> &amp; <code>TubeMaskPretrainer</code>) bridging 100-frame
+            (<code>0.2 s</code> at <code>500 Hz</code>) closed-loop <strong>SPECULA</strong> adaptive-optics windows
+            into
+            <code>{{ manifest.stacking_summary ? manifest.stacking_summary.total_integration_s.toFixed(1) : "10.0" }} s</code>
+            (<code>{{ manifest.stacking_summary ? manifest.stacking_summary.total_frames.toLocaleString() : "5,000" }}</code>-frame)
+            science stacks on the Subaru <code>D = {{ manifest.optical_geometry.diameter_m.toFixed(2) }} m</code> aperture.
           </p>
 
           <div class="spec-strip">
@@ -105,8 +108,15 @@ onMounted(async () => {
               </div>
             </div>
             <div class="spec-card">
-              <div class="spec-label">Closed-Loop Exposure</div>
-              <div class="spec-val">100 frames · 2.0 ms cadence · 1-step DM lag</div>
+              <div class="spec-label">Two-Timescale Stack</div>
+              <div class="spec-val">
+                0.2 s (500 Hz, 1-step lag) →
+                {{
+                  manifest.stacking_summary
+                    ? `${manifest.stacking_summary.total_integration_s.toFixed(1)} s (${manifest.stacking_summary.num_windows}×)`
+                    : "10.0 s (50×)"
+                }}
+              </div>
             </div>
             <div class="spec-card">
               <div class="spec-label">J / K Sampling <span class="math-keep">(0.5 λ/D)</span></div>

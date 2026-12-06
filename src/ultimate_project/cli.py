@@ -745,6 +745,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Optional psfr eval output directory or metrics.npz for multi-run whisker weather maps.",
     )
     probes.add_argument(
+        "--max-stack-windows",
+        type=int,
+        default=50,
+        help="Maximum consecutive run_id-matched 0.2 s windows to stack in O(1) memory (default: 50 -> 10.0 s).",
+    )
+    probes.add_argument(
+        "--long-psf-dir",
+        type=Path,
+        default=None,
+        help="Optional SPECULA sample_kind='long_psf' reference directory for asymptotic 10 s stack comparison.",
+    )
+    probes.add_argument(
         "--insets-path",
         type=Path,
         default=None,
@@ -1019,6 +1031,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("psfr probes with --checkpoint requires --exposure-dir or --manifest")
         if args.frame_chunk is not None and args.frame_chunk < 1:
             parser.error("--frame-chunk must be positive")
+        if args.max_stack_windows < 1:
+            parser.error("--max-stack-windows must be positive")
         if not math.isfinite(args.diameter_m) or args.diameter_m <= 0.0:
             parser.error("--diameter-m must be positive")
         if not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0:

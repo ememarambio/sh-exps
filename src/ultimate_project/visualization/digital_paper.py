@@ -369,24 +369,54 @@ def _render_fig01_frame(
     data: Mapping[str, np.ndarray],
     manifest: Mapping[str, Any],
     frame_slot: int,
+    stack_slot: int | None = None,
     *,
     dpi: int,
 ) -> plt.Figure:
-    fig = _new_journal_fig(5.20, dpi)
+    fig = _new_journal_fig(5.40, dpi)
     is_preview = bool(manifest.get("is_preview", False))
     t_ms_arr = data["time_ms"]
     t_ms = float(t_ms_arr[frame_slot])
     t_end_ms = float(data["full_time_ms"][-1])
 
+    int_s_arr = data["stack_integration_s"].astype(np.float32)
+    win_cnt_arr = data["stack_window_counts"].astype(np.int64)
+    s_slot = (len(int_s_arr) - 1) if stack_slot is None else int(stack_slot)
+    t_int_s = float(int_s_arr[s_slot])
+    t_int_max_s = float(int_s_arr[-1])
+    k_win = int(win_cnt_arr[s_slot])
+    tot_win = int(data["stack_num_windows"])
+    tot_frames = int(data["stack_total_frames"])
+
     _draw_figure_header(
         fig,
-        f"{MODEL_DISPLAY_NAME} — 0.2 s Exposure Cinema",
-        f"{SIMULATOR_DISPLAY_NAME} Telemetry  |  t = {t_ms:5.1f} / {t_end_ms:.0f} ms",
+        f"{MODEL_DISPLAY_NAME} — 0.2 s Window → {t_int_max_s:.1f} s Stacked Exposure",
+        f"{SIMULATOR_DISPLAY_NAME} t = {t_ms:5.1f}/{t_end_ms:.0f} ms  |  Stack T = {t_int_s:4.1f} s ({k_win}/{tot_win} win, {tot_frames:,} frames)",
         is_preview=is_preview,
     )
 
-    gs_top = GridSpec(1, 4, figure=fig, left=0.040, right=0.946, top=0.885, bottom=0.570, wspace=0.18)
-    gs_bot = GridSpec(1, 3, figure=fig, left=0.092, right=0.975, top=0.445, bottom=0.145, wspace=0.34)
+    gs_top = GridSpec(
+        1,
+        5,
+        figure=fig,
+        width_ratios=[1.0, 1.0, 1.0, 0.30, 1.32],
+        left=0.032,
+        right=0.978,
+        top=0.882,
+        bottom=0.585,
+        wspace=0.16,
+    )
+    gs_bot = GridSpec(
+        1,
+        3,
+        figure=fig,
+        width_ratios=[0.92, 1.12, 1.16],
+        left=0.082,
+        right=0.978,
+        top=0.440,
+        bottom=0.148,
+        wspace=0.39,
+    )
 
     pupil = data["pupil"].astype(np.float32)
     illum = pupil > 0
@@ -412,7 +442,7 @@ def _render_fig01_frame(
         ),
     )
 
-    # Top-1: SHWFS electrons (700 nm)
+    # Row 1, Col 0: SHWFS electrons (700 nm)
     ax_sh = fig.add_subplot(gs_top[0, 0])
     sh_disp = np.arcsinh(np.maximum(sh_frame, 0.0) / 10.0)
     sh_max = max(float(np.percentile(sh_disp, 99.5)), 1.0)
@@ -420,65 +450,65 @@ def _render_fig01_frame(
     ax_sh.set_title("SHWFS (700 nm)", pad=5)
     ax_sh.set_xticks([])
     ax_sh.set_yticks([])
-    cb_sh = fig.colorbar(im_sh, ax=ax_sh, orientation="horizontal", pad=0.05, fraction=0.055)
+    cb_sh = fig.colorbar(im_sh, ax=ax_sh, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
     cb_sh.set_ticks([0.0, sh_max])
     cb_sh.set_ticklabels(["0", f"{int(round(math.sinh(sh_max) * 10.0))} e⁻"])
 
-    # Top-2 & Top-3: Target & Predicted J-band phase sharing one clean centered colorbar
+    # Row 1, Col 1: Split pupil — Left: SPECULA φ_J | Right: Transformer φ_J (1250 nm rad)
     cmap_ph = matplotlib.colormaps["viridis"].with_extremes(bad=PALETTE["outside_pupil"])
-    ax_pt = fig.add_subplot(gs_top[0, 1])
-    im_pt = ax_pt.imshow(ph_true, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower")
-    ax_pt.set_title(rf"{SIMULATOR_DISPLAY_NAME} $\phi_J$ (rad)", pad=5)
-    ax_pt.set_xticks([])
-    ax_pt.set_yticks([])
-
-    ax_pp = fig.add_subplot(gs_top[0, 2])
-    ax_pp.imshow(ph_pred, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower")
-    ax_pp.set_title(r"Transformer $\phi_J$ (rad)", pad=5)
-    ax_pp.set_xticks([])
-    ax_pp.set_yticks([])
-
-    cax_ph = fig.add_axes([0.320, 0.520, 0.340, 0.016])
-    cb_ph = fig.colorbar(im_pt, cax=cax_ph, orientation="horizontal")
+    ax_ph = fig.add_subplot(gs_top[0, 1])
+    p_half = ph_true.shape[1] // 2
+    ph_split = np.concatenate((ph_true[:, :p_half], ph_pred[:, p_half:]), axis=1)
+    im_ph = ax_ph.imshow(ph_split, cmap=cmap_ph, vmin=-ph_lim, vmax=ph_lim, origin="lower", extent=[-1.0, 1.0, -1.0, 1.0])
+    ax_ph.axvline(0.0, color=PALETTE["bg"], lw=1.05, ls="--")
+    ax_ph.set_title(r"Truth | PSFR $\phi_J$ (rad)", pad=5)
+    ax_ph.set_xticks([])
+    ax_ph.set_yticks([])
+    cb_ph = fig.colorbar(im_ph, ax=ax_ph, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
     cb_ph.set_ticks([-ph_lim, 0.0, ph_lim])
-    cb_ph.set_ticklabels([f"{-ph_lim:.1f}", "0", f"+{ph_lim:.1f} rad"])
+    cb_ph.set_ticklabels([f"{-ph_lim:.1f}", "0", f"+{ph_lim:.1f}"])
 
-    # Top-4: Residual Δφ_J
+    # Row 1, Col 2: Residual Δφ_J
     cmap_res = matplotlib.colormaps["RdBu_r"].with_extremes(bad=PALETTE["outside_pupil"])
-    ax_pd = fig.add_subplot(gs_top[0, 3])
+    ax_pd = fig.add_subplot(gs_top[0, 2])
     im_pd = ax_pd.imshow(ph_diff, cmap=cmap_res, vmin=-diff_lim, vmax=diff_lim, origin="lower")
-    rms_now = float(np.sqrt(np.nanmean(ph_diff * ph_diff)))
+    rms_idx = min(int(data["frame_indices"][frame_slot]), len(data["phase_rms_trace_rad"]) - 1)
+    rms_now = float(data["phase_rms_trace_rad"][rms_idx])
     ax_pd.set_title(rf"$\Delta\phi_J$ ({rms_now:.2f} rad)", pad=5)
     ax_pd.set_xticks([])
     ax_pd.set_yticks([])
-    cb_pd = fig.colorbar(im_pd, ax=ax_pd, orientation="horizontal", pad=0.05, fraction=0.055)
+    cb_pd = fig.colorbar(im_pd, ax=ax_pd, orientation="horizontal", pad=0.05, fraction=0.055, shrink=0.84)
     cb_pd.set_ticks([-diff_lim, 0.0, diff_lim])
-    cb_pd.set_ticklabels([f"{-diff_lim:.2f}", "0", f"+{diff_lim:.2f} rad"])
+    cb_pd.set_ticklabels([f"{-diff_lim:.2f}", "0", f"+{diff_lim:.2f}"])
 
-    # Bottom-1: Controller vs Applied DM 1-step (2 ms) lag in nm RMS wavefront OPD
-    ax_dm = fig.add_subplot(gs_bot[0, 0])
+    # Row 1, Col 4 (after spacer col 3): Controller vs Applied DM 1-step (2 ms) lag in nm RMS wavefront OPD
+    ax_dm = fig.add_subplot(gs_top[0, 4])
     full_t = data["full_time_ms"].astype(np.float32)
     m0_app = data["dm_applied_opd_nm"][:, 0]
     m0_ctrl = data["dm_controller_opd_nm"][:, 0]
-    win_hi = min(float(full_t[-1]), max(44.0, t_ms + 12.0))
-    win_lo = max(0.0, win_hi - 44.0)
+    win_hi = min(float(full_t[-1]), max(48.0, t_ms + 12.0))
+    win_lo = max(0.0, win_hi - 48.0)
     sel_t = (full_t >= win_lo) & (full_t <= win_hi)
-    ax_dm.plot(full_t[sel_t], m0_ctrl[sel_t], color=PALETTE["spot"], lw=1.35, ls="--", label=r"Ctrl $c_t$")
-    ax_dm.plot(full_t[sel_t], m0_app[sel_t], color=PALETTE["dm"], lw=1.55, label=r"DM $u_{t-1}$")
+    ax_dm.plot(full_t[sel_t], m0_ctrl[sel_t], color=PALETTE["spot"], lw=1.3, ls="--", label=r"Ctrl $c_t$")
+    ax_dm.plot(full_t[sel_t], m0_app[sel_t], color=PALETTE["dm"], lw=1.5, label=r"DM $u_{t-1}$")
     ax_dm.axvline(t_ms, color=PALETTE["navy"], lw=1.0, ls=":")
+    dm_vals = np.concatenate((m0_app[sel_t], m0_ctrl[sel_t])) if np.any(sel_t) else np.array([-10.0, 10.0])
+    dm_lo, dm_hi = float(np.min(dm_vals)), float(np.max(dm_vals))
+    dm_span = max(10.0, dm_hi - dm_lo)
+    ax_dm.set_ylim(dm_lo - 0.10 * dm_span, dm_hi + 0.36 * dm_span)
     ax_dm.set_title("1-Step (2 ms) DM Lag", pad=5)
-    ax_dm.set_xlabel("Exposure Time (ms)")
-    ax_dm.set_ylabel("Mode 1 OPD (nm RMS)")
+    ax_dm.set_xlabel("Micro Time (ms)")
+    ax_dm.set_ylabel("OPD (nm RMS)")
     ax_dm.grid(True, color=PALETTE["panel"], lw=0.6)
-    ax_dm.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+    ax_dm.legend(loc="upper right", ncol=2, columnspacing=0.7, handlelength=1.4, frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
 
-    # Bottom-2: Split stamp — Left half: Running Fraunhofer I_{1:t} | Right half: FieldPSFDecoder (0.2 s)
-    ax_psf = fig.add_subplot(gs_bot[0, 1])
-    run_psf = _psf_log10(data["running_fraunhofer_psf_j"][frame_slot], floor_dex=-4.0)
-    pred_psf = _psf_log10(data["psf_pred_on_axis_j"], floor_dex=-4.0)
-    s_side = run_psf.shape[0]
+    # Row 2, Col 0: Split stacked PSF — Left: SPECULA Stack | Right: PSFR Stack at T_k
+    ax_psf = fig.add_subplot(gs_bot[0, 0])
+    true_stack_psf = _psf_log10(data["stack_psf_true_on_axis_j"][s_slot].astype(np.float32), floor_dex=-4.0)
+    pred_stack_psf = _psf_log10(data["stack_psf_pred_on_axis_j"][s_slot].astype(np.float32), floor_dex=-4.0)
+    s_side = true_stack_psf.shape[0]
     half = s_side // 2
-    split_img = np.concatenate((run_psf[:, :half], pred_psf[:, half:]), axis=1)
+    split_img = np.concatenate((true_stack_psf[:, :half], pred_stack_psf[:, half:]), axis=1)
     r_max_ld = 0.5 * half
     im_psf = ax_psf.imshow(
         split_img,
@@ -493,38 +523,44 @@ def _render_fig01_frame(
         if rad_c < r_max_ld:
             circ = mpatches.Circle((0.0, 0.0), rad_c, fill=False, edgecolor="#FFFFFF", lw=0.75, ls=ls_c, alpha=0.8)
             ax_psf.add_patch(circ)
-    ax_psf.text(-0.92 * r_max_ld, 0.78 * r_max_ld, r"$\bar{I}_{1:t}$", color="#FFFFFF", fontsize=8.5, fontweight="bold")
-    ax_psf.text(0.12 * r_max_ld, 0.78 * r_max_ld, "Decoder", color=PALETTE["query"], fontsize=8.5, fontweight="bold")
-    ax_psf.set_title(r"$\bar{I}_{1:t}$ vs PSF Decoder (J)", pad=5)
+    ax_psf.text(-0.92 * r_max_ld, 0.78 * r_max_ld, "Truth", color="#FFFFFF", fontsize=8.5, fontweight="bold")
+    ax_psf.text(0.14 * r_max_ld, 0.78 * r_max_ld, "PSFR", color=PALETTE["query"], fontsize=8.5, fontweight="bold")
+    ax_psf.set_title(f"Stacked PSF (T={t_int_s:.1f} s)", pad=5)
     ax_psf.set_xlabel("Δx (λ/D)")
     ax_psf.set_ylabel("Δy (λ/D)")
-    cax_psf = fig.add_axes([0.405, 0.038, 0.220, 0.016])
+    cax_psf = fig.add_axes([0.084, 0.052, 0.195, 0.015])
     cb_psf = fig.colorbar(im_psf, cax=cax_psf, orientation="horizontal")
     cb_psf.set_ticks([-4.0, -2.0, 0.0])
     cb_psf.set_ticklabels(["-4", "-2", "0 log₁₀ I"])
 
-    # Bottom-3: 1D Radial profile across Core / AO Control / Super-Nyquist Wings
-    ax_rad = fig.add_subplot(gs_bot[0, 2])
+    # Row 2, Col 1: 3-Zone Radial Profile (0.2 s 1-Window vs Stacked T_k SPECULA & PSFR)
+    ax_rad = fig.add_subplot(gs_bot[0, 1])
     r_ld = data["radial_centers_lam_d"]
     eps = 1e-11
     ax_rad.axvspan(0.0, 2.44, color=PALETTE["query_soft"], alpha=0.55)
     ax_rad.axvspan(2.44, 16.0, color=PALETTE["spot_soft"], alpha=0.35)
     ax_rad.axvspan(16.0, float(r_ld.max()), color=PALETTE["omega_soft"], alpha=0.35)
-    ax_rad.plot(r_ld, np.log10(np.maximum(data["radial_true_j"], eps)), color=PALETTE["ink"], lw=1.5, label="Truth 0.2 s")
     ax_rad.plot(
         r_ld,
-        np.log10(np.maximum(data["radial_running_j"][frame_slot], eps)),
+        np.log10(np.maximum(data["radial_window0_j"], eps)),
         color=PALETTE["dm"],
-        lw=1.2,
+        lw=1.15,
         ls="--",
-        label="Running Ī₁:ₜ",
+        label="0.2 s (1 win)",
     )
     ax_rad.plot(
         r_ld,
-        np.log10(np.maximum(data["radial_pred_j"], eps)),
+        np.log10(np.maximum(data["stack_radial_true_j"][s_slot], eps)),
+        color=PALETTE["ink"],
+        lw=1.55,
+        label=f"Truth {t_int_s:.1f} s",
+    )
+    ax_rad.plot(
+        r_ld,
+        np.log10(np.maximum(data["stack_radial_pred_j"][s_slot], eps)),
         color=PALETTE["spot"],
-        lw=1.35,
-        label="Transformer",
+        lw=1.40,
+        label=f"PSFR {t_int_s:.1f} s",
     )
     ax_rad.axvline(2.44, color=PALETTE["muted"], lw=0.75, ls=":")
     ax_rad.axvline(16.0, color=PALETTE["navy"], lw=0.8, ls="--")
@@ -533,6 +569,55 @@ def _render_fig01_frame(
     ax_rad.set_xlabel("Focal Radius r (λ/D)")
     ax_rad.set_ylabel("log₁₀ Mean Intensity")
     ax_rad.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
+
+    # Row 2, Col 2: Bias-Floor Convergence across 1..W windows (T = 0.2 -> 10.0 s)
+    ax_conv = fig.add_subplot(gs_bot[0, 2])
+    h_mean = np.maximum(data["stack_hellinger_mean_psf"].astype(np.float32), 1e-4)
+    h_on = np.maximum(data["stack_hellinger_on_axis"].astype(np.float32), 1e-4)
+    h_zdm = np.maximum(data["stack_hellinger_zero_dm"].astype(np.float32), 1e-4)
+    h_tr = np.maximum(data["stack_hellinger_transformer"].astype(np.float32), 1e-4)
+
+    if len(int_s_arr) > 1:
+        for arr_bg, col_bg in ((h_mean, PALETTE["muted"]), (h_on, PALETTE["reg"]), (h_zdm, PALETTE["dm"]), (h_tr, PALETTE["spot"])):
+            ax_conv.plot(int_s_arr, arr_bg, color=col_bg, lw=0.75, alpha=0.25)
+        sub_t_s = int_s_arr[: s_slot + 1]
+        ax_conv.plot(sub_t_s, h_mean[: s_slot + 1], color=PALETTE["muted"], lw=1.35, ls="--", label="Mean-PSF")
+        ax_conv.plot(sub_t_s, h_on[: s_slot + 1], color=PALETTE["reg"], lw=1.35, ls="-.", label="On-Axis")
+        ax_conv.plot(sub_t_s, h_zdm[: s_slot + 1], color=PALETTE["dm"], lw=1.45, label="0-DM")
+        ax_conv.plot(sub_t_s, h_tr[: s_slot + 1], color=PALETTE["spot"], lw=1.75, marker="o", ms=2.6, label="PSFR")
+        ax_conv.axvline(t_int_s, color=PALETTE["navy"], lw=0.95, ls=":")
+        ax_conv.set_yscale("log")
+        y_lo = min(float(np.min(h_tr)) * 0.65, 3e-3)
+        y_hi = max(float(np.max(h_mean)), float(np.max(h_on)), float(np.max(h_zdm)), 0.15) * 3.2
+        ax_conv.set_ylim(y_lo, y_hi)
+        t_span = max(0.2, float(int_s_arr[-1] - int_s_arr[0]))
+        ax_conv.set_xlim(float(int_s_arr[0]) - 0.03 * t_span, float(int_s_arr[-1]) + 0.04 * t_span)
+        ax_conv.set_title("Bias-Floor Convergence", pad=5)
+        ax_conv.set_xlabel("Stacked Integration T (s)")
+        ax_conv.set_ylabel(r"Off-Axis Hellinger $d_H$")
+        ax_conv.grid(True, which="both", color=PALETTE["panel"], lw=0.5)
+        ax_conv.legend(
+            loc="upper right",
+            ncol=2,
+            columnspacing=0.65,
+            handlelength=1.35,
+            frameon=True,
+            facecolor=PALETTE["bg"],
+            edgecolor=PALETTE["panel_border"],
+        )
+    else:
+        vals_1 = [float(h_on[0]), float(h_mean[0]), float(h_zdm[0]), float(h_tr[0])]
+        ax_conv.bar(
+            np.arange(4),
+            vals_1,
+            color=[PALETTE["reg"], PALETTE["muted"], PALETTE["dm"], PALETTE["spot"]],
+            edgecolor=PALETTE["ink"],
+            lw=0.75,
+        )
+        ax_conv.set_xticks(np.arange(4))
+        ax_conv.set_xticklabels(["On", "Mean", "0-DM", "PSFR"])
+        ax_conv.set_title(f"Off-Axis Error (T={t_int_s:.2f} s)", pad=5)
+        ax_conv.set_ylabel(r"Hellinger $d_H$")
     return fig
 
 
@@ -905,20 +990,30 @@ def _render_fig05_frame(
     data: Mapping[str, np.ndarray],
     manifest: Mapping[str, Any],
     wipe_progress: float,
+    stack_slot: int | None = None,
     *,
     dpi: int,
 ) -> plt.Figure:
-    """Render PRIME crowded off-axis field + Δmag=4.5 companion 4-way subtraction (with curtain-wipe in video)."""
-    fig = _new_journal_fig(5.10, dpi)
+    """Render PRIME 0.2->10.0 s crowded off-axis field + Δmag=4.5 companion 4-way subtraction."""
+    fig = _new_journal_fig(5.20, dpi)
     is_preview = bool(manifest.get("is_preview", False))
     f_xy = data["field_xy_arcsec"]
     dmag = float(data["companion_dmag"])
     sep_ld = float(data["companion_sep_lam_d"])
 
+    int_s_arr = data["stack_integration_s"].astype(np.float32)
+    win_cnt_arr = data["stack_window_counts"].astype(np.int64)
+    s_slot = (len(int_s_arr) - 1) if stack_slot is None else int(stack_slot)
+    t_int_s = float(int_s_arr[s_slot])
+    t_max_s = float(int_s_arr[-1])
+    k_win = int(win_cnt_arr[s_slot])
+    tot_win = int(data["stack_num_windows"])
+    tot_frames = int(data["stack_total_frames"])
+
     _draw_figure_header(
         fig,
-        f"{MODEL_DISPLAY_NAME} — Δmag = {dmag:.1f} Companion Subtraction",
-        f"Off-Axis ({float(f_xy[0]):+.1f}″, {float(f_xy[1]):+.1f}″)  |  Companion r = {sep_ld:.1f} λ/D",
+        f"{MODEL_DISPLAY_NAME} — {t_max_s:.1f} s Crowded-Field Subtraction",
+        f"Off-Axis ({float(f_xy[0]):+.1f}″, {float(f_xy[1]):+.1f}″)  |  T = {t_int_s:4.1f} s ({k_win}/{tot_win} win, {tot_frames:,} frames)  |  Δmag = {dmag:.1f} @ {sep_ld:.1f} λ/D",
         is_preview=is_preview,
     )
 
@@ -926,8 +1021,8 @@ def _render_fig05_frame(
         1,
         5,
         figure=fig,
-        width_ratios=[0.92, 0.26, 0.96, 0.22, 0.96],
-        left=0.082,
+        width_ratios=[0.92, 0.24, 1.00, 0.22, 0.94],
+        left=0.080,
         right=0.978,
         top=0.875,
         bottom=0.555,
@@ -935,9 +1030,9 @@ def _render_fig05_frame(
     )
     gs_bot = GridSpec(1, 4, figure=fig, left=0.096, right=0.978, top=0.430, bottom=0.148, wspace=0.18)
 
-    obs = data["observed_electrons"].astype(np.float32)
-    sig = np.maximum(data["sigma_electrons"].astype(np.float32), 1.0)
-    res_all = data["residual_electrons"].astype(np.float32)  # [4, H, W]
+    obs = data["stack_observed_electrons"][s_slot].astype(np.float32)
+    sig = np.maximum(data["stack_sigma_electrons"][s_slot].astype(np.float32), 1.0)
+    res_all = data["stack_residual_electrons"][s_slot].astype(np.float32)  # [4, H, W]
     methods = [str(m) for m in data["method_names"]]
     comp_yx = data["companion_yx_px"].astype(np.float32)
     star_yx = data["star_yx_px"].astype(np.float32)
@@ -945,7 +1040,7 @@ def _render_fig05_frame(
     side_px = obs.shape[0]
     fov_s = side_px * px_mas * 0.001
 
-    # Top-1: Observed crowded field with animated curtain wipe to Transformer residual
+    # Top-1: Observed crowded field at T_k with animated curtain wipe to PSFR residual
     ax_obs = fig.add_subplot(gs_top[0, 0])
     obs_log = np.log10(np.clip(obs, 1.0, None))
     obs_norm = (obs_log - 1.0) / max(float(np.percentile(obs_log, 99.7)) - 1.0, 1.0)
@@ -986,48 +1081,74 @@ def _render_fig05_frame(
     comp_x_s = float(comp_yx[1]) * px_mas * 0.001
     comp_y_s = float(comp_yx[0]) * px_mas * 0.001
     ax_obs.add_patch(mpatches.Circle((comp_x_s, comp_y_s), 0.14, fill=False, edgecolor=PALETTE["query"], lw=1.3))
-    ax_obs.set_title("Crowded Field (log₁₀ e⁻)", pad=5)
+    ax_obs.set_title(f"Crowded Field ({t_int_s:.1f} s)", pad=5)
     ax_obs.set_xlabel("Δα (arcsec)")
     ax_obs.set_ylabel("Δδ (arcsec)")
 
-    # Top-2 (col 2 after spacer col 1): Companion Detection SNR across the 4 methods
+    # Top-2 (col 2 after spacer col 1): Companion Detection SNR vs Integration T (or bars when W == 1)
     short_names = ["On-Axis", "Mean-Off", "0-DM", "PSFR"]
-    snrs = data["companion_snr"].astype(np.float32)
+    snr_curves = data["stack_companion_snr"].astype(np.float32)  # [M, 4]
+    snrs = snr_curves[s_slot]
     bar_cols = [PALETTE["reg"], PALETTE["muted"], PALETTE["dm"], PALETTE["spot"]]
     ax_snr = fig.add_subplot(gs_top[0, 2])
-    y_pos = np.arange(4)
-    ax_snr.barh(y_pos, snrs, color=bar_cols, edgecolor=PALETTE["ink"], lw=0.75, height=0.60)
-    ax_snr.axvline(5.0, color=PALETTE["navy"], lw=0.95, ls=":")
-    ax_snr.set_yticks(y_pos)
-    ax_snr.set_yticklabels(short_names)
-    ax_snr.set_ylim(-0.55, 3.85)
-    ax_snr.set_xlim(0.0, max(float(np.max(snrs)) * 1.38, 8.5))
-    ax_snr.text(5.15, 3.48, "5σ", fontsize=8.5, fontweight="bold", color=PALETTE["navy"], va="center")
-    for yi, v_s in enumerate(snrs):
-        ax_snr.text(
-            float(v_s) + 0.25,
-            yi,
-            f"{v_s:.1f}σ",
-            va="center",
-            fontsize=8.5,
-            fontweight="bold",
-            bbox={"boxstyle": "round,pad=0.06", "facecolor": PALETTE["bg"], "edgecolor": "none", "alpha": 0.85},
+    if len(int_s_arr) > 1:
+        for mi_c in range(4):
+            ax_snr.plot(int_s_arr, snr_curves[:, mi_c], color=bar_cols[mi_c], lw=0.75, alpha=0.25)
+        t_sub_s = int_s_arr[: s_slot + 1]
+        ax_snr.plot(t_sub_s, snr_curves[: s_slot + 1, 0], color=PALETTE["reg"], lw=1.3, ls="-.", label="On-Axis")
+        ax_snr.plot(t_sub_s, snr_curves[: s_slot + 1, 1], color=PALETTE["muted"], lw=1.3, ls="--", label="Mean-Off")
+        ax_snr.plot(t_sub_s, snr_curves[: s_slot + 1, 2], color=PALETTE["dm"], lw=1.4, label="0-DM")
+        ax_snr.plot(
+            t_sub_s,
+            snr_curves[: s_slot + 1, 3],
+            color=PALETTE["spot"],
+            lw=1.8,
+            marker="o",
+            ms=2.5,
+            label="PSFR",
         )
-    ax_snr.set_title("Companion Detection SNR", pad=5)
-    ax_snr.set_xlabel("Matched-Filter SNR (σ)")
+        ax_snr.axhline(5.0, color=PALETTE["navy"], lw=0.85, ls=":")
+        ax_snr.axvline(t_int_s, color=PALETTE["ink"], lw=0.9, ls=":")
+        snr_top = max(float(np.max(snr_curves)), 10.0) * 1.34
+        ax_snr.set_ylim(0.0, snr_top)
+        t_span = max(0.2, float(int_s_arr[-1] - int_s_arr[0]))
+        ax_snr.set_xlim(float(int_s_arr[0]) - 0.03 * t_span, float(int_s_arr[-1]) + 0.04 * t_span)
+        ax_snr.set_title(f"Companion SNR ({snrs[3]:.1f}σ)", pad=5)
+        ax_snr.set_xlabel("Stacked Integration T (s)")
+        ax_snr.set_ylabel("Matched-Filter SNR (σ)")
+        ax_snr.grid(True, color=PALETTE["panel"], lw=0.5)
+        ax_snr.legend(
+            loc="upper left",
+            ncol=2,
+            columnspacing=0.65,
+            handlelength=1.3,
+            frameon=True,
+            facecolor=PALETTE["bg"],
+            edgecolor=PALETTE["panel_border"],
+        )
+    else:
+        y_pos = np.arange(4)
+        ax_snr.barh(y_pos, snrs, color=bar_cols, edgecolor=PALETTE["ink"], lw=0.75, height=0.60)
+        ax_snr.axvline(5.0, color=PALETTE["navy"], lw=0.95, ls=":")
+        ax_snr.set_yticks(y_pos)
+        ax_snr.set_yticklabels(short_names)
+        ax_snr.set_ylim(-0.55, 3.85)
+        ax_snr.set_xlim(0.0, max(float(np.max(snrs)) * 1.38, 8.5))
+        ax_snr.set_title("Companion Detection SNR", pad=5)
+        ax_snr.set_xlabel("Matched-Filter SNR (σ)")
 
-    # Top-3 (col 4 after spacer col 3): Photometry |Δmag| bias & Astrometry error (mas)
+    # Top-3 (col 4 after spacer col 3): Photometry |Δmag| bias & Astrometry error (mas) at T_k
     ax_err = fig.add_subplot(gs_top[0, 4])
-    dmag_b = np.abs(data["photometry_dmag_bias"].astype(np.float32))
-    astro_e = data["astrometry_error_mas"].astype(np.float32)
+    dmag_b = np.abs(data["stack_photometry_dmag_bias"][s_slot].astype(np.float32))
+    astro_e = data["stack_astrometry_error_mas"][s_slot].astype(np.float32)
     x_idx = np.arange(4)
     ax_err.bar(x_idx - 0.17, dmag_b * 100.0, width=0.34, color=PALETTE["dm_soft"], edgecolor=PALETTE["dm_dark"], label="100×|Δmag|")
     ax_err.bar(x_idx + 0.17, astro_e, width=0.34, color=PALETTE["spot_soft"], edgecolor=PALETTE["navy"], label="Astrom (mas)")
-    err_top = max(float(np.max(dmag_b * 100.0)), float(np.max(astro_e)), 2.0) * 1.44
+    err_top = max(float(np.max(np.abs(data["stack_photometry_dmag_bias"]) * 100.0)), float(np.max(data["stack_astrometry_error_mas"])), 2.0) * 1.42
     ax_err.set_ylim(0.0, err_top)
     ax_err.set_xticks(x_idx)
     ax_err.set_xticklabels(["On", "Mean", "0-DM", "PSFR"])
-    ax_err.set_title("Photometry & Astrometry", pad=5)
+    ax_err.set_title(f"Errors @ T={t_int_s:.1f} s", pad=5)
     ax_err.set_ylabel("Error (0.01 mag / mas)")
     ax_err.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
 
@@ -1478,7 +1599,6 @@ def export_web_companion_bundle(
             pt_i[~illum] = np.nan
             pp_i[~illum] = np.nan
             pd_i[~illum] = np.nan
-            run_i = _psf_log10(f01["running_fraunhofer_psf_j"][idx], floor_dex=-4.0)
 
             f01_frames.append(
                 {
@@ -1488,12 +1608,27 @@ def export_web_companion_bundle(
                     "phase_true_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pt_i, 'viridis', -ph_lim, ph_lim), assets_dir / f'f01_pt_{idx:02d}')}",
                     "phase_pred_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pp_i, 'viridis', -ph_lim, ph_lim), assets_dir / f'f01_pp_{idx:02d}')}",
                     "phase_diff_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(pd_i, 'RdBu_r', -df_lim, df_lim), assets_dir / f'f01_pd_{idx:02d}')}",
-                    "running_psf_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(run_i, 'inferno', -4.0, 0.0), assets_dir / f'f01_run_{idx:02d}')}",
-                    "radial_running_log10": np.round(np.log10(np.maximum(f01["radial_running_j"][idx], 1e-11)), 4).tolist(),
                 }
             )
-        psf_pred_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_pred_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_pred')}"
-        psf_true_img = f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(_psf_log10(f01['psf_true_on_axis_j']), 'inferno', -4.0, 0.0), assets_dir / 'f01_psf_true')}"
+
+        f01_stack_milestones = []
+        for si in range(len(f01["stack_integration_s"])):
+            st_true = _psf_log10(f01["stack_psf_true_on_axis_j"][si].astype(np.float32), floor_dex=-4.0)
+            st_pred = _psf_log10(f01["stack_psf_pred_on_axis_j"][si].astype(np.float32), floor_dex=-4.0)
+            f01_stack_milestones.append(
+                {
+                    "window_count": int(f01["stack_window_counts"][si]),
+                    "integration_s": round(float(f01["stack_integration_s"][si]), 3),
+                    "psf_true_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(st_true, 'inferno', -4.0, 0.0), assets_dir / f'f01_st_true_{si:02d}')}",
+                    "psf_pred_img": f"assets/{_save_uint8_webp_or_png(_colormapped_rgb(st_pred, 'inferno', -4.0, 0.0), assets_dir / f'f01_st_pred_{si:02d}')}",
+                    "radial_true_log10": np.round(np.log10(np.maximum(f01["stack_radial_true_j"][si], 1e-11)), 4).tolist(),
+                    "radial_pred_log10": np.round(np.log10(np.maximum(f01["stack_radial_pred_j"][si], 1e-11)), 4).tolist(),
+                    "hellinger_on_axis": round(float(f01["stack_hellinger_on_axis"][si]), 5),
+                    "hellinger_mean_psf": round(float(f01["stack_hellinger_mean_psf"][si]), 5),
+                    "hellinger_zero_dm": round(float(f01["stack_hellinger_zero_dm"][si]), 5),
+                    "hellinger_transformer": round(float(f01["stack_hellinger_transformer"][si]), 5),
+                }
+            )
 
         p_grid = int(f01["phase_patch_grid"])
         p_ids = f01["phase_patch_ids"].astype(np.int64)
@@ -1525,8 +1660,9 @@ def export_web_companion_bundle(
 
         fig01_json = {
             "frames": f01_frames,
-            "psf_pred_img": psf_pred_img,
-            "psf_true_img": psf_true_img,
+            "stack_num_windows": int(f01["stack_num_windows"]),
+            "stack_total_frames": int(f01["stack_total_frames"]),
+            "stack_milestones": f01_stack_milestones,
             "phase_lim_rad": round(ph_lim, 3),
             "diff_lim_rad": round(df_lim, 3),
             "full_time_ms": np.round(f01["full_time_ms"], 2).tolist(),
@@ -1534,8 +1670,7 @@ def export_web_companion_bundle(
             "dm_mode0_controller_opd_nm": np.round(f01["dm_controller_opd_nm"][:, 0], 3).tolist(),
             "phase_rms_trace_rad": np.round(f01["phase_rms_trace_rad"], 4).tolist(),
             "radial_centers_lam_d": np.round(f01["radial_centers_lam_d"], 3).tolist(),
-            "radial_true_log10": np.round(np.log10(np.maximum(f01["radial_true_j"], 1e-11)), 4).tolist(),
-            "radial_pred_log10": np.round(np.log10(np.maximum(f01["radial_pred_j"], 1e-11)), 4).tolist(),
+            "radial_window0_log10": np.round(np.log10(np.maximum(f01["radial_window0_j"], 1e-11)), 4).tolist(),
             "phase_q2s": {
                 "patch_grid": p_grid,
                 "tiles": q2s_tiles,
@@ -1629,18 +1764,46 @@ def export_web_companion_bundle(
         }
     (companion_dir / "fig04.json").write_text(json.dumps(fig04_json), encoding="utf-8")
 
-    # 5. Fig 5 crowded-field + companion curtain-wipe / blink assets
+    # 5. Fig 5 cumulative 0.2 s -> 10.0 s crowded-field + companion curtain-wipe / blink assets
     with np.load(bundle_dir / "fig05_subtraction.npz") as f05:
-        obs_e = f05["observed_electrons"].astype(np.float32)
-        sig_e = np.maximum(f05["sigma_electrons"].astype(np.float32), 1.0)
-        obs_l = np.log10(np.clip(obs_e, 1.0, None))
-        obs_hi = max(float(np.percentile(obs_l, 99.7)), 2.0)
-        obs_img = f"assets/{_save_uint8_webp_or_png(np.repeat(np.repeat(_colormapped_rgb(obs_l, 'inferno', 1.0, obs_hi), 3, axis=0), 3, axis=1), assets_dir / 'f05_observed')}"
-        res_imgs = []
-        for m_i in range(4):
-            pull_m = f05["residual_electrons"][m_i].astype(np.float32) / sig_e
-            up_pull = np.repeat(np.repeat(_colormapped_rgb(pull_m, "RdBu_r", -5.0, 5.0), 3, axis=0), 3, axis=1)
-            res_imgs.append(f"assets/{_save_uint8_webp_or_png(up_pull, assets_dir / f'f05_res_{m_i}')}")
+        n_m5 = len(f05["stack_integration_s"])
+        vis_m5 = (
+            np.arange(n_m5, dtype=np.int64)
+            if n_m5 <= 10
+            else np.unique(np.linspace(0, n_m5 - 1, num=10, dtype=np.int64))
+        )
+        m_names = [str(x) for x in f05["method_names"]]
+        f05_milestones = []
+        for slot_i in vis_m5.tolist():
+            obs_e = f05["stack_observed_electrons"][slot_i].astype(np.float32)
+            sig_e = np.maximum(f05["stack_sigma_electrons"][slot_i].astype(np.float32), 1.0)
+            obs_l = np.log10(np.clip(obs_e, 1.0, None))
+            obs_hi = max(float(np.percentile(obs_l, 99.7)), 2.0)
+            obs_img = f"assets/{_save_uint8_webp_or_png(np.repeat(np.repeat(_colormapped_rgb(obs_l, 'inferno', 1.0, obs_hi), 3, axis=0), 3, axis=1), assets_dir / f'f05_obs_{slot_i:02d}')}"
+            m_entries = []
+            for m_i in range(4):
+                pull_m = f05["stack_residual_electrons"][slot_i, m_i].astype(np.float32) / sig_e
+                up_pull = np.repeat(np.repeat(_colormapped_rgb(pull_m, "RdBu_r", -5.0, 5.0), 3, axis=0), 3, axis=1)
+                r_img = f"assets/{_save_uint8_webp_or_png(up_pull, assets_dir / f'f05_res_{slot_i:02d}_{m_i}')}"
+                m_entries.append(
+                    {
+                        "name": m_names[m_i],
+                        "residual_img": r_img,
+                        "snr": round(float(f05["stack_companion_snr"][slot_i, m_i]), 2),
+                        "dmag_bias": round(float(f05["stack_photometry_dmag_bias"][slot_i, m_i]), 3),
+                        "flux_rel_error_pct": round(float(f05["stack_photometry_flux_rel_error_pct"][slot_i, m_i]), 2),
+                        "astrometry_error_mas": round(float(f05["stack_astrometry_error_mas"][slot_i, m_i]), 2),
+                    }
+                )
+            f05_milestones.append(
+                {
+                    "curve_index": int(slot_i),
+                    "window_count": int(f05["stack_window_counts"][slot_i]),
+                    "integration_s": round(float(f05["stack_integration_s"][slot_i]), 3),
+                    "observed_img": obs_img,
+                    "methods": m_entries,
+                }
+            )
 
         fig05_json = {
             "scene_size_px": int(f05["scene_size_px"]),
@@ -1650,18 +1813,17 @@ def export_web_companion_bundle(
             "star_yx_px": np.round(f05["star_yx_px"], 2).tolist(),
             "companion_dmag": round(float(f05["companion_dmag"]), 2),
             "companion_sep_lam_d": round(float(f05["companion_sep_lam_d"]), 2),
-            "observed_img": obs_img,
-            "methods": [
-                {
-                    "name": str(f05["method_names"][i]),
-                    "residual_img": res_imgs[i],
-                    "snr": round(float(f05["companion_snr"][i]), 2),
-                    "dmag_bias": round(float(f05["photometry_dmag_bias"][i]), 3),
-                    "flux_rel_error_pct": round(float(f05["photometry_flux_rel_error_pct"][i]), 2),
-                    "astrometry_error_mas": round(float(f05["astrometry_error_mas"][i]), 2),
-                }
-                for i in range(4)
-            ],
+            "method_names": m_names,
+            "stack_num_windows": int(f05["stack_num_windows"]),
+            "stack_total_frames": int(f05["stack_total_frames"]),
+            "stack_milestones": f05_milestones,
+            "curves": {
+                "window_counts": [int(x) for x in f05["stack_window_counts"]],
+                "integration_s": np.round(f05["stack_integration_s"], 3).tolist(),
+                "snr_by_method": np.round(f05["stack_companion_snr"].T, 2).tolist(),
+                "dmag_bias_by_method": np.round(f05["stack_photometry_dmag_bias"].T, 3).tolist(),
+                "astrometry_mas_by_method": np.round(f05["stack_astrometry_error_mas"].T, 2).tolist(),
+            },
         }
     (companion_dir / "fig05.json").write_text(json.dumps(fig05_json), encoding="utf-8")
 
@@ -1759,6 +1921,7 @@ def export_web_companion_bundle(
         "preview_badge_text": str(bundle_manifest.get("preview_badge_text", "")),
         "optical_geometry": bundle_manifest["optical_geometry"],
         "available_ablations": bundle_manifest["available_ablations"],
+        "stacking_summary": bundle_manifest.get("stacking_summary"),
         "figure_media": figure_media,
         "sections": {
             "fig01": "fig01.json",
@@ -1854,16 +2017,34 @@ def render_paper_suite(
 
         return _fn
 
-    # 1. fig01_exposure_cinema (20 unique states -> ~5.0 s at 20 fps)
+    # 1. fig01_exposure_cinema: Act 1 (~2.4 s) 0.2 s micro-window + Act 2 (~3.0 s) 1..W macro stacking (~5.4 s @ 20 fps)
+    def _fig01_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
+        n_t = len(d["time_ms"])
+        n_s = len(d["stack_integration_s"])
+        micro_idx = np.unique(np.linspace(0, n_t - 1, num=min(12, n_t), dtype=np.int64)).tolist()
+        makers_1 = [
+            (lambda fi=idx: _render_fig01_frame(d, manifest, fi, 0, dpi=video_dpi))
+            for idx in micro_idx
+        ]
+        makers_2 = [
+            (lambda si=idx: _render_fig01_frame(d, manifest, n_t - 1, si, dpi=video_dpi))
+            for idx in range(n_s)
+        ]
+        return makers_1 + makers_2
+
+    def _fig01_pace(n: int) -> list[int]:
+        reps = [4] * n
+        if reps:
+            reps[0] = 6
+            reps[-1] = 16
+        return reps
+
     _run_figure(
         "fig01_exposure_cinema",
         "fig01_exposure.npz",
-        lambda d: _render_fig01_frame(d, manifest, len(d["time_ms"]) - 1, dpi=dpi),
-        lambda d: [
-            (lambda i=idx: _render_fig01_frame(d, manifest, i, dpi=video_dpi))
-            for idx in range(len(d["time_ms"]))
-        ],
-        pace_fn=_pace_hold_with_end(4, 16),
+        lambda d: _render_fig01_frame(d, manifest, len(d["time_ms"]) - 1, len(d["stack_integration_s"]) - 1, dpi=dpi),
+        _fig01_video_makers,
+        pace_fn=_fig01_pace,
     )
 
     # 2. fig02_whisker_weather (render each unique (run_id, band) once -> hold ~0.9 s each = ~5.4 s total)
@@ -1904,25 +2085,36 @@ def render_paper_suite(
         pace_fn=_pace_hold_with_end(4, 8),
     )
 
-    # 5. fig05_science_subtraction (20 wipe steps -> hold observed & full residual -> ~5.0 s at 20 fps)
-    wipe_vals = np.concatenate((np.linspace(0.0, 1.0, 12), np.linspace(1.0, 0.0, 8))).tolist()
+    # 5. fig05_science_subtraction: Act 1 (~2.9 s) 0.2->10.0 s integration buildup + Act 2 (~2.5 s) 10 s curtain wipe
+    wipe_vals = np.concatenate((np.linspace(0.0, 1.0, 8), np.linspace(1.0, 0.0, 6))).tolist()
+
+    def _fig05_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
+        n_s = len(d["stack_integration_s"])
+        buildup = [
+            (lambda si=idx: _render_fig05_frame(d, manifest, 0.0, si, dpi=video_dpi))
+            for idx in range(n_s)
+        ]
+        wipes = [
+            (lambda w=wv, s_last=n_s - 1: _render_fig05_frame(d, manifest, float(w), s_last, dpi=video_dpi))
+            for wv in wipe_vals
+        ]
+        return buildup + wipes
 
     def _fig05_pace(n: int) -> list[int]:
         reps = [3] * n
-        if n >= 12:
-            reps[0] = 14
-            reps[11] = 20
-            reps[-1] = 10
+        n_wipes = len(wipe_vals)
+        if n > n_wipes:
+            reps[0] = 8
+            reps[n - n_wipes - 1] = 10
+            reps[n - n_wipes + 7] = 16
+            reps[-1] = 8
         return reps
 
     _run_figure(
         "fig05_science_subtraction",
         "fig05_subtraction.npz",
-        lambda d: _render_fig05_frame(d, manifest, 0.0, dpi=dpi),
-        lambda d: [
-            (lambda w=wv: _render_fig05_frame(d, manifest, float(w), dpi=video_dpi))
-            for wv in wipe_vals
-        ],
+        lambda d: _render_fig05_frame(d, manifest, 0.0, len(d["stack_integration_s"]) - 1, dpi=dpi),
+        _fig05_video_makers,
         pace_fn=_fig05_pace,
     )
 

@@ -50,6 +50,7 @@ def _write_mini_exposure(
     fft_size: int = 128,
     seed: int = 7,
     run_id: str = "mini_run_0",
+    window_index: int | None = None,
 ) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
@@ -62,7 +63,8 @@ def _write_mini_exposure(
     np.save(directory / "controller_commands.npy", ctrl[1:])
 
     step_ns = 2_000_000
-    ticks = np.arange(1, n_frames + 1, dtype=np.int64) * step_ns
+    offset_frames = 0 if window_index is None else int(window_index) * n_frames
+    ticks = (np.arange(1, n_frames + 1, dtype=np.int64) + offset_frames) * step_ns
     np.save(directory / "time_ticks.npy", ticks)
     np.save(directory / "dm_command_time_ticks.npy", ticks - step_ns)
 
@@ -131,6 +133,8 @@ def _write_mini_exposure(
         "full_psf_size": fft_size,
         "max_wind_mps": 18.5,
     }
+    if window_index is not None:
+        meta["window_index"] = int(window_index)
     (directory / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return directory
 
@@ -337,12 +341,26 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     assert manifest_demo["model_name"] == MODEL_DISPLAY_NAME
     assert manifest_demo["simulator_name"] == SIMULATOR_DISPLAY_NAME
     assert manifest_demo["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+    assert manifest_demo["stacking_summary"]["num_windows"] == 50
+    assert manifest_demo["stacking_summary"]["total_frames"] == 5000
+    assert manifest_demo["stacking_summary"]["total_integration_s"] == pytest.approx(10.0)
     assert len(manifest_demo["files"]) == 7
     for fname in manifest_demo["files"]:
         assert (demo_dir / fname).is_file()
 
     with np.load(demo_dir / "fig01_exposure.npz") as f01:
         assert int(f01["phase_patch_grid"]) == 32
+        assert int(f01["stack_num_windows"]) == 50
+        assert int(f01["stack_total_frames"]) == 5000
+        assert int(f01["stack_window_counts"][0]) == 1
+        assert int(f01["stack_window_counts"][-1]) == 50
+        # Bias-floor convergence: PSFR keeps converging while On-Axis, Mean-PSF, and Zero-DM saturate!
+        assert float(f01["stack_hellinger_transformer"][-1]) < 0.5 * float(f01["stack_hellinger_transformer"][0])
+        assert float(f01["stack_hellinger_transformer"][-1]) < 0.1 * min(
+            float(f01["stack_hellinger_on_axis"][-1]),
+            float(f01["stack_hellinger_mean_psf"][-1]),
+            float(f01["stack_hellinger_zero_dm"][-1]),
+        )
         assert f01["phase_query_sliced_attn"].dtype == np.float32
         assert 1 <= len(f01["phase_query_tile_indices"]) <= 8
         np.testing.assert_allclose(
@@ -356,13 +374,16 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     with np.load(demo_dir / "fig05_subtraction.npz") as f05:
         assert float(f05["companion_dmag"]) == pytest.approx(4.5)
         assert float(f05["companion_sep_lam_d"]) == pytest.approx(8.8, abs=0.5)
-        snrs = f05["companion_snr"]
-        dmags = np.abs(f05["photometry_dmag_bias"])
-        astros = f05["astrometry_error_mas"]
-        # PSF-Reconstruction Transformer strictly beats On-Axis, Mean Off-Axis, and Zero-DM!
+        assert int(f05["stack_num_windows"]) == 50
+        assert int(f05["stack_total_frames"]) == 5000
+        snrs = f05["stack_companion_snr"][-1]
+        dmags = np.abs(f05["stack_photometry_dmag_bias"][-1])
+        astros = f05["stack_astrometry_error_mas"][-1]
+        # PSF-Reconstruction Transformer strictly beats On-Axis, Mean Off-Axis, and Zero-DM and grows >2.5x across 50 windows!
         assert snrs[3] > max(float(snrs[0]), float(snrs[1]), float(snrs[2]))
+        assert float(snrs[3]) > 2.5 * float(f05["stack_companion_snr"][0, 3])
         assert dmags[3] < min(float(dmags[0]), float(dmags[1]), float(dmags[2]))
-        assert astros[3] < min(float(astros[0]), float(astros[1]))
+        assert astros[3] < min(float(astros[0]), float(astros[1]), float(astros[2]))
     with np.load(demo_dir / "fig06_multimae.npz") as f06:
         assert int(f06["tube_frames"]) == 13
         assert bool(f06["has_pretrained_readout"]) is True
@@ -422,15 +443,60 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     pupil = np.zeros((32, 32), dtype=np.float32)
     pupil[4:28, 4:28] = 1.0
     exp_tr = _write_mini_exposure(tmp_path / "exp_tr", pupil, seed=101, run_id="r_tr")
-    exp_val = _write_mini_exposure(tmp_path / "exp_val", pupil, seed=202, run_id="r_val")
-    del exp_tr
+    exp_val = _write_mini_exposure(tmp_path / "exp_val_w0", pupil, seed=202, run_id="r_val", window_index=0)
+    exp_val_w1 = _write_mini_exposure(tmp_path / "exp_val_w1", pupil, seed=203, run_id="r_val", window_index=1)
+    exp_val_w2 = _write_mini_exposure(tmp_path / "exp_val_w2", pupil, seed=204, run_id="r_val", window_index=2)
+    exp_other = _write_mini_exposure(tmp_path / "exp_other", pupil, seed=205, run_id="r_other", window_index=0)
+    del exp_tr, exp_other
+
+    # Construct an exact asymptotic sample_kind="long_psf" reference equal to the sum of the 3 r_val windows!
+    long_psf_dir = tmp_path / "exp_val_long_psf"
+    long_psf_dir.mkdir(parents=True, exist_ok=True)
+    np.save(long_psf_dir / "field_ids.npy", np.load(exp_val / "field_ids.npy"))
+    np.save(long_psf_dir / "field_xy_arcsec.npy", np.load(exp_val / "field_xy_arcsec.npy"))
+    np.save(
+        long_psf_dir / "psf_j.npy",
+        (
+            np.load(exp_val / "psf_j.npy")
+            + np.load(exp_val_w1 / "psf_j.npy")
+            + np.load(exp_val_w2 / "psf_j.npy")
+        ).astype(np.float32),
+    )
+    np.save(
+        long_psf_dir / "psf_k.npy",
+        (
+            np.load(exp_val / "psf_k.npy")
+            + np.load(exp_val_w1 / "psf_k.npy")
+            + np.load(exp_val_w2 / "psf_k.npy")
+        ).astype(np.float32),
+    )
+    (long_psf_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "run_id": "r_val",
+                "sample_kind": "long_psf",
+                "n_frames": 12,
+                "bands_nm": [1250.0, 2200.0],
+                "stamp_size": 32,
+                "full_psf_size": 128,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     tr_pre_csv = tmp_path / "tr_pre.csv"
     tr_pre_csv.write_text("exposure_dir,max_wind_mps\nexp_tr,18.5\n", encoding="utf-8")
     tr_sup_csv = tmp_path / "tr_sup.csv"
     tr_sup_csv.write_text("exposure_dir\nexp_tr\n", encoding="utf-8")
+    # Put w2 before w1 + include r_other to verify run_id filtering and chronological window_index sorting!
     val_sup_csv = tmp_path / "val_sup.csv"
-    val_sup_csv.write_text("exposure_dir\nexp_val\n", encoding="utf-8")
+    val_sup_csv.write_text(
+        "exposure_dir\nexp_val_w0\nexp_val_w2\nexp_other\nexp_val_w1\n",
+        encoding="utf-8",
+    )
 
     # Save miniature pretrainer & supervised checkpoints directly via CLI/runners using custom ExposureConfig
     cfg = ExposureConfig(
@@ -509,8 +575,19 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     m_single = json.loads((single_out / "bundle_manifest.json").read_text(encoding="utf-8"))
     assert m_single["is_preview"] is False
     assert m_single["preview_badge_text"] == ""
+    assert m_single["stacking_summary"]["num_windows"] == 1
+    assert m_single["stacking_summary"]["total_frames"] == 4
     assert m_single["available_ablations"]["zero_dm_mode"] == "inference_ablation"
     assert m_single["available_ablations"]["pretrainer_checkpoint"] is False
+    # Verify single-window W == 1 graceful bar fallback in Fig 1 and Fig 5 renders cleanly without warnings!
+    import matplotlib.pyplot as plt
+
+    with np.load(single_out / "fig01_exposure.npz") as f01_single:
+        fig1_s = dp_mod._render_fig01_frame({k: f01_single[k] for k in f01_single.files}, m_single, 0, 0, dpi=100)
+        plt.close(fig1_s)
+    with np.load(single_out / "fig05_subtraction.npz") as f05_single:
+        fig5_s = dp_mod._render_fig05_frame({k: f05_single[k] for k in f05_single.files}, m_single, 1.0, 0, dpi=100)
+        plt.close(fig5_s)
     with np.load(single_out / "fig06_multimae.npz") as f06_single:
         assert bool(f06_single["has_pretrained_readout"]) is False
         fig_untrained = dp_mod._render_fig06_frame(
@@ -524,8 +601,6 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
                 t.get_text() for ax in fig_untrained.axes for t in ax.texts
             ]
         finally:
-            import matplotlib.pyplot as plt
-
             plt.close(fig_untrained)
         assert any("UNTRAINED READOUT" in txt for txt in texts_single)
 
@@ -626,6 +701,8 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
                 str(cons_hist),
                 "--eval-metrics",
                 str(eval_dir),
+                "--long-psf-dir",
+                str(long_psf_dir),
                 "--output-dir",
                 str(multi_out),
                 "--device",
@@ -635,6 +712,11 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         == 0
     )
     m_multi = json.loads((multi_out / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert m_multi["stacking_summary"]["num_windows"] == 3
+    assert m_multi["stacking_summary"]["total_frames"] == 12
+    assert m_multi["stacking_summary"]["long_psf_available"] is True
+    assert m_multi["stacking_summary"]["long_psf_n_frames"] == 12
+    assert m_multi["stacking_summary"]["long_psf_stack_l1"] < 1e-6
     assert m_multi["available_ablations"] == {
         "omega_checkpoint": True,
         "zero_dm_checkpoint": True,
@@ -643,6 +725,7 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         "mse_run": True,
         "consistency_run": True,
         "eval_metrics": True,
+        "long_psf_dir": True,
     }
     assert m_multi["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
     with np.load(multi_out / "fig06_multimae.npz") as f06_multi:
@@ -964,6 +1047,8 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
     assert "PREVIEW DATA" in combined_text
     assert "UNTRAINED READOUT — pass --pretrainer-checkpoint" in combined_text
     assert "Phase Decoder Q→S (2D-RoPE Local Footprint)" in combined_text
+    assert "Bias-Floor Convergence" in combined_text
+    assert "Companion Matched-Filter SNR vs Integration T" in combined_text
     assert '<span class="math-keep">(0.5 λ/D)</span>' in (comp_root / "src" / "App.vue").read_text(encoding="utf-8")
     for vue_p in [comp_root / "src" / "App.vue", *component_files]:
         tmpl_m = re.search(r"<template>(.*)</template>", vue_p.read_text(encoding="utf-8"), flags=re.S)
@@ -1102,3 +1187,5 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
         assert "PREVIEW DATA" in dom_html
         assert "2D Waterfall" in dom_html
         assert "Phase Decoder Q→S (2D-RoPE Local Footprint)" in dom_html
+        assert "Bias-Floor Convergence" in dom_html
+        assert "Companion Matched-Filter SNR vs Integration T" in dom_html

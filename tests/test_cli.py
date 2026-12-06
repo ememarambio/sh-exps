@@ -412,6 +412,23 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_gt.check_gt_propagation is True
     assert ns_psfr_gt.frame_chunk == 25
 
+    ns_probes = parse_args(
+        [
+            "psfr",
+            "probes",
+            "--demo",
+            "--max-stack-windows",
+            "25",
+            "--long-psf-dir",
+            str(tmp_path / "long_psf"),
+        ]
+    )
+    assert ns_probes.command == "psfr"
+    assert ns_probes.psfr_command == "probes"
+    assert ns_probes.demo is True
+    assert ns_probes.max_stack_windows == 25
+    assert ns_probes.long_psf_dir == tmp_path / "long_psf"
+
     bad_psfr = (
         ["psfr"],
         ["psfr", "profile"],
@@ -466,6 +483,7 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "eval", str(manifest), "--check-gt-propagation", "--patch-grid", "0"],
         ["psfr", "eval", str(manifest), "--check-gt-propagation", "--diameter-m", "-1.0"],
         ["psfr", "eval", str(manifest), "--check-gt-propagation", "--eval-mode", "rmse"],
+        ["psfr", "probes", "--demo", "--max-stack-windows", "0"],
     )
     for cmd_args in bad_psfr:
         with pytest.raises(SystemExit):

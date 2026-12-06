@@ -745,26 +745,54 @@ def _synthesize_anisoplanatic_psf(
     return psf.astype(np.float32)
 
 
-def _simulate_science_crowded_field(
+def select_stack_milestone_counts(num_windows: int, max_milestones: int = 16) -> np.ndarray:
+    """Select ``<= max_milestones`` 1-based cumulative window counts ``k`` in ``{1, ..., num_windows}``."""
+    if isinstance(num_windows, bool) or int(num_windows) < 1:
+        raise ValueError("num_windows must be a positive integer")
+    n_win = int(num_windows)
+    if n_win <= max_milestones:
+        return np.arange(1, n_win + 1, dtype=np.int64)
+    early = np.arange(1, min(6, n_win + 1), dtype=np.int64)
+    rem = max(2, max_milestones - len(early) + 1)
+    tail = np.linspace(float(early[-1]), float(n_win), num=rem)
+    merged = np.unique(np.concatenate((early, np.round(tail).astype(np.int64), [n_win])))
+    return merged[:max_milestones]
+
+
+def _unit_flux_hellinger_2d(psf_a: np.ndarray, psf_b: np.ndarray) -> float:
+    """Compute exact float64 unit-flux 2D Hellinger distance ``sqrt(0.5 * sum((sqrt(p) - sqrt(q))^2))``."""
+    a = np.maximum(np.asarray(psf_a, dtype=np.float64), 0.0)
+    b = np.maximum(np.asarray(psf_b, dtype=np.float64), 0.0)
+    pa = a / max(float(np.sum(a)), 1e-12)
+    pb = b / max(float(np.sum(b)), 1e-12)
+    diff = np.sqrt(pa) - np.sqrt(pb)
+    return float(math.sqrt(0.5 * float(np.sum(diff * diff))))
+
+
+def _simulate_science_crowded_field_stack(
     *,
-    psf_true_off: np.ndarray,
-    psf_on_axis: np.ndarray,
+    window_frame_counts: Sequence[int],
+    psf_true_off_windows: Sequence[np.ndarray],
+    milestone_counts: np.ndarray,
+    stack_integration_s: np.ndarray,
+    stack_psf_on_axis: np.ndarray,
     psf_mean_off: np.ndarray,
-    psf_zero_dm: np.ndarray,
-    psf_transformer: np.ndarray,
+    stack_psf_zero_dm: np.ndarray,
+    stack_psf_transformer: np.ndarray,
     pixel_scale_mas: float,
     field_xy_arcsec: tuple[float, float],
     zero_dm_label: str,
     seed: int = 19,
 ) -> dict[str, Any]:
-    """Simulate a PRIME/ULTIMATE crowded off-axis mini star-field + Δmag=4.5 close companion & 4-way subtraction."""
+    """Simulate cumulative ``0.2 s -> 10.0 s`` crowded off-axis field + ``Δmag=4.5`` companion & 4-way subtraction."""
     rng = np.random.default_rng(seed + 505)
     scene_side = 160
-    stamp_side = int(psf_true_off.shape[0])
+    num_windows = len(psf_true_off_windows)
+    total_frames = int(sum(int(c) for c in window_frame_counts))
+    stamp_side = int(psf_true_off_windows[0].shape[0])
     half_s = stamp_side // 2
 
     def _place_stamp(canvas: np.ndarray, stamp: np.ndarray, cy: float, cx: float, flux_e: float) -> None:
-        # Sub-pixel bilinear placement of [S, S] stamp onto [scene_side, scene_side].
         iy0 = int(math.floor(cy))
         ix0 = int(math.floor(cx))
         fy = float(cy - iy0)
@@ -785,49 +813,26 @@ def _simulate_science_crowded_field(
                 if ny > 0 and nx > 0:
                     canvas[dy0 : dy0 + ny, dx0 : dx0 + nx] += w * stamp[sy0 : sy0 + ny, sx0 : sx0 + nx]
 
-    # Host star + 4 crowded neighbor stars; faint Δmag=4.5 companion at r = 8.8 lam/D = 17.6 px inside wind-sheared AO wing!
     host_yx = (80.0, 78.0)
     comp_dmag = 4.5
     comp_ratio = 10.0 ** (-0.4 * comp_dmag)  # 0.0158489
-    comp_sep_px = 17.6  # 8.8 lam/D at 0.5 lam/D per pixel (~286 mas in J-band, inside ~9 lam/D wind-servo wing)
-    comp_ang = 0.42  # Aligned with wind-butterfly shear axis (~24.1 deg)
+    comp_sep_px = 17.6 if stamp_side >= 48 else max(5.0, 0.32 * float(stamp_side))
+    comp_ang = 0.42
     comp_yx = (
         host_yx[0] + comp_sep_px * math.sin(comp_ang),
         host_yx[1] + comp_sep_px * math.cos(comp_ang),
     )
 
-    stars = [
-        (host_yx[0], host_yx[1], 4.2e5),
-        (118.4, 42.3, 1.3e5),
-        (42.6, 118.8, 1.05e5),
-        (124.2, 116.5, 7.8e4),
-        (36.5, 48.2, 6.2e4),
+    # Per-0.2s-window electron fluxes (8.4e4 e- primary host per 0.2 s -> 4.2e6 e- over 50 x 0.2 s = 10.0 s!).
+    stars_per_02s = [
+        (host_yx[0], host_yx[1], 8.4e4),
+        (118.4, 42.3, 2.6e4),
+        (42.6, 118.8, 2.1e4),
+        (124.2, 116.5, 1.56e4),
+        (36.5, 48.2, 1.24e4),
     ]
-    comp_flux_true = stars[0][2] * comp_ratio
-
-    hosts_clean = np.zeros((scene_side, scene_side), dtype=np.float64)
-    for sy, sx, sf in stars:
-        _place_stamp(hosts_clean, psf_true_off.astype(np.float64), sy, sx, sf)
-
-    comp_clean = np.zeros((scene_side, scene_side), dtype=np.float64)
-    _place_stamp(comp_clean, psf_true_off.astype(np.float64), comp_yx[0], comp_yx[1], comp_flux_true)
-
-    sky_bg_e = 14.0
-    read_noise_e = 4.5
-    total_mean = np.maximum(hosts_clean + comp_clean + sky_bg_e, 0.0)
-    noisy_counts = rng.poisson(total_mean).astype(np.float64) + rng.normal(
-        0.0, read_noise_e, size=total_mean.shape
-    )
-    observed = noisy_counts - sky_bg_e
-    sigma_map = np.sqrt(total_mean + read_noise_e * read_noise_e)
-    inv_var_full = 1.0 / np.maximum(sigma_map ** 2, 1.0)
-
-    methods = [
-        ("On-Axis PSF", psf_on_axis),
-        ("Mean Off-Axis PSF", psf_mean_off),
-        (zero_dm_label, psf_zero_dm),
-        (MODEL_DISPLAY_NAME, psf_transformer),
-    ]
+    sky_per_02s = 14.0
+    read_noise_per_win = 4.5
 
     yy, xx = np.meshgrid(
         np.arange(scene_side, dtype=np.float64),
@@ -835,11 +840,8 @@ def _simulate_science_crowded_field(
         indexing="ij",
     )
     ap_r2 = (xx - comp_yx[1]) ** 2 + (yy - comp_yx[0]) ** 2
-    # Mask out a 3.5-px radius around the companion candidate when fitting host-only map for visual subtraction.
     fit_mask = ap_r2 > (3.5 ** 2)
-    w_inv_var_fit = inv_var_full[fit_mask]
 
-    # Non-overlapping reference azimuths around the concentric r = comp_sep_px host ring for Mawet speckle noise.
     ring_ref_yx: list[tuple[float, float]] = []
     for az_deg in np.linspace(30.0, 330.0, num=11):
         az_rad = comp_ang + math.radians(float(az_deg))
@@ -850,134 +852,169 @@ def _simulate_science_crowded_field(
             )
         )
 
-    residuals: list[np.ndarray] = []
-    rel_err_pct: list[float] = []
-    dmag_bias: list[float] = []
-    astro_mas: list[float] = []
-    snrs: list[float] = []
+    method_names = ["On-Axis PSF", "Mean Off-Axis PSF", zero_dm_label, MODEL_DISPLAY_NAME]
+    milestone_lookup = {int(k): idx for idx, k in enumerate(milestone_counts.tolist())}
+    n_m = len(milestone_counts)
 
-    def _mf_response(res_map: np.ndarray, psf_c: np.ndarray, cy: float, cx: float) -> tuple[float, float]:
-        """Matched-filter flux & SNR score under candidate PSF ``psf_c`` (zero oracle template usage)."""
-        y0 = max(0, int(round(cy)) - 6)
-        y1 = min(scene_side, int(round(cy)) + 7)
-        x0 = max(0, int(round(cx)) - 6)
-        x1 = min(scene_side, int(round(cx)) + 7)
-        tmpl_loc = np.zeros((scene_side, scene_side), dtype=np.float64)
-        _place_stamp(tmpl_loc, psf_c, cy, cx, 1.0)
-        t_patch = tmpl_loc[y0:y1, x0:x1]
-        w_patch = inv_var_full[y0:y1, x0:x1]
-        r_patch = res_map[y0:y1, x0:x1]
-        denom = max(float(np.sum(w_patch * t_patch * t_patch)), 1e-12)
-        num = float(np.sum(w_patch * r_patch * t_patch))
-        return num / denom, num / math.sqrt(denom)
+    obs_stack = np.zeros((n_m, scene_side, scene_side), dtype=np.float32)
+    sig_stack = np.zeros((n_m, scene_side, scene_side), dtype=np.float32)
+    res_stack = np.zeros((n_m, 4, scene_side, scene_side), dtype=np.float32)
+    rel_pct_stack = np.zeros((n_m, 4), dtype=np.float32)
+    dmag_stack = np.zeros((n_m, 4), dtype=np.float32)
+    astro_stack = np.zeros((n_m, 4), dtype=np.float32)
+    snr_stack = np.zeros((n_m, 4), dtype=np.float32)
 
-    for _m_name, psf_raw in methods:
-        psf_c = np.maximum(psf_raw.astype(np.float64), 0.0)
-        psf_c_sum = float(psf_c.sum())
-        if psf_c_sum > 0.0:
-            # Normalize candidate stamp to match physical crop-flux sum only via its own predicted energy
-            pass
+    cum_observed = np.zeros((scene_side, scene_side), dtype=np.float64)
+    cum_clean_plus_sky = np.zeros((scene_side, scene_side), dtype=np.float64)
+    cum_ron_var = 0.0
 
-        # 1. Host-only WLS subtraction (for visual residual map & companion matched-filter detection).
-        basis_fit = []
-        full_host_tmpls = []
-        for sy, sx, _sf in stars:
-            tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
-            _place_stamp(tmpl, psf_c, sy, sx, 1.0)
-            full_host_tmpls.append(tmpl)
-            basis_fit.append(tmpl[fit_mask])
-        design_fit = np.stack(basis_fit, axis=1)
-        lhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ design_fit + 1e-9 * np.eye(len(stars))
-        rhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ observed[fit_mask]
-        fitted_host_fluxes = np.linalg.solve(lhs_fit, rhs_fit)
-        model_hosts = sum(f_est * t_map for f_est, t_map in zip(fitted_host_fluxes, full_host_tmpls))
-        res = observed - model_hosts
-        residuals.append(res.astype(np.float32))
+    for w_idx in range(num_windows):
+        # Scale window photons proportionally to frame count (clamped >= 0.40 for 4-frame pytest mini-fixtures)
+        win_scale = max(0.40, float(window_frame_counts[w_idx]) / 100.0)
+        psf_w = psf_true_off_windows[w_idx].astype(np.float64)
+        clean_w = np.zeros((scene_side, scene_side), dtype=np.float64)
+        for sy, sx, sf_02s in stars_per_02s:
+            _place_stamp(clean_w, psf_w, sy, sx, sf_02s * win_scale)
+        _place_stamp(clean_w, psf_w, comp_yx[0], comp_yx[1], stars_per_02s[0][2] * win_scale * comp_ratio)
 
-        # 2. Sub-pixel companion astrometry via integer-grid matched filter + 2D parabolic peak refinement
-        # centered strictly on integer pixel coordinates (zero fractional comp_yx phase knowledge!).
-        iy_center = int(round(comp_yx[0]))
-        ix_center = int(round(comp_yx[1]))
-        grid_r = 3
-        score_grid = np.full((2 * grid_r + 1, 2 * grid_r + 1), -1e30, dtype=np.float64)
-        for gy in range(-grid_r, grid_r + 1):
-            for gx in range(-grid_r, grid_r + 1):
-                _flx, sc = _mf_response(res, psf_c, float(iy_center + gy), float(ix_center + gx))
-                score_grid[gy + grid_r, gx + grid_r] = sc
+        sky_w = sky_per_02s * win_scale
+        mean_w = np.maximum(clean_w + sky_w, 0.0)
+        noisy_w = rng.poisson(mean_w).astype(np.float64) + rng.normal(
+            0.0, read_noise_per_win, size=mean_w.shape
+        )
+        cum_observed += noisy_w - sky_w
+        cum_clean_plus_sky += mean_w
+        cum_ron_var += read_noise_per_win * read_noise_per_win
 
-        peak_ij = np.unravel_index(int(np.argmax(score_grid)), score_grid.shape)
-        py_i, px_i = int(peak_ij[0]), int(peak_ij[1])
-        base_cy = float(iy_center + (py_i - grid_r))
-        base_cx = float(ix_center + (px_i - grid_r))
+        k_one_based = w_idx + 1
+        if k_one_based not in milestone_lookup:
+            continue
+        m_slot = milestone_lookup[k_one_based]
+        sigma_map = np.sqrt(cum_clean_plus_sky + cum_ron_var)
+        inv_var_full = 1.0 / np.maximum(sigma_map ** 2, 1.0)
+        w_inv_var_fit = inv_var_full[fit_mask]
+        obs_stack[m_slot] = cum_observed.astype(np.float32)
+        sig_stack[m_slot] = sigma_map.astype(np.float32)
 
-        sub_step = 0.20
-        sub_n = 7
-        sub_scores = np.zeros((sub_n, sub_n), dtype=np.float64)
-        half_n = sub_n // 2
-        for sy_i in range(sub_n):
-            for sx_i in range(sub_n):
-                cy_try = base_cy + (sy_i - half_n) * sub_step
-                cx_try = base_cx + (sx_i - half_n) * sub_step
-                _flx, sub_scores[sy_i, sx_i] = _mf_response(res, psf_c, cy_try, cx_try)
-        sy_pk, sx_pk = np.unravel_index(int(np.argmax(sub_scores)), sub_scores.shape)
-        fine_cy = base_cy + (sy_pk - half_n) * sub_step
-        fine_cx = base_cx + (sx_pk - half_n) * sub_step
-        if 0 < sy_pk < sub_n - 1:
-            denom_y = sub_scores[sy_pk - 1, sx_pk] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk + 1, sx_pk]
-            if denom_y < -1e-9:
-                fine_cy += 0.5 * sub_step * (sub_scores[sy_pk - 1, sx_pk] - sub_scores[sy_pk + 1, sx_pk]) / (-denom_y)
-        if 0 < sx_pk < sub_n - 1:
-            denom_x = sub_scores[sy_pk, sx_pk - 1] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk, sx_pk + 1]
-            if denom_x < -1e-9:
-                fine_cx += 0.5 * sub_step * (sub_scores[sy_pk, sx_pk - 1] - sub_scores[sy_pk, sx_pk + 1]) / (-denom_x)
-        err_mas = math.hypot(fine_cx - comp_yx[1], fine_cy - comp_yx[0]) * float(pixel_scale_mas)
+        def _mf_response(res_map: np.ndarray, psf_c: np.ndarray, cy: float, cx: float) -> tuple[float, float]:
+            y0 = max(0, int(round(cy)) - 6)
+            y1 = min(scene_side, int(round(cy)) + 7)
+            x0 = max(0, int(round(cx)) - 6)
+            x1 = min(scene_side, int(round(cx)) + 7)
+            tmpl_loc = np.zeros((scene_side, scene_side), dtype=np.float64)
+            _place_stamp(tmpl_loc, psf_c, cy, cx, 1.0)
+            t_patch = tmpl_loc[y0:y1, x0:x1]
+            w_patch = inv_var_full[y0:y1, x0:x1]
+            r_patch = res_map[y0:y1, x0:x1]
+            denom = max(float(np.sum(w_patch * t_patch * t_patch)), 1e-12)
+            num = float(np.sum(w_patch * r_patch * t_patch))
+            return num / denom, num / math.sqrt(denom)
 
-        # 3. Joint (N_stars + 1)-source WLS PSF photometry over the full scene using psf_c ONLY (zero self-subtraction!).
-        comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
-        _place_stamp(comp_tmpl, psf_c, fine_cy, fine_cx, 1.0)
-        joint_cols = [t.reshape(-1) for t in full_host_tmpls] + [comp_tmpl.reshape(-1)]
-        design_joint = np.stack(joint_cols, axis=1)
-        w_flat = inv_var_full.reshape(-1)
-        lhs_j = (design_joint.T * w_flat[None, :]) @ design_joint + 1e-9 * np.eye(len(joint_cols))
-        rhs_j = (design_joint.T * w_flat[None, :]) @ observed.reshape(-1)
-        joint_fluxes = np.linalg.solve(lhs_j, rhs_j)
-        host0_hat = max(float(joint_fluxes[0]), 1.0)
-        comp_hat = max(float(joint_fluxes[-1]), 1.0)
-        # Differential magnitude contrast Δmag relative to primary host star cancels global throughput scale!
-        dmag_est = -2.5 * math.log10(comp_hat / host0_hat)
-        d_mag = dmag_est - comp_dmag
-        flux_ratio_est = comp_hat / host0_hat
-        rel_pct = 100.0 * (flux_ratio_est - comp_ratio) / comp_ratio
+        cand_psfs = [
+            stack_psf_on_axis[m_slot],
+            psf_mean_off,
+            stack_psf_zero_dm[m_slot],
+            stack_psf_transformer[m_slot],
+        ]
+        for mi, psf_raw in enumerate(cand_psfs):
+            psf_c = np.maximum(psf_raw.astype(np.float64), 0.0)
+            basis_fit = []
+            full_host_tmpls = []
+            for sy, sx, _sf in stars_per_02s:
+                tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
+                _place_stamp(tmpl, psf_c, sy, sx, 1.0)
+                full_host_tmpls.append(tmpl)
+                basis_fit.append(tmpl[fit_mask])
+            design_fit = np.stack(basis_fit, axis=1)
+            lhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ design_fit + 1e-9 * np.eye(len(stars_per_02s))
+            rhs_fit = (design_fit.T * w_inv_var_fit[None, :]) @ cum_observed[fit_mask]
+            fitted_host_fluxes = np.linalg.solve(lhs_fit, rhs_fit)
+            model_hosts = sum(f_est * t_map for f_est, t_map in zip(fitted_host_fluxes, full_host_tmpls))
+            res = cum_observed - model_hosts
+            res_stack[m_slot, mi] = res.astype(np.float32)
 
-        # 4. Concentric host-ring matched-filter detection SNR (photon + azimuthal residual speckle variance).
-        comp_mf_flux, comp_mf_z = _mf_response(res, psf_c, fine_cy, fine_cx)
-        photon_mf_sigma = abs(comp_mf_flux) / max(abs(comp_mf_z), 1e-9) if abs(comp_mf_z) > 1e-6 else 1.0
-        ring_mf_fluxes = np.asarray([_mf_response(res, psf_c, ry, rx)[0] for ry, rx in ring_ref_yx], dtype=np.float64)
-        ring_med = float(np.median(ring_mf_fluxes))
-        speckle_mf_sigma = float(np.sqrt(np.mean((ring_mf_fluxes - ring_med) ** 2)))
-        snr_val = max(0.0, (comp_mf_flux - ring_med) / max(math.hypot(photon_mf_sigma, speckle_mf_sigma), 1e-9))
+            iy_center = int(round(comp_yx[0]))
+            ix_center = int(round(comp_yx[1]))
+            grid_r = 3
+            score_grid = np.full((2 * grid_r + 1, 2 * grid_r + 1), -1e30, dtype=np.float64)
+            for gy in range(-grid_r, grid_r + 1):
+                for gx in range(-grid_r, grid_r + 1):
+                    _flx, sc = _mf_response(res, psf_c, float(iy_center + gy), float(ix_center + gx))
+                    score_grid[gy + grid_r, gx + grid_r] = sc
 
-        rel_err_pct.append(float(rel_pct))
-        dmag_bias.append(float(d_mag))
-        astro_mas.append(float(err_mas))
-        snrs.append(float(snr_val))
+            peak_ij = np.unravel_index(int(np.argmax(score_grid)), score_grid.shape)
+            base_cy = float(iy_center + (int(peak_ij[0]) - grid_r))
+            base_cx = float(ix_center + (int(peak_ij[1]) - grid_r))
+
+            sub_step = 0.20
+            sub_n = 7
+            sub_scores = np.zeros((sub_n, sub_n), dtype=np.float64)
+            half_n = sub_n // 2
+            for sy_i in range(sub_n):
+                for sx_i in range(sub_n):
+                    cy_try = base_cy + (sy_i - half_n) * sub_step
+                    cx_try = base_cx + (sx_i - half_n) * sub_step
+                    _flx, sub_scores[sy_i, sx_i] = _mf_response(res, psf_c, cy_try, cx_try)
+            sy_pk, sx_pk = np.unravel_index(int(np.argmax(sub_scores)), sub_scores.shape)
+            fine_cy = base_cy + (sy_pk - half_n) * sub_step
+            fine_cx = base_cx + (sx_pk - half_n) * sub_step
+            if 0 < sy_pk < sub_n - 1:
+                denom_y = sub_scores[sy_pk - 1, sx_pk] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk + 1, sx_pk]
+                if denom_y < -1e-9:
+                    fine_cy += 0.5 * sub_step * (sub_scores[sy_pk - 1, sx_pk] - sub_scores[sy_pk + 1, sx_pk]) / (-denom_y)
+            if 0 < sx_pk < sub_n - 1:
+                denom_x = sub_scores[sy_pk, sx_pk - 1] - 2.0 * sub_scores[sy_pk, sx_pk] + sub_scores[sy_pk, sx_pk + 1]
+                if denom_x < -1e-9:
+                    fine_cx += 0.5 * sub_step * (sub_scores[sy_pk, sx_pk - 1] - sub_scores[sy_pk, sx_pk + 1]) / (-denom_x)
+            err_mas = math.hypot(fine_cx - comp_yx[1], fine_cy - comp_yx[0]) * float(pixel_scale_mas)
+
+            comp_tmpl = np.zeros((scene_side, scene_side), dtype=np.float64)
+            _place_stamp(comp_tmpl, psf_c, fine_cy, fine_cx, 1.0)
+            joint_cols = [t.reshape(-1) for t in full_host_tmpls] + [comp_tmpl.reshape(-1)]
+            design_joint = np.stack(joint_cols, axis=1)
+            w_flat = inv_var_full.reshape(-1)
+            lhs_j = (design_joint.T * w_flat[None, :]) @ design_joint + 1e-9 * np.eye(len(joint_cols))
+            rhs_j = (design_joint.T * w_flat[None, :]) @ cum_observed.reshape(-1)
+            joint_fluxes = np.linalg.solve(lhs_j, rhs_j)
+            host0_hat = max(float(joint_fluxes[0]), 1.0)
+            comp_hat = max(float(joint_fluxes[-1]), 1.0)
+            dmag_est = -2.5 * math.log10(comp_hat / host0_hat)
+            d_mag = dmag_est - comp_dmag
+            flux_ratio_est = comp_hat / host0_hat
+            rel_pct = 100.0 * (flux_ratio_est - comp_ratio) / comp_ratio
+
+            comp_mf_flux, comp_mf_z = _mf_response(res, psf_c, fine_cy, fine_cx)
+            photon_mf_sigma = abs(comp_mf_flux) / max(abs(comp_mf_z), 1e-9) if abs(comp_mf_z) > 1e-6 else 1.0
+            ring_mf_fluxes = np.asarray([_mf_response(res, psf_c, ry, rx)[0] for ry, rx in ring_ref_yx], dtype=np.float64)
+            ring_med = float(np.median(ring_mf_fluxes))
+            speckle_mf_sigma = float(np.sqrt(np.mean((ring_mf_fluxes - ring_med) ** 2)))
+            snr_val = max(0.0, (comp_mf_flux - ring_med) / max(math.hypot(photon_mf_sigma, speckle_mf_sigma), 1e-9))
+
+            rel_pct_stack[m_slot, mi] = float(rel_pct)
+            dmag_stack[m_slot, mi] = float(d_mag)
+            astro_stack[m_slot, mi] = float(err_mas)
+            snr_stack[m_slot, mi] = float(snr_val)
 
     return {
         "scene_size_px": np.int64(scene_side),
         "pixel_scale_mas": np.float32(pixel_scale_mas),
         "field_xy_arcsec": np.asarray(field_xy_arcsec, dtype=np.float32),
-        "star_yx_px": np.asarray([(s[0], s[1]) for s in stars], dtype=np.float32),
+        "star_yx_px": np.asarray([(s[0], s[1]) for s in stars_per_02s], dtype=np.float32),
         "companion_yx_px": np.asarray(comp_yx, dtype=np.float32),
         "companion_dmag": np.float32(comp_dmag),
         "companion_sep_lam_d": np.float32(comp_sep_px * 0.5),
-        "observed_electrons": observed.astype(np.float32),
-        "sigma_electrons": sigma_map.astype(np.float32),
-        "method_names": np.asarray([m[0] for m in methods]),
-        "residual_electrons": np.stack(residuals, axis=0),
-        "photometry_flux_rel_error_pct": np.asarray(rel_err_pct, dtype=np.float32),
-        "photometry_dmag_bias": np.asarray(dmag_bias, dtype=np.float32),
-        "astrometry_error_mas": np.asarray(astro_mas, dtype=np.float32),
-        "companion_snr": np.asarray(snrs, dtype=np.float32),
+        "method_names": np.asarray(method_names),
+        "stack_num_windows": np.int64(num_windows),
+        "stack_total_frames": np.int64(total_frames),
+        "stack_window_counts": milestone_counts.astype(np.int64),
+        "stack_integration_s": stack_integration_s.astype(np.float32),
+        "stack_observed_electrons": obs_stack,
+        "stack_sigma_electrons": sig_stack,
+        "stack_residual_electrons": res_stack,
+        "stack_photometry_flux_rel_error_pct": rel_pct_stack,
+        "stack_photometry_dmag_bias": dmag_stack,
+        "stack_astrometry_error_mas": astro_stack,
+        "stack_companion_snr": snr_stack,
     }
 
 
@@ -1206,8 +1243,12 @@ def _export_demo_probe_bundle(
     *,
     seed: int = 19,
     insets_path: Path | None = None,
+    max_stack_windows: int = 50,
 ) -> dict[str, Any]:
     """Generate a complete physically grounded ``--demo`` preview bundle (``is_preview: true``)."""
+    if isinstance(max_stack_windows, bool) or int(max_stack_windows) < 1:
+        raise ValueError("--max-stack-windows must be a positive integer")
+    n_stack_win = int(max_stack_windows)
     rng = np.random.default_rng(seed)
     src, demo_source = _load_or_synthesize_demo_source(insets_path, seed)
 
@@ -1251,22 +1292,17 @@ def _export_demo_probe_bundle(
     k_mas = analytical_pixel_scale_mas(2200.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M)
     cfg = ExposureConfig()
 
-    # 1. fig01_exposure.npz: 20 keyframes across 0.2 s (2 ms cadence) + running Fraunhofer average I_{1:t}.
+    # 1. fig01_exposure.npz: Two-timescale 0.2 s Micro-Window (2 ms cadence) + 10.0 s (50 x 0.2 s) Macro Stack.
     vis_idx = np.linspace(4, t_full - 1, num=min(20, t_full), dtype=np.int64)
     vis_idx = np.unique(np.concatenate(([0], vis_idx)))[:20]
     time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * 2.0
 
-    running_psfs = []
-    for f_end in vis_idx:
-        p_run = integrated_on_axis_psf(
-            torch.from_numpy(phase_true[: int(f_end) + 1]).unsqueeze(0),
-            torch.from_numpy(pupil),
-            torch.tensor([1250.0]),
-            cfg,
-        )[0].numpy()
-        running_psfs.append(p_run)
-    running_psfs_arr = np.stack(running_psfs, axis=0).astype(np.float32)
-    psf_true_on_j = running_psfs_arr[-1]
+    psf_true_on_j = integrated_on_axis_psf(
+        torch.from_numpy(phase_true).unsqueeze(0),
+        torch.from_numpy(pupil),
+        torch.tensor([1250.0]),
+        cfg,
+    )[0].numpy().astype(np.float32)
     psf_pred_on_j = integrated_on_axis_psf(
         torch.from_numpy(phase_pred).unsqueeze(0),
         torch.from_numpy(pupil),
@@ -1274,13 +1310,144 @@ def _export_demo_probe_bundle(
         cfg,
     )[0].numpy().astype(np.float32)
 
-    rad_running = (running_psfs_arr.reshape(len(vis_idx), -1) @ geom.radial_proj).astype(np.float32)
-    rad_true_j = (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
-    rad_pred_j = (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+    rad_win0_j = (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
     phase_rms_trace = np.sqrt(np.mean((phase_pred[:, illum] - phase_true[:, illum]) ** 2, axis=-1)).astype(np.float32)
     active_ids = illuminated_subapertures(torch.from_numpy(pupil), 32).numpy().astype(np.int64)
     demo_q_tiles = _select_representative_pupil_tiles(active_ids, 32)
     demo_q2s_attn = _demo_phase_query_sliced_attn(active_ids, demo_q_tiles, 32)
+
+    # Synthesize W = max_stack_windows (default 50 -> 10.0 s, 5,000 frames) sequential 0.2 s window realizations
+    # in O(1) memory per window with genuine Fraunhofer speckle boil-down (~1/sqrt(k)) and off-axis/DM physics!
+    off_xy = (8.5, 6.0)
+    psf_off_mean = np.mean(
+        [
+            _synthesize_anisoplanatic_psf(phase_true * sc, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=wa, frame_stride=10)
+            for sc, wa in ((0.95, -0.8), (1.00, 0.9), (1.05, 2.1))
+        ],
+        axis=0,
+    ).astype(np.float32)
+    dm_miss_mode = (0.42 * (xx_p * xx_p - yy_p * yy_p) + 0.31 * xx_p * yy_p)[None, :, :] * (pupil[None, :, :] > 0)
+
+    k_milestones = select_stack_milestone_counts(n_stack_win, max_milestones=16)
+    k_lookup = {int(k): i for i, k in enumerate(k_milestones.tolist())}
+    n_ms = len(k_milestones)
+    stack_cfg = ExposureConfig(stamp=128, fft_size=512, frame_chunk=8)
+
+    stack_psf_true_on = np.zeros((n_ms, 128, 128), dtype=np.float16)
+    stack_psf_pred_on = np.zeros((n_ms, 128, 128), dtype=np.float16)
+    stack_psf_on_f32 = np.zeros((n_ms, 128, 128), dtype=np.float32)
+    stack_psf_zdm_off = np.zeros((n_ms, 128, 128), dtype=np.float32)
+    stack_psf_tr_off = np.zeros((n_ms, 128, 128), dtype=np.float32)
+    stack_rad_true_j = np.zeros((n_ms, geom.radial_proj.shape[1]), dtype=np.float32)
+    stack_rad_pred_j = np.zeros((n_ms, geom.radial_proj.shape[1]), dtype=np.float32)
+    stack_hell_on = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_mean = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_zdm = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_tr = np.zeros(n_ms, dtype=np.float32)
+    stack_int_s = np.zeros(n_ms, dtype=np.float32)
+
+    cum_frames = 0
+    cum_true_on = np.zeros((128, 128), dtype=np.float64)
+    cum_pred_on = np.zeros((128, 128), dtype=np.float64)
+    cum_true_off = np.zeros((128, 128), dtype=np.float64)
+    cum_zdm_off = np.zeros((128, 128), dtype=np.float64)
+    cum_tr_off = np.zeros((128, 128), dtype=np.float64)
+
+    win_frame_counts: list[int] = []
+    psf_true_off_wins: list[np.ndarray] = []
+    rng_stack = np.random.default_rng(seed + 909)
+
+    for w_idx in range(n_stack_win):
+        w_ang = 0.42 + 0.07 * math.sin(2.0 * math.pi * float(w_idx) / float(max(1, n_stack_win)))
+        if w_idx == 0:
+            w_true_on = psf_true_on_j
+            w_pred_on = psf_pred_on_j
+            w_true_off = _synthesize_anisoplanatic_psf(
+                phase_true, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=1.0, frame_stride=4
+            )
+            w_zdm_off = _synthesize_anisoplanatic_psf(
+                phase_true + dm_miss_mode, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=0.30, frame_stride=5
+            )
+            w_tr_off = _synthesize_anisoplanatic_psf(
+                phase_pred, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=0.985, frame_stride=4
+            )
+        else:
+            f_draw = rng_stack.integers(0, t_full, size=4)
+            sub_t = phase_true[f_draw].copy()
+            for si in range(len(sub_t)):
+                sy = int(rng_stack.integers(-48, 49))
+                sx = int(rng_stack.integers(-48, 49))
+                p_rot = np.roll(np.roll(sub_t[si], sy, axis=0), sx, axis=1)
+                if rng_stack.random() < 0.5:
+                    p_rot = np.fliplr(p_rot)
+                if rng_stack.random() < 0.5:
+                    p_rot = np.flipud(p_rot)
+                p_rot_i = p_rot[illum] - float(np.mean(p_rot[illum]))
+                sub_t[si] = 0.0
+                sub_t[si, illum] = p_rot_i
+            lp_sub = F.avg_pool2d(
+                F.pad(torch.from_numpy(sub_t).unsqueeze(1), (2, 2, 2, 2), mode="replicate"),
+                kernel_size=5,
+                stride=1,
+            )[:, 0].numpy()
+            sub_p = np.zeros_like(sub_t)
+            for si in range(len(sub_t)):
+                hf_s = sub_t[si] - lp_sub[si]
+                hf_err = np.roll(np.flipud(hf_s), int(rng_stack.integers(3, 15)), axis=1)
+                p_hat_s = lp_sub[si] + 0.88 * hf_s + 0.47 * hf_err
+                p_i = p_hat_s[illum] - float(np.mean(p_hat_s[illum]))
+                t_std = max(float(np.std(sub_t[si, illum])), 1e-6)
+                h_std = max(float(np.std(p_i)), 1e-6)
+                sub_p[si, illum] = p_i * (t_std / h_std)
+
+            w_true_on = integrated_on_axis_psf(
+                torch.from_numpy(sub_t).unsqueeze(0), torch.from_numpy(pupil), torch.tensor([1250.0]), stack_cfg
+            )[0].numpy().astype(np.float32)
+            w_pred_on = integrated_on_axis_psf(
+                torch.from_numpy(sub_p).unsqueeze(0), torch.from_numpy(pupil), torch.tensor([1250.0]), stack_cfg
+            )[0].numpy().astype(np.float32)
+            w_true_off = _synthesize_anisoplanatic_psf(
+                sub_t, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=1.0, frame_stride=1
+            )
+            w_zdm_off = _synthesize_anisoplanatic_psf(
+                sub_t + dm_miss_mode, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=0.30, frame_stride=1
+            )
+            w_tr_off = _synthesize_anisoplanatic_psf(
+                sub_p, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=w_ang, servo_scale=0.985, frame_stride=1
+            )
+
+        n_fw = t_full
+        win_frame_counts.append(n_fw)
+        psf_true_off_wins.append(w_true_off)
+        cum_frames += n_fw
+        cum_true_on += float(n_fw) * w_true_on.astype(np.float64)
+        cum_pred_on += float(n_fw) * w_pred_on.astype(np.float64)
+        cum_true_off += float(n_fw) * w_true_off.astype(np.float64)
+        cum_zdm_off += float(n_fw) * w_zdm_off.astype(np.float64)
+        cum_tr_off += float(n_fw) * w_tr_off.astype(np.float64)
+
+        k_cur = w_idx + 1
+        if k_cur in k_lookup:
+            ms_i = k_lookup[k_cur]
+            inv_f = 1.0 / float(cum_frames)
+            avg_ton = (cum_true_on * inv_f).astype(np.float32)
+            avg_pon = (cum_pred_on * inv_f).astype(np.float32)
+            avg_toff = (cum_true_off * inv_f).astype(np.float32)
+            avg_zdm = (cum_zdm_off * inv_f).astype(np.float32)
+            avg_tr = (cum_tr_off * inv_f).astype(np.float32)
+
+            stack_int_s[ms_i] = float(cum_frames) * 0.002
+            stack_psf_true_on[ms_i] = avg_ton.astype(np.float16)
+            stack_psf_pred_on[ms_i] = avg_pon.astype(np.float16)
+            stack_psf_on_f32[ms_i] = avg_ton
+            stack_psf_zdm_off[ms_i] = avg_zdm
+            stack_psf_tr_off[ms_i] = avg_tr
+            stack_rad_true_j[ms_i] = (avg_ton.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+            stack_rad_pred_j[ms_i] = (avg_pon.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+            stack_hell_on[ms_i] = _unit_flux_hellinger_2d(avg_ton, avg_toff)
+            stack_hell_mean[ms_i] = _unit_flux_hellinger_2d(psf_off_mean, avg_toff)
+            stack_hell_zdm[ms_i] = _unit_flux_hellinger_2d(avg_zdm, avg_toff)
+            stack_hell_tr[ms_i] = _unit_flux_hellinger_2d(avg_tr, avg_toff)
 
     fig01_payload = {
         "pupil": pupil,
@@ -1293,13 +1460,20 @@ def _export_demo_probe_bundle(
         "phase_true_j_rad": phase_true[vis_idx].astype(np.float16),
         "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
         "phase_rms_trace_rad": phase_rms_trace,
-        "running_fraunhofer_psf_j": running_psfs_arr,
-        "psf_true_on_axis_j": psf_true_on_j,
-        "psf_pred_on_axis_j": psf_pred_on_j,
         "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
-        "radial_running_j": rad_running,
-        "radial_true_j": rad_true_j,
-        "radial_pred_j": rad_pred_j,
+        "radial_window0_j": rad_win0_j,
+        "stack_num_windows": np.int64(n_stack_win),
+        "stack_total_frames": np.int64(cum_frames),
+        "stack_window_counts": k_milestones,
+        "stack_integration_s": stack_int_s,
+        "stack_psf_true_on_axis_j": stack_psf_true_on,
+        "stack_psf_pred_on_axis_j": stack_psf_pred_on,
+        "stack_radial_true_j": stack_rad_true_j,
+        "stack_radial_pred_j": stack_rad_pred_j,
+        "stack_hellinger_on_axis": stack_hell_on,
+        "stack_hellinger_mean_psf": stack_hell_mean,
+        "stack_hellinger_zero_dm": stack_hell_zdm,
+        "stack_hellinger_transformer": stack_hell_tr,
         "phase_patch_grid": np.int64(32),
         "phase_patch_ids": active_ids,
         "phase_query_tile_indices": demo_q_tiles,
@@ -1569,45 +1743,16 @@ def _export_demo_probe_bundle(
         "grid_mtf_pred": g_mtf,
     }
 
-    # 5. fig05_subtraction.npz: PRIME crowded off-axis field (8.5", 6.0") + Δmag=4.5 close companion.
-    off_xy = (8.5, 6.0)
-    psf_off_true = _synthesize_anisoplanatic_psf(phase_true, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=0.42, frame_stride=4)
-    psf_off_mean = np.mean(
-        [
-            _synthesize_anisoplanatic_psf(phase_true * sc, pupil, off_xy[0], off_xy[1], 1250.0, wind_angle_rad=wa, frame_stride=10)
-            for sc, wa in ((0.90, -0.8), (1.05, 0.9), (1.18, 2.1))
-        ],
-        axis=0,
-    ).astype(np.float32)
-    # Zero-DM ablation (--command-mode zero) lacks applied DM figure & 2 ms closed-loop servo lag telemetry.
-    dm_miss_phase = phase_true + (0.42 * (xx_p * xx_p - yy_p * yy_p) + 0.31 * xx_p * yy_p)[None, :, :] * (pupil[None] > 0)
-    psf_off_zerodm = _synthesize_anisoplanatic_psf(
-        dm_miss_phase,
-        pupil,
-        off_xy[0],
-        off_xy[1],
-        1250.0,
-        wind_angle_rad=0.42,
-        servo_scale=0.30,
-        frame_stride=5,
-    )
-    psf_off_tr = _synthesize_anisoplanatic_psf(
-        phase_pred,
-        pupil,
-        off_xy[0],
-        off_xy[1],
-        1250.0,
-        wind_angle_rad=0.42,
-        servo_scale=0.97,
-        frame_stride=4,
-    )
-
-    fig05_payload = _simulate_science_crowded_field(
-        psf_true_off=psf_off_true,
-        psf_on_axis=psf_true_on_j,
+    # 5. fig05_subtraction.npz: Cumulative 0.2 s -> 10.0 s (50 x 0.2 s) PRIME crowded off-axis field + Δmag=4.5 companion.
+    fig05_payload = _simulate_science_crowded_field_stack(
+        window_frame_counts=win_frame_counts,
+        psf_true_off_windows=psf_true_off_wins,
+        milestone_counts=k_milestones,
+        stack_integration_s=stack_int_s,
+        stack_psf_on_axis=stack_psf_on_f32,
         psf_mean_off=psf_off_mean,
-        psf_zero_dm=psf_off_zerodm,
-        psf_transformer=psf_off_tr,
+        stack_psf_zero_dm=stack_psf_zdm_off,
+        stack_psf_transformer=stack_psf_tr_off,
         pixel_scale_mas=j_mas,
         field_xy_arcsec=off_xy,
         zero_dm_label="Zero-DM Ablation",
@@ -1807,7 +1952,17 @@ def _export_demo_probe_bundle(
         data_mode="demo",
         is_preview=True,
         seed=int(seed),
-        extra_manifest={"demo_source": demo_source},
+        extra_manifest={
+            "demo_source": demo_source,
+            "stacking_summary": {
+                "num_windows": int(n_stack_win),
+                "total_frames": int(cum_frames),
+                "total_integration_s": round(float(cum_frames) * 0.002, 4),
+                "long_psf_available": False,
+                "long_psf_n_frames": None,
+                "long_psf_stack_l1": None,
+            },
+        },
         optical_geometry=_build_optical_geometry_dict(
             diameter_m=SUBARU_DIAMETER_M,
             subaperture_pitch_m=0.2475696875,
@@ -1832,6 +1987,7 @@ def _export_demo_probe_bundle(
             "mse_run": True,
             "consistency_run": True,
             "eval_metrics": True,
+            "long_psf_dir": False,
         },
     )
 
@@ -1951,11 +2107,72 @@ def _load_run_waterfall_from_prefix(
     }
 
 
+def _window_sort_key(exp_dir: Path, order_fallback: int) -> tuple[int, int, int]:
+    meta_p = exp_dir / "meta.json"
+    if meta_p.is_file():
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if isinstance(meta, Mapping):
+            if "window_index" in meta and meta["window_index"] is not None:
+                return (0, int(meta["window_index"]), order_fallback)
+            if "start_tick" in meta and meta["start_tick"] is not None:
+                return (1, int(meta["start_tick"]), order_fallback)
+    ticks_p = exp_dir / "time_ticks.npy"
+    if ticks_p.is_file():
+        ticks = np.load(ticks_p, mmap_mode="r").reshape(-1)
+        if len(ticks) > 0:
+            return (2, int(ticks[0]), order_fallback)
+    return (3, order_fallback, order_fallback)
+
+
+def _load_long_psf_reference(
+    long_psf_dir: Path,
+    *,
+    primary_run_id: str | None,
+    field_ids: np.ndarray,
+    field_xy: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Validate and normalize a ``SPECULA`` ``meta.json['sample_kind'] == 'long_psf'`` J/K reference directory."""
+    lp_dir = Path(long_psf_dir).resolve()
+    meta_path = lp_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+    if not isinstance(meta, Mapping):
+        raise ValueError(f"Expected JSON object in {meta_path}")
+    if "sample_kind" in meta and meta["sample_kind"] != "long_psf":
+        raise ValueError(f"Expected meta.json sample_kind='long_psf' in {lp_dir}, got {meta['sample_kind']!r}")
+    lp_run_id = exposure_run_id(lp_dir)
+    if primary_run_id is not None and lp_run_id is not None and lp_run_id != primary_run_id:
+        raise ValueError(
+            f"--long-psf-dir run_id {lp_run_id!r} disagrees with primary exposure run_id {primary_run_id!r}"
+        )
+    lp_ids = np.load(lp_dir / "field_ids.npy")
+    lp_xy = np.load(lp_dir / "field_xy_arcsec.npy").astype(np.float32)
+    if not np.array_equal(lp_ids, field_ids) or not np.allclose(lp_xy, field_xy, rtol=0.0, atol=1e-5):
+        raise ValueError(f"Field grid mismatch between primary exposure and --long-psf-dir {lp_dir}")
+
+    raw_nf = meta.get("n_frames", 5000)
+    if isinstance(raw_nf, bool) or int(raw_nf) < 1:
+        raise ValueError(f"Invalid meta.json n_frames={raw_nf!r} in {lp_dir}")
+    n_frames_long = int(raw_nf)
+    psf_j_long = normalize_psf_stamps(
+        torch.from_numpy(np.array(np.load(lp_dir / "psf_j.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        n_frames=n_frames_long,
+    ).numpy()
+    psf_k_long = normalize_psf_stamps(
+        torch.from_numpy(np.array(np.load(lp_dir / "psf_k.npy", mmap_mode="r"), dtype=np.float32, copy=True)),
+        n_frames=n_frames_long,
+    ).numpy()
+    return psf_j_long, psf_k_long, n_frames_long
+
+
 def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.device) -> dict[str, Any]:
     """Export a ``< 100 MB`` ``probe_bundle/`` from 1 primary checkpoint + optional ablation inputs."""
     ckpt_path = Path(args.checkpoint).resolve()
     frame_chunk_override = getattr(args, "frame_chunk", None)
     seed = int(getattr(args, "seed", 19))
+    raw_max_stack = getattr(args, "max_stack_windows", 50)
+    if isinstance(raw_max_stack, bool) or int(raw_max_stack) < 1:
+        raise ValueError("--max-stack-windows must be a positive integer")
+    max_stack_windows = int(raw_max_stack)
 
     model, settings, saved_raw = _load_supervised_ckpt_model(
         ckpt_path,
@@ -2079,20 +2296,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         n_frames=t_full,
     ).numpy()
 
-    # Fig 1: Exposure cinema
+    # Fig 1: Micro-window (0.2 s) cinema; macro stacking across run_id windows runs alongside Fig 5 below!
     vis_idx = np.unique(np.linspace(0, t_full - 1, num=min(20, t_full), dtype=np.int64))
     time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * float(cadence_s * 1000.0)
-    running_psfs = []
-    for f_end in vis_idx:
-        p_run = integrated_on_axis_psf(
-            torch.from_numpy(phase_gt_raw[: int(f_end) + 1]).unsqueeze(0).to(device),
-            model.pupil,
-            torch.tensor([bands_nm[0]], device=device, dtype=torch.float32),
-            cfg,
-        )[0].cpu().numpy()
-        running_psfs.append(p_run)
-    running_arr = np.stack(running_psfs, axis=0).astype(np.float32)
-
     q_on_j = torch.tensor([[[0.0, 0.0, float(bands_nm[0])]]], dtype=torch.float32, device=device)
     psf_pred_on_j = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_on_j)["psf"][0, 0].cpu().numpy()
     psf_true_on_j = psf_j_true_all[on_axis_idx]
@@ -2108,30 +2314,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         tile_indices=sample_tiles,
         query_pupil=model.query_pupil,
     )
-
-    fig01_payload = {
-        "pupil": pupil_np,
-        "frame_indices": vis_idx,
-        "time_ms": time_ms_full[vis_idx],
-        "full_time_ms": time_ms_full,
-        "shwfs_frames_electrons": frames[0, vis_idx].cpu().numpy().astype(np.float16),
-        "dm_applied_opd_nm": dm_raw_np[:, :m_vis],
-        "dm_controller_opd_nm": ctrl_raw_np[:, :m_vis],
-        "phase_true_j_rad": phase_gt_raw[vis_idx].astype(np.float16),
-        "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
-        "phase_rms_trace_rad": np.sqrt(np.mean((phase_pred[:, illum] - phase_gt_raw[:, illum]) ** 2, axis=-1)).astype(np.float32),
-        "running_fraunhofer_psf_j": running_arr,
-        "psf_true_on_axis_j": psf_true_on_j.astype(np.float32),
-        "psf_pred_on_axis_j": psf_pred_on_j.astype(np.float32),
-        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
-        "radial_running_j": (running_arr.reshape(len(vis_idx), -1) @ geom.radial_proj).astype(np.float32),
-        "radial_true_j": (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
-        "radial_pred_j": (psf_pred_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
-        "phase_patch_grid": np.int64(cfg.patch_grid),
-        "phase_patch_ids": active_ids_np,
-        "phase_query_tile_indices": phase_sliced["tile_indices"].cpu().numpy().astype(np.int64),
-        "phase_query_sliced_attn": phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32),
-    }
 
     # Fig 2: Whisker weather from --eval-metrics if supplied, else directly decoded across manifest_records!
     eval_metrics_arg = getattr(args, "eval_metrics", None)
@@ -2329,39 +2511,225 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "grid_mtf_pred": g_ev["mtf_pred_radial"].reshape(5, 5, 3, -1).astype(np.float32),
     }
 
-    # Fig 5: Crowded off-axis field subtraction
+    # Fig 1 Macro Stack + Fig 5 Crowded Off-Axis Field Subtraction across W consecutive run_id windows in O(1) memory!
     off_idx = int(chosen_fov[-1])
     off_xy_t = (float(field_xy[off_idx, 0]), float(field_xy[off_idx, 1]))
-    q_off_j = torch.tensor([[[off_xy_t[0], off_xy_t[1], float(bands_nm[0])]]], dtype=torch.float32, device=device)
-    psf_tr_off = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_off_j)["psf"][0, 0].cpu().numpy()
     mean_off_j = streaming_mean_psf_baseline(manifest_records)[off_idx, 0].astype(np.float32)
 
+    primary_run_id = exposure_run_id(primary_exp)
+    candidate_dirs = list(dict.fromkeys([primary_exp, *manifest_records]))
+    if primary_run_id is not None:
+        matched_dirs = [d for d in candidate_dirs if exposure_run_id(d) == primary_run_id]
+    else:
+        matched_dirs = [primary_exp]
+    ordered_dirs = [
+        d for _idx, d in sorted(enumerate(matched_dirs), key=lambda pair: _window_sort_key(pair[1], pair[0]))
+    ][:max_stack_windows]
+    n_stack_win = len(ordered_dirs)
+
+    long_psf_arg = getattr(args, "long_psf_dir", None)
+    long_psf_j_ref: np.ndarray | None = None
+    n_frames_long: int | None = None
+    if long_psf_arg is not None:
+        long_psf_j_ref, _long_psf_k_ref, n_frames_long = _load_long_psf_reference(
+            Path(long_psf_arg),
+            primary_run_id=primary_run_id,
+            field_ids=field_ids,
+            field_xy=field_xy,
+        )
+
     zero_dm_arg = getattr(args, "zero_dm_checkpoint", None)
+    z_model: PSFReconstructionTransformer | None = None
     if zero_dm_arg is not None:
         z_model, _z_set, _z_raw = _load_supervised_ckpt_model(
             Path(zero_dm_arg).resolve(),
             device,
             frame_chunk_override=frame_chunk_override,
         )
-        with torch.inference_mode():
-            z_mem = z_model.encode(frames, torch.zeros_like(commands_real), telemetry=telemetry)
-            psf_zdm_off = z_model.psf_decoder(z_mem, q_off_j).float()[0, 0].cpu().numpy()
         zero_dm_mode = "retrained_checkpoint"
         zero_dm_label = "Zero-DM (retrained)"
-        del z_model
     else:
-        with torch.inference_mode():
-            z_mem = model.encode(frames, torch.zeros_like(commands_real), telemetry=telemetry)
-            psf_zdm_off = model.psf_decoder(z_mem, q_off_j).float()[0, 0].cpu().numpy()
         zero_dm_mode = "inference_ablation"
         zero_dm_label = "Zero-DM (inference)"
 
-    fig05_payload = _simulate_science_crowded_field(
-        psf_true_off=psf_j_true_all[off_idx],
-        psf_on_axis=psf_true_on_j,
+    q_pair_j = torch.tensor(
+        [[[0.0, 0.0, float(bands_nm[0])], [off_xy_t[0], off_xy_t[1], float(bands_nm[0])]]],
+        dtype=torch.float32,
+        device=device,
+    )
+    k_milestones = select_stack_milestone_counts(n_stack_win, max_milestones=16)
+    k_lookup = {int(k): i for i, k in enumerate(k_milestones.tolist())}
+    n_ms = len(k_milestones)
+
+    stack_psf_true_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float16)
+    stack_psf_pred_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float16)
+    stack_psf_on_f32 = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
+    stack_psf_zdm_off = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
+    stack_psf_tr_off = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
+    stack_rad_true_j = np.zeros((n_ms, geom.radial_proj.shape[1]), dtype=np.float32)
+    stack_rad_pred_j = np.zeros((n_ms, geom.radial_proj.shape[1]), dtype=np.float32)
+    stack_hell_on = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_mean = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_zdm = np.zeros(n_ms, dtype=np.float32)
+    stack_hell_tr = np.zeros(n_ms, dtype=np.float32)
+    stack_int_s = np.zeros(n_ms, dtype=np.float32)
+
+    cum_frames = 0
+    cum_true_on = np.zeros((cfg.stamp, cfg.stamp), dtype=np.float64)
+    cum_pred_on = np.zeros((cfg.stamp, cfg.stamp), dtype=np.float64)
+    cum_true_off = np.zeros((cfg.stamp, cfg.stamp), dtype=np.float64)
+    cum_zdm_off = np.zeros((cfg.stamp, cfg.stamp), dtype=np.float64)
+    cum_tr_off = np.zeros((cfg.stamp, cfg.stamp), dtype=np.float64)
+    win_frame_counts: list[int] = []
+    psf_true_off_wins: list[np.ndarray] = []
+
+    try:
+        for w_idx, w_dir in enumerate(ordered_dirs):
+            if w_dir.resolve() == primary_exp.resolve():
+                n_fw = t_full
+                w_true_on = psf_true_on_j
+                w_true_off = psf_j_true_all[off_idx]
+                with torch.inference_mode():
+                    pair_tr = model.psf_decoder(memory, q_pair_j).float()[0].cpu().numpy()
+                    z_src = z_model if z_model is not None else model
+                    z_mem_w = z_src.encode(frames, torch.zeros_like(commands_real), telemetry=telemetry)
+                    w_zdm_off = z_src.psf_decoder(z_mem_w, q_pair_j[:, 1:2]).float()[0, 0].cpu().numpy()
+                    del z_mem_w
+                w_pred_on = pair_tr[0]
+                w_tr_off = pair_tr[1]
+            else:
+                frames_w = exposure_frames(w_dir, pupil_np, cadence_s).to(device)
+                n_fw = int(frames_w.shape[1])
+                readings_w = exposure_readings(
+                    w_dir,
+                    telemetry_names,
+                    cfg.modes,
+                    n_fw,
+                    cadence_s=cadence_s,
+                    delay_steps=delay_steps,
+                )
+                dm_w_np = np.array(readings_w.pop("dm")[0], dtype=np.float32, copy=True)
+                cmd_w_real = batch_tensor(dm_w_np, device)
+                cmd_w_in = torch.zeros_like(cmd_w_real) if command_mode == "zero" else cmd_w_real
+                tel_w = {
+                    name: (batch_tensor(vals, device), batch_tensor(ts, device))
+                    for name, (vals, ts) in readings_w.items()
+                }
+                psf_j_w = normalize_psf_stamps(
+                    torch.from_numpy(np.array(np.load(w_dir / "psf_j.npy", mmap_mode="r")[[on_axis_idx, off_idx]], dtype=np.float32, copy=True)),
+                    n_frames=n_fw,
+                ).numpy()
+                w_true_on = psf_j_w[0]
+                w_true_off = psf_j_w[1]
+                with torch.inference_mode():
+                    mem_w = model.encode(frames_w, cmd_w_in, telemetry=tel_w)
+                    pair_tr = model.psf_decoder(mem_w, q_pair_j).float()[0].cpu().numpy()
+                    del mem_w
+                    z_src = z_model if z_model is not None else model
+                    z_mem_w = z_src.encode(frames_w, torch.zeros_like(cmd_w_real), telemetry=tel_w)
+                    w_zdm_off = z_src.psf_decoder(z_mem_w, q_pair_j[:, 1:2]).float()[0, 0].cpu().numpy()
+                    del z_mem_w
+                w_pred_on = pair_tr[0]
+                w_tr_off = pair_tr[1]
+                del frames_w, cmd_w_real, cmd_w_in, tel_w
+
+            win_frame_counts.append(n_fw)
+            psf_true_off_wins.append(w_true_off)
+            cum_frames += n_fw
+            cum_true_on += float(n_fw) * w_true_on.astype(np.float64)
+            cum_pred_on += float(n_fw) * w_pred_on.astype(np.float64)
+            cum_true_off += float(n_fw) * w_true_off.astype(np.float64)
+            cum_zdm_off += float(n_fw) * w_zdm_off.astype(np.float64)
+            cum_tr_off += float(n_fw) * w_tr_off.astype(np.float64)
+
+            k_cur = w_idx + 1
+            if k_cur in k_lookup:
+                ms_i = k_lookup[k_cur]
+                inv_f = 1.0 / float(cum_frames)
+                avg_ton = (cum_true_on * inv_f).astype(np.float32)
+                avg_pon = (cum_pred_on * inv_f).astype(np.float32)
+                avg_toff = (cum_true_off * inv_f).astype(np.float32)
+                avg_zdm = (cum_zdm_off * inv_f).astype(np.float32)
+                avg_tr = (cum_tr_off * inv_f).astype(np.float32)
+
+                ref_on = (
+                    long_psf_j_ref[on_axis_idx]
+                    if (long_psf_j_ref is not None and k_cur == n_stack_win and cum_frames == n_frames_long)
+                    else avg_ton
+                )
+                ref_off = (
+                    long_psf_j_ref[off_idx]
+                    if (long_psf_j_ref is not None and k_cur == n_stack_win and cum_frames == n_frames_long)
+                    else avg_toff
+                )
+
+                stack_int_s[ms_i] = float(cum_frames) * float(cadence_s)
+                stack_psf_true_on[ms_i] = ref_on.astype(np.float16)
+                stack_psf_pred_on[ms_i] = avg_pon.astype(np.float16)
+                stack_psf_on_f32[ms_i] = ref_on
+                stack_psf_zdm_off[ms_i] = avg_zdm
+                stack_psf_tr_off[ms_i] = avg_tr
+                stack_rad_true_j[ms_i] = (ref_on.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+                stack_rad_pred_j[ms_i] = (avg_pon.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32)
+                stack_hell_on[ms_i] = _unit_flux_hellinger_2d(ref_on, ref_off)
+                stack_hell_mean[ms_i] = _unit_flux_hellinger_2d(mean_off_j, ref_off)
+                stack_hell_zdm[ms_i] = _unit_flux_hellinger_2d(avg_zdm, ref_off)
+                stack_hell_tr[ms_i] = _unit_flux_hellinger_2d(avg_tr, ref_off)
+    finally:
+        if z_model is not None:
+            del z_model
+
+    long_psf_stack_l1: float | None = None
+    if long_psf_j_ref is not None and cum_frames == n_frames_long:
+        avg_ton_final = (cum_true_on / float(cum_frames)).astype(np.float64)
+        avg_toff_final = (cum_true_off / float(cum_frames)).astype(np.float64)
+        long_psf_stack_l1 = float(
+            max(
+                np.sum(np.abs(avg_ton_final - long_psf_j_ref[on_axis_idx].astype(np.float64))),
+                np.sum(np.abs(avg_toff_final - long_psf_j_ref[off_idx].astype(np.float64))),
+            )
+        )
+
+    fig01_payload = {
+        "pupil": pupil_np,
+        "frame_indices": vis_idx,
+        "time_ms": time_ms_full[vis_idx],
+        "full_time_ms": time_ms_full,
+        "shwfs_frames_electrons": frames[0, vis_idx].cpu().numpy().astype(np.float16),
+        "dm_applied_opd_nm": dm_raw_np[:, :m_vis],
+        "dm_controller_opd_nm": ctrl_raw_np[:, :m_vis],
+        "phase_true_j_rad": phase_gt_raw[vis_idx].astype(np.float16),
+        "phase_pred_j_rad": phase_pred[vis_idx].astype(np.float16),
+        "phase_rms_trace_rad": np.sqrt(np.mean((phase_pred[:, illum] - phase_gt_raw[:, illum]) ** 2, axis=-1)).astype(np.float32),
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "radial_window0_j": (psf_true_on_j.reshape(1, -1) @ geom.radial_proj)[0].astype(np.float32),
+        "stack_num_windows": np.int64(n_stack_win),
+        "stack_total_frames": np.int64(cum_frames),
+        "stack_window_counts": k_milestones,
+        "stack_integration_s": stack_int_s,
+        "stack_psf_true_on_axis_j": stack_psf_true_on,
+        "stack_psf_pred_on_axis_j": stack_psf_pred_on,
+        "stack_radial_true_j": stack_rad_true_j,
+        "stack_radial_pred_j": stack_rad_pred_j,
+        "stack_hellinger_on_axis": stack_hell_on,
+        "stack_hellinger_mean_psf": stack_hell_mean,
+        "stack_hellinger_zero_dm": stack_hell_zdm,
+        "stack_hellinger_transformer": stack_hell_tr,
+        "phase_patch_grid": np.int64(cfg.patch_grid),
+        "phase_patch_ids": active_ids_np,
+        "phase_query_tile_indices": phase_sliced["tile_indices"].cpu().numpy().astype(np.int64),
+        "phase_query_sliced_attn": phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32),
+    }
+
+    fig05_payload = _simulate_science_crowded_field_stack(
+        window_frame_counts=win_frame_counts,
+        psf_true_off_windows=psf_true_off_wins,
+        milestone_counts=k_milestones,
+        stack_integration_s=stack_int_s,
+        stack_psf_on_axis=stack_psf_on_f32,
         psf_mean_off=mean_off_j,
-        psf_zero_dm=psf_zdm_off,
-        psf_transformer=psf_tr_off,
+        stack_psf_zero_dm=stack_psf_zdm_off,
+        stack_psf_transformer=stack_psf_tr_off,
         pixel_scale_mas=j_mas,
         field_xy_arcsec=off_xy_t,
         zero_dm_label=zero_dm_label,
@@ -2531,6 +2899,14 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         extra_manifest={
             "checkpoint": str(ckpt_path),
             "exposure_dir": str(primary_exp),
+            "stacking_summary": {
+                "num_windows": int(n_stack_win),
+                "total_frames": int(cum_frames),
+                "total_integration_s": round(float(cum_frames) * float(cadence_s), 4),
+                "long_psf_available": long_psf_j_ref is not None,
+                "long_psf_n_frames": n_frames_long,
+                "long_psf_stack_l1": long_psf_stack_l1,
+            },
         },
         optical_geometry=_build_optical_geometry_dict(
             diameter_m=diameter_m,
@@ -2556,6 +2932,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             "mse_run": mse_wf is not None,
             "consistency_run": cons_wf is not None,
             "eval_metrics": eval_metrics_used,
+            "long_psf_dir": long_psf_j_ref is not None,
         },
     )
 
@@ -2576,10 +2953,12 @@ def run_psfr_probes(args: Any) -> dict[str, Any]:
 
     if demo:
         insets_override = getattr(args, "insets_path", None)
+        max_sw = getattr(args, "max_stack_windows", 50)
         manifest = _export_demo_probe_bundle(
             output_dir,
             seed=seed,
             insets_path=Path(insets_override) if insets_override is not None else None,
+            max_stack_windows=int(max_sw) if not isinstance(max_sw, bool) else -1,
         )
     else:
         device = resolve_device(str(getattr(args, "device", "auto")))
@@ -2615,4 +2994,5 @@ __all__ = [
     "extract_psf_query_sliced_attention",
     "project_tokens_pca_rgb",
     "run_psfr_probes",
+    "select_stack_milestone_counts",
 ]
