@@ -452,6 +452,8 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             "16",
             "--heads",
             "2",
+            "--num-registers",
+            "16",
             "--no-psf-commands",
             "--steps",
             "1",
@@ -462,7 +464,18 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_prof_cpu.consistency is True
     assert ns_prof_cpu.dim == 24
     assert ns_prof_cpu.decoder_dim == 16
+    assert ns_prof_cpu.num_registers == 16
     assert ns_prof_cpu.psf_use_commands is False
+    assert ns_prof_cuda.num_registers is None
+
+    for ok_reg_argv in (
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "16"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--num-registers", "16"],
+        ["psfr", "lr-range", str(manifest), "--num-registers", "16"],
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--num-registers", "16"],
+    ):
+        ns_reg = parse_args(ok_reg_argv)
+        assert ns_reg.num_registers == 16
 
     ns_psfr_train = parse_args(
         [
@@ -577,8 +590,18 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "profile", "--cpu-smoke", "--profile-frames", "101"],
         ["psfr", "profile", "--cpu-smoke", "--decoder-dim", "0"],
         ["psfr", "profile", "--cpu-smoke", "--frame-chunk", "0"],
+        ["psfr", "profile", "--cpu-smoke", "--num-registers", "0"],
+        ["psfr", "profile", "--cpu-smoke", "--num-registers", "-1"],
         ["psfr", "profile", "--cpu-smoke", "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--epochs", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "-1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--num-registers", "0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--num-registers", "-1"],
+        ["psfr", "lr-range", str(manifest), "--num-registers", "0"],
+        ["psfr", "lr-range", str(manifest), "--num-registers", "-1"],
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--num-registers", "0"],
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--num-registers", "-1"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--frame-chunk", "0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--frame-chunk", "-2"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--max-targets", "0"],
@@ -1236,7 +1259,6 @@ assert "ultimate_project.training.trainer" not in sys.modules
 assert "ultimate_project.training.lr_search" not in sys.modules
 assert "ultimate_project.evaluation.runners" not in sys.modules
 
-assert main(["psfr", "profile", "--cpu-smoke", "--dim", "16", "--heads", "2", "--encoder-pairs", "1", "--steps", "1"]) == 0
 assert main([
     "psfr",
     "probes",
@@ -1251,6 +1273,13 @@ assert main([
 
 for name in blocked:
     assert sys.modules.get(name) is None
+
+try:
+    main(["psfr", "profile", "--cpu-smoke", "--dim", "16", "--heads", "2", "--encoder-pairs", "1", "--steps", "1"])
+except ImportError:
+    pass
+else:
+    raise AssertionError("Expected ImportError when poppy is blocked during psfr profile")
 
 from ultimate_project.training.psfr_telemetry import create_psfr_summary_writer
 assert create_psfr_summary_writer(None, is_rank_zero=True) is None
@@ -1290,6 +1319,57 @@ for tb_cli in (
     )
     assert proc.returncode == 0, f"STDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}"
     assert (demo_bundle / "bundle_manifest.json").is_file()
+
+    # Verify psfr profile succeeds with poppy available while notebook/video/wds/tb stay blocked,
+    # reporting the exact Subaru AO188+IRCS illuminated subapertures (16 at patch_grid=4, 788 at patch_grid=32).
+    profile_script = """
+import io
+import json
+import sys
+from contextlib import redirect_stdout
+
+non_poppy_blocked = (
+    "webdataset",
+    "tensorboard",
+    "torch.utils.tensorboard",
+    "marimo",
+    "imageio_ffmpeg",
+)
+for name in non_poppy_blocked:
+    sys.modules[name] = None
+
+import torch
+from ultimate_project.cli import main
+from ultimate_project.models.psfr import illuminated_subapertures
+from ultimate_project.optics.pupil import generate_subaru_pupil
+
+buf = io.StringIO()
+with redirect_stdout(buf):
+    rc = main([
+        "psfr", "profile", "--cpu-smoke",
+        "--dim", "16", "--heads", "2", "--encoder-pairs", "1",
+        "--num-registers", "16", "--steps", "1",
+    ])
+assert rc == 0
+report = json.loads(buf.getvalue())
+assert report["illuminated_subapertures"] == 16
+assert report["num_registers"] == 16
+
+pupil_256 = generate_subaru_pupil(256, dtype=torch.float32)
+assert int(illuminated_subapertures(pupil_256, 32).numel()) == 788
+
+for name in non_poppy_blocked:
+    assert sys.modules.get(name) is None
+"""
+    proc_prof = subprocess.run(
+        [sys.executable, "-c", profile_script],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_prof.returncode == 0, f"STDOUT:\n{proc_prof.stdout}\nSTDERR:\n{proc_prof.stderr}"
 
 
 def test_slurm_pid_tree_sigusr1_forwarding_isolates_sibling_jobs(tmp_path: Path) -> None:

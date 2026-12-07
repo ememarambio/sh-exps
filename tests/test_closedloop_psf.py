@@ -1584,6 +1584,8 @@ def test_dev_notebook_cells_and_package_parity() -> None:
     pupil[:8, :8] = 0.0
 
     cfg_pkg = _mini_config(encoder_pairs=2, phase_depth=1, psf_depth=1, stamp=8, fft_size=64)
+    assert ExposureConfig().num_registers == 4
+    assert cfg_pkg.num_registers == 4
     cfg_dev = defs["ExposureConfig"](
         frame_size=28,
         patch_grid=4,
@@ -1807,6 +1809,8 @@ def test_cli_psfr_pretrain_and_profile_cpu_smoke(
     assert report["optimizer"] == "Muon + AdamW"
     assert report["consistency"] is True
     assert report["steps"] == 1
+    assert report["num_registers"] == 4
+    assert report["illuminated_subapertures"] == 16
     assert math.isfinite(report["last_loss"])
     assert math.isfinite(report["last_muon_grad_norm"])
     assert math.isfinite(report["last_adamw_grad_norm"])
@@ -2794,17 +2798,27 @@ def test_pre_ablation_pretrain_checkpoint_resume_compatibility(tmp_path: Path) -
     from ultimate_project.cli import parse_args
     from ultimate_project.training import encoder_training_settings
 
-    # Unit check: encoder_training_settings strips decoder-only keys added in Change 2.
+    # Unit check: encoder_training_settings strips decoder-only keys added in Change 2
+    # and defaults omitted num_registers to 4 on legacy checkpoints.
     new_cfg_dict = asdict(ExposureConfig())
     old_cfg_dict = {
         k: v
         for k, v in new_cfg_dict.items()
-        if k not in ("decoder_dim", "psf_use_commands")
+        if k not in ("decoder_dim", "psf_use_commands", "num_registers")
     }
     assert "decoder_dim" not in old_cfg_dict and "psf_use_commands" not in old_cfg_dict
+    assert "num_registers" not in old_cfg_dict
     assert encoder_training_settings({"config": old_cfg_dict}) == encoder_training_settings(
         {"config": new_cfg_dict}
     )
+    assert "num_registers" not in old_cfg_dict  # input dict must not be mutated
+    from ultimate_project.training.psfr_runners import _branch_compatible_settings
+
+    legacy_branch_cfg = {k: v for k, v in new_cfg_dict.items() if k != "num_registers"}
+    assert _branch_compatible_settings({"config": legacy_branch_cfg}) == _branch_compatible_settings(
+        {"config": new_cfg_dict}
+    )
+    assert "num_registers" not in legacy_branch_cfg
 
     if not hasattr(torch.optim, "Muon"):
         pytest.skip("torch.optim.Muon is required for pretrain resume regression test")
@@ -2837,10 +2851,11 @@ def test_pre_ablation_pretrain_checkpoint_resume_compatibility(tmp_path: Path) -
     ]
     run_psfr_pretrain(parse_args(base_cli + ["--epochs", "1"]))
 
-    # Simulate a pre-change checkpoint whose saved["settings"]["config"] lacked decoder_dim & psf_use_commands.
+    # Simulate a pre-change checkpoint whose saved["settings"]["config"] lacked decoder_dim, psf_use_commands, and num_registers.
     saved = torch.load(ckpt, map_location="cpu", weights_only=True)
     saved["settings"]["config"].pop("decoder_dim", None)
     saved["settings"]["config"].pop("psf_use_commands", None)
+    saved["settings"]["config"].pop("num_registers", None)
     torch.save(saved, ckpt)
 
     resumed = run_psfr_pretrain(parse_args(base_cli + ["--epochs", "2", "--resume"]))
@@ -8818,6 +8833,62 @@ def test_psfr_lr_range_and_sobol_sweep_tensorboard_hparams_divergence_and_aggreg
         )
     assert not rank1_lrr_tb.exists()
     assert not rank1_sob_tb.exists()
+
+
+def test_configurable_num_registers_16_rope_grid_gradients_and_subaru_pupil() -> None:
+    from ultimate_project.models.densevit import make_center_coords_2d
+    from ultimate_project.models.psfr import illuminated_subapertures
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+
+    # 1. Config default and positive-integer validation.
+    assert ExposureConfig().num_registers == 4
+    for bad_num_reg in (0, -1, -16, True, False, 4.0):
+        with pytest.raises(ValueError):
+            _mini_config(num_registers=bad_num_reg)  # type: ignore[arg-type]
+
+    # 2. num_registers=16 places registers on an exact 4 x 4 virtual 10^3-base 2D-RoPE grid
+    #    and backpropagates finite non-zero gradients to register_tokens under omega attention.
+    torch.manual_seed(41)
+    pupil_32 = generate_subaru_pupil(32, dtype=torch.float32)
+    assert int(illuminated_subapertures(pupil_32, 4).numel()) == 16
+    pupil_256 = generate_subaru_pupil(256, dtype=torch.float32)
+    assert int(illuminated_subapertures(pupil_256, 32).numel()) == 788
+
+    cfg_16 = _mini_config(
+        dim=16,
+        heads=2,
+        encoder_pairs=3,
+        encoder_attention="omega",
+        num_registers=16,
+        phase_depth=1,
+        psf_depth=1,
+        stamp=8,
+        fft_size=64,
+    )
+    model = PSFReconstructionTransformer(pupil_32, cfg_16).train()
+    assert model.encoder.spatial.num_registers == 16
+    assert model.encoder.spatial.register_tokens.shape == (1, 16, 16)
+
+    frame_attn = model.encoder.frame_blocks[0].attn
+    reg_coords = frame_attn._register_coords(16, device=pupil_32.device, dtype=torch.float32)
+    expected_grid = make_center_coords_2d(4, 4, device=pupil_32.device, dtype=torch.float32)
+    assert reg_coords.shape == (16, 2)
+    torch.testing.assert_close(reg_coords, expected_grid, rtol=0.0, atol=0.0)
+    assert frame_attn.reg_rope_x.base == pytest.approx(1e-3)
+    assert frame_attn.reg_rope_y.base == pytest.approx(1e-3)
+
+    frames = torch.rand(1, 3, 28, 28)
+    commands = torch.randn(1, 3, cfg_16.modes)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [3.0, -2.0, 2200.0]]])
+    out = model(frames, commands, queries)
+    loss = out["phase_j_rad"].square().mean() + out["psf"].square().mean()
+    loss.backward()
+
+    reg_grad = model.encoder.spatial.register_tokens.grad
+    assert reg_grad is not None
+    assert reg_grad.isfinite().all()
+    assert float(reg_grad.abs().sum().item()) > 0.0
+
 
 
 

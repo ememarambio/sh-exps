@@ -95,6 +95,7 @@ COMMAND_MODE_CHOICES: tuple[str, str] = ("real", "zero")
 def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Compare the parameters used by the pretrainer across checkpoint formats."""
     config = settings["config"].copy()
+    config.setdefault("num_registers", 4)
     # MultiMAE checkpoints contain the encoder and telemetry reconstruction heads;
     # ignore decoder-only and memory-chunking keys so pre-ablation checkpoints resume/transfer cleanly.
     for key in ("phase_depth", "psf_depth", "decoder_dim", "psf_use_commands", "frame_chunk"):
@@ -503,7 +504,7 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
             overrides = {
                 k: v
                 for k, v in vars(args).items()
-                if k in ("dim", "heads", "encoder_pairs", "frame_chunk") and v is not None
+                if k in ("dim", "heads", "encoder_pairs", "frame_chunk", "num_registers") and v is not None
             }
             if raw_frame_chunk is not None:
                 overrides["frame_chunk"] = int(raw_frame_chunk)
@@ -1222,6 +1223,7 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Strip lineage, loss-weight, freeze-warmup, and chunking fields allowed to change under --branch-from."""
     comparable = dict(settings)
     cfg_copy = dict(comparable["config"])
+    cfg_copy.setdefault("num_registers", 4)
     cfg_copy.pop("frame_chunk", None)
     comparable["config"] = cfg_copy
     for key in (
@@ -1526,7 +1528,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
         and v is not None
     }
     if raw_frame_chunk is not None:
@@ -1783,6 +1785,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_curr = dict(settings)
                     cmp_saved_cfg = dict(cmp_saved.get("config", {}))
                     cmp_curr_cfg = dict(cmp_curr.get("config", {}))
+                    cmp_saved_cfg.setdefault("num_registers", 4)
+                    cmp_curr_cfg.setdefault("num_registers", 4)
                     cmp_saved_cfg.pop("frame_chunk", None)
                     cmp_curr_cfg.pop("frame_chunk", None)
                     cmp_saved["config"] = cmp_saved_cfg
@@ -2349,7 +2353,7 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
         and v is not None
     }
     psf_use_commands = _resolve_psf_use_commands(args)
@@ -2361,8 +2365,10 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     )
     t = 2 if args.cpu_smoke else profile_frames
     side = 8 * cfg.patch_grid
-    pupil = torch.ones(side, side)
-    pupil[0, 0] = 0
+    from ultimate_project.models.psfr import illuminated_subapertures
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+
+    pupil = generate_subaru_pupil(side, dtype=torch.float32)
     model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
     muon, adamw = build_exposure_optimizers(model)
     optimizers = (muon, adamw)
@@ -2420,6 +2426,8 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         heads=cfg.heads,
         encoder_attention=cfg.encoder_attention,
         encoder_pairs=cfg.encoder_pairs,
+        num_registers=cfg.num_registers,
+        illuminated_subapertures=int(illuminated_subapertures(model.query_pupil, cfg.patch_grid).numel()),
         phase_depth=cfg.phase_depth,
         psf_depth=cfg.psf_depth,
         psf_use_commands=cfg.psf_use_commands,

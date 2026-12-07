@@ -262,7 +262,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
         and v is not None
     }
     if objective == "pretrain":

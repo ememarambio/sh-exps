@@ -328,6 +328,70 @@ def test_encoder_pca_and_register_probes_miniature_and_12pair_zero_global_matrix
     np.testing.assert_allclose(var1, var2, rtol=0.0, atol=0.0)
 
 
+def test_encoder_omega_register_probes_16_registers_row_sums_and_zero_global_matrix() -> None:
+    torch.manual_seed(37)
+    pupil = torch.ones(32, 32, dtype=torch.float32)
+    pupil[0:8, 0:8] = 0.0  # 15 illuminated subapertures out of 16
+    t_len = 3
+    num_regs = 16
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=8,
+        command_tokens=2,
+        dim=16,
+        heads=2,
+        encoder_pairs=12,
+        encoder_attention="omega",
+        num_registers=num_regs,
+        phase_depth=1,
+        stamp=8,
+        fft_size=64,
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).eval()
+    frames = torch.rand(1, t_len, 28, 28) * 20.0
+    commands = torch.randn(1, t_len, 8)
+    active = torch.nonzero((pupil.reshape(4, 8, 4, 8) > 0).any(dim=(1, 3)).reshape(-1)).reshape(-1)
+    patch_ids = active.expand(1, t_len, -1)
+
+    n_all = t_len * (len(active) + cfg.command_tokens + num_regs)
+    real_matmul = torch.matmul
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def _spy_matmul(a: torch.Tensor, b: torch.Tensor):
+        out = real_matmul(a, b)
+        seen_shapes.append(tuple(out.shape))
+        return out
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(torch, "matmul", _spy_matmul)
+    try:
+        probe = extract_encoder_pca_and_register_probes(
+            model.encoder,
+            frames,
+            commands,
+            patch_ids,
+        )
+    finally:
+        monkey.undo()
+
+    assert not any(sh[-2:] == (n_all, n_all) for sh in seen_shapes)
+    assert probe["reg_stage_labels_one_based"].tolist() == [2, 6, 10]
+    reg_attn = probe["register_attention"]
+    assert reg_attn.dtype == torch.float32
+    assert reg_attn.shape == (3, cfg.heads, num_regs * t_len, num_regs * t_len)
+    torch.testing.assert_close(
+        reg_attn.sum(dim=-1),
+        torch.ones_like(reg_attn.sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    with torch.inference_mode():
+        ref_mem = model.encode(frames, commands)
+    torch.testing.assert_close(probe["memory"].subapertures, ref_mem.subapertures, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(probe["memory"].commands, ref_mem.commands, rtol=1e-5, atol=1e-6)
+
+
 def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Simulate cluster node without imageio_ffmpeg installed.
     monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)

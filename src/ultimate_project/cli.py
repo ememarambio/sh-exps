@@ -365,6 +365,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument("--dim", type=int, help="Transformer hidden dimension.")
     pretrain.add_argument("--heads", type=int, help="Attention head count.")
     pretrain.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    pretrain.add_argument("--num-registers", type=int, help="Number of per-frame register tokens (default: 4).")
     pretrain.add_argument("--frame-chunk", type=int, help="Frame chunk size for local encoder blocks.")
     pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
     pretrain.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
@@ -537,6 +538,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     psfr_train.add_argument("--heads", type=int, help="Attention head count.")
     psfr_train.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    psfr_train.add_argument("--num-registers", type=int, help="Number of per-frame register tokens (default: 4).")
     psfr_train.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
     psfr_train.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
     psfr_train.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
@@ -753,6 +755,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     profile.add_argument("--heads", type=int, help="Attention head count.")
     profile.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+    profile.add_argument("--num-registers", type=int, help="Number of per-frame register tokens (default: 4).")
     profile.add_argument(
         "--encoder-attention",
         choices=("interleaved", "omega"),
@@ -868,6 +871,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         sp.add_argument("--decoder-dim", type=int, help="Optional cross-attention decoder hidden dimension.")
         sp.add_argument("--heads", type=int, help="Attention head count.")
         sp.add_argument("--encoder-pairs", type=int, help="Number of complete frame/cross-frame pairs.")
+        sp.add_argument("--num-registers", type=int, help="Number of per-frame register tokens (default: 4).")
         sp.add_argument("--phase-depth", type=int, help="Cross-attention blocks in the on-axis phase decoder.")
         sp.add_argument("--psf-depth", type=int, help="Cross-attention blocks in the field PSF decoder.")
         sp.add_argument("--frame-chunk", type=int, help="Frame chunk size for local blocks and propagation.")
@@ -1244,6 +1248,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("grad-accum must be positive")
         if args.frame_chunk is not None and args.frame_chunk < 1:
             parser.error("frame-chunk must be positive")
+        if args.num_registers is not None and args.num_registers < 1:
+            parser.error("num-registers must be positive")
         if args.num_workers is not None and args.num_workers < 0:
             parser.error("num-workers must be nonnegative")
         if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
@@ -1287,7 +1293,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 **{
                     k: v
                     for k, v in vars(args).items()
-                    if k in ("dim", "heads", "encoder_pairs", "frame_chunk") and v is not None
+                    if k in ("dim", "heads", "encoder_pairs", "frame_chunk", "num_registers") and v is not None
                 },
                 encoder_attention=args.encoder_attention,
             )
@@ -1312,6 +1318,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("grad-accum must be positive")
         if args.frame_chunk is not None and args.frame_chunk < 1:
             parser.error("frame-chunk must be positive")
+        if args.num_registers is not None and args.num_registers < 1:
+            parser.error("num-registers must be positive")
         if args.query_chunk < 1:
             parser.error("query-chunk must be positive")
         if args.num_workers is not None and args.num_workers < 0:
@@ -1356,7 +1364,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 **{
                     k: v
                     for k, v in vars(args).items()
-                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
                     and v is not None
                 },
                 encoder_attention=args.encoder_attention,
@@ -1388,13 +1396,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--profile-frames must be between 1 and 100")
         if args.frame_chunk is not None and args.frame_chunk < 1:
             parser.error("--frame-chunk must be positive")
+        if args.num_registers is not None and args.num_registers < 1:
+            parser.error("--num-registers must be positive")
         try:
             ExposureConfig(
                 **(dict(frame_size=28, patch_grid=4, modes=8, stamp=8, fft_size=64) if args.cpu_smoke else {}),
                 **{
                     k: v
                     for k, v in vars(args).items()
-                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                    if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
                     and v is not None
                 },
                 encoder_attention=args.encoder_attention,
@@ -1503,9 +1513,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 parser.error("Telemetry source names must be distinct identifiers available as module names")
             try:
                 cfg_keys = (
-                    ("dim", "heads", "encoder_pairs", "frame_chunk")
+                    ("dim", "heads", "encoder_pairs", "frame_chunk", "num_registers")
                     if args.objective == "pretrain"
-                    else ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk")
+                    else ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
                 )
                 ExposureConfig(
                     **{k: v for k, v in vars(args).items() if k in cfg_keys and v is not None},

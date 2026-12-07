@@ -45,6 +45,7 @@ class ExposureConfig:
     psf_depth: int = 1
     decoder_dim: int | None = None
     psf_use_commands: bool = True
+    num_registers: int = 4
 
     @property
     def effective_decoder_dim(self) -> int:
@@ -71,6 +72,7 @@ class ExposureConfig:
             "frame_chunk",
             "stamp",
             "fft_size",
+            "num_registers",
         ):
             val = getattr(self, name)
             if type(val) is not int or val <= 0:
@@ -100,7 +102,7 @@ class CommandFrameEncoder(ViT5encoder):
             embed_dim=cfg.dim,
             depth=0,
             num_heads=cfg.heads,
-            num_registers=4,
+            num_registers=cfg.num_registers,
         )
         # Encoder blocks and exit normalization live on InterleavedExposureEncoder.
         del self.blocks, self.norm
