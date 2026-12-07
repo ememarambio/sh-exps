@@ -10,13 +10,14 @@ For the exposure model, keep that spatial depth and phase-decoder depth together
 
 Each exposure is encoded once. Both decoders reuse the telemetry, and the same memory serves every PSF field and wavelength. Increasing the encoder dimension tests whether each subaperture and command token can carry more information for both tasks while preserving the spatial processing depth that worked for SHWFS reconstruction. D4RT motivates this division of work. Its encoder-size ablation varied backbone configurations, so it provides no direct comparison of dimension against depth for this exposure model. [D4RT, §§2 and 4.4](https://arxiv.org/html/2512.08924v1)
 
-| Experiment | Encoder dim | Phase / PSF decoder dim | What the comparison measures |
-|---|---:|---:|---|
-| Baseline | 144 | 144 / 144 | Transfer of the established spatial design to joint phase and PSF supervision |
-| Encoder-dimension comparison | 192 | 144 / 144 | Value of a richer shared telemetry representation at fixed decoder capacity |
-| Optional follow-up | 192 | 192 / 192 | Additional value of increasing decoder capacity with the encoder held at 192 |
+| Experiment | Encoder dim | Phase / PSF decoder dim | Heads / Registers | What the comparison measures |
+|---|---:|---:|---|---|
+| Baseline | 144 | 144 / 144 | 6 / 4 | Transfer of the established spatial design to joint phase and PSF supervision |
+| Encoder-dimension comparison | 192 | 144 / 144 | 6 / 4 | Value of a richer shared telemetry representation at fixed decoder capacity |
+| Optional follow-up | 192 | 192 / 192 | 6 / 4 | Additional value of increasing decoder capacity with the encoder held at 192 |
+| CfCA A100-40GB Stage-1/2 target | 256 | 192 / 192 | 8 / 16 | Hardware-aligned `head_dim=32` (`hdim32` FlashAttention-2, `[256, 1024]` BF16 Tensor Core / `Muon` tiles) with `psf_depth=3`, `phase_depth=3`, `frame_chunk=100`, and VGGT-Omega-aligned `16` (`4 x 4`) spatial register tokens |
 
-Both `psfr profile` and `psfr train` accept `--dim` and optional `--decoder-dim` (both divisible by `4 * heads`, defaulting `--decoder-dim` to `--dim` when omitted). The middle row uses `--dim 192 --decoder-dim 144`: each cross-attention layer in `OnAxisPhaseDecoder` (`AsymmetricPhaseCrossBlock`) and `FieldPSFDecoder` (`PSFCrossAttention`) projects 192-dimensional encoder memory tokens to 144-dimensional keys and values (routed as rectangular `[144, 192]` matrices to `Muon` with `match_rms_adamw`), while keeping 144-dimensional queries, pupil-patch projections, and phase/PSF output heads. Passing `--dim 192` without `--decoder-dim` corresponds to the last row (`192 / 192`), which also widens the linear map generating all 16,384 PSF pixel logits.
+Both `psfr profile` and `psfr train` accept `--dim` and optional `--decoder-dim` (both divisible by `4 * heads`, defaulting `--decoder-dim` to `--dim` when omitted), and all closed-loop training/profiling/sweep subcommands (`psfr {pretrain, train, profile, lr-range, sobol-sweep}`) accept `--num-registers` (`ExposureConfig.num_registers`, default `4` for backward compatibility with legacy checkpoints, `16` for the VGGT-Omega `4 x 4` virtual `10^3`-base 2D-RoPE register grid). The middle row uses `--dim 192 --decoder-dim 144`: each cross-attention layer in `OnAxisPhaseDecoder` (`AsymmetricPhaseCrossBlock`) and `FieldPSFDecoder` (`PSFCrossAttention`) projects 192-dimensional encoder memory tokens to 144-dimensional keys and values (routed as rectangular `[144, 192]` matrices to `Muon` with `match_rms_adamw`), while keeping 144-dimensional queries, pupil-patch projections, and phase/PSF output heads. The CfCA A100-40GB Stage-1/2 target (`--dim 256 --decoder-dim 192 --heads 8 --phase-depth 3 --psf-depth 3 --num-registers 16 --frame-chunk 100`) aligns `head_dim = 32` to native FlashAttention-2 `hdim32` tiles and power-of-2 `[256, 1024]` MLP/QKV GEMMs while keeping the `144`/`192` ablations available under identical CLI flags. Passing `--dim 192` without `--decoder-dim` corresponds to the third row (`192 / 192`), which also widens the linear map generating all 16,384 PSF pixel logits.
 
 Keep the exposures, query draws, effective batch and optimizer updates matched. At fixed token count, increasing the encoder dimension from 144 to 192 increases the stored encoder features by one third. Dense projections with both input and output equal to the encoder dimension require about 1.78 times as many multiply-adds. Measure full-exposure GPU-hours and peak memory on the cluster. Compare held-out phase RMS and J/K PSF errors across the field at both equal updates and equal GPU-hours. A six-pair encoder is a later cost comparison if throughput becomes the limiting factor.
 
@@ -31,15 +32,17 @@ At `dim=144`, compare two PSF-reconstruction transformers with the same real tel
 
 Both modes accept the same initial state dictionary. In both encoders, `encoder_pairs` counts complete pairs, so the encoder has exactly `2 * encoder_pairs` blocks. The two science heads have independent depths. The baseline uses `phase_depth=3` and `psf_depth=1`. Frame blocks use the existing spatial positional encoding. Each cross-frame block applies rotary encoding of the frame index to the tokens it receives. Registers stay with their frames until the decoder boundary. In both alternating encoders, the command vectors passed to the PSF head can carry information from other frames. [VGGT frame/global aggregator](https://github.com/facebookresearch/vggt/blob/main/vggt/models/aggregator.py) · [D4RT query decoder](https://arxiv.org/abs/2512.08924)
 
-Compare `omega` directly with `interleaved` from identical starting weights. Their frame blocks, four registers per frame, time encoding and both decoders match. For a 100-frame exposure, all 400 registers traverse each register-only block together. The patch and command vectors bypass it and can read the updated registers in the next frame block. The paper describes replacing approximately 25% of global blocks. At this depth three of the 12 cross-frame blocks use register-only attention. The adaptation uses the four existing telemetry registers in place of the vision model’s camera token and 16 scene tokens per frame. [VGGT-Ω, §3.1.2](https://arxiv.org/html/2605.15195) · [Official aggregator](https://github.com/facebookresearch/vggt-omega/blob/main/vggt_omega/models/aggregator.py)
+Compare `omega` directly with `interleaved` from identical starting weights. Their frame blocks, per-frame registers (`--num-registers`, default `4` on a `2 x 2` virtual `10^3`-base 2D-RoPE grid for backward compatibility with legacy checkpoints, or `--num-registers 16` on a `4 x 4` virtual `10^3`-base 2D-RoPE grid matching VGGT-Ω's 16 scene tokens in `arXiv:2605.15195` §3.1.2), time encoding, and both decoders match. For a 100-frame exposure, all `100 * num_registers` registers (`400` at default `num_registers=4`; `1,600` at `num_registers=16`, yielding `[3, heads, 1600, 1600]` register attention maps across stages `2, 6, 10`) traverse each register-only block together. The patch and command vectors bypass it and can read the updated registers in the next frame block. The paper describes replacing approximately 25% of global blocks; at 12 pairs, three of the 12 cross-frame blocks use register-only attention. [VGGT-Ω, §3.1.2](https://arxiv.org/html/2605.15195) · [Official aggregator](https://github.com/facebookresearch/vggt-omega/blob/main/vggt_omega/models/aggregator.py)
 
-The all-illuminated upper bound for a 100-frame science exposure is **104,000 global tokens** and 10.816 billion query–key pairs per head per global block. An explicit BF16 score array at six heads would occupy about 121 GiB before gradients. Fused attention avoids this allocation, but the arithmetic remains quadratic in sequence length. Both alternating CUDA probes request fused SDPA and report an unsupported backend if the device or dtype is incompatible. On an allocated GPU, first measure a shorter synthetic exposure, then the full 100 frames:
+On the real Subaru AO188+IRCS pupil (`D = 7.92223 m`, `D_sec = 2.59767 m`, `51.75 deg` asymmetric `0.224 m` spiders, generated analytically via `poppy` in `generate_subaru_pupil`), `A = 788` of `1,024` subapertures are illuminated at `256 x 256`, giving **81,600 global tokens** at `T = 100, num_registers = 16` (`80,400` at `num_registers = 4`, vs. the `104,000` all-ones square upper bound). `psfr profile` directly calls `generate_subaru_pupil(8 * cfg.patch_grid, dtype=torch.float32)` (reporting both `num_registers` and `illuminated_subapertures` — `788` at `patch_grid = 32` and `16` at `--cpu-smoke` `patch_grid = 4` — in its JSON output), while all dataset-backed `psfr` subcommands (`index`, `pretrain`, `lr-range`, `sobol-sweep`, `train`, `eval`, `probes`, `render-paper`) remain strictly `poppy`-free. Fused SDPA avoids materializing quadratic score arrays, and both alternating CUDA probes request fused SDPA and report an unsupported backend if the device or dtype is incompatible. On an allocated GPU, first measure a shorter exposure, then the full 100 frames on the target architecture:
 
 ```sh
-srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved --profile-frames 10
-srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved --profile-frames 100
-srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 10
-srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 100
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved \
+  --dim 256 --decoder-dim 192 --heads 8 --psf-depth 3 --num-registers 16 --frame-chunk 100 --profile-frames 10
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention interleaved \
+  --dim 256 --decoder-dim 192 --heads 8 --psf-depth 3 --num-registers 16 --frame-chunk 100 --profile-frames 100 --consistency
+srun python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega \
+  --dim 256 --decoder-dim 192 --heads 8 --psf-depth 3 --num-registers 16 --frame-chunk 100 --profile-frames 100 --consistency
 ```
 
 Use the same 100 frames for the science comparison. Report both error at equal updates and error at equal GPU-hours, plus peak memory and exposures per second. If full-global training exceeds the allocation, record that result for the main ablation. A short-window or sparse-global experiment addresses a different question.
@@ -49,12 +52,27 @@ Use the same 100 frames for the science comparison. Report both error at equal u
 Create a CSV manifest with an `exposure_dir` column and an optional `max_wind_mps` column. Paths are relative to the manifest. Use one row per training exposure, all with a common registered `pupil.npy`. Keep held-out atmospheric realizations out of this file. Fill in the maximum atmospheric layer speed from each run's simulation configuration, or supply a common value with `--max-wind-mps`. Each exposure must contain detector electrons in `shwfs_frames.npy` and the applied modal coefficients in `dm_commands.npy`, in matching frame order. In closed loop, the newly emitted controller command may differ from the command that shaped that image. The driver also checks `time_ticks.npy` when present. Supply the physical projected subaperture pitch in metres.
 
 ```sh
-srun python -m ultimate_project psfr pretrain train.csv --val-manifest val.csv \
-  --encoder-attention interleaved --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 \
-  --epochs 10 --checkpoint interleaved.pt
-srun python -m ultimate_project psfr pretrain train.csv --val-manifest val.csv \
-  --encoder-attention omega --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 \
-  --epochs 10 --checkpoint omega.pt
+# Stage-1 MultiMAE pretraining (interleaved vs. omega, dim=256, heads=8, num_registers=16)
+# Auto-loads top-1 non-diverged (lr, beta1, weight_decay) from --sobol-summary unless overridden on CLI
+srun torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain train.csv \
+  --val-manifest val.csv --val-windows-per-obs 2 --encoder-attention interleaved \
+  --dim 256 --heads 8 --num-registers 16 --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 \
+  --sobol-summary sweeps/pretrain_interleaved/psfr_sobol_summary.csv \
+  --val-every-steps 500 --save-every-steps 250 --max-steps 5000 \
+  --checkpoint runs/pretrain_interleaved.pt --tb-logdir runs/tb/pretrain_interleaved
+
+srun torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain train.csv \
+  --val-manifest val.csv --val-windows-per-obs 2 --encoder-attention omega \
+  --dim 256 --heads 8 --num-registers 16 --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 \
+  --sobol-summary sweeps/pretrain_interleaved/psfr_sobol_summary.csv \
+  --val-every-steps 500 --save-every-steps 250 --max-steps 5000 \
+  --checkpoint runs/pretrain_omega.pt --tb-logdir runs/tb/pretrain_omega
+
+# Standalone DDP-sharded float64 full-val evaluation (multimae + 100% DM-dropout, [702] per-mode nm OPD RMSE)
+srun torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain \
+  --eval-only --checkpoint runs/pretrain_interleaved.best.pt --val-manifest val.csv \
+  --frame-chunk 100 --eval-output-dir runs/eval_pretrain_interleaved_val \
+  --tb-logdir runs/tb/pretrain_interleaved_eval
 ```
 
 Both runs use the same per-exposure, per-epoch seeds for every mask. The MultiMAE objective asks the shared encoder to explain hidden measurements from whichever telemetry remains visible. Each source has its own input projection and temporary reconstruction head. Fine-tuning retains the input projections and encoder. [MultiMAE paper](https://arxiv.org/abs/2204.01678)
@@ -65,7 +83,11 @@ Both runs use the same per-exposure, per-epoch seeds for every mask. The MultiMA
 - **Objective.** Sum the source means with equal weight. Each non-image source additionally has a 0.15 probability of being hidden for the whole exposure in this one-exposure driver. The decoder can then learn to infer that source from the remaining telemetry. A measured source contributes a loss only when at least one reading is hidden. An instrument that did not record the exposure supplies neither input nor target. The driver reports the number of contributing exposures alongside each mean.
 - **Attention ablation.** Pretrain each attention schedule separately with matched weights at initialization, data order, telemetry and masks. Compare held-out spot and command reconstruction separately on identical masks. Then fine-tune each pretrained encoder with the same phase and PSF supervision to measure transfer. A model can be good at predicting a slowly varying mirror command without improving field-dependent PSFs.
 
-The driver defaults to an effective batch of 16 exposures per update (`--grad-accum ceil(16 / world_size)` across single-device or `torchrun` multi-GPU DDP, with exact `1 / k_window` normalization on partial epoch tails), hybrid Muon + 2-group AdamW at `--lr 2e-4` (`Muon` with `momentum=0.95`, `nesterov=True`, `weight_decay=0.05`, and `adjust_lr_fn="match_rms_adamw"` on hidden 2D linear weights inside `encoder.frame_blocks`, `encoder.exchange_blocks`, `trainer.cross`, and `trainer.source_heads[*].cross` `[R1, R2, R4]`; `AdamW` with `betas=(0.9, 0.95)` split into a `decay` group at `--weight-decay 0.05` on non-block `Linear`/`Conv2d` weights and a `no_decay` group at `0.0` on `RMSNorm`, `LayerScale`, `pos_gain`, biases, and learned register/slot/modality/query tokens `[R6–R11]`), independent per-pool gradient norm clipping at `--clip-grad 1.0`, validated CUDA and Apple MPS `bfloat16` autocast, and the default `--schedule wsd` (`--warmup-fraction 0.05`, `75%` constant plateau, `--cooldown-fraction 0.20` `1 - sqrt(t)` cooldown to `--min-lr-ratio 0.1` `[R12–R14]`; passing `--schedule cosine` emits a `UserWarning`). When `--val-manifest` is supplied, startup verifies strictly disjoint exposure paths and `meta.json["run_id"]` simulation IDs against `train.csv`, optionally subsamples validation to `K` evenly spaced windows per `run_id` via `--val-windows-per-obs K` (persisted in checkpoint `settings` for fast in-training validation while keeping `val.csv` canonical), evaluates deterministic held-out per-source masked MSE each epoch, and saves `<stem>.best.pt` on improvement. Training exposures stream through a map-style PyTorch `DataLoader` controlled by `--num-workers` (default `2` on CUDA with `pin_memory=True`, `0` on CPU/MPS) with `(seed, epoch, sample_index)`-folded MultiMAE wind-tube and Dirichlet masks that are strictly invariant to worker count. Checkpoints save atomically every `--save-every-steps` updates (default `250`, or `0` for epoch/horizon boundaries only) as well as at epoch/horizon boundaries (`optimizers={"muon", "adamw"}`, `epoch`, `window_cursor`, `global_step`, `schedule`), on Slurm pre-timeout `SIGUSR1`/`SIGTERM` signals (`#SBATCH --signal=B:USR1@300`, synchronized across DDP ranks via `dist.all_reduce(..., MAX)` after completing the active update), and at `<stem>.stable.pt` right before WSD cooldown begins so longer budgets can resume cleanly along the stable plateau; optional `--max-steps N` overrides `total_updates = N` (`effective_epochs = ceil(N / updates_per_epoch)`). On `--resume`, completed microstep windows in the active epoch (`rank_indices[:window_cursor]`) and cached `command_scale` / `TelemetryAdapter.target_scale` buffers are reused directly without rescanning `.tar` shards. Legacy 1-group `AdamW` checkpoints fail fast on `--resume`. Pass `--frame-chunk` (default `4`; expected to favor larger chunks such as `50` or `100` on cluster GPUs once confirmed by the sweep in [Size the job on the cluster](#size-the-job-on-the-cluster), since only ~25% of spots are visible and no phase decoder executes) to batch per-frame local encoder blocks; `encoder_training_settings` ignores `frame_chunk` (and `--resume` inherits the checkpoint's saved `frame_chunk` whenever `--frame-chunk` is omitted), so both `psfr pretrain --resume` and downstream `psfr train --pretrained-encoder` can adjust `--frame-chunk` freely. For supervised fine-tuning, pass `--pretrained-encoder interleaved.pt` to `psfr train` (with optional `--encoder-lr-scale` and `--freeze-encoder-epochs`), which validates the shared encoder configuration and `pupil.npy`, loads `saved["encoder"]` into `model.encoder`, and preserves the pretrained `TelemetryAdapter.target_scale` buffers bitwise.
+The driver defaults to an effective batch of 16 exposures per update (`--grad-accum ceil(16 / world_size)` across single-device or `torchrun` multi-GPU DDP, with exact `1 / k_window` normalization on partial epoch tails), hybrid Muon + 2-group AdamW at `--lr 2e-4` (`Muon` with `momentum=0.95`, `nesterov=True`, `weight_decay=0.05`, and `adjust_lr_fn="match_rms_adamw"` on hidden 2D linear weights inside `encoder.frame_blocks`, `encoder.exchange_blocks`, `trainer.cross`, and `trainer.source_heads[*].cross` `[R1, R2, R4]`; `AdamW` with `betas=(0.9, 0.95)` split into a `decay` group at `--weight-decay 0.05` on non-block `Linear`/`Conv2d` weights and a `no_decay` group at `0.0` on `RMSNorm`, `LayerScale`, `pos_gain`, biases, and learned register/slot/modality/query tokens `[R6–R11]`), independent per-pool gradient norm clipping at `--clip-grad 1.0`, validated CUDA and Apple MPS `bfloat16` autocast, and the default `--schedule wsd` (`--warmup-fraction 0.05`, `75%` constant plateau, `--cooldown-fraction 0.20` `1 - sqrt(t)` cooldown to `--min-lr-ratio 0.1` `[R12–R14]`; passing `--schedule cosine` emits a `UserWarning`). Pass `--sobol-summary <csv>` to resolve the top-1 non-diverged finite-`val_loss` trial `(lr, beta1, weight_decay)` directly from `psfr_sobol_summary.csv` unless explicitly overridden by `--lr`, `--beta1`, or `--weight-decay` on the CLI (failing fast with `ValueError` if every trial diverged). When `--val-manifest` is supplied, startup verifies strictly disjoint exposure paths and `meta.json["run_id"]` simulation IDs against `train.csv`, optionally subsamples validation to `K` evenly spaced windows per `run_id` via `--val-windows-per-obs K` (persisted in checkpoint `settings` for fast in-training validation while keeping `val.csv` canonical), evaluates deterministic held-out per-source masked MSE at epoch/horizon boundaries and every `--val-every-steps N` updates (default `0`; e.g., `--val-every-steps 500` on a `5,000`-step run to update `<stem>.best.pt`, fold `val_metrics` into `<stem>.history.jsonl`, and log `val/*` to TensorBoard without duplicating validation on epoch- or horizon-closing steps). Training exposures stream through a map-style PyTorch `DataLoader` controlled by `--num-workers` (default `2` on CUDA with `pin_memory=True`, `0` on CPU/MPS) with `(seed, epoch, sample_index)`-folded MultiMAE wind-tube and Dirichlet masks that are strictly invariant to worker count. Checkpoints save atomically every `--save-every-steps` updates (default `250`, or `0` for epoch/horizon boundaries only) as well as at epoch/horizon boundaries (`optimizers={"muon", "adamw"}`, `epoch`, `window_cursor`, `global_step`, `schedule`), on Slurm pre-timeout `SIGUSR1`/`SIGTERM` signals (`#SBATCH --signal=B:USR1@300`, synchronized across DDP ranks via `dist.all_reduce(..., MAX)` after completing the active update), and at `<stem>.stable.pt` right before WSD cooldown begins so longer budgets can resume cleanly along the stable plateau; optional `--max-steps N` overrides `total_updates = N` (`effective_epochs = ceil(N / updates_per_epoch)`). On `--resume`, completed microstep windows in the active epoch (`rank_indices[:window_cursor]`) and cached `command_scale` / `TelemetryAdapter.target_scale` buffers are reused directly without rescanning `.tar` shards; moreover, `--resume` is **idempotent at horizon completion**—when a resumed checkpoint matches the requested config/schedule and already satisfies `global_step == total_updates`, the runner logs a completion notice and exits `0` without mutating `<stem>.pt`, `<stem>.best.pt`, `<stem>.stable.pt`, `<stem>.history.jsonl`, `<stem>.probes/`, or `--tb-logdir`, so Slurm `--dependency=afterany` continuation slots exit `0` cleanly when an earlier slot finishes. Legacy 1-group `AdamW` checkpoints fail fast on `--resume`, while legacy checkpoints omitting `num_registers` default cleanly to `4`. Pass `--frame-chunk` (default `4`; `100` is the Stage-1 target on A100-40GB once confirmed by [Size the job on the cluster](#size-the-job-on-the-cluster), since only ~25% of spots are visible and no phase decoder executes) to batch per-frame local encoder blocks; `encoder_training_settings` ignores `frame_chunk` (and `--resume` inherits the checkpoint's saved `frame_chunk` whenever `--frame-chunk` is omitted), so both `psfr pretrain --resume` and downstream `psfr train --pretrained-encoder` can adjust `--frame-chunk` freely.
+
+### Standalone MultiMAE pretraining evaluation (`psfr pretrain --eval-only`)
+
+Before starting Stage-2 supervised fine-tuning, compare pretrained encoders (`pretrain_interleaved.best.pt` vs. `pretrain_omega.best.pt`) directly over the full held-out `val.csv` via `psfr pretrain --eval-only` (mutually exclusive with `--resume` and `--sobol-summary`; requires `--checkpoint` and `--val-manifest` without requiring a training manifest or `--subaperture-pitch-m`, and evaluates all validation windows without inheriting checkpoint `val_windows_per_obs` unless explicitly passed on the CLI). Under single-process or `torchrun` DDP `torch.inference_mode()` with `float64` sufficient-statistic reductions, `--eval-only` evaluates both deterministic **MultiMAE (`multimae`)** and **`100%` DM-dropout (`full_dm_dropout`, `0` visible DM frames on matched wind-tube SHWFS spots)** regimes and atomically writes `<eval_output_dir>/summary.json` and `<eval_output_dir>/metrics.npz` containing `[702]` per-mode `nm` RMS wavefront OPD RMSE (`dm_mode_rmse_nm`), `[702]` `dm_mode_norm_rmse`, `[702]` `command_scale_nm`, scalar `dm_opd_rmse_nm`, RSS `dm_total_wavefront_rmse_nm = sqrt(sum_m dm_mode_rmse_nm[m]^2)`, `dm_norm_mse`, `spots_asinh_mse`, physical `sinh`-inverted `spots_electrons_rmse` (`700 nm` `electrons`), low/mid/high `modal_bands`, `by_campaign` breakdowns (`reference_profile`, `intermediate_profile`, including per-campaign `[702]` modal RMSE), and a rank-0 headless `Agg` TensorBoard modal OPD spectrum figure (`eval/dm_mode_rmse_nm`) when `--tb-logdir` is supplied. For supervised fine-tuning, pass `--pretrained-encoder runs/pretrain_interleaved.best.pt` to `psfr train` (with optional `--encoder-lr-scale` and `--freeze-encoder-epochs`), which validates the shared encoder configuration and `pupil.npy`, loads `saved["encoder"]` into `model.encoder`, and preserves the pretrained `TelemetryAdapter.target_scale` buffers bitwise.
 
 ### Adding a telemetry source
 
@@ -168,9 +190,9 @@ One exposure contributes 100 phase maps and 32 PSF labels, but it is **one** atm
 
 ## Size the job on the cluster
 
-Let A be the number of pupil tiles with at least one positive amplitude sample. Each supervised frame has A + 16 encoder tokens. A global block reads 100 × (A + 16) tokens. The phase and PSF decoders read A and 100 × (A + 12) keys per query respectively. In pretraining, count the visible spot embeddings, all projections of the visible commands, any visible auxiliary readings and four registers per frame. Measure pretraining and full-exposure fine-tuning separately. Profile the full 12-pair encoder and three-block phase decoder before choosing a partition. The paper used an 80 GB A100 for single-frame training. That measurement does not establish the memory required by a 100-frame exposure. [PyTorch scaled dot-product attention](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+Let `A` be the number of illuminated pupil subapertures (`A = 788` on the `256 x 256` analytic `poppy` Subaru AO188+IRCS pupil). Each supervised frame has `A + 12 + num_registers` encoder tokens (`804` at `num_registers = 4`; `816` at `num_registers = 16`). A global block reads `100 × (A + 12 + num_registers)` tokens (`81,600` at `num_registers = 16`). The phase and PSF decoders read `A` and `100 × (A + 12)` keys per query respectively. In pretraining, count the visible spot embeddings, all projections of the visible commands, any visible auxiliary readings, and `num_registers` registers per frame. Measure pretraining and full-exposure fine-tuning separately. Profile the full 12-pair encoder and three-block phase decoder before choosing a partition. The paper used an 80 GB A100 for single-frame training. That measurement does not establish the memory required by a 100-frame exposure. [PyTorch scaled dot-product attention](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
 
-From the project checkout **on the cluster login node**, with the project Python environment active, submit the capacity probe below via `ultimate-project psfr profile` (or `python -m ultimate_project psfr profile`). It instantiates `PSFReconstructionTransformer` directly from `ultimate_project.models` outside the notebook editor and performs two warmup updates and eight measured updates with 100 frames and 32 queries on a single GPU. The inputs are synthetic and already resident on the device. The reported median therefore excludes data loading. The probe measures the default objective; add `--consistency` to include `model.on_axis_consistency(...)`, `--decoder-dim` to profile asymmetric encoder-to-decoder cross-attention widths (e.g. `--dim 192 --decoder-dim 144`), and `--no-psf-commands` to profile PSF decoding without direct DM command keys. Use `--cluster-profile` for CUDA. The `--cpu-smoke` mode uses two 28 × 28 detector frames.
+From the project checkout **on the cluster login node**, with the project Python environment active, submit the capacity probe below via `ultimate-project psfr profile` (or `python -m ultimate_project psfr profile`). It constructs the exact analytic Subaru AO188+IRCS pupil via `poppy` (`generate_subaru_pupil(8 * cfg.patch_grid, dtype=torch.float32)`, giving `788` illuminated subapertures at `256 x 256` and `16` at `--cpu-smoke` `32 x 32`), instantiates `PSFReconstructionTransformer` directly from `ultimate_project.models` outside the notebook editor, reports `num_registers` and `illuminated_subapertures` in JSON, and performs two warmup updates and eight measured updates with 100 frames and 32 queries on a single GPU. The inputs are synthetic and already resident on the device. The reported median therefore excludes data loading. The probe measures the default objective; add `--consistency` to include `model.on_axis_consistency(...)`, `--decoder-dim` to profile asymmetric encoder-to-decoder cross-attention widths (e.g. `--dim 256 --decoder-dim 192 --heads 8 --psf-depth 3 --num-registers 16`), and `--no-psf-commands` to profile PSF decoding without direct DM command keys. Use `--cluster-profile` for CUDA. The `--cpu-smoke` mode uses two 28 × 28 detector frames (`32 x 32` `poppy` Subaru pupil).
 
 For an Apple GPU, use `--mps-bf16`. This keeps the native 224 × 224 detector and 256 × 256 phase grids and defaults to two frames to limit local memory use. Set `--profile-frames` explicitly for a longer exposure. A small local profile can be run with
 
@@ -242,42 +264,48 @@ apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$
   python -m ultimate_project psfr index "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/observations" \
   --output-dir "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/manifests"
 
-# Stage 1: Exponential LR-range finder (--objective {pretrain,supervised}) suggesting [lr_low, lr_high]
+# Stage 1: Exponential LR-range finder (--objective pretrain, dim=256, heads=8, num_registers=16) suggesting [lr_low, lr_high]
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
-  --objective pretrain --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 \
+  --objective pretrain --encoder-attention interleaved \
+  --dim 256 --heads 8 --num-registers 16 --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 \
   --val-windows-per-obs 2 --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
-  --outdir sweeps/pretrain_lr --tb-logdir runs/tb/lr_range_pretrain
-
-apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
-  python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
-  --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
-  --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
-  --outdir sweeps/supervised_lr --tb-logdir runs/tb/lr_range_supervised
+  --outdir sweeps/pretrain_interleaved --tb-logdir runs/tb/lr_range_pretrain_interleaved
 
 # Stage 2: Slurm-array 3D scrambled Sobol sweep (--trial-index 0..15) + summary aggregation
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr sobol-sweep manifests/train.csv --val-manifest manifests/val.csv \
-  --objective supervised --frame-chunk 25 --val-windows-per-obs 2 \
-  --qr-draws 16 --sweep-steps 200 --trial-index "$SLURM_ARRAY_TASK_ID" \
-  --outdir sweeps/supervised_lr --tb-logdir runs/tb/sobol_supervised
+  --objective pretrain --encoder-attention interleaved \
+  --dim 256 --heads 8 --num-registers 16 --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 \
+  --val-windows-per-obs 2 --qr-draws 16 --sweep-steps 200 --trial-index "$SLURM_ARRAY_TASK_ID" \
+  --outdir sweeps/pretrain_interleaved --tb-logdir runs/tb/sobol_pretrain_interleaved
 
 apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
-  python -m ultimate_project psfr sobol-sweep --aggregate-only --outdir sweeps/supervised_lr
+  python -m ultimate_project psfr sobol-sweep --aggregate-only --outdir sweeps/pretrain_interleaved
 
-# Stage 3: Multi-GPU DDP pretraining & supervised training with calibrated (--lr, --beta1, --weight-decay)
+# Stage 3a: 8-GPU DDP MultiMAE pretraining (auto-loading top-1 Sobol hyperparams, mid-epoch val every 500 steps, idempotent --resume)
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain manifests/train.csv \
   --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
-  --subaperture-pitch-m "$PITCH_M" --frame-chunk 50 --grad-accum 2 \
-  --lr 3e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
-  --save-every-steps 250 --max-steps 5000 \
+  --encoder-attention interleaved --dim 256 --heads 8 --num-registers 16 \
+  --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 --grad-accum 2 \
+  --sobol-summary sweeps/pretrain_interleaved/psfr_sobol_summary.csv --muon-momentum 0.95 \
+  --save-every-steps 250 --val-every-steps 500 --max-steps 5000 \
   --checkpoint runs/pretrain_interleaved.pt --tb-logdir runs/tb/pretrain_interleaved
 
+# Stage 3b: Standalone 8-GPU float64 full-val MultiMAE + 100% DM-dropout evaluation ([702] per-mode nm OPD RMSE)
+apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  torchrun --standalone --nproc_per_node=8 -m ultimate_project psfr pretrain \
+  --eval-only --checkpoint runs/pretrain_interleaved.best.pt --val-manifest manifests/val.csv \
+  --frame-chunk 100 --eval-output-dir runs/eval_pretrain_interleaved_val \
+  --tb-logdir runs/tb/pretrain_interleaved_eval
+
+# Stage 3c (Stage-2 follow-up): Supervised wide-field PSF + J-band phase training initialized from pretrained encoder
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   torchrun --standalone --nproc_per_node=4 -m ultimate_project psfr train manifests/train.csv \
   --val-manifest manifests/val.csv --val-windows-per-obs 2 --num-workers 2 \
-  --pretrained-encoder runs/pretrain_interleaved.best.pt --frame-chunk 25 --grad-accum 4 \
+  --dim 256 --decoder-dim 192 --heads 8 --psf-depth 3 --num-registers 16 \
+  --pretrained-encoder runs/pretrain_interleaved.best.pt --frame-chunk 50 --grad-accum 4 \
   --lr 2e-4 --beta1 0.90 --muon-momentum 0.95 --weight-decay 0.05 \
   --save-every-steps 250 --max-steps 10000 \
   --checkpoint runs/supervised_interleaved.pt --tb-logdir runs/tb/supervised_interleaved
@@ -333,12 +361,25 @@ Pass `--tb-logdir <dir>` to `psfr pretrain`, `psfr train`, `psfr lr-range`, or `
 - **Lazy import & DDP rank-0 isolation:** When `--tb-logdir` is omitted, `tensorboard` is never imported. When `--tb-logdir` is passed, all DDP ranks validate `tensorboard` availability at startup (failing fast with `ImportError` if missing inside `.sif`; if an immutable `.sif` image omits `tensorboard`, install it once onto Lustre via `apptainer exec --bind /cfca-work --env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local" "$SIF" pip install --user tensorboard` and pass `--env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local"` without rebuilding `.sif`) while only rank 0 creates directories and opens event files. Parameter and gradient histograms are intentionally omitted (`LayerScale` RMS is logged as lightweight `model/layerscale_rms*` scalars).
 - **Zero-extra-forward WSD probe figures & `SIGUSR1` continuity:** `psfr pretrain` and `psfr train` render headless `Agg` (`dpi=110`, `float32`) diagnostic figures (`probes/multimae_spots_and_dm` and `probes/phase_psf_mtf`) directly from the in-memory WSD probe dict with zero extra GPU forward passes (`--no-probes` streams scalars only). On `--resume` past step `0`, `SummaryWriter(..., purge_step=start_global_step)` discards uncommitted steps `>= start_global_step` after `SIGUSR1` preemption; on `--branch-from <stem>.stable.pt`, pass a new `--tb-logdir` so steps `>= start_global_step` fork cleanly without mutating parent event files.
 - **Sweep curves & Slurm-array `HParams`:** `psfr lr-range` logs `lr_range/*` step curves and suggested `[lr_low, lr_high]` bounds (`lr_range/suggested_lr_low`, `lr_range/suggested_lr_high`, `lr_range/anchor_lr`). `psfr sobol-sweep` isolates each trial `k` into `<tb_logdir>/trial_{k:04d}/` (collision-free across concurrent Slurm `--array` tasks) and records finite-sanitized `HParams` (`lr`, `beta1`, `weight_decay`, `objective` -> `hparam/best_val_loss`, `hparam/final_train_loss`, `hparam/diverged`, `run_name="."`), while `--aggregate-only` leaves trial event files untouched.
-- **CfCA `g00` login-node etiquette & localhost SSH tunnel:** Because `g00.cfca.nao.ac.jp` lacks `squashfuse` (cannot execute Apptainer `.sif` images) and is shared by all cluster users, install `tensorboard` once into a small login-node virtualenv (`/cfca-work/${CFCA_USER:-$USER}/.venvs/tb`), bind strictly to loopback `--host 127.0.0.1` on an unallocated high port (`16006`, checking availability via Python `socket` first), cap CPU/RAM and Lustre metadata load (`OMP_NUM_THREADS=1`, `--reload_interval 30`, `--samples_per_plugin "images=8,scalars=1000"`, `--load_fast=false`), and run in the foreground under `ssh -t` + `timeout 2h` (never persistent `nohup`/`tmux` daemons) so `Ctrl+C`, VPN disconnect (`SIGHUP`), or idle timeout cleanly reaps the server:
+- **CfCA `g00` login-node etiquette & localhost SSH tunnel (`ensurepip`-free bootstrap):** Because `g00.cfca.nao.ac.jp` lacks `squashfuse` (cannot execute Apptainer `.sif` images), omits Ubuntu's `python3-venv`/`ensurepip` package (causing bare `python3 -m venv` to fail), and is shared by all cluster users, bootstrap `tensorboard` strictly in user space under `/cfca-work/${CFCA_USER:-$USER}/.venvs/tb` with `PIP_CACHE_DIR` and `UV_CACHE_DIR` under `/cfca-work/${CFCA_USER:-$USER}/.cache` using standalone `uv` (or `python3 -m venv --without-pip` + `get-pip.py`), bind strictly to loopback `--host 127.0.0.1` on an unallocated high port (`16006`, checking availability via Python `socket` first), cap CPU/RAM and Lustre metadata load (`OMP_NUM_THREADS=1`, `--reload_interval 30`, `--samples_per_plugin "images=8,scalars=1000"`, `--load_fast=false`), and run in the foreground under `ssh -t` + `timeout 2h` (never persistent `nohup`/`tmux` daemons) so `Ctrl+C`, VPN disconnect (`SIGHUP`), or idle timeout cleanly reaps the server:
 
 ```sh
-# One-time setup on g00.cfca.nao.ac.jp (only needed if .venvs/tb does not exist yet):
-python3 -m venv "/cfca-work/${CFCA_USER:-$USER}/.venvs/tb"
-"/cfca-work/${CFCA_USER:-$USER}/.venvs/tb/bin/pip" install --upgrade pip tensorboard
+# One-time ensurepip-free setup on g00.cfca.nao.ac.jp (only needed if .venvs/tb does not exist yet):
+TB_VENV="/cfca-work/${CFCA_USER:-$USER}/.venvs/tb"
+TB_CACHE="/cfca-work/${CFCA_USER:-$USER}/.cache"
+TB_BIN="/cfca-work/${CFCA_USER:-$USER}/.local/bin"
+mkdir -p "${TB_CACHE}/pip" "${TB_CACHE}/uv" "${TB_BIN}"
+export PIP_CACHE_DIR="${TB_CACHE}/pip" UV_CACHE_DIR="${TB_CACHE}/uv"
+
+# Option A (recommended when python3-venv/ensurepip is absent): standalone uv in user space
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="${TB_BIN}" UV_NO_MODIFY_PATH=1 sh
+"${TB_BIN}/uv" venv --python python3 "${TB_VENV}"
+"${TB_BIN}/uv" pip install --python "${TB_VENV}/bin/python" tensorboard
+
+# Option B (alternative without uv): --without-pip + get-pip.py
+# python3 -m venv --without-pip "${TB_VENV}"
+# curl -fsSL https://bootstrap.pypa.io/get-pip.py | "${TB_VENV}/bin/python"
+# "${TB_VENV}/bin/pip" install --upgrade tensorboard
 
 # From your local macOS/Linux terminal, forward localhost:6006 -> g00 127.0.0.1:16006 (auto-exits on Ctrl+C or after 2h):
 ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 \

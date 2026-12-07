@@ -1249,7 +1249,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
                 c_idx = test_tokens.index("--checkpoint") + 1
                 test_tokens[c_idx] = (
                     str(repo_root / "pyproject.toml")
-                    if "--resume" in test_tokens
+                    if ("--resume" in test_tokens or "--eval-only" in test_tokens)
                     else str(repo_root / "nonexistent_doc_check.pt")
                 )
             if "--branch-from" in test_tokens:
