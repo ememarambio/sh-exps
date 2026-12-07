@@ -287,6 +287,13 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_idx.command == "psfr"
     assert ns_idx.psfr_command == "index"
     assert ns_idx.seed == 20261206
+    assert ns_idx.num_workers == 1
+
+    ns_idx_w8 = parse_args(["psfr", "index", str(tmp_path / "obs_root"), "--num-workers", "8"])
+    assert ns_idx_w8.num_workers == 8
+    for bad_idx_w in ("0", "-2"):
+        with pytest.raises(SystemExit):
+            parse_args(["psfr", "index", str(tmp_path / "obs_root"), "--num-workers", bad_idx_w])
 
     ns_pre = parse_args(
         [
@@ -1289,7 +1296,11 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
         for slurm_file in slurm_files:
             body = slurm_file.read_text(encoding="utf-8")
             assert "#SBATCH --output=slurm/logs/" in body
-            assert "#SBATCH --time=" in body
+            if slurm_file.name == "00_index.slurm":
+                assert "#SBATCH --time=" not in body
+                assert "--num-workers" in body
+            else:
+                assert "#SBATCH --time=" in body
             is_preemptable_train = slurm_file.name in ("04_pretrain.slurm", "05_train.slurm")
             assert ("#SBATCH --signal=B:USR1@300" in body) is is_preemptable_train
             if is_preemptable_train:

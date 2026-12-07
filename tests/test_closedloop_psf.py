@@ -5213,11 +5213,17 @@ def test_psfr_index_stratified_splits_and_sufficient_stats_without_tar_rescan(tm
 
     idx_dir_a = tmp_path / "index_a"
     idx_dir_b = tmp_path / "index_b"
-    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_a), "--seed", "20261206"]) == 0
-    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_b), "--seed", "20261206"]) == 0
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_a), "--seed", "20261206", "--num-workers", "1"]) == 0
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir_b), "--seed", "20261206", "--num-workers", "2"]) == 0
 
     for name in ("train.csv", "val.csv", "test.csv"):
         assert (idx_dir_a / name).read_text(encoding="utf-8") == (idx_dir_b / name).read_text(encoding="utf-8")
+    with np.load(idx_dir_a / "obs_stats_and_offsets.npz") as npz_a, np.load(
+        idx_dir_b / "obs_stats_and_offsets.npz"
+    ) as npz_b:
+        assert set(npz_a.files) == set(npz_b.files)
+        for key in npz_a.files:
+            assert np.array_equal(npz_a[key], npz_b[key]), f"Mismatch in {key} between --num-workers 1 and 2"
 
     split_runs: dict[str, set[str]] = {}
     split_camps: dict[str, set[str]] = {}

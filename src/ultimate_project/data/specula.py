@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+import concurrent.futures
 import csv
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -11,9 +12,11 @@ import hashlib
 import io
 import json
 import math
+import multiprocessing
 import os
 from pathlib import Path
 import struct
+import sys
 import tarfile
 from typing import Any, BinaryIO, Literal, Mapping, Sequence
 
@@ -1846,6 +1849,424 @@ def _atomic_write_npz_uncompressed(path: Path, arrays: Mapping[str, np.ndarray])
     os.replace(tmp, path)
 
 
+def _read_fh_bytes(fh: BinaryIO, offset: int, size: int, where: str) -> bytes:
+    if size == 0:
+        return b""
+    fh.seek(offset)
+    data = fh.read(size)
+    if len(data) != size:
+        raise ValueError(f"Short read at offset={offset} size={size} in {where}")
+    return data
+
+
+def _read_fh_npy(
+    fh: BinaryIO,
+    slice_info: TarArraySlice,
+    where: str,
+    *,
+    out_dtype: Any = None,
+) -> np.ndarray:
+    item_dtype = np.dtype(slice_info.dtype_str)
+    target_dtype = item_dtype if out_dtype is None else np.dtype(out_dtype)
+    if slice_info.size == 0 or 0 in slice_info.shape:
+        return np.empty(slice_info.shape, dtype=target_dtype)
+    raw = _read_fh_bytes(fh, slice_info.offset, slice_info.size, where)
+    viewed = np.frombuffer(raw, dtype=item_dtype).reshape(slice_info.shape)
+    return np.array(viewed, dtype=target_dtype, copy=True, order="C")
+
+
+def _scan_tar_shard_from_open_fh(
+    tar_path: Path,
+    fh: BinaryIO,
+    file_size: int,
+) -> tuple[tuple[str, ...], dict[str, dict[str, TarArraySlice]], dict[str, dict[str, tuple[int, int]]]]:
+    lower_name = tar_path.name.lower()
+    if any(lower_name.endswith(sfx) for sfx in COMPRESSED_TAR_SUFFIXES):
+        raise ValueError(
+            f"Compressed tar archive {tar_path} is not supported for zero-untar memmap slicing; "
+            "supply uncompressed POSIX .tar shards"
+        )
+    fh.seek(0)
+    magic = fh.read(6)
+    if (
+        magic.startswith(b"\x1f\x8b")
+        or magic.startswith(b"BZh")
+        or magic.startswith(b"\xfd7zXZ\x00")
+        or magic.startswith(b"\x28\xb5\x2f\xfd")
+    ):
+        raise ValueError(
+            f"Compressed tar archive {tar_path} detected via magic bytes; "
+            "supply uncompressed POSIX .tar shards"
+        )
+    fh.seek(0)
+    try:
+        with tarfile.open(fileobj=fh, mode="r:") as tf:
+            members = tf.getmembers()
+    except tarfile.TarError as exc:
+        raise ValueError(f"Invalid or compressed tar shard {tar_path}: {exc}") from exc
+
+    sample_order: list[str] = []
+    seen_keys: set[str] = set()
+    arrays_by_sample: dict[str, dict[str, TarArraySlice]] = {}
+    blobs_by_sample: dict[str, dict[str, tuple[int, int]]] = {}
+
+    for member in members:
+        if not member.isfile():
+            continue
+        parsed = _split_tar_member_name(member.name)
+        if parsed is None:
+            continue
+        s_key, field_name = parsed
+        off = int(member.offset_data)
+        sz = int(member.size)
+        if off < 0 or sz < 0 or off + sz > file_size:
+            raise ValueError(
+                f"Tar member {member.name!r} in {tar_path} exceeds archive bounds ({off}+{sz} > {file_size})"
+            )
+        if s_key not in seen_keys:
+            seen_keys.add(s_key)
+            sample_order.append(s_key)
+            arrays_by_sample[s_key] = {}
+            blobs_by_sample[s_key] = {}
+
+        where = f"{tar_path}#{member.name}"
+        if field_name.endswith(".npy"):
+            arrays_by_sample[s_key][field_name] = _parse_npy_header_at(fh, off, sz, where)
+        else:
+            blobs_by_sample[s_key][field_name] = (off, sz)
+
+    if not sample_order:
+        raise ValueError(f"Tar shard {tar_path} contains no exposure sample members")
+    return tuple(sample_order), arrays_by_sample, blobs_by_sample
+
+
+def _index_single_observation(
+    obs_dir: Path,
+    cadence_s: float,
+    delay_steps: int,
+    modes_arg: int | None,
+) -> dict[str, Any]:
+    """Scan one completed observation directory using a single open FD per ``.tar`` shard."""
+    obs_json = json.loads((obs_dir / "observation.json").read_text(encoding="utf-8"))
+    ds_json = json.loads((obs_dir / "dataset" / "dataset.json").read_text(encoding="utf-8"))
+    if not isinstance(obs_json, dict) or not isinstance(ds_json, dict):
+        raise ValueError(f"Expected JSON objects in observation.json / dataset.json under {obs_dir}")
+
+    raw_run_id = ds_json.get("run_id") or obs_json.get("run_id")
+    if raw_run_id is None or isinstance(raw_run_id, bool) or not str(raw_run_id).strip():
+        raise ValueError(f"Missing valid run_id in {obs_dir}")
+    run_id = str(raw_run_id).strip()
+
+    campaign = str(obs_json.get("campaign") or "reference_profile").strip()
+    if not campaign:
+        raise ValueError(f"Empty campaign in {obs_dir / 'observation.json'}")
+    profile_ids_raw = obs_json.get("profile_ids", ["default"])
+    if isinstance(profile_ids_raw, str):
+        profile_ids = [profile_ids_raw]
+    elif isinstance(profile_ids_raw, Sequence):
+        profile_ids = [str(p) for p in profile_ids_raw]
+    else:
+        raise ValueError(f"Invalid profile_ids in {obs_dir / 'observation.json'}")
+
+    wind_raw = obs_json.get("wind_speed_m_s")
+    if isinstance(wind_raw, Sequence) and not isinstance(wind_raw, (str, bytes)):
+        winds_f = [float(w) for w in wind_raw]
+        if not winds_f or any(not math.isfinite(w) or w < 0.0 for w in winds_f):
+            raise ValueError(f"Expected finite nonnegative wind_speed_m_s in {obs_dir / 'observation.json'}")
+        max_wind_mps = float(max(winds_f))
+    elif wind_raw is not None and not isinstance(wind_raw, bool):
+        max_wind_mps = float(wind_raw)
+        if not math.isfinite(max_wind_mps) or max_wind_mps < 0.0:
+            raise ValueError(f"Invalid wind_speed_m_s={wind_raw!r} in {obs_dir / 'observation.json'}")
+    elif "max_wind_mps" in obs_json and not isinstance(obs_json["max_wind_mps"], bool):
+        max_wind_mps = float(obs_json["max_wind_mps"])
+        if not math.isfinite(max_wind_mps) or max_wind_mps < 0.0:
+            raise ValueError(f"Invalid max_wind_mps in {obs_dir / 'observation.json'}")
+    else:
+        raise ValueError(f"Missing wind_speed_m_s in {obs_dir / 'observation.json'}")
+
+    raw_obs_idx = obs_json.get("observation_index")
+    obs_index_override = int(raw_obs_idx) if raw_obs_idx is not None else None
+    zenith_deg = float(obs_json.get("zenith_angle_deg", 0.0))
+    wind_scale = float(obs_json.get("wind_speed_scale", 1.0))
+    alpha_raw = obs_json.get("interpolation_alpha")
+    interp_alpha = float(alpha_raw) if alpha_raw is not None else 0.0
+    is_inter = _is_intermediate_campaign(campaign, obs_json)
+
+    dataset_dir = obs_dir / "dataset"
+    tar_specs = _resolve_dataset_shards(dataset_dir, ds_json)
+    if not tar_specs:
+        raise ValueError(f"No data-*.tar shards found in {dataset_dir}")
+
+    obs_pupil_f32: np.ndarray | None = None
+    obs_pupil_sha256: str | None = None
+    obs_pupil_dtype: str | None = None
+    obs_illuminated_mask: np.ndarray | None = None
+    obs_modes: int | None = int(modes_arg) if modes_arg is not None else None
+
+    obs_phase_sq = 0.0
+    obs_phase_cnt = 0
+    obs_dm_sq: np.ndarray | None = None
+    obs_dm_cnt = 0
+    win_counter = 0
+
+    window_entries: list[dict[str, Any]] = []
+    long_entries: list[dict[str, Any]] = []
+    step_ns = cadence_s * 1e9
+
+    for tar_path, exp_shard_samples, exp_shard_bytes in tar_specs:
+        resolved_tar = tar_path.resolve()
+        if not resolved_tar.is_file():
+            raise FileNotFoundError(f"Shard {tar_path} listed in {dataset_dir / 'dataset.json'} does not exist")
+        actual_tar_bytes = int(resolved_tar.stat().st_size)
+        if exp_shard_bytes is not None and actual_tar_bytes != exp_shard_bytes:
+            raise ValueError(
+                f"Shard {resolved_tar} byte size {actual_tar_bytes} != dataset.json bytes={exp_shard_bytes}"
+            )
+        with resolved_tar.open("rb") as fh:
+            s_order, arr_map, blob_map = _scan_tar_shard_from_open_fh(resolved_tar, fh, actual_tar_bytes)
+            if exp_shard_samples is not None and len(s_order) != exp_shard_samples:
+                raise ValueError(
+                    f"Shard {resolved_tar} contains {len(s_order)} samples != dataset.json samples={exp_shard_samples}"
+                )
+            for s_key in s_order:
+                s_arrs = arr_map[s_key]
+                s_blobs = blob_map[s_key]
+                where_sample = f"{resolved_tar}#{s_key}" if s_key else str(resolved_tar)
+
+                if "meta.json" in s_blobs:
+                    m_off, m_sz = s_blobs["meta.json"]
+                    meta_raw = _read_fh_bytes(fh, m_off, m_sz, f"{where_sample}#meta.json")
+                    meta = json.loads(meta_raw.decode("utf-8"))
+                    if not isinstance(meta, dict):
+                        raise ValueError(f"Expected JSON object in {where_sample}#meta.json")
+                else:
+                    meta = {}
+
+                if meta.get("sample_kind") == "long_psf":
+                    raise ValueError(
+                        f"Window shard {where_sample} unexpectedly contains sample_kind='long_psf'"
+                    )
+                if "run_id" in meta and meta["run_id"] is not None and str(meta["run_id"]).strip() != run_id:
+                    raise ValueError(
+                        f"Window {where_sample} meta.json run_id={meta['run_id']!r} != dataset.json {run_id!r}"
+                    )
+
+                if "pupil.npy" not in s_arrs:
+                    raise ValueError(f"Missing pupil.npy in {where_sample}")
+                p_slice = s_arrs["pupil.npy"]
+                p_raw_bytes = _read_fh_bytes(fh, p_slice.offset, p_slice.size, where_sample)
+                p_sha = hashlib.sha256(p_raw_bytes).hexdigest()
+                if obs_pupil_f32 is None:
+                    p_arr = np.frombuffer(p_raw_bytes, dtype=np.dtype(p_slice.dtype_str)).reshape(p_slice.shape)
+                    p_f32 = _validate_pupil_array(np.array(p_arr, dtype=np.float32, copy=True, order="C"))
+                    obs_pupil_f32 = p_f32
+                    obs_pupil_sha256 = p_sha
+                    obs_pupil_dtype = p_slice.dtype_str
+                    obs_illuminated_mask = p_f32 > 0
+                elif (
+                    p_sha != obs_pupil_sha256
+                    or p_slice.dtype_str != obs_pupil_dtype
+                    or p_slice.shape != obs_pupil_f32.shape
+                ):
+                    p_arr = np.frombuffer(p_raw_bytes, dtype=np.dtype(p_slice.dtype_str)).reshape(p_slice.shape)
+                    p_f32 = _validate_pupil_array(np.array(p_arr, dtype=np.float32, copy=True, order="C"))
+                    if p_f32.shape != obs_pupil_f32.shape or not np.allclose(
+                        p_f32, obs_pupil_f32, rtol=0.0, atol=1e-7
+                    ):
+                        raise ValueError(f"Pupil amplitude mismatch in {where_sample}")
+
+                if "shwfs_frames.npy" not in s_arrs or "dm_commands.npy" not in s_arrs:
+                    raise ValueError(f"Missing shwfs_frames.npy or dm_commands.npy in {where_sample}")
+                f_shape = s_arrs["shwfs_frames.npy"].shape
+                if len(f_shape) != 3 or f_shape[0] < 1:
+                    raise ValueError(f"Invalid shwfs_frames.npy shape={f_shape} in {where_sample}")
+                n_frames = int(f_shape[0])
+
+                ticks: np.ndarray | None = None
+                if "time_ticks.npy" in s_arrs:
+                    ticks = _read_fh_npy(fh, s_arrs["time_ticks.npy"], where_sample).reshape(-1)
+                    if len(ticks) != n_frames or (
+                        n_frames > 1 and not np.allclose(np.diff(ticks), step_ns, rtol=0, atol=0.5)
+                    ):
+                        raise ValueError(f"Frame times disagree with cadence_s={cadence_s} in {where_sample}")
+
+                if "applied_command_delay_steps" in meta and int(meta["applied_command_delay_steps"]) != delay_steps:  # type: ignore[arg-type]
+                    raise ValueError(
+                        f"meta.json applied_command_delay_steps={meta['applied_command_delay_steps']} "
+                        f"disagrees with configured command_delay_steps={delay_steps} in {where_sample}"
+                    )
+                if "dm_command_time_ticks.npy" in s_arrs:
+                    cmd_ticks = _read_fh_npy(fh, s_arrs["dm_command_time_ticks.npy"], where_sample).reshape(-1)
+                    if len(cmd_ticks) != n_frames or not np.isfinite(cmd_ticks).all():
+                        raise ValueError(f"Expected {n_frames} finite dm_command_time_ticks in {where_sample}")
+                    if n_frames > 1 and not np.allclose(np.diff(cmd_ticks), step_ns, rtol=0, atol=0.5):
+                        raise ValueError(f"DM command times disagree with the configured cadence in {where_sample}")
+                    if ticks is not None:
+                        if not np.isfinite(ticks).all():
+                            raise ValueError(f"Expected {n_frames} finite time_ticks in {where_sample}")
+                        expected_lag = delay_steps * step_ns
+                        if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
+                            raise ValueError(
+                                f"dm_command_time_ticks disagrees with expected {delay_steps}-step ({expected_lag:.0f} ns) "
+                                f"delay relative to time_ticks in {where_sample}"
+                            )
+
+                dm_arr = _read_fh_npy(fh, s_arrs["dm_commands.npy"], where_sample, out_dtype=np.float64)
+                if dm_arr.ndim != 2 or dm_arr.shape[0] != n_frames or dm_arr.shape[1] < 1:
+                    raise ValueError(f"Invalid dm_commands.npy shape={dm_arr.shape} in {where_sample}")
+                if not np.isfinite(dm_arr).all():
+                    raise ValueError(f"Nonfinite dm_commands.npy in {where_sample}")
+                if obs_modes is None:
+                    obs_modes = int(dm_arr.shape[1])
+                elif dm_arr.shape[1] != obs_modes:
+                    raise ValueError(
+                        f"Inconsistent DM mode count {dm_arr.shape[1]} != {obs_modes} in {where_sample}"
+                    )
+
+                w_dm_sq = np.einsum("ij,ij->j", dm_arr, dm_arr, dtype=np.float64)
+                obs_dm_sq = w_dm_sq.copy() if obs_dm_sq is None else (obs_dm_sq + w_dm_sq)
+                obs_dm_cnt += n_frames
+
+                w_phase_sq = 0.0
+                w_phase_cnt = 0
+                if "residual_phase.npy" in s_arrs:
+                    _validate_phase_metadata(meta, where_sample)
+                    ph_slice = s_arrs["residual_phase.npy"]
+                    assert obs_pupil_f32 is not None and obs_illuminated_mask is not None
+                    if ph_slice.size == 0 or 0 in ph_slice.shape:
+                        ph_view: np.ndarray = np.empty(ph_slice.shape, dtype=np.float32)
+                    else:
+                        ph_raw = _read_fh_bytes(fh, ph_slice.offset, ph_slice.size, where_sample)
+                        ph_view = np.frombuffer(ph_raw, dtype=np.dtype(ph_slice.dtype_str)).reshape(ph_slice.shape)
+                    if ph_view.ndim != 3 or ph_view.shape != (n_frames, *obs_pupil_f32.shape):
+                        raise ValueError(f"Invalid residual_phase.npy shape={ph_view.shape} in {where_sample}")
+                    illum_vals = np.asarray(ph_view[:, obs_illuminated_mask], dtype=np.float64)
+                    if not np.isfinite(illum_vals).all():
+                        raise ValueError(f"Nonfinite residual_phase.npy in {where_sample}")
+                    demeaned = illum_vals - illum_vals.mean(axis=-1, keepdims=True)
+                    w_phase_sq = float(np.sum(demeaned * demeaned, dtype=np.float64))
+                    w_phase_cnt = int(demeaned.size)
+                    obs_phase_sq += w_phase_sq
+                    obs_phase_cnt += w_phase_cnt
+
+                if "field_ids.npy" in s_arrs and "field_xy_arcsec.npy" in s_arrs:
+                    f_ids = _read_fh_npy(fh, s_arrs["field_ids.npy"], where_sample)
+                    f_xy = _read_fh_npy(fh, s_arrs["field_xy_arcsec.npy"], where_sample)
+                    _validate_field_catalog(f_ids, f_xy, exp_dir=where_sample)
+
+                win_idx_val = (
+                    int(meta["window_index"])
+                    if ("window_index" in meta and meta["window_index"] is not None)
+                    else win_counter
+                )
+                window_entries.append(
+                    {
+                        "tar_path": resolved_tar,
+                        "sample_key": s_key,
+                        "window_index": win_idx_val,
+                        "w_phase_sq": w_phase_sq,
+                        "w_phase_cnt": w_phase_cnt,
+                        "w_dm_sq": w_dm_sq,
+                        "n_frames": n_frames,
+                        "arrays": s_arrs,
+                        "blobs": s_blobs,
+                    }
+                )
+                win_counter += 1
+
+    if "samples" in ds_json and ds_json["samples"] is not None and int(ds_json["samples"]) != len(window_entries):
+        raise ValueError(
+            f"dataset.json declares samples={ds_json['samples']}, found {len(window_entries)} windows in {dataset_dir}"
+        )
+
+    long_dir = dataset_dir / "long_exposures"
+    if long_dir.is_dir():
+        long_ds_json: Mapping[str, Any] | None = None
+        if (long_dir / "dataset.json").is_file():
+            loaded_long_ds = json.loads((long_dir / "dataset.json").read_text(encoding="utf-8"))
+            if not isinstance(loaded_long_ds, Mapping):
+                raise ValueError(f"Expected JSON object in {long_dir / 'dataset.json'}")
+            long_ds_json = loaded_long_ds
+        long_specs = _resolve_dataset_shards(long_dir, long_ds_json)
+        long_sample_total = 0
+        for l_tar, exp_l_samples, exp_l_bytes in long_specs:
+            resolved_l_tar = l_tar.resolve()
+            if not resolved_l_tar.is_file():
+                raise FileNotFoundError(f"Shard {l_tar} listed in {long_dir / 'dataset.json'} does not exist")
+            actual_l_bytes = int(resolved_l_tar.stat().st_size)
+            if exp_l_bytes is not None and actual_l_bytes != exp_l_bytes:
+                raise ValueError(
+                    f"Long-exposure shard {resolved_l_tar} byte size {actual_l_bytes} != dataset.json bytes={exp_l_bytes}"
+                )
+            with resolved_l_tar.open("rb") as l_fh:
+                l_order, l_arr_map, l_blob_map = _scan_tar_shard_from_open_fh(resolved_l_tar, l_fh, actual_l_bytes)
+                if exp_l_samples is not None and len(l_order) != exp_l_samples:
+                    raise ValueError(
+                        f"Long-exposure shard {resolved_l_tar} contains {len(l_order)} samples != dataset.json samples={exp_l_samples}"
+                    )
+                for l_key in l_order:
+                    l_arrs = l_arr_map[l_key]
+                    l_blobs = l_blob_map[l_key]
+                    where_long = f"{resolved_l_tar}#{l_key}" if l_key else str(resolved_l_tar)
+                    if "meta.json" in l_blobs:
+                        lm_off, lm_sz = l_blobs["meta.json"]
+                        l_meta_raw = _read_fh_bytes(l_fh, lm_off, lm_sz, f"{where_long}#meta.json")
+                        l_meta = json.loads(l_meta_raw.decode("utf-8"))
+                        if not isinstance(l_meta, dict):
+                            raise ValueError(f"Expected JSON object in {where_long}#meta.json")
+                    else:
+                        l_meta = {}
+                    if "sample_kind" in l_meta and l_meta["sample_kind"] != "long_psf":
+                        raise ValueError(
+                            f"Expected sample_kind='long_psf' in {where_long}, got {l_meta['sample_kind']!r}"
+                        )
+                    if not {"field_ids.npy", "field_xy_arcsec.npy", "psf_j.npy", "psf_k.npy"}.issubset(l_arrs):
+                        raise ValueError(f"Incomplete long_exposures entry {where_long}")
+                    long_entries.append(
+                        {
+                            "tar_path": resolved_l_tar,
+                            "sample_key": l_key,
+                            "arrays": l_arrs,
+                            "blobs": l_blobs,
+                        }
+                    )
+                    long_sample_total += 1
+        if (
+            long_ds_json is not None
+            and "samples" in long_ds_json
+            and long_ds_json["samples"] is not None
+            and int(long_ds_json["samples"]) != long_sample_total
+        ):
+            raise ValueError(
+                f"long_exposures/dataset.json declares samples={long_ds_json['samples']}, "
+                f"found {long_sample_total} in {long_dir}"
+            )
+
+    assert obs_pupil_f32 is not None and obs_pupil_sha256 is not None and obs_modes is not None and obs_dm_sq is not None
+    return {
+        "obs_dir": obs_dir,
+        "run_id": run_id,
+        "campaign": campaign,
+        "is_intermediate": is_inter,
+        "profile_ids": profile_ids,
+        "obs_index_override": obs_index_override,
+        "zenith_angle_deg": zenith_deg,
+        "wind_speed_scale": wind_scale,
+        "interpolation_alpha": interp_alpha,
+        "max_wind_mps": max_wind_mps,
+        "phase_sum_sq": obs_phase_sq,
+        "phase_pixel_count": obs_phase_cnt,
+        "dm_sum_sq": obs_dm_sq,
+        "dm_frame_count": obs_dm_cnt,
+        "pupil_f32": obs_pupil_f32,
+        "pupil_sha256": obs_pupil_sha256,
+        "modes": obs_modes,
+        "window_entries": window_entries,
+        "long_entries": long_entries,
+    }
+
+
 def run_psfr_index(args: Any) -> dict[str, Any]:
     """Scan completed SPECULA observation ``.tar`` trees without untarring and emit splits + byte-offset index."""
     obs_root = Path(args.observations_root).resolve()
@@ -1854,6 +2275,8 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
     cadence_s = float(getattr(args, "cadence_s", 0.002))
     delay_steps = int(getattr(args, "command_delay_steps", 1))
     modes_arg = getattr(args, "modes", None)
+    raw_workers = getattr(args, "num_workers", 1)
+    num_workers = 1 if raw_workers is None else int(raw_workers)
 
     if not math.isfinite(cadence_s) or cadence_s <= 0.0:
         raise ValueError("cadence-s must be finite and positive")
@@ -1861,9 +2284,50 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
         raise ValueError("command-delay-steps must be nonnegative")
     if modes_arg is not None and (isinstance(modes_arg, bool) or int(modes_arg) < 1):
         raise ValueError("modes must be a positive integer")
+    if isinstance(raw_workers, bool) or num_workers < 1:
+        raise ValueError("num-workers must be a positive integer")
 
     obs_dirs = _discover_completed_observation_dirs(obs_root)
     output_dir.mkdir(parents=True, exist_ok=True)
+    n_obs_total = len(obs_dirs)
+    effective_workers = min(num_workers, n_obs_total)
+    inferred_modes_init: int | None = int(modes_arg) if modes_arg is not None else None
+    progress_every = max(1, n_obs_total // 20) if n_obs_total >= 20 else 0
+
+    ordered_results: list[dict[str, Any] | None] = [None] * n_obs_total
+    if effective_workers <= 1:
+        for idx, obs_dir in enumerate(obs_dirs):
+            ordered_results[idx] = _index_single_observation(
+                obs_dir, cadence_s, delay_steps, inferred_modes_init
+            )
+            done = idx + 1
+            if progress_every and (done % progress_every == 0 or done == n_obs_total):
+                print(f"[psfr index] Scanned {done}/{n_obs_total} observations", file=sys.stderr, flush=True)
+    else:
+        print(
+            f"[psfr index] Scanning {n_obs_total} observations with num_workers={effective_workers} ...",
+            file=sys.stderr,
+            flush=True,
+        )
+        mp_ctx = multiprocessing.get_context("spawn")
+        ex = concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers, mp_context=mp_ctx)
+        future_to_idx = {
+            ex.submit(_index_single_observation, obs_dir, cadence_s, delay_steps, inferred_modes_init): idx
+            for idx, obs_dir in enumerate(obs_dirs)
+        }
+        done = 0
+        try:
+            for fut in concurrent.futures.as_completed(future_to_idx):
+                idx = future_to_idx[fut]
+                ordered_results[idx] = fut.result()
+                done += 1
+                if progress_every and (done % progress_every == 0 or done == n_obs_total):
+                    print(f"[psfr index] Scanned {done}/{n_obs_total} observations", file=sys.stderr, flush=True)
+        except BaseException:
+            ex.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            ex.shutdown(wait=True)
 
     obs_records: list[dict[str, Any]] = []
     seen_run_ids: set[str] = set()
@@ -1896,8 +2360,7 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
 
     ref_pupil_f32: np.ndarray | None = None
     ref_pupil_sha256: str | None = None
-    illuminated_mask: np.ndarray | None = None
-    inferred_modes: int | None = int(modes_arg) if modes_arg is not None else None
+    inferred_modes: int | None = inferred_modes_init
 
     sample_shard_idx: list[int] = []
     sample_keys: list[str] = []
@@ -1944,280 +2407,84 @@ def run_psfr_index(args: Any) -> dict[str, Any]:
             member_shape.append((0, 0, 0, 0))
         sample_member_start.append(len(member_field_idx))
 
-    for obs_dir in obs_dirs:
-        obs_json = json.loads((obs_dir / "observation.json").read_text(encoding="utf-8"))
-        ds_json = json.loads((obs_dir / "dataset" / "dataset.json").read_text(encoding="utf-8"))
-        if not isinstance(obs_json, dict) or not isinstance(ds_json, dict):
-            raise ValueError(f"Expected JSON objects in observation.json / dataset.json under {obs_dir}")
-
-        raw_run_id = ds_json.get("run_id") or obs_json.get("run_id")
-        if raw_run_id is None or isinstance(raw_run_id, bool) or not str(raw_run_id).strip():
-            raise ValueError(f"Missing valid run_id in {obs_dir}")
-        run_id = str(raw_run_id).strip()
+    for obs_slot, raw_res in enumerate(ordered_results):
+        assert raw_res is not None
+        obs_dir = raw_res["obs_dir"]
+        run_id = raw_res["run_id"]
         if run_id in seen_run_ids:
             raise ValueError(f"Duplicate SPECULA run_id={run_id!r} across observations ({obs_dir})")
         seen_run_ids.add(run_id)
 
-        campaign = str(obs_json.get("campaign") or "reference_profile").strip()
-        if not campaign:
-            raise ValueError(f"Empty campaign in {obs_dir / 'observation.json'}")
-        profile_ids_raw = obs_json.get("profile_ids", ["default"])
-        if isinstance(profile_ids_raw, str):
-            profile_ids = [profile_ids_raw]
-        elif isinstance(profile_ids_raw, Sequence):
-            profile_ids = [str(p) for p in profile_ids_raw]
-        else:
-            raise ValueError(f"Invalid profile_ids in {obs_dir / 'observation.json'}")
-
-        wind_raw = obs_json.get("wind_speed_m_s")
-        if isinstance(wind_raw, Sequence) and not isinstance(wind_raw, (str, bytes)):
-            winds_f = [float(w) for w in wind_raw]
-            if not winds_f or any(not math.isfinite(w) or w < 0.0 for w in winds_f):
-                raise ValueError(f"Expected finite nonnegative wind_speed_m_s in {obs_dir / 'observation.json'}")
-            max_wind_mps = float(max(winds_f))
-        elif wind_raw is not None and not isinstance(wind_raw, bool):
-            max_wind_mps = float(wind_raw)
-            if not math.isfinite(max_wind_mps) or max_wind_mps < 0.0:
-                raise ValueError(f"Invalid wind_speed_m_s={wind_raw!r} in {obs_dir / 'observation.json'}")
-        elif "max_wind_mps" in obs_json and not isinstance(obs_json["max_wind_mps"], bool):
-            max_wind_mps = float(obs_json["max_wind_mps"])
-            if not math.isfinite(max_wind_mps) or max_wind_mps < 0.0:
-                raise ValueError(f"Invalid max_wind_mps in {obs_dir / 'observation.json'}")
-        else:
-            raise ValueError(f"Missing wind_speed_m_s in {obs_dir / 'observation.json'}")
-
-        obs_index_num = int(obs_json.get("observation_index", len(obs_records)))
-        zenith_deg = float(obs_json.get("zenith_angle_deg", 0.0))
-        wind_scale = float(obs_json.get("wind_speed_scale", 1.0))
-        alpha_raw = obs_json.get("interpolation_alpha")
-        interp_alpha = float(alpha_raw) if alpha_raw is not None else 0.0
-        is_inter = _is_intermediate_campaign(campaign, obs_json)
-
-        dataset_dir = obs_dir / "dataset"
-        tar_specs = _resolve_dataset_shards(dataset_dir, ds_json)
-        if not tar_specs:
-            raise ValueError(f"No data-*.tar shards found in {dataset_dir}")
-
-        obs_slot = len(obs_records)
-        obs_win_indices: list[int] = []
-        obs_phase_sq = 0.0
-        obs_phase_cnt = 0
-        obs_dm_sq: np.ndarray | None = None
-        obs_dm_cnt = 0
-        win_counter = 0
-
-        for tar_path, exp_shard_samples, exp_shard_bytes in tar_specs:
-            if not tar_path.is_file():
-                raise FileNotFoundError(f"Shard {tar_path} listed in {dataset_dir / 'dataset.json'} does not exist")
-            if exp_shard_bytes is not None:
-                actual_tar_bytes = int(tar_path.stat().st_size)
-                if actual_tar_bytes != exp_shard_bytes:
-                    raise ValueError(
-                        f"Shard {tar_path} byte size {actual_tar_bytes} != dataset.json bytes={exp_shard_bytes}"
-                    )
-            shard_i = _intern_shard(tar_path)
-            s_order, arr_map, blob_map = scan_tar_shard(tar_path)
-            if exp_shard_samples is not None and len(s_order) != exp_shard_samples:
-                raise ValueError(
-                    f"Shard {tar_path} contains {len(s_order)} samples != dataset.json samples={exp_shard_samples}"
-                )
-            for s_key in s_order:
-                s_arrs = arr_map[s_key]
-                s_blobs = blob_map[s_key]
-                temp_ref = ExposureSampleRef(
-                    kind="tar",
-                    tar_path=tar_path,
-                    sample_key=s_key,
-                    run_id=run_id,
-                    campaign=campaign,
-                    arrays=s_arrs,
-                    blobs=s_blobs,
-                )
-                meta = exposure_meta(temp_ref)
-                if meta.get("sample_kind") == "long_psf":
-                    raise ValueError(
-                        f"Window shard {tar_path}#{s_key} unexpectedly contains sample_kind='long_psf'"
-                    )
-                if "run_id" in meta and meta["run_id"] is not None and str(meta["run_id"]).strip() != run_id:
-                    raise ValueError(
-                        f"Window {tar_path}#{s_key} meta.json run_id={meta['run_id']!r} != dataset.json {run_id!r}"
-                    )
-
-                if "pupil.npy" not in s_arrs:
-                    raise ValueError(f"Missing pupil.npy in {tar_path}#{s_key}")
-                p_slice = s_arrs["pupil.npy"]
-                p_raw_bytes = _read_tar_blob_bytes(tar_path, p_slice.offset, p_slice.size)
-                p_sha = hashlib.sha256(p_raw_bytes).hexdigest()
-                p_f32 = _validate_pupil_array(_read_tar_npy(tar_path, p_slice, out_dtype=np.float32))
-                if ref_pupil_f32 is None:
-                    ref_pupil_f32 = p_f32
-                    ref_pupil_sha256 = p_sha
-                    illuminated_mask = p_f32 > 0
-                else:
-                    if p_f32.shape != ref_pupil_f32.shape or not np.allclose(
-                        p_f32, ref_pupil_f32, rtol=0.0, atol=1e-7
-                    ):
-                        raise ValueError(f"Pupil amplitude mismatch in {tar_path}#{s_key}")
-
-                if "shwfs_frames.npy" not in s_arrs or "dm_commands.npy" not in s_arrs:
-                    raise ValueError(f"Missing shwfs_frames.npy or dm_commands.npy in {tar_path}#{s_key}")
-                f_shape = s_arrs["shwfs_frames.npy"].shape
-                if len(f_shape) != 3 or f_shape[0] < 1:
-                    raise ValueError(f"Invalid shwfs_frames.npy shape={f_shape} in {tar_path}#{s_key}")
-                n_frames = int(f_shape[0])
-
-                if "time_ticks.npy" in s_arrs:
-                    ticks = _read_tar_npy(tar_path, s_arrs["time_ticks.npy"]).reshape(-1)
-                    if len(ticks) != n_frames or (
-                        n_frames > 1 and not np.allclose(np.diff(ticks), cadence_s * 1e9, rtol=0, atol=0.5)
-                    ):
-                        raise ValueError(f"Frame times disagree with cadence_s={cadence_s} in {tar_path}#{s_key}")
-
-                validate_command_timestamps(temp_ref, n_frames, cadence_s, delay_steps=delay_steps)
-                dm_arr = _read_tar_npy(tar_path, s_arrs["dm_commands.npy"], out_dtype=np.float64)
-                if dm_arr.ndim != 2 or dm_arr.shape[0] != n_frames or dm_arr.shape[1] < 1:
-                    raise ValueError(f"Invalid dm_commands.npy shape={dm_arr.shape} in {tar_path}#{s_key}")
-                if not np.isfinite(dm_arr).all():
-                    raise ValueError(f"Nonfinite dm_commands.npy in {tar_path}#{s_key}")
-                if inferred_modes is None:
-                    inferred_modes = int(dm_arr.shape[1])
-                elif dm_arr.shape[1] != inferred_modes:
-                    raise ValueError(
-                        f"Inconsistent DM mode count {dm_arr.shape[1]} != {inferred_modes} in {tar_path}#{s_key}"
-                    )
-
-                w_dm_sq = np.einsum("ij,ij->j", dm_arr, dm_arr, dtype=np.float64)
-                obs_dm_sq = w_dm_sq.copy() if obs_dm_sq is None else (obs_dm_sq + w_dm_sq)
-                obs_dm_cnt += n_frames
-
-                w_phase_sq = 0.0
-                w_phase_cnt = 0
-                if "residual_phase.npy" in s_arrs:
-                    _validate_phase_metadata(meta, temp_ref)
-                    ph_arr = _read_tar_npy(tar_path, s_arrs["residual_phase.npy"], out_dtype=np.float32)
-                    assert ref_pupil_f32 is not None and illuminated_mask is not None
-                    if ph_arr.ndim != 3 or ph_arr.shape != (n_frames, *ref_pupil_f32.shape):
-                        raise ValueError(f"Invalid residual_phase.npy shape={ph_arr.shape} in {tar_path}#{s_key}")
-                    illum_vals = np.asarray(ph_arr[:, illuminated_mask], dtype=np.float64)
-                    if not np.isfinite(illum_vals).all():
-                        raise ValueError(f"Nonfinite residual_phase.npy in {tar_path}#{s_key}")
-                    demeaned = illum_vals - illum_vals.mean(axis=-1, keepdims=True)
-                    w_phase_sq = float(np.sum(demeaned * demeaned, dtype=np.float64))
-                    w_phase_cnt = int(demeaned.size)
-                    obs_phase_sq += w_phase_sq
-                    obs_phase_cnt += w_phase_cnt
-
-                if "field_ids.npy" in s_arrs and "field_xy_arcsec.npy" in s_arrs:
-                    f_ids = _read_tar_npy(tar_path, s_arrs["field_ids.npy"])
-                    f_xy = _read_tar_npy(tar_path, s_arrs["field_xy_arcsec.npy"])
-                    _validate_field_catalog(f_ids, f_xy, exp_dir=str(temp_ref))
-
-                win_idx_val = int(meta["window_index"]) if ("window_index" in meta and meta["window_index"] is not None) else win_counter
-                s_global_idx = len(sample_keys)
-                sample_shard_idx.append(shard_i)
-                sample_keys.append(s_key)
-                sample_obs_idx.append(obs_slot)
-                sample_is_long_psf.append(0)
-                sample_window_index.append(win_idx_val)
-                window_phase_sum_sq.append(w_phase_sq)
-                window_phase_pixel_count.append(w_phase_cnt)
-                window_dm_sum_sq.append(w_dm_sq)
-                window_dm_frame_count.append(n_frames)
-                _append_sample_members(s_arrs, s_blobs)
-
-                obs_win_indices.append(s_global_idx)
-                win_counter += 1
-
-        if "samples" in ds_json and ds_json["samples"] is not None and int(ds_json["samples"]) != len(obs_win_indices):
-            raise ValueError(
-                f"dataset.json declares samples={ds_json['samples']}, found {len(obs_win_indices)} windows in {dataset_dir}"
-            )
-
-        # Also index dataset/long_exposures/data-*.tar without untarring (excluded from train/val/test CSVs).
-        long_dir = dataset_dir / "long_exposures"
-        if long_dir.is_dir():
-            long_ds_json: Mapping[str, Any] | None = None
-            if (long_dir / "dataset.json").is_file():
-                loaded_long_ds = json.loads((long_dir / "dataset.json").read_text(encoding="utf-8"))
-                if not isinstance(loaded_long_ds, Mapping):
-                    raise ValueError(f"Expected JSON object in {long_dir / 'dataset.json'}")
-                long_ds_json = loaded_long_ds
-            long_specs = _resolve_dataset_shards(long_dir, long_ds_json)
-            long_sample_total = 0
-            for l_tar, exp_l_samples, exp_l_bytes in long_specs:
-                if not l_tar.is_file():
-                    raise FileNotFoundError(f"Shard {l_tar} listed in {long_dir / 'dataset.json'} does not exist")
-                if exp_l_bytes is not None:
-                    actual_l_bytes = int(l_tar.stat().st_size)
-                    if actual_l_bytes != exp_l_bytes:
-                        raise ValueError(
-                            f"Long-exposure shard {l_tar} byte size {actual_l_bytes} != dataset.json bytes={exp_l_bytes}"
-                        )
-                l_shard_i = _intern_shard(l_tar)
-                l_order, l_arr_map, l_blob_map = scan_tar_shard(l_tar)
-                if exp_l_samples is not None and len(l_order) != exp_l_samples:
-                    raise ValueError(
-                        f"Long-exposure shard {l_tar} contains {len(l_order)} samples != dataset.json samples={exp_l_samples}"
-                    )
-                for l_key in l_order:
-                    l_arrs = l_arr_map[l_key]
-                    l_blobs = l_blob_map[l_key]
-                    l_ref = ExposureSampleRef(
-                        kind="tar",
-                        tar_path=l_tar,
-                        sample_key=l_key,
-                        run_id=run_id,
-                        campaign=campaign,
-                        arrays=l_arrs,
-                        blobs=l_blobs,
-                    )
-                    l_meta = exposure_meta(l_ref)
-                    if "sample_kind" in l_meta and l_meta["sample_kind"] != "long_psf":
-                        raise ValueError(
-                            f"Expected sample_kind='long_psf' in {l_tar}#{l_key}, got {l_meta['sample_kind']!r}"
-                        )
-                    if not {"field_ids.npy", "field_xy_arcsec.npy", "psf_j.npy", "psf_k.npy"}.issubset(l_arrs):
-                        raise ValueError(f"Incomplete long_exposures entry {l_tar}#{l_key}")
-                    assert inferred_modes is not None
-                    sample_shard_idx.append(l_shard_i)
-                    sample_keys.append(l_key)
-                    sample_obs_idx.append(obs_slot)
-                    sample_is_long_psf.append(1)
-                    sample_window_index.append(-1)
-                    window_phase_sum_sq.append(0.0)
-                    window_phase_pixel_count.append(0)
-                    window_dm_sum_sq.append(np.zeros(inferred_modes, dtype=np.float64))
-                    window_dm_frame_count.append(0)
-                    _append_sample_members(l_arrs, l_blobs)
-                    long_sample_total += 1
-            if (
-                long_ds_json is not None
-                and "samples" in long_ds_json
-                and long_ds_json["samples"] is not None
-                and int(long_ds_json["samples"]) != long_sample_total
+        p_f32 = raw_res["pupil_f32"]
+        p_sha = raw_res["pupil_sha256"]
+        if ref_pupil_f32 is None:
+            ref_pupil_f32 = p_f32
+            ref_pupil_sha256 = p_sha
+        elif (
+            p_sha != ref_pupil_sha256
+            or p_f32.shape != ref_pupil_f32.shape
+        ):
+            if p_f32.shape != ref_pupil_f32.shape or not np.allclose(
+                p_f32, ref_pupil_f32, rtol=0.0, atol=1e-7
             ):
-                raise ValueError(
-                    f"long_exposures/dataset.json declares samples={long_ds_json['samples']}, "
-                    f"found {long_sample_total} in {long_dir}"
-                )
+                raise ValueError(f"Pupil amplitude mismatch in {obs_dir}")
 
-        assert obs_dm_sq is not None
+        obs_modes = int(raw_res["modes"])
+        if inferred_modes is None:
+            inferred_modes = obs_modes
+        elif obs_modes != inferred_modes:
+            raise ValueError(f"Inconsistent DM mode count {obs_modes} != {inferred_modes} in {obs_dir}")
+
+        obs_win_indices: list[int] = []
+        for win_entry in raw_res["window_entries"]:
+            shard_i = _intern_shard(win_entry["tar_path"])
+            s_global_idx = len(sample_keys)
+            sample_shard_idx.append(shard_i)
+            sample_keys.append(win_entry["sample_key"])
+            sample_obs_idx.append(obs_slot)
+            sample_is_long_psf.append(0)
+            sample_window_index.append(int(win_entry["window_index"]))
+            window_phase_sum_sq.append(float(win_entry["w_phase_sq"]))
+            window_phase_pixel_count.append(int(win_entry["w_phase_cnt"]))
+            window_dm_sum_sq.append(win_entry["w_dm_sq"])
+            window_dm_frame_count.append(int(win_entry["n_frames"]))
+            _append_sample_members(win_entry["arrays"], win_entry["blobs"])
+            obs_win_indices.append(s_global_idx)
+
+        for long_entry in raw_res["long_entries"]:
+            l_shard_i = _intern_shard(long_entry["tar_path"])
+            sample_shard_idx.append(l_shard_i)
+            sample_keys.append(long_entry["sample_key"])
+            sample_obs_idx.append(obs_slot)
+            sample_is_long_psf.append(1)
+            sample_window_index.append(-1)
+            window_phase_sum_sq.append(0.0)
+            window_phase_pixel_count.append(0)
+            window_dm_sum_sq.append(np.zeros(inferred_modes, dtype=np.float64))
+            window_dm_frame_count.append(0)
+            _append_sample_members(long_entry["arrays"], long_entry["blobs"])
+
+        obs_index_num = (
+            int(raw_res["obs_index_override"])
+            if raw_res["obs_index_override"] is not None
+            else obs_slot
+        )
         obs_records.append(
             {
                 "obs_dir": obs_dir,
                 "run_id": run_id,
-                "campaign": campaign,
-                "is_intermediate": is_inter,
-                "profile_ids": profile_ids,
+                "campaign": raw_res["campaign"],
+                "is_intermediate": raw_res["is_intermediate"],
+                "profile_ids": raw_res["profile_ids"],
                 "observation_index": obs_index_num,
-                "zenith_angle_deg": zenith_deg,
-                "wind_speed_scale": wind_scale,
-                "interpolation_alpha": interp_alpha,
-                "max_wind_mps": max_wind_mps,
-                "phase_sum_sq": obs_phase_sq,
-                "phase_pixel_count": obs_phase_cnt,
-                "dm_sum_sq": obs_dm_sq,
-                "dm_frame_count": obs_dm_cnt,
+                "zenith_angle_deg": raw_res["zenith_angle_deg"],
+                "wind_speed_scale": raw_res["wind_speed_scale"],
+                "interpolation_alpha": raw_res["interpolation_alpha"],
+                "max_wind_mps": raw_res["max_wind_mps"],
+                "phase_sum_sq": raw_res["phase_sum_sq"],
+                "phase_pixel_count": raw_res["phase_pixel_count"],
+                "dm_sum_sq": raw_res["dm_sum_sq"],
+                "dm_frame_count": raw_res["dm_frame_count"],
             }
         )
         obs_window_sample_indices.append(obs_win_indices)

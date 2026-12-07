@@ -297,6 +297,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional expected DM mode count override (inferred from dataset when omitted).",
     )
+    psfr_index.add_argument(
+        "--num-workers",
+        type=int,
+        default=1,
+        help="Parallel worker processes across observation directories (default: 1).",
+    )
 
     pretrain = psfr_sub.add_parser(
         "pretrain",
@@ -1271,6 +1277,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--command-delay-steps must be nonnegative")
         if args.modes is not None and args.modes < 1:
             parser.error("--modes must be positive")
+        if args.num_workers < 1:
+            parser.error("--num-workers must be positive")
     elif args.command == "psfr" and args.psfr_command == "pretrain":
         if args.eval_output_dir is not None and not args.eval_only:
             parser.error("--eval-output-dir requires --eval-only")
