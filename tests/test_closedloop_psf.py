@@ -9217,6 +9217,389 @@ def test_psfr_pretrain_val_every_steps_and_idempotent_completed_resume(
     assert (ep_ckpt.stat().st_mtime_ns, ep_ckpt.read_bytes(), ep_hist.stat().st_mtime_ns, ep_hist.read_bytes()) == ep_before
 
 
+def _ddp_pretrain_eval_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    args_dict: dict[str, object],
+    per_rank_tb_root: Path | None,
+) -> None:
+    import argparse
+    import os
+    import ultimate_project.training.psfr_runners as psfr_runners
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    local_args = dict(args_dict)
+    if per_rank_tb_root is not None:
+        local_args["tb_logdir"] = per_rank_tb_root / f"rank_{rank}"
+    try:
+        psfr_runners.run_psfr_pretrain_eval(argparse.Namespace(**local_args))
+    finally:
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+def _build_pretrain_eval_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    import json
+    from ultimate_project.cli import parse_args
+    from ultimate_project.training import run_psfr_pretrain
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+
+    for i in range(2):
+        _write_mini_specula_exposure(
+            tmp_path / f"ev_tr_{i}", pupil, seed=1100 + i, run_id=f"ev_tr_run_{i}", t_steps=4
+        )
+    train_csv = tmp_path / "train.csv"
+    train_csv.write_text("exposure_dir,max_wind_mps\nev_tr_0,10.0\nev_tr_1,12.0\n", encoding="utf-8")
+
+    val_specs = [
+        ("ev_va_ref_0", 1200, "ev_va_run_ref", "reference_profile", 9.5),
+        ("ev_va_ref_1", 1201, "ev_va_run_ref", "reference_profile", 10.5),
+        ("ev_va_int_0", 1202, "ev_va_run_int", "intermediate_profile", 14.0),
+        ("ev_va_int_1", 1203, "ev_va_run_int", "intermediate_profile", 15.0),
+    ]
+    for dirname, seed_i, rid, camp, _wind in val_specs:
+        exp_d = tmp_path / dirname
+        _write_mini_specula_exposure(exp_d, pupil, seed=seed_i, run_id=rid, t_steps=4)
+        meta_path = exp_d / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["campaign"] = camp
+        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    val_csv = tmp_path / "val.csv"
+    val_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"{d},{w}" for d, _, _, _, w in val_specs]) + "\n",
+        encoding="utf-8",
+    )
+
+    ckpt = tmp_path / "eval_pre.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--val-windows-per-obs",
+                "1",
+                "--checkpoint",
+                str(ckpt),
+                "--no-probes",
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--num-registers",
+                "4",
+                "--max-targets",
+                "4",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "1",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    return ckpt, val_csv
+
+
+def test_psfr_pretrain_eval_only_analytical_perturbation_campaigns_and_tensorboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.models.psfr import select_rows
+    from ultimate_project.training import psfr_runners, run_psfr_pretrain_eval
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for pretrain eval-only test")
+
+    ckpt, val_csv = _build_pretrain_eval_fixture(tmp_path)
+
+    # 1. Standalone 1-rank --eval-only via CLI (no training manifest, no --subaperture-pitch-m!) with TensorBoard.
+    out_1r = tmp_path / "eval_1r"
+    tb_1r = tmp_path / "tb_1r"
+    eval_cli = [
+        "psfr",
+        "pretrain",
+        "--eval-only",
+        "--checkpoint",
+        str(ckpt),
+        "--val-manifest",
+        str(val_csv),
+        "--eval-output-dir",
+        str(out_1r),
+        "--tb-logdir",
+        str(tb_1r),
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(eval_cli) == 0
+    assert (out_1r / "summary.json").is_file()
+    assert (out_1r / "metrics.npz").is_file()
+
+    summary = json.loads((out_1r / "summary.json").read_text(encoding="utf-8"))
+    assert summary["num_exposures"] == 4  # did NOT inherit saved val_windows_per_obs=1!
+    n_modes = int(summary["config"]["modes"])
+    assert n_modes == 702
+    cmd_scale = np.asarray(summary["command_scale_nm"], dtype=np.float64)
+    assert cmd_scale.shape == (n_modes,)
+
+    with np.load(out_1r / "metrics.npz") as npz:
+        np.testing.assert_allclose(npz["command_scale_nm"], cmd_scale, rtol=1e-12, atol=1e-12)
+        for regime in ("multimae", "full_dm_dropout"):
+            sec = summary[regime]
+            rmse_vec = np.asarray(sec["dm_mode_rmse_nm"], dtype=np.float64)
+            norm_vec = np.asarray(sec["dm_mode_norm_rmse"], dtype=np.float64)
+            assert rmse_vec.shape == (n_modes,)
+            assert np.all(np.isfinite(rmse_vec))
+            assert math.isfinite(sec["dm_norm_mse"])
+            assert math.isfinite(sec["spots_asinh_mse"])
+            assert math.isfinite(sec["spots_electrons_rmse"])
+
+            # (b) Exact modal RSS / RMS / normalized identities
+            expected_rss = math.sqrt(float(np.sum(rmse_vec**2)))
+            expected_rms = expected_rss / math.sqrt(float(n_modes))
+            assert sec["dm_total_wavefront_rmse_nm"] == pytest.approx(expected_rss, rel=1e-6, abs=1e-7)
+            assert sec["dm_opd_rmse_nm"] == pytest.approx(expected_rms, rel=1e-6, abs=1e-7)
+            np.testing.assert_allclose(norm_vec, rmse_vec / cmd_scale, rtol=1e-6, atol=1e-7)
+            np.testing.assert_allclose(npz[f"{regime}_dm_mode_rmse_nm"], rmse_vec, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(npz[f"{regime}_dm_mode_norm_rmse"], norm_vec, rtol=1e-12, atol=1e-12)
+
+        # (c) full_dm_dropout evaluates all N_exp * T = 16 frames with 0 visible DM frames and separates from multimae
+        assert summary["full_dm_dropout"]["dm_hidden_frames"] == 4 * 4
+        assert summary["multimae"]["dm_hidden_frames"] <= summary["full_dm_dropout"]["dm_hidden_frames"]
+        mm_vec = np.asarray(summary["multimae"]["dm_mode_rmse_nm"], dtype=np.float64)
+        drop_vec = np.asarray(summary["full_dm_dropout"]["dm_mode_rmse_nm"], dtype=np.float64)
+        assert not np.allclose(mm_vec, drop_vec, rtol=1e-5, atol=1e-5)
+
+        # (d) by_campaign stratification & exact weighted SSE conservation across campaigns
+        by_camp = summary["by_campaign"]
+        assert set(by_camp.keys()) == {"reference_profile", "intermediate_profile"}
+        for regime in ("multimae", "full_dm_dropout"):
+            total_frames = 0
+            weighted_sse = np.zeros(n_modes, dtype=np.float64)
+            for camp in ("reference_profile", "intermediate_profile"):
+                c_sec = by_camp[camp][regime]
+                assert c_sec["num_exposures"] == 2
+                c_rmse = np.asarray(c_sec["dm_mode_rmse_nm"], dtype=np.float64)
+                assert c_rmse.shape == (n_modes,)
+                np.testing.assert_allclose(
+                    npz[f"by_campaign_{camp}_{regime}_dm_mode_rmse_nm"], c_rmse, rtol=1e-12, atol=1e-12
+                )
+                n_fr = int(c_sec["dm_hidden_frames"])
+                total_frames += n_fr
+                weighted_sse += float(n_fr) * (c_rmse**2)
+            assert total_frames == int(summary[regime]["dm_hidden_frames"])
+            all_rmse = np.asarray(summary[regime]["dm_mode_rmse_nm"], dtype=np.float64)
+            np.testing.assert_allclose(
+                weighted_sse / float(total_frames), all_rmse**2, rtol=1e-12, atol=1e-12
+            )
+
+    # (a) Analytical single-mode perturbation: add +delta_nm purely to predicted DM mode m_0
+    m_0 = 17
+    delta_nm = 12.5
+    captured_m0_errs: list[torch.Tensor] = []
+    seen_res_ids: set[int] = set()
+    res_order: list[int] = []
+    orig_accum = psfr_runners.accumulate_pretrain_eval_step
+
+    def _capture_full_drop_m0(accum, **kwargs):  # type: ignore[no-untyped-def]
+        res = kwargs["result"]
+        rid = id(res)
+        if rid not in seen_res_ids:
+            seen_res_ids.add(rid)
+            res_order.append(rid)
+            # Every exposure runs multimae (even index) then full_dm_dropout (odd index).
+            if len(res_order) % 2 == 0:
+                hid_dm = res["hidden_rows"]["dm"]
+                pred_nm = res["telemetry_predictions"]["dm"].detach().to(device="cpu", dtype=torch.float64)
+                true_nm = select_rows(kwargs["commands"], hid_dm).detach().to(device="cpu", dtype=torch.float64)
+                captured_m0_errs.append((pred_nm - true_nm)[..., m_0].reshape(-1))
+        return orig_accum(accum, **kwargs)
+
+    out_pert = tmp_path / "eval_pert"
+    offset = torch.zeros(n_modes, dtype=torch.float64)
+    offset[m_0] = delta_nm
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_runners, "accumulate_pretrain_eval_step", _capture_full_drop_m0)
+        pert_summary = run_psfr_pretrain_eval(
+            parse_args(
+                [
+                    "psfr",
+                    "pretrain",
+                    "--eval-only",
+                    "--checkpoint",
+                    str(ckpt),
+                    "--val-manifest",
+                    str(val_csv),
+                    "--eval-output-dir",
+                    str(out_pert),
+                    "--device",
+                    "cpu",
+                ]
+            ),
+            dm_prediction_offset_nm=offset,
+        )
+    base_err_m0 = torch.cat(captured_m0_errs, dim=0)
+    assert base_err_m0.numel() == 16
+    expected_m0_rmse = float(torch.sqrt(torch.mean((base_err_m0 + delta_nm) ** 2)).item())
+    pert_drop_rmse = np.asarray(pert_summary["full_dm_dropout"]["dm_mode_rmse_nm"], dtype=np.float64)
+    base_drop_rmse = np.asarray(summary["full_dm_dropout"]["dm_mode_rmse_nm"], dtype=np.float64)
+    assert pert_drop_rmse[m_0] == pytest.approx(expected_m0_rmse, rel=0.0, abs=1e-7)
+    other_mask = np.ones(n_modes, dtype=bool)
+    other_mask[m_0] = False
+    np.testing.assert_allclose(pert_drop_rmse[other_mask], base_drop_rmse[other_mask], rtol=0.0, atol=1e-7)
+
+    # (f) TensorBoard rank-0 logging check & always-on in-process non-zero rank silence check
+    ea = EventAccumulator(str(tb_1r), size_guidance={"images": 0, "scalars": 0})
+    ea.Reload()
+    assert "eval/dm_mode_rmse_nm" in set(ea.Tags().get("images", []))
+    scalar_tags = set(ea.Tags().get("scalars", []))
+    assert "eval/multimae/dm_opd_rmse_nm" in scalar_tags
+    assert "eval/full_dm_dropout/dm_total_wavefront_rmse_nm" in scalar_tags
+
+    rank1_out = tmp_path / "eval_rank1_out"
+    rank1_tb = tmp_path / "eval_rank1_tb"
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(
+            psfr_runners,
+            "setup_distributed",
+            lambda _dev="auto": (False, 1, 1, 1, torch.device("cpu")),
+        )
+        run_psfr_pretrain_eval(
+            parse_args(
+                [
+                    "psfr",
+                    "pretrain",
+                    "--eval-only",
+                    "--checkpoint",
+                    str(ckpt),
+                    "--val-manifest",
+                    str(val_csv),
+                    "--eval-output-dir",
+                    str(rank1_out),
+                    "--tb-logdir",
+                    str(rank1_tb),
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+    assert not rank1_out.exists()
+    assert not rank1_tb.exists()
+
+
+def test_ddp_psfr_pretrain_eval_only_two_rank_gloo_parity(tmp_path: Path) -> None:
+    import json
+    import numpy as np
+    import torch.multiprocessing as mp
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import parse_args
+    from ultimate_project.training import run_psfr_pretrain_eval
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for DDP pretrain eval-only test")
+
+    port_eval = _require_loopback_tcp_port()
+    ckpt, val_csv = _build_pretrain_eval_fixture(tmp_path)
+
+    out_1r = tmp_path / "eval_1r"
+    summary = run_psfr_pretrain_eval(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                "--eval-only",
+                "--checkpoint",
+                str(ckpt),
+                "--val-manifest",
+                str(val_csv),
+                "--eval-output-dir",
+                str(out_1r),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+
+    out_2r = tmp_path / "eval_2r"
+    ddp_tb_root = tmp_path / "eval_2r_tb_ranks"
+    eval_2r_ns = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            "--eval-only",
+            "--checkpoint",
+            str(ckpt),
+            "--val-manifest",
+            str(val_csv),
+            "--eval-output-dir",
+            str(out_2r),
+            "--tb-logdir",
+            str(ddp_tb_root / "placeholder"),
+            "--device",
+            "cpu",
+        ]
+    )
+    mp.spawn(
+        _ddp_pretrain_eval_worker,
+        args=(2, port_eval, vars(eval_2r_ns), ddp_tb_root),
+        nprocs=2,
+        join=True,
+    )
+    assert (out_2r / "summary.json").is_file()
+    assert (out_2r / "metrics.npz").is_file()
+    assert (ddp_tb_root / "rank_0").is_dir()
+    assert len(list((ddp_tb_root / "rank_0").glob("events.out.tfevents.*"))) == 1
+    assert not (ddp_tb_root / "rank_1").exists()
+
+    ea_2r = EventAccumulator(str(ddp_tb_root / "rank_0"), size_guidance={"images": 0, "scalars": 0})
+    ea_2r.Reload()
+    assert "eval/dm_mode_rmse_nm" in set(ea_2r.Tags().get("images", []))
+
+    summary_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    for regime in ("multimae", "full_dm_dropout"):
+        for scalar_k in (
+            "dm_opd_rmse_nm",
+            "dm_total_wavefront_rmse_nm",
+            "dm_norm_mse",
+            "spots_asinh_mse",
+            "spots_electrons_rmse",
+        ):
+            assert summary_2r[regime][scalar_k] == pytest.approx(
+                summary[regime][scalar_k], rel=1e-6, abs=1e-7
+            )
+        np.testing.assert_allclose(
+            summary_2r[regime]["dm_mode_rmse_nm"],
+            summary[regime]["dm_mode_rmse_nm"],
+            rtol=1e-6,
+            atol=1e-7,
+        )
+        for camp in ("reference_profile", "intermediate_profile"):
+            np.testing.assert_allclose(
+                summary_2r["by_campaign"][camp][regime]["dm_mode_rmse_nm"],
+                summary["by_campaign"][camp][regime]["dm_mode_rmse_nm"],
+                rtol=1e-6,
+                atol=1e-7,
+            )
+
+
+
 
 
 

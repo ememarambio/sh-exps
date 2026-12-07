@@ -407,6 +407,41 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre_sobol_override.beta1 is None
     assert ns_pre_sobol_override.weight_decay is None
 
+    ns_pre_eval_def = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            "--eval-only",
+            "--checkpoint",
+            str(existing_ckpt),
+            "--val-manifest",
+            str(manifest),
+        ]
+    )
+    assert ns_pre_eval_def.eval_only is True
+    assert ns_pre_eval_def.manifest is None
+    assert ns_pre_eval_def.subaperture_pitch_m is None
+    assert ns_pre_eval_def.seed is None
+    assert ns_pre_eval_def.eval_output_dir == Path("psfr_pretrain_eval")
+
+    ns_pre_eval_custom = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            "--eval-only",
+            "--checkpoint",
+            str(existing_ckpt),
+            "--val-manifest",
+            str(manifest),
+            "--eval-output-dir",
+            str(tmp_path / "pre_eval_out"),
+            "--tb-logdir",
+            str(tmp_path / "pre_eval_tb"),
+        ]
+    )
+    assert ns_pre_eval_custom.eval_output_dir == tmp_path / "pre_eval_out"
+    assert ns_pre_eval_custom.tb_logdir == tmp_path / "pre_eval_tb"
+
     ns_psfr_lrr = parse_args(
         [
             "psfr",
@@ -648,6 +683,13 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--lr", "0.0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--beta1", "1.0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--weight-decay", "-0.1"],
+        ["psfr", "pretrain", "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757"],  # missing manifest without --eval-only
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt)],  # missing --subaperture-pitch-m without --eval-only
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--eval-output-dir", str(tmp_path / "eo")],
+        ["psfr", "pretrain", "--eval-only", "--checkpoint", str(existing_ckpt), "--val-manifest", str(manifest), "--resume"],
+        ["psfr", "pretrain", "--eval-only", "--checkpoint", str(existing_ckpt), "--val-manifest", str(manifest), "--sobol-summary", str(sobol_csv)],
+        ["psfr", "pretrain", "--eval-only", "--checkpoint", str(existing_ckpt)],  # missing --val-manifest
+        ["psfr", "pretrain", "--eval-only", "--checkpoint", str(new_ckpt), "--val-manifest", str(manifest)],  # missing checkpoint file
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "-1"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--num-registers", "0"],

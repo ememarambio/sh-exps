@@ -27,6 +27,7 @@ from ultimate_project.data.specula import (
     SpeculaSupervisedDataset,
     build_specula_dataloader,
     coerce_exposure_ref,
+    exposure_campaign,
     exposure_field_catalog,
     exposure_meta,
     exposure_phase_and_psf_queries,
@@ -81,6 +82,7 @@ from ultimate_project.training.psfr_telemetry import (
     compute_layerscale_rms,
     create_psfr_summary_writer,
     ensure_tensorboard_available,
+    log_pretrain_eval_to_tensorboard,
     log_pretrain_probe_to_tensorboard,
     log_supervised_probe_to_tensorboard,
 )
@@ -418,6 +420,12 @@ def resolve_pretrain_sobol_hyperparams(sobol_summary_path: str | os.PathLike[str
 
 def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
+    if bool(getattr(args, "eval_only", False)):
+        return run_psfr_pretrain_eval(args)
+    if getattr(args, "manifest", None) is None:
+        raise ValueError("manifest is required unless --eval-only is set")
+    if getattr(args, "subaperture_pitch_m", None) is None:
+        raise ValueError("--subaperture-pitch-m is required unless --eval-only is set")
     if args.epochs < 1 or args.max_targets < 1:
         raise ValueError("epochs and max-targets must be positive")
     if args.command_delay_steps < 0:
@@ -1341,6 +1349,501 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     break
 
             return last_state
+    finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
+        cleanup_distributed(distributed)
+
+
+def _new_pretrain_eval_accumulator(modes: int) -> dict[str, torch.Tensor]:
+    return {
+        "dm_sq_err_sum": torch.zeros(int(modes), dtype=torch.float64),
+        "dm_norm_sq_err_sum": torch.zeros(1, dtype=torch.float64),
+        "dm_frame_count": torch.zeros(1, dtype=torch.int64),
+        "spots_asinh_sq_err_sum": torch.zeros(1, dtype=torch.float64),
+        "spots_elec_sq_err_sum": torch.zeros(1, dtype=torch.float64),
+        "spots_pixel_count": torch.zeros(1, dtype=torch.int64),
+        "num_exposures": torch.zeros(1, dtype=torch.int64),
+    }
+
+
+def accumulate_pretrain_eval_step(
+    accum: dict[str, torch.Tensor],
+    *,
+    result: dict[str, Any],
+    frames: torch.Tensor,
+    commands: torch.Tensor,
+    command_scale: torch.Tensor,
+    patch_grid: int,
+    dm_prediction_offset_nm: torch.Tensor | None = None,
+) -> None:
+    """Accumulate exact float64/int64 sufficient statistics for one MultiMAE or DM-dropout evaluation step."""
+    from ultimate_project.models.psfr import detector_spots, select_rows
+
+    mask = result["mask"]
+    pred_asinh = result["predicted_asinh_electrons"].detach().to(device="cpu", dtype=torch.float64)
+    true_pixels = (
+        detector_spots(frames, patch_grid, mask.target_frames, mask.target_patches)
+        .detach()
+        .to(device="cpu", dtype=torch.float64)
+    )
+    asinh_diff = pred_asinh - torch.asinh(true_pixels)
+    elec_diff = torch.sinh(pred_asinh.clamp(-80.0, 80.0)) - true_pixels
+    accum["spots_asinh_sq_err_sum"] += (asinh_diff * asinh_diff).sum()
+    accum["spots_elec_sq_err_sum"] += (elec_diff * elec_diff).sum()
+    accum["spots_pixel_count"] += int(pred_asinh.numel())
+    accum["num_exposures"] += int(frames.shape[0])
+
+    hid_dm_rows = result["hidden_rows"].get("dm")
+    if (
+        hid_dm_rows is not None
+        and int(hid_dm_rows.shape[1]) > 0
+        and "dm" in result["telemetry_predictions"]
+    ):
+        pred_dm_nm = result["telemetry_predictions"]["dm"].detach().to(device="cpu", dtype=torch.float64)
+        if dm_prediction_offset_nm is not None:
+            pred_dm_nm = pred_dm_nm + dm_prediction_offset_nm.detach().to(device="cpu", dtype=torch.float64)
+        true_dm_nm = select_rows(commands, hid_dm_rows).detach().to(device="cpu", dtype=torch.float64)
+        diff_nm = pred_dm_nm - true_dm_nm
+        accum["dm_sq_err_sum"] += (diff_nm * diff_nm).sum(dim=(0, 1))
+        scale_f64 = command_scale.detach().to(device="cpu", dtype=torch.float64)
+        diff_norm = diff_nm / scale_f64
+        accum["dm_norm_sq_err_sum"] += (diff_norm * diff_norm).sum()
+        accum["dm_frame_count"] += int(hid_dm_rows.shape[0] * hid_dm_rows.shape[1])
+
+
+def _reduce_pretrain_eval_accumulator(
+    accum: dict[str, torch.Tensor],
+    *,
+    device: torch.device,
+    distributed: bool,
+) -> None:
+    if not distributed or not dist.is_available() or not dist.is_initialized():
+        return
+    reduce_dev = device if device.type == "cuda" else torch.device("cpu")
+    dm_sq = accum["dm_sq_err_sum"].to(device=reduce_dev, dtype=torch.float64)
+    dist.all_reduce(dm_sq, op=dist.ReduceOp.SUM)
+    accum["dm_sq_err_sum"] = dm_sq.to(device="cpu")
+
+    f64_scalars = torch.stack(
+        [
+            accum["dm_norm_sq_err_sum"][0],
+            accum["spots_asinh_sq_err_sum"][0],
+            accum["spots_elec_sq_err_sum"][0],
+        ]
+    ).to(device=reduce_dev, dtype=torch.float64)
+    dist.all_reduce(f64_scalars, op=dist.ReduceOp.SUM)
+    f64_cpu = f64_scalars.to(device="cpu")
+    accum["dm_norm_sq_err_sum"][0] = f64_cpu[0]
+    accum["spots_asinh_sq_err_sum"][0] = f64_cpu[1]
+    accum["spots_elec_sq_err_sum"][0] = f64_cpu[2]
+
+    i64_counts = torch.stack(
+        [
+            accum["dm_frame_count"][0],
+            accum["spots_pixel_count"][0],
+            accum["num_exposures"][0],
+        ]
+    ).to(device=reduce_dev, dtype=torch.int64)
+    dist.all_reduce(i64_counts, op=dist.ReduceOp.SUM)
+    i64_cpu = i64_counts.to(device="cpu")
+    accum["dm_frame_count"][0] = i64_cpu[0]
+    accum["spots_pixel_count"][0] = i64_cpu[1]
+    accum["num_exposures"][0] = i64_cpu[2]
+
+
+def _modal_band_summaries(dm_mode_rmse_nm: np.ndarray) -> dict[str, dict[str, Any]]:
+    n_modes = int(dm_mode_rmse_nm.shape[0])
+    if n_modes <= 0:
+        return {}
+    if n_modes >= 200:
+        bands = [("low", 0, 50), ("mid", 50, 200), ("high", 200, n_modes)]
+    elif n_modes >= 3:
+        b1 = max(1, n_modes // 3)
+        b2 = max(b1 + 1, (2 * n_modes) // 3)
+        bands = [("low", 0, b1), ("mid", b1, b2), ("high", b2, n_modes)]
+    else:
+        bands = [("all", 0, n_modes)]
+    out: dict[str, dict[str, Any]] = {}
+    mse = dm_mode_rmse_nm.astype(np.float64) ** 2
+    for label, start, stop in bands:
+        sl = mse[start:stop]
+        if sl.size == 0 or not np.all(np.isfinite(sl)):
+            rss = math.nan
+            rms = math.nan
+        else:
+            rss = float(math.sqrt(float(np.sum(sl))))
+            rms = float(math.sqrt(float(np.mean(sl))))
+        out[label] = {
+            "start_mode": int(start),
+            "end_mode_exclusive": int(stop),
+            "opd_rmse_nm": rms,
+            "total_wavefront_rmse_nm": rss,
+        }
+    return out
+
+
+def _finalize_pretrain_eval_bucket(
+    accum: dict[str, torch.Tensor],
+    command_scale_nm: np.ndarray,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    n_modes = int(command_scale_nm.shape[0])
+    dm_frames = int(accum["dm_frame_count"].item())
+    spots_px = int(accum["spots_pixel_count"].item())
+    n_exp = int(accum["num_exposures"].item())
+    if dm_frames > 0:
+        dm_sq = accum["dm_sq_err_sum"].numpy().astype(np.float64)
+        dm_mode_rmse_nm = np.sqrt(dm_sq / float(dm_frames))
+        dm_mode_norm_rmse = dm_mode_rmse_nm / command_scale_nm
+        dm_opd_rmse_nm = float(math.sqrt(float(np.mean(dm_mode_rmse_nm**2))))
+        dm_total_wf_rmse_nm = float(math.sqrt(float(np.sum(dm_mode_rmse_nm**2))))
+        dm_norm_mse = float(accum["dm_norm_sq_err_sum"].item() / float(dm_frames * n_modes))
+    else:
+        dm_mode_rmse_nm = np.full(n_modes, np.nan, dtype=np.float64)
+        dm_mode_norm_rmse = np.full(n_modes, np.nan, dtype=np.float64)
+        dm_opd_rmse_nm = math.nan
+        dm_total_wf_rmse_nm = math.nan
+        dm_norm_mse = math.nan
+    if spots_px > 0:
+        spots_asinh_mse = float(accum["spots_asinh_sq_err_sum"].item() / float(spots_px))
+        spots_elec_rmse = float(math.sqrt(accum["spots_elec_sq_err_sum"].item() / float(spots_px)))
+    else:
+        spots_asinh_mse = math.nan
+        spots_elec_rmse = math.nan
+    section: dict[str, Any] = {
+        "dm_opd_rmse_nm": dm_opd_rmse_nm,
+        "dm_total_wavefront_rmse_nm": dm_total_wf_rmse_nm,
+        "dm_norm_mse": dm_norm_mse,
+        "spots_asinh_mse": spots_asinh_mse,
+        "spots_electrons_rmse": spots_elec_rmse,
+        "dm_hidden_frames": dm_frames,
+        "spots_hidden_pixels": spots_px,
+        "num_exposures": n_exp,
+        "modal_bands": _modal_band_summaries(dm_mode_rmse_nm),
+        "dm_mode_rmse_nm": [float(x) for x in dm_mode_rmse_nm.tolist()],
+        "dm_mode_norm_rmse": [float(x) for x in dm_mode_norm_rmse.tolist()],
+    }
+    return section, dm_mode_rmse_nm, dm_mode_norm_rmse
+
+
+def _atomic_write_json_file(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_npz_file(arrays: dict[str, np.ndarray], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
+    np.savez_compressed(tmp, **arrays)
+    os.replace(tmp, path)
+
+
+@torch.inference_mode()
+def run_psfr_pretrain_eval(
+    args: Any,
+    *,
+    dm_prediction_offset_nm: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Run standalone DDP-sharded float64 MultiMAE and 100% DM-dropout evaluation on --val-manifest."""
+    if bool(getattr(args, "resume", False)):
+        raise ValueError("--eval-only and --resume are mutually exclusive")
+    if getattr(args, "sobol_summary", None) is not None:
+        raise ValueError("--eval-only and --sobol-summary are mutually exclusive")
+    val_manifest_arg = getattr(args, "val_manifest", None)
+    if val_manifest_arg is None:
+        raise ValueError("--val-manifest is required with --eval-only")
+    checkpoint_path = Path(args.checkpoint)
+    if not checkpoint_path.is_file():
+        raise ValueError(f"--eval-only requires an existing --checkpoint file: {checkpoint_path}")
+
+    raw_frame_chunk = getattr(args, "frame_chunk", None)
+    if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
+        raise ValueError("frame-chunk must be a positive integer")
+    raw_val_wpo = getattr(args, "val_windows_per_obs", None)
+    if raw_val_wpo is not None and (isinstance(raw_val_wpo, bool) or int(raw_val_wpo) < 1):
+        raise ValueError("val-windows-per-obs must be a positive integer")
+    val_windows_per_obs: int | None = int(raw_val_wpo) if raw_val_wpo is not None else None
+
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
+
+    eval_out_arg = getattr(args, "eval_output_dir", None)
+    eval_output_dir = Path(eval_out_arg) if eval_out_arg is not None else Path("psfr_pretrain_eval")
+
+    saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    if (
+        not isinstance(saved, dict)
+        or "settings" not in saved
+        or "pretrainer" not in saved
+        or "registered_pupil" not in saved["pretrainer"]
+        or "command_scale" not in saved["pretrainer"]
+    ):
+        raise ValueError(f"Checkpoint {checkpoint_path} is not a valid TubeMaskPretrainer checkpoint")
+
+    saved_settings = dict(saved["settings"])
+    cfg_dict = dict(saved_settings["config"])
+    cfg_dict.setdefault("num_registers", 4)
+    if raw_frame_chunk is not None:
+        cfg_dict["frame_chunk"] = int(raw_frame_chunk)
+    cfg = ExposureConfig(**cfg_dict)
+
+    saved_pupil_t = saved["pretrainer"]["registered_pupil"].detach().cpu().float()
+    pupil = saved_pupil_t.numpy()
+    command_scale_t = saved["pretrainer"]["command_scale"].detach().cpu().float()
+    if int(command_scale_t.numel()) != cfg.modes:
+        raise ValueError(
+            f"Checkpoint command_scale length {int(command_scale_t.numel())} != config modes {cfg.modes}"
+        )
+
+    saved_features = {
+        str(k): int(v) for k, v in dict(saved_settings.get("telemetry_features", {})).items()
+    }
+    names = sorted(saved_features.keys())
+    adapters: dict[str, TelemetryAdapter] = {}
+    for name in names:
+        t_scale = saved["pretrainer"].get(f"encoder.telemetry_adapters.{name}.target_scale")
+        scale_val = (
+            t_scale.detach().cpu()
+            if t_scale is not None
+            else torch.ones(saved_features[name], dtype=torch.float32)
+        )
+        adapters[name] = TelemetryAdapter(saved_features[name], cfg.dim, target_scale=scale_val)
+
+    raw_pitch = getattr(args, "subaperture_pitch_m", None)
+    if raw_pitch is not None:
+        pitch_m = float(raw_pitch)
+        if not math.isfinite(pitch_m) or pitch_m <= 0.0:
+            raise ValueError("subaperture-pitch-m must be finite and positive")
+    else:
+        pitch_m = float(saved_settings["pitch_m"])
+    cadence_s = float(saved_settings.get("cadence_s", 0.002))
+    command_delay_steps = int(saved_settings.get("command_delay_steps", 1))
+    mask_fraction = float(saved_settings.get("mask_fraction", 0.75))
+    source_dropout = float(saved_settings.get("source_dropout", 0.15))
+    max_targets = int(saved_settings.get("max_targets", 256))
+    raw_seed = getattr(args, "seed", None)
+    eval_seed = int(raw_seed) if raw_seed is not None else int(saved_settings.get("seed", 19))
+
+    max_wind_mps = getattr(args, "max_wind_mps", None)
+    val_all = read_exposures(Path(val_manifest_arg), max_wind_mps)
+    if getattr(args, "manifest", None) is not None:
+        train_all = read_exposures(Path(args.manifest), max_wind_mps)
+        validate_disjoint_exposure_splits(train_all, val_all)
+    # Do NOT inherit saved["settings"]["val_windows_per_obs"] under --eval-only.
+    val_records = subsample_validation_records(val_all, val_windows_per_obs)
+
+    val_pupil = exposure_pupil(val_records[0][0])
+    if not torch.equal(torch.as_tensor(val_pupil, dtype=torch.float32), saved_pupil_t):
+        raise ValueError("Validation manifest pupil differs from checkpoint registered_pupil")
+
+    all_campaigns = sorted({exposure_campaign(p) or "unknown" for p, _ in val_records})
+
+    distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
+    main_process = is_main_process(rank)
+    tb_writer: Any = None
+    try:
+        if device.type == "mps":
+            check_mps_bf16()
+        use_bf16 = device.type == "mps" or (device.type == "cuda" and torch.cuda.is_bf16_supported())
+
+        science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+        base_trainer = TubeMaskPretrainer(science, command_scale=command_scale_t)
+        del science
+        base_trainer.load_state_dict(saved["pretrainer"], strict=True)
+        base_trainer = base_trainer.to(device).eval()
+
+        regimes = ("multimae", "full_dm_dropout")
+        buckets = ("all", *all_campaigns)
+        accums: dict[tuple[str, str], dict[str, torch.Tensor]] = {
+            (r, b): _new_pretrain_eval_accumulator(cfg.modes) for r in regimes for b in buckets
+        }
+
+        for val_idx in range(rank, len(val_records), world_size):
+            path, speed = val_records[val_idx]
+            camp = exposure_campaign(path) or "unknown"
+            frames, commands, telemetry = _load_exposure_inputs(
+                path,
+                pupil,
+                names,
+                cfg.modes,
+                cadence_s,
+                command_delay_steps,
+                device,
+            )
+            generator = torch.Generator(device=device).manual_seed(eval_seed + 1_000_003 + val_idx)
+            with _sdpa_backend_context(device), torch.autocast(
+                device.type,
+                dtype=torch.bfloat16,
+                enabled=use_bf16,
+            ):
+                res_mm = base_trainer(
+                    frames,
+                    speed,
+                    dm_commands=commands,
+                    telemetry=telemetry,
+                    source_dropout=source_dropout,
+                    subaperture_pitch_m=pitch_m,
+                    cadence_s=cadence_s,
+                    mask_fraction=mask_fraction,
+                    max_targets=max_targets,
+                    generator=generator,
+                )
+            dmdrop_vis = dict(res_mm["visible_rows"])
+            dmdrop_hid = dict(res_mm["hidden_rows"])
+            dmdrop_vis["dm"] = torch.empty((1, 0), dtype=torch.long, device=device)
+            dmdrop_hid["dm"] = torch.arange(frames.shape[1], dtype=torch.long, device=device).unsqueeze(0)
+            dmdrop_mask = {
+                "visible": res_mm["mask"].visible,
+                "target_frames": res_mm["mask"].target_frames,
+                "target_patches": res_mm["mask"].target_patches,
+                "tube_frames": res_mm["mask"].tube_frames,
+                "visible_rows": dmdrop_vis,
+                "hidden_rows": dmdrop_hid,
+            }
+            with _sdpa_backend_context(device), torch.autocast(
+                device.type,
+                dtype=torch.bfloat16,
+                enabled=use_bf16,
+            ):
+                res_drop = base_trainer(
+                    frames,
+                    speed,
+                    dm_commands=commands,
+                    telemetry=telemetry,
+                    source_dropout=source_dropout,
+                    subaperture_pitch_m=pitch_m,
+                    cadence_s=cadence_s,
+                    mask_fraction=mask_fraction,
+                    max_targets=max_targets,
+                    precomputed_mask=dmdrop_mask,
+                )
+
+            for regime, res in (("multimae", res_mm), ("full_dm_dropout", res_drop)):
+                for bucket in ("all", camp):
+                    accumulate_pretrain_eval_step(
+                        accums[(regime, bucket)],
+                        result=res,
+                        frames=frames,
+                        commands=commands,
+                        command_scale=command_scale_t,
+                        patch_grid=cfg.patch_grid,
+                        dm_prediction_offset_nm=dm_prediction_offset_nm,
+                    )
+
+        for regime in regimes:
+            for bucket in buckets:
+                _reduce_pretrain_eval_accumulator(
+                    accums[(regime, bucket)],
+                    device=device,
+                    distributed=distributed,
+                )
+
+        command_scale_nm = command_scale_t.numpy().astype(np.float64)
+        mm_all_dict, mm_all_rmse, mm_all_norm = _finalize_pretrain_eval_bucket(
+            accums[("multimae", "all")], command_scale_nm
+        )
+        drop_all_dict, drop_all_rmse, drop_all_norm = _finalize_pretrain_eval_bucket(
+            accums[("full_dm_dropout", "all")], command_scale_nm
+        )
+
+        by_campaign: dict[str, dict[str, Any]] = {}
+        npz_payload: dict[str, np.ndarray] = {
+            "command_scale_nm": command_scale_nm,
+            "multimae_dm_mode_rmse_nm": mm_all_rmse,
+            "multimae_dm_mode_norm_rmse": mm_all_norm,
+            "multimae_dm_opd_rmse_nm": np.asarray(mm_all_dict["dm_opd_rmse_nm"], dtype=np.float64),
+            "multimae_dm_total_wavefront_rmse_nm": np.asarray(
+                mm_all_dict["dm_total_wavefront_rmse_nm"], dtype=np.float64
+            ),
+            "multimae_dm_norm_mse": np.asarray(mm_all_dict["dm_norm_mse"], dtype=np.float64),
+            "multimae_spots_asinh_mse": np.asarray(mm_all_dict["spots_asinh_mse"], dtype=np.float64),
+            "multimae_spots_electrons_rmse": np.asarray(
+                mm_all_dict["spots_electrons_rmse"], dtype=np.float64
+            ),
+            "full_dm_dropout_dm_mode_rmse_nm": drop_all_rmse,
+            "full_dm_dropout_dm_mode_norm_rmse": drop_all_norm,
+            "full_dm_dropout_dm_opd_rmse_nm": np.asarray(drop_all_dict["dm_opd_rmse_nm"], dtype=np.float64),
+            "full_dm_dropout_dm_total_wavefront_rmse_nm": np.asarray(
+                drop_all_dict["dm_total_wavefront_rmse_nm"], dtype=np.float64
+            ),
+            "full_dm_dropout_dm_norm_mse": np.asarray(drop_all_dict["dm_norm_mse"], dtype=np.float64),
+            "full_dm_dropout_spots_asinh_mse": np.asarray(
+                drop_all_dict["spots_asinh_mse"], dtype=np.float64
+            ),
+            "full_dm_dropout_spots_electrons_rmse": np.asarray(
+                drop_all_dict["spots_electrons_rmse"], dtype=np.float64
+            ),
+        }
+        for camp in all_campaigns:
+            c_mm_dict, c_mm_rmse, c_mm_norm = _finalize_pretrain_eval_bucket(
+                accums[("multimae", camp)], command_scale_nm
+            )
+            c_drop_dict, c_drop_rmse, c_drop_norm = _finalize_pretrain_eval_bucket(
+                accums[("full_dm_dropout", camp)], command_scale_nm
+            )
+            by_campaign[camp] = {
+                "multimae": c_mm_dict,
+                "full_dm_dropout": c_drop_dict,
+            }
+            npz_payload[f"by_campaign_{camp}_multimae_dm_mode_rmse_nm"] = c_mm_rmse
+            npz_payload[f"by_campaign_{camp}_multimae_dm_mode_norm_rmse"] = c_mm_norm
+            npz_payload[f"by_campaign_{camp}_full_dm_dropout_dm_mode_rmse_nm"] = c_drop_rmse
+            npz_payload[f"by_campaign_{camp}_full_dm_dropout_dm_mode_norm_rmse"] = c_drop_norm
+
+        ckpt_step = int(saved.get("global_step", 0))
+        summary: dict[str, Any] = {
+            "checkpoint": str(checkpoint_path.resolve()),
+            "val_manifest": str(Path(val_manifest_arg).resolve()),
+            "checkpoint_epoch": int(saved.get("epoch", 0)),
+            "checkpoint_global_step": ckpt_step,
+            "config": asdict(cfg),
+            "eval_settings": {
+                "pitch_m": pitch_m,
+                "cadence_s": cadence_s,
+                "command_delay_steps": command_delay_steps,
+                "mask_fraction": mask_fraction,
+                "source_dropout": source_dropout,
+                "max_targets": max_targets,
+                "seed": eval_seed,
+                "val_windows_per_obs": val_windows_per_obs,
+            },
+            "num_exposures": int(mm_all_dict["num_exposures"]),
+            "campaigns": all_campaigns,
+            "command_scale_nm": [float(x) for x in command_scale_nm.tolist()],
+            "multimae": mm_all_dict,
+            "full_dm_dropout": drop_all_dict,
+            "by_campaign": by_campaign,
+        }
+
+        if main_process:
+            _atomic_write_json_file(summary, eval_output_dir / "summary.json")
+            _atomic_write_npz_file(npz_payload, eval_output_dir / "metrics.npz")
+            if tb_logdir is not None:
+                tb_writer = create_psfr_summary_writer(tb_logdir, is_rank_zero=True)
+                log_pretrain_eval_to_tensorboard(tb_writer, summary, step_idx=ckpt_step)
+                tb_writer.flush()
+            print(
+                f"Pretrain eval ({summary['num_exposures']} exposures): "
+                f"multimae dm_opd_rmse={mm_all_dict['dm_opd_rmse_nm']:.4g} nm "
+                f"(total_wf={mm_all_dict['dm_total_wavefront_rmse_nm']:.4g} nm, "
+                f"spots_asinh_mse={mm_all_dict['spots_asinh_mse']:.4g}, "
+                f"spots_e_rmse={mm_all_dict['spots_electrons_rmse']:.4g} e-) | "
+                f"full_dm_dropout dm_opd_rmse={drop_all_dict['dm_opd_rmse_nm']:.4g} nm "
+                f"(total_wf={drop_all_dict['dm_total_wavefront_rmse_nm']:.4g} nm) "
+                f"-> {eval_output_dir}",
+                flush=True,
+            )
+        if distributed:
+            dist.barrier()
+        return summary
     finally:
         if tb_writer is not None:
             try:
@@ -2656,6 +3159,7 @@ __all__ = [
     "LAYERSCALE_LOG_INTERVAL",
     "MAX_PROBES_DIR_BYTES",
     "MAX_PROBE_SNAPSHOT_BYTES",
+    "accumulate_pretrain_eval_step",
     "build_probe_step_schedule",
     "check_mps_bf16",
     "companion_checkpoint_path",
@@ -2665,6 +3169,7 @@ __all__ = [
     "encoder_training_settings",
     "resolve_pretrain_sobol_hyperparams",
     "run_psfr_pretrain",
+    "run_psfr_pretrain_eval",
     "run_psfr_profile",
     "run_psfr_train",
 ]

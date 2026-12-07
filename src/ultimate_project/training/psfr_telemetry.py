@@ -43,6 +43,7 @@ PSFR_TB_FIGURE_DPI: int = 110
 PSFR_TB_LOG10_EPS: float = 1e-12
 SUPERVISED_PROBE_FIGURE_TAG: str = "probes/phase_psf_mtf"
 PRETRAIN_PROBE_FIGURE_TAG: str = "probes/multimae_spots_and_dm"
+PRETRAIN_EVAL_MODAL_FIGURE_TAG: str = "eval/dm_mode_rmse_nm"
 
 _SUPERVISED_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
     ("probe/phase_rms_rad", "phase_rms_rad"),
@@ -1194,5 +1195,135 @@ def log_pretrain_probe_to_tensorboard(
     fig = render_pretrain_probe_figure(probe, dpi=dpi)
     try:
         writer.add_figure(PRETRAIN_PROBE_FIGURE_TAG, fig, global_step=step, close=True)
+    finally:
+        plt.close(fig)
+
+
+def render_pretrain_eval_modal_figure(
+    summary: Mapping[str, Any],
+    *,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> Any:
+    """Render an ``Agg``-safe log-scale modal RMSE spectrum for ``eval/dm_mode_rmse_nm``."""
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    cmd_scale = _as_float32_array(summary["command_scale_nm"], name="command_scale_nm").reshape(-1)
+    mm_section = summary["multimae"]
+    drop_section = summary["full_dm_dropout"]
+    mm_rmse = _as_float32_array(mm_section["dm_mode_rmse_nm"], name="multimae.dm_mode_rmse_nm").reshape(-1)
+    drop_rmse = _as_float32_array(
+        drop_section["dm_mode_rmse_nm"], name="full_dm_dropout.dm_mode_rmse_nm"
+    ).reshape(-1)
+    n_modes = int(cmd_scale.shape[0])
+    if mm_rmse.shape != (n_modes,) or drop_rmse.shape != (n_modes,):
+        raise ValueError(
+            f"Expected [M={n_modes}] modal RMSE vectors, got {mm_rmse.shape} and {drop_rmse.shape}"
+        )
+
+    mode_idx = np.arange(n_modes, dtype=np.int64)
+    floor_nm = 1e-6
+    scale_plot = np.maximum(np.nan_to_num(cmd_scale, nan=floor_nm), floor_nm)
+    mm_plot = np.maximum(np.nan_to_num(mm_rmse, nan=floor_nm), floor_nm)
+    drop_plot = np.maximum(np.nan_to_num(drop_rmse, nan=floor_nm), floor_nm)
+
+    mm_rss = _scalar_float_or_none(mm_section.get("dm_total_wavefront_rmse_nm"))
+    drop_rss = _scalar_float_or_none(drop_section.get("dm_total_wavefront_rmse_nm"))
+    mm_label = (
+        f"MultiMAE (RSS={mm_rss:.2f} nm)" if mm_rss is not None else "MultiMAE"
+    )
+    drop_label = (
+        f"100% DM Dropout (RSS={drop_rss:.2f} nm)" if drop_rss is not None else "100% DM Dropout"
+    )
+    cfg = summary.get("config", {})
+    attn_mode = str(cfg.get("encoder_attention", "interleaved"))
+    num_regs = int(cfg.get("num_registers", 4))
+    n_exp = int(summary.get("num_exposures", 0))
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.5,
+        "axes.titlesize": 9.0,
+        "axes.labelsize": 8.5,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "legend.fontsize": 7.5,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(9.0, 4.5), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        ax = fig.subplots(1, 1)
+        try:
+            ax.semilogy(
+                mode_idx,
+                scale_plot,
+                color="#697276",
+                linestyle="--",
+                linewidth=1.1,
+                alpha=0.85,
+                label="Training command_scale_nm (1-sigma OPD)",
+            )
+            ax.semilogy(
+                mode_idx,
+                mm_plot,
+                color="#193D51",
+                linewidth=1.35,
+                label=mm_label,
+            )
+            ax.semilogy(
+                mode_idx,
+                drop_plot,
+                color="#CF7970",
+                linewidth=1.35,
+                label=drop_label,
+            )
+            ax.set_xlabel(f"KL / DM mode index (0..{max(0, n_modes - 1)})")
+            ax.set_ylabel("Wavefront OPD RMSE (nm RMS)")
+            ax.set_title(
+                f"TubeMaskPretrainer Modal OPD RMSE | {attn_mode}, regs={num_regs}, "
+                f"{n_modes} modes, N={n_exp} exposures"
+            )
+            ax.grid(True, which="both", alpha=0.25, linewidth=0.5)
+            ax.legend(loc="upper right", frameon=False)
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def log_pretrain_eval_to_tensorboard(
+    writer: Any,
+    summary: Mapping[str, Any],
+    *,
+    step_idx: int = 0,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> None:
+    """Log standalone pretrain evaluation scalars and ``eval/dm_mode_rmse_nm`` modal spectrum figure."""
+    if writer is None:
+        return
+    step = int(step_idx)
+    scalar_keys = (
+        "dm_opd_rmse_nm",
+        "dm_total_wavefront_rmse_nm",
+        "dm_norm_mse",
+        "spots_asinh_mse",
+        "spots_electrons_rmse",
+    )
+    for regime in ("multimae", "full_dm_dropout"):
+        section = summary.get(regime)
+        if not isinstance(section, Mapping):
+            continue
+        for key in scalar_keys:
+            val = _scalar_float_or_none(section.get(key))
+            if val is not None:
+                writer.add_scalar(f"eval/{regime}/{key}", float(val), global_step=step)
+    _, _, _, plt = _import_agg_figure_tools()
+    fig = render_pretrain_eval_modal_figure(summary, dpi=dpi)
+    try:
+        writer.add_figure(PRETRAIN_EVAL_MODAL_FIGURE_TAG, fig, global_step=step, close=True)
     finally:
         plt.close(fig)

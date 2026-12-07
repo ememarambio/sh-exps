@@ -302,12 +302,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "pretrain",
         help="Pretrain the shared closed-loop telemetry encoder on SPECULA exposures.",
     )
-    pretrain.add_argument("manifest", type=Path, help="CSV manifest listing SPECULA exposure directories.")
+    pretrain.add_argument(
+        "manifest",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="CSV manifest listing SPECULA exposure directories (required unless --eval-only is set).",
+    )
     pretrain.add_argument(
         "--val-manifest",
         type=Path,
         default=None,
-        help="Optional held-out CSV manifest (must not share exposure directories or meta.json run_id with manifest).",
+        help="Optional held-out CSV manifest (required with --eval-only; must not share exposure directories or meta.json run_id with manifest).",
     )
     pretrain.add_argument(
         "--probe-exposure",
@@ -337,8 +343,8 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument(
         "--subaperture-pitch-m",
         type=float,
-        required=True,
-        help="Projected subaperture pitch in metres.",
+        default=None,
+        help="Projected subaperture pitch in metres (required unless --eval-only is set).",
     )
     pretrain.add_argument("--cadence-s", type=float, default=0.002, help="Frame cadence in seconds (default: 0.002).")
     pretrain.add_argument(
@@ -434,7 +440,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         default=0.1,
         help="Final learning-rate ratio relative to --lr (default: 0.1).",
     )
-    pretrain.add_argument("--seed", type=int, default=19, help="Random seed (default: 19).")
+    pretrain.add_argument("--seed", type=int, default=None, help="Random seed (default: 19, or checkpoint seed under --eval-only).")
     pretrain.add_argument(
         "--num-workers",
         type=int,
@@ -471,6 +477,17 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
     )
     pretrain.add_argument("--resume", action="store_true", help="Resume at the last completed epoch.")
+    pretrain.add_argument(
+        "--eval-only",
+        action="store_true",
+        help="Run standalone DDP-sharded float64 MultiMAE + 100%% DM-dropout evaluation on --val-manifest.",
+    )
+    pretrain.add_argument(
+        "--eval-output-dir",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Output directory for --eval-only summary.json and metrics.npz (default: psfr_pretrain_eval).",
+    )
 
     psfr_train = psfr_sub.add_parser(
         "train",
@@ -1255,81 +1272,111 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         if args.modes is not None and args.modes < 1:
             parser.error("--modes must be positive")
     elif args.command == "psfr" and args.psfr_command == "pretrain":
-        if args.epochs < 1 or args.max_targets < 1:
-            parser.error("epochs and max-targets must be positive")
-        if args.command_delay_steps < 0:
-            parser.error("command-delay-steps must be nonnegative")
-        if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
-            parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
-        if args.grad_accum is not None and args.grad_accum < 1:
-            parser.error("grad-accum must be positive")
-        if args.frame_chunk is not None and args.frame_chunk < 1:
-            parser.error("frame-chunk must be positive")
-        if args.num_registers is not None and args.num_registers < 1:
-            parser.error("num-registers must be positive")
-        if args.num_workers is not None and args.num_workers < 0:
-            parser.error("num-workers must be nonnegative")
-        if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
-            parser.error("val-windows-per-obs must be positive")
-        if args.save_every_steps < 0:
-            parser.error("save-every-steps must be nonnegative")
-        if args.val_every_steps < 0:
-            parser.error("val-every-steps must be nonnegative")
-        if args.max_steps is not None and args.max_steps < 1:
-            parser.error("max-steps must be positive")
-        args._explicit_lr = args.lr is not None
-        args._explicit_beta1 = args.beta1 is not None
-        args._explicit_weight_decay = args.weight_decay is not None
-        if args.sobol_summary is None:
-            if args.lr is None:
-                args.lr = 2e-4
-            if args.beta1 is None:
-                args.beta1 = 0.9
-            if args.weight_decay is None:
-                args.weight_decay = 0.05
-        if args.beta1 is not None and not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
-            parser.error("beta1 must be in (0, 1)")
-        if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
-            parser.error("muon-momentum must be in (0, 1)")
-        if args.weight_decay is not None and not (math.isfinite(args.weight_decay) and args.weight_decay >= 0.0):
-            parser.error("weight-decay must be nonnegative")
-        if not (math.isfinite(args.clip_grad) and args.clip_grad >= 0.0):
-            parser.error("clip-grad must be nonnegative")
-        try:
-            validate_psfr_schedule(
-                args.schedule,
-                lr=(args.lr if args.lr is not None else 2e-4),
-                warmup_fraction=args.warmup_fraction,
-                cooldown_fraction=args.cooldown_fraction,
-                min_lr_ratio=args.min_lr_ratio,
-                warn_on_cosine=False,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
-        names = sorted(args.telemetry_source)
-        if (
-            len(set(names)) != len(names)
-            or any(
-                not name.isidentifier()
-                or name in {"dm", "spots"}
-                or hasattr(torch.nn.ModuleDict(), name)
-                for name in names
-            )
-        ):
-            parser.error("Telemetry source names must be distinct identifiers available as module names")
-        if args.checkpoint.exists() and not args.resume:
-            parser.error("Checkpoint already exists. Choose a new path or use --resume.")
-        try:
-            ExposureConfig(
-                **{
-                    k: v
-                    for k, v in vars(args).items()
-                    if k in ("dim", "heads", "encoder_pairs", "frame_chunk", "num_registers") and v is not None
-                },
-                encoder_attention=args.encoder_attention,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
+        if args.eval_output_dir is not None and not args.eval_only:
+            parser.error("--eval-output-dir requires --eval-only")
+        if args.eval_only:
+            if args.resume:
+                parser.error("--eval-only and --resume are mutually exclusive")
+            if args.sobol_summary is not None:
+                parser.error("--eval-only and --sobol-summary are mutually exclusive")
+            if args.val_manifest is None:
+                parser.error("--val-manifest is required with --eval-only")
+            if not args.checkpoint.is_file():
+                parser.error(f"--eval-only requires an existing --checkpoint file: {args.checkpoint}")
+            if args.frame_chunk is not None and args.frame_chunk < 1:
+                parser.error("frame-chunk must be positive")
+            if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
+                parser.error("val-windows-per-obs must be positive")
+            if args.subaperture_pitch_m is not None and (
+                not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0
+            ):
+                parser.error("subaperture-pitch-m must be positive")
+            if args.eval_output_dir is None:
+                args.eval_output_dir = Path("psfr_pretrain_eval")
+        else:
+            if args.manifest is None:
+                parser.error("manifest is required unless --eval-only is set")
+            if args.subaperture_pitch_m is None:
+                parser.error("--subaperture-pitch-m is required unless --eval-only is set")
+            if not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0:
+                parser.error("--subaperture-pitch-m must be positive")
+            if args.seed is None:
+                args.seed = 19
+            if args.epochs < 1 or args.max_targets < 1:
+                parser.error("epochs and max-targets must be positive")
+            if args.command_delay_steps < 0:
+                parser.error("command-delay-steps must be nonnegative")
+            if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
+                parser.error("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+            if args.grad_accum is not None and args.grad_accum < 1:
+                parser.error("grad-accum must be positive")
+            if args.frame_chunk is not None and args.frame_chunk < 1:
+                parser.error("frame-chunk must be positive")
+            if args.num_registers is not None and args.num_registers < 1:
+                parser.error("num-registers must be positive")
+            if args.num_workers is not None and args.num_workers < 0:
+                parser.error("num-workers must be nonnegative")
+            if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
+                parser.error("val-windows-per-obs must be positive")
+            if args.save_every_steps < 0:
+                parser.error("save-every-steps must be nonnegative")
+            if args.val_every_steps < 0:
+                parser.error("val-every-steps must be nonnegative")
+            if args.max_steps is not None and args.max_steps < 1:
+                parser.error("max-steps must be positive")
+            args._explicit_lr = args.lr is not None
+            args._explicit_beta1 = args.beta1 is not None
+            args._explicit_weight_decay = args.weight_decay is not None
+            if args.sobol_summary is None:
+                if args.lr is None:
+                    args.lr = 2e-4
+                if args.beta1 is None:
+                    args.beta1 = 0.9
+                if args.weight_decay is None:
+                    args.weight_decay = 0.05
+            if args.beta1 is not None and not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
+                parser.error("beta1 must be in (0, 1)")
+            if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
+                parser.error("muon-momentum must be in (0, 1)")
+            if args.weight_decay is not None and not (math.isfinite(args.weight_decay) and args.weight_decay >= 0.0):
+                parser.error("weight-decay must be nonnegative")
+            if not (math.isfinite(args.clip_grad) and args.clip_grad >= 0.0):
+                parser.error("clip-grad must be nonnegative")
+            try:
+                validate_psfr_schedule(
+                    args.schedule,
+                    lr=(args.lr if args.lr is not None else 2e-4),
+                    warmup_fraction=args.warmup_fraction,
+                    cooldown_fraction=args.cooldown_fraction,
+                    min_lr_ratio=args.min_lr_ratio,
+                    warn_on_cosine=False,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            names = sorted(args.telemetry_source)
+            if (
+                len(set(names)) != len(names)
+                or any(
+                    not name.isidentifier()
+                    or name in {"dm", "spots"}
+                    or hasattr(torch.nn.ModuleDict(), name)
+                    for name in names
+                )
+            ):
+                parser.error("Telemetry source names must be distinct identifiers available as module names")
+            if args.checkpoint.exists() and not args.resume:
+                parser.error("Checkpoint already exists. Choose a new path or use --resume.")
+            try:
+                ExposureConfig(
+                    **{
+                        k: v
+                        for k, v in vars(args).items()
+                        if k in ("dim", "heads", "encoder_pairs", "frame_chunk", "num_registers") and v is not None
+                    },
+                    encoder_attention=args.encoder_attention,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
     elif args.command == "psfr" and args.psfr_command == "train":
         if args.resume and args.branch_from is not None:
             parser.error("--resume and --branch-from are mutually exclusive")
@@ -1712,9 +1759,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             run_psfr_index(args)
             return 0
         if args.psfr_command == "pretrain":
-            from ultimate_project.training.psfr_runners import run_psfr_pretrain
+            if bool(getattr(args, "eval_only", False)):
+                from ultimate_project.training.psfr_runners import run_psfr_pretrain_eval
 
-            run_psfr_pretrain(args)
+                run_psfr_pretrain_eval(args)
+            else:
+                from ultimate_project.training.psfr_runners import run_psfr_pretrain
+
+                run_psfr_pretrain(args)
             return 0
         if args.psfr_command == "train":
             from ultimate_project.training.psfr_runners import run_psfr_train
