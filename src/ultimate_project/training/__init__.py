@@ -68,6 +68,7 @@ _EXPORTS: dict[str, str] = {
     "render_pretrain_probe_figure": "ultimate_project.training.psfr_telemetry",
     "render_supervised_probe_figure": "ultimate_project.training.psfr_telemetry",
     "resolve_device": "ultimate_project.training.distributed",
+    "resolve_pretrain_sobol_hyperparams": "ultimate_project.training.psfr_runners",
     "resolve_psfr_purge_step": "ultimate_project.training.psfr_telemetry",
     "resolve_qr_lr_bounds": "ultimate_project.training.schedules",
     "resolve_resume_path": "ultimate_project.training.checkpoints",

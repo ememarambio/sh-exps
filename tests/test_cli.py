@@ -357,6 +357,55 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_pre_fc.num_workers == 2
     assert ns_pre_fc.val_windows_per_obs == 2
     assert ns_pre_fc.tb_logdir == tmp_path / "tb_pre"
+    assert ns_pre_fc.val_every_steps == 0
+    assert ns_pre_fc.sobol_summary is None
+    assert ns_pre_fc.lr == pytest.approx(2e-4)
+    assert ns_pre_fc.weight_decay == pytest.approx(0.05)
+
+    sobol_csv = tmp_path / "psfr_sobol_summary.csv"
+    ns_pre_sobol = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--val-every-steps",
+            "250",
+            "--sobol-summary",
+            str(sobol_csv),
+        ]
+    )
+    assert ns_pre_sobol.val_every_steps == 250
+    assert ns_pre_sobol.sobol_summary == sobol_csv
+    assert ns_pre_sobol.lr is None
+    assert ns_pre_sobol.beta1 is None
+    assert ns_pre_sobol.weight_decay is None
+    assert ns_pre_sobol._explicit_lr is False
+    assert ns_pre_sobol._explicit_beta1 is False
+    assert ns_pre_sobol._explicit_weight_decay is False
+
+    ns_pre_sobol_override = parse_args(
+        [
+            "psfr",
+            "pretrain",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--subaperture-pitch-m",
+            "0.24757",
+            "--sobol-summary",
+            str(sobol_csv),
+            "--lr",
+            "5e-4",
+        ]
+    )
+    assert ns_pre_sobol_override.lr == pytest.approx(5e-4)
+    assert ns_pre_sobol_override._explicit_lr is True
+    assert ns_pre_sobol_override.beta1 is None
+    assert ns_pre_sobol_override.weight_decay is None
 
     ns_psfr_lrr = parse_args(
         [
@@ -594,6 +643,11 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "profile", "--cpu-smoke", "--num-registers", "-1"],
         ["psfr", "profile", "--cpu-smoke", "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--epochs", "0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--val-every-steps", "-1"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", ""],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--lr", "0.0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--beta1", "1.0"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--sobol-summary", str(sobol_csv), "--weight-decay", "-0.1"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "0"],
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--num-registers", "-1"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--num-registers", "0"],

@@ -8890,6 +8890,334 @@ def test_configurable_num_registers_16_rope_grid_gradients_and_subaru_pupil() ->
     assert float(reg_grad.abs().sum().item()) > 0.0
 
 
+def test_psfr_pretrain_sobol_summary_resolution_override_and_resume(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from ultimate_project.cli import parse_args
+    from ultimate_project.training import resolve_pretrain_sobol_hyperparams, run_psfr_pretrain
+
+    # 1. Unit tests on resolve_pretrain_sobol_hyperparams (diverged skip, unsorted val_loss, tie-break by trial, errors).
+    sobol_csv = tmp_path / "psfr_sobol_summary.csv"
+    sobol_csv.write_text(
+        "\n".join(
+            [
+                "trial,objective,lr,beta1,muon_momentum,weight_decay,steps_completed,diverged,train_loss_ema,val_loss",
+                "0,pretrain,9.0e-4,0.86,0.95,0.01,10,True,0.001,0.001",
+                "1,pretrain,1.2e-4,0.89,0.95,0.02,10,False,0.50,0.42",
+                "5,pretrain,2.7e-4,0.91,0.95,0.03,10,False,0.20,0.18",
+                "2,pretrain,2.3e-4,0.92,0.95,0.015,10,False,0.21,0.18",
+                "3,pretrain,3.0e-4,0.93,0.95,0.04,10,False,0.10,nan",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    top1 = resolve_pretrain_sobol_hyperparams(sobol_csv)
+    assert top1["trial"] == 2
+    assert top1["lr"] == pytest.approx(2.3e-4)
+    assert top1["beta1"] == pytest.approx(0.92)
+    assert top1["weight_decay"] == pytest.approx(0.015)
+    assert top1["val_loss"] == pytest.approx(0.18)
+
+    all_div_csv = tmp_path / "all_diverged.csv"
+    all_div_csv.write_text(
+        "\n".join(
+            [
+                "trial,objective,lr,beta1,muon_momentum,weight_decay,steps_completed,diverged,train_loss_ema,val_loss",
+                "0,pretrain,1e-3,0.9,0.95,0.05,5,True,nan,0.1",
+                "1,pretrain,2e-3,0.9,0.95,0.05,5,False,nan,inf",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no non-diverged trials"):
+        resolve_pretrain_sobol_hyperparams(all_div_csv)
+
+    bad_cols_csv = tmp_path / "bad_cols.csv"
+    bad_cols_csv.write_text("trial,lr\n0,1e-4\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required columns"):
+        resolve_pretrain_sobol_hyperparams(bad_cols_csv)
+
+    with pytest.raises(ValueError, match="does not exist"):
+        resolve_pretrain_sobol_hyperparams(tmp_path / "missing_sobol.csv")
+
+    # 2. End-to-end psfr pretrain with --sobol-summary, explicit --lr override, --resume, and all-diverged failure.
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for pretrain Sobol hand-off test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_specula_exposure(tmp_path / f"s_exp_{i}", pupil, seed=800 + i, run_id=f"sobol_pre_{i}")
+    train_csv = tmp_path / "train.csv"
+    train_csv.write_text("exposure_dir,max_wind_mps\ns_exp_0,10.0\ns_exp_1,12.0\n", encoding="utf-8")
+
+    # Reject bool val_every_steps in direct runner call.
+    with pytest.raises(ValueError, match="val-every-steps"):
+        run_psfr_pretrain(
+            SimpleNamespace(
+                manifest=train_csv,
+                checkpoint=tmp_path / "bad_bool.pt",
+                epochs=1,
+                max_targets=4,
+                command_delay_steps=1,
+                mask_fraction=0.75,
+                source_dropout=0.15,
+                val_every_steps=True,
+                telemetry_source=[],
+                subaperture_pitch_m=0.24757,
+                cadence_s=0.002,
+                max_wind_mps=None,
+                encoder_attention="interleaved",
+                device="cpu",
+                seed=19,
+                resume=False,
+            )
+        )
+
+    ckpt_sobol = tmp_path / "sobol_pre.pt"
+    base_cli = [
+        "psfr",
+        "pretrain",
+        str(train_csv),
+        "--checkpoint",
+        str(ckpt_sobol),
+        "--no-probes",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "1",
+        "--device",
+        "cpu",
+    ]
+    run_psfr_pretrain(parse_args(base_cli + ["--sobol-summary", str(sobol_csv), "--epochs", "1"]))
+    saved = torch.load(ckpt_sobol, map_location="cpu", weights_only=True)
+    assert saved["schedule"]["lr"] == pytest.approx(2.3e-4)
+    assert saved["schedule"]["beta1"] == pytest.approx(0.92)
+    assert saved["schedule"]["weight_decay"] == pytest.approx(0.015)
+
+    # Seamless --resume with the same --sobol-summary extending from epoch 1 -> 2.
+    resumed = run_psfr_pretrain(
+        parse_args(base_cli + ["--sobol-summary", str(sobol_csv), "--epochs", "2", "--resume"])
+    )
+    assert resumed["epoch"] == 2
+
+    # Explicit --lr override wins while beta1 and weight_decay still come from --sobol-summary.
+    ckpt_override = tmp_path / "sobol_override.pt"
+    ov_cli = list(base_cli)
+    ov_cli[ov_cli.index("--checkpoint") + 1] = str(ckpt_override)
+    run_psfr_pretrain(
+        parse_args(ov_cli + ["--sobol-summary", str(sobol_csv), "--lr", "3.5e-4", "--max-steps", "1"])
+    )
+    saved_ov = torch.load(ckpt_override, map_location="cpu", weights_only=True)
+    assert saved_ov["schedule"]["lr"] == pytest.approx(3.5e-4)
+    assert saved_ov["schedule"]["beta1"] == pytest.approx(0.92)
+    assert saved_ov["schedule"]["weight_decay"] == pytest.approx(0.015)
+
+    # All-diverged CSV fails fast in run_psfr_pretrain.
+    ckpt_fail = tmp_path / "sobol_fail.pt"
+    fail_cli = list(base_cli)
+    fail_cli[fail_cli.index("--checkpoint") + 1] = str(ckpt_fail)
+    with pytest.raises(ValueError, match="no non-diverged trials"):
+        run_psfr_pretrain(parse_args(fail_cli + ["--sobol-summary", str(all_div_csv), "--max-steps", "1"]))
+
+
+def test_psfr_pretrain_val_every_steps_and_idempotent_completed_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.training import (
+        companion_checkpoint_path,
+        companion_history_path,
+        companion_probes_dir,
+        psfr_runners,
+        run_psfr_pretrain,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for pretrain mid-epoch val and idempotent resume test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(6):
+        _write_mini_specula_exposure(tmp_path / f"tr_{i}", pupil, seed=900 + i, run_id=f"tr_run_{i}")
+    for i in range(2):
+        _write_mini_specula_exposure(tmp_path / f"va_{i}", pupil, seed=950 + i, run_id=f"va_run_{i}")
+
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"tr_{i},11.0" for i in range(6)]) + "\n",
+        encoding="utf-8",
+    )
+    val_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"va_{i},10.0" for i in range(2)]) + "\n",
+        encoding="utf-8",
+    )
+
+    orig_eval_val = psfr_runners._evaluate_pretrain_validation
+    val_calls: list[int] = []
+
+    def _spy_eval_val(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        val_calls.append(len(val_calls) + 1)
+        return orig_eval_val(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "_evaluate_pretrain_validation", _spy_eval_val)
+
+    ckpt = tmp_path / "midval_pre.pt"
+    tb_dir = tmp_path / "tb_midval"
+    cli_base = [
+        "psfr",
+        "pretrain",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--checkpoint",
+        str(ckpt),
+        "--tb-logdir",
+        str(tb_dir),
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "1",
+        "--save-every-steps",
+        "2",
+        "--val-every-steps",
+        "2",
+        "--max-steps",
+        "4",
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(cli_base) == 0
+    # 1 epoch = 6 updates; --max-steps 4 with --val-every-steps 2 validates at update 2 (step 1) and update 4 (step 3) only!
+    assert len(val_calls) == 2
+
+    best_ckpt = companion_checkpoint_path(ckpt, "best")
+    stable_ckpt = companion_checkpoint_path(ckpt, "stable")
+    history_path = companion_history_path(ckpt)
+    probes_dir = companion_probes_dir(ckpt)
+    assert ckpt.is_file()
+    assert best_ckpt.is_file()
+    assert stable_ckpt.is_file()
+    assert history_path.is_file()
+    assert probes_dir.is_dir() and list(probes_dir.glob("step_*.npz"))
+    assert tb_dir.is_dir() and list(tb_dir.glob("events.out.tfevents.*"))
+
+    records = [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [int(r["global_step"]) for r in records] == [0, 1, 2, 3]
+    assert "val_metrics" not in records[0]
+    assert "val_metrics" in records[1]
+    assert "val_metrics" not in records[2]
+    assert "val_metrics" in records[3]
+    for idx in (1, 3):
+        vm = records[idx]["val_metrics"]
+        assert math.isfinite(vm["mean_val_loss"])
+        assert math.isfinite(vm["spots"])
+        assert math.isfinite(vm["dm"])
+
+    ea = EventAccumulator(str(tb_dir), size_guidance={"images": 0, "scalars": 0})
+    ea.Reload()
+    scalar_tags = set(ea.Tags().get("scalars", []))
+    for tag in ("val/loss_mean", "val/loss_spots", "val/loss_dm"):
+        assert tag in scalar_tags
+        assert [int(ev.step) for ev in ea.Scalars(tag)] == [1, 3]
+
+    # Snapshot exact file lists, bytes, and mtime_ns before idempotent completed-horizon --resume.
+    def _snapshot_artifacts() -> dict[str, tuple[int, bytes]]:
+        snap: dict[str, tuple[int, bytes]] = {}
+        for p in (ckpt, best_ckpt, stable_ckpt, history_path):
+            snap[str(p)] = (p.stat().st_mtime_ns, p.read_bytes())
+        for d in (probes_dir, tb_dir):
+            for f in sorted(d.rglob("*")):
+                if f.is_file():
+                    snap[str(f)] = (f.stat().st_mtime_ns, f.read_bytes())
+        return snap
+
+    before_snap = _snapshot_artifacts()
+    capsys.readouterr()
+
+    # Re-invoking --resume on completed 4-step checkpoint exits 0 and mutates ZERO files (even if --val-every-steps changes).
+    assert cli_main(cli_base + ["--resume"]) == 0
+    out_msg = capsys.readouterr().out
+    assert "already completed" in out_msg
+    assert len(val_calls) == 2
+    assert _snapshot_artifacts() == before_snap
+
+    # Changing --val-every-steps on completed --resume is also non-destructive and exits 0.
+    alt_val_cli = [x if x != "2" else "1" for x in cli_base]
+    alt_val_cli[alt_val_cli.index("--heads") + 1] = "2"
+    alt_val_cli[alt_val_cli.index("--save-every-steps") + 1] = "2"
+    assert cli_main(alt_val_cli + ["--resume"]) == 0
+    assert _snapshot_artifacts() == before_snap
+
+    # Shrinking --max-steps below completed global_step=4 MUST still raise ValueError.
+    shrink_cli = list(cli_base)
+    shrink_cli[shrink_cli.index("--max-steps") + 1] = "3"
+    with pytest.raises(ValueError):
+        run_psfr_pretrain(parse_args(shrink_cli + ["--resume"]))
+
+    # Epoch-boundary dedup & idempotency: 2 train exposures, grad_accum=1, --epochs 1, --val-every-steps 2 -> 1 val call total!
+    val_calls.clear()
+    ep_train_csv = tmp_path / "ep_train.csv"
+    ep_train_csv.write_text("exposure_dir,max_wind_mps\ntr_0,11.0\ntr_1,11.0\n", encoding="utf-8")
+    ep_ckpt = tmp_path / "ep_boundary.pt"
+    ep_cli = [
+        "psfr",
+        "pretrain",
+        str(ep_train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--checkpoint",
+        str(ep_ckpt),
+        "--no-probes",
+        "--subaperture-pitch-m",
+        "0.24757",
+        "--dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--max-targets",
+        "4",
+        "--grad-accum",
+        "1",
+        "--val-every-steps",
+        "2",
+        "--epochs",
+        "1",
+        "--device",
+        "cpu",
+    ]
+    assert cli_main(ep_cli) == 0
+    assert len(val_calls) == 1
+    ep_hist = companion_history_path(ep_ckpt)
+    ep_before = (ep_ckpt.stat().st_mtime_ns, ep_ckpt.read_bytes(), ep_hist.stat().st_mtime_ns, ep_hist.read_bytes())
+    assert cli_main(ep_cli + ["--resume"]) == 0
+    assert len(val_calls) == 1
+    assert (ep_ckpt.stat().st_mtime_ns, ep_ckpt.read_bytes(), ep_hist.stat().st_mtime_ns, ep_hist.read_bytes()) == ep_before
+
+
+
 
 
 

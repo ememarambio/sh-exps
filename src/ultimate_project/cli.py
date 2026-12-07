@@ -368,12 +368,23 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument("--num-registers", type=int, help="Number of per-frame register tokens (default: 4).")
     pretrain.add_argument("--frame-chunk", type=int, help="Frame chunk size for local encoder blocks.")
     pretrain.add_argument("--epochs", type=int, default=1, help="Total number of complete passes (default: 1).")
-    pretrain.add_argument("--lr", type=float, default=2e-4, help="Peak learning rate for Muon and AdamW (default: 2e-4).")
+    pretrain.add_argument(
+        "--sobol-summary",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional psfr_sobol_summary.csv path loading top-1 non-diverged (lr, beta1, weight_decay) unless overridden on CLI.",
+    )
+    pretrain.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="Peak learning rate for Muon and AdamW (default: 2e-4, or top-1 from --sobol-summary).",
+    )
     pretrain.add_argument(
         "--beta1",
         type=float,
-        default=0.9,
-        help="AdamW first-moment exponential decay rate in betas=(beta1, 0.95) (default: 0.9).",
+        default=None,
+        help="AdamW first-moment exponential decay rate in betas=(beta1, 0.95) (default: 0.9, or top-1 from --sobol-summary).",
     )
     pretrain.add_argument(
         "--muon-momentum",
@@ -384,8 +395,8 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     pretrain.add_argument(
         "--weight-decay",
         type=float,
-        default=0.05,
-        help="Decoupled weight decay for Muon and AdamW decay group (default: 0.05).",
+        default=None,
+        help="Decoupled weight decay for Muon and AdamW decay group (default: 0.05, or top-1 from --sobol-summary).",
     )
     pretrain.add_argument(
         "--clip-grad",
@@ -441,6 +452,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=250,
         help="Mid-epoch checkpoint save interval in optimizer updates; 0 saves only at epoch/horizon boundaries (default: 250).",
+    )
+    pretrain.add_argument(
+        "--val-every-steps",
+        type=int,
+        default=0,
+        help="Periodic held-out validation interval in optimizer updates; 0 validates only at epoch/horizon boundaries (default: 0).",
     )
     pretrain.add_argument(
         "--max-steps",
@@ -1256,18 +1273,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("val-windows-per-obs must be positive")
         if args.save_every_steps < 0:
             parser.error("save-every-steps must be nonnegative")
+        if args.val_every_steps < 0:
+            parser.error("val-every-steps must be nonnegative")
         if args.max_steps is not None and args.max_steps < 1:
             parser.error("max-steps must be positive")
-        if not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
+        args._explicit_lr = args.lr is not None
+        args._explicit_beta1 = args.beta1 is not None
+        args._explicit_weight_decay = args.weight_decay is not None
+        if args.sobol_summary is None:
+            if args.lr is None:
+                args.lr = 2e-4
+            if args.beta1 is None:
+                args.beta1 = 0.9
+            if args.weight_decay is None:
+                args.weight_decay = 0.05
+        if args.beta1 is not None and not (math.isfinite(args.beta1) and 0.0 < args.beta1 < 1.0):
             parser.error("beta1 must be in (0, 1)")
         if not (math.isfinite(args.muon_momentum) and 0.0 < args.muon_momentum < 1.0):
             parser.error("muon-momentum must be in (0, 1)")
-        if not (args.weight_decay >= 0.0 and args.clip_grad >= 0.0):
-            parser.error("weight-decay and clip-grad must be nonnegative")
+        if args.weight_decay is not None and not (math.isfinite(args.weight_decay) and args.weight_decay >= 0.0):
+            parser.error("weight-decay must be nonnegative")
+        if not (math.isfinite(args.clip_grad) and args.clip_grad >= 0.0):
+            parser.error("clip-grad must be nonnegative")
         try:
             validate_psfr_schedule(
                 args.schedule,
-                lr=args.lr,
+                lr=(args.lr if args.lr is not None else 2e-4),
                 warmup_fraction=args.warmup_fraction,
                 cooldown_fraction=args.cooldown_fraction,
                 min_lr_ratio=args.min_lr_ratio,
