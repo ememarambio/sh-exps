@@ -1558,7 +1558,10 @@ def test_attention_schedule_traces_depths_1_3_12_interleaved_and_omega() -> None
 
 
 def test_dev_notebook_cells_and_package_parity() -> None:
-    dev_source = (REPO_ROOT / "dev.py").read_text(encoding="utf-8")
+    dev_path = REPO_ROOT / "dev.py"
+    if not dev_path.is_file():
+        pytest.skip("local gitignored dev.py notebook not present")
+    dev_source = dev_path.read_text(encoding="utf-8")
     assert "spec_from_file_location" not in dev_source
     assert "class PSFReconstructionTransformer" not in dev_source
     assert "class TubeMaskPretrainer" not in dev_source

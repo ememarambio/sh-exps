@@ -1039,6 +1039,8 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
 
     repo_root = Path(__file__).resolve().parents[1]
     comp_root = repo_root / "paper_companion"
+    if not comp_root.is_dir():
+        pytest.skip("local gitignored paper_companion/ directory not present")
     assert (comp_root / "package.json").is_file()
     assert (comp_root / "vite.config.js").is_file()
     assert (comp_root / "index.html").is_file()

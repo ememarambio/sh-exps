@@ -1135,7 +1135,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
                 )
             if "--branch-from" in test_tokens:
                 b_idx = test_tokens.index("--branch-from") + 1
-                test_tokens[b_idx] = str(repo_root / "dev.py")
+                test_tokens[b_idx] = str(repo_root / "README.md")
             parse_args(test_tokens)
             checked_cmds += 1
     assert checked_cmds >= 38
@@ -1161,7 +1161,7 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
         line.strip()
         for line in (repo_root / ".gitignore").read_text(encoding="utf-8").splitlines()
     }
-    assert "slurm/" in gitignore_lines
+    assert {"dev.py", "presentation/", "paper_companion/", "slurm/"} <= gitignore_lines
     slurm_dir = repo_root / "slurm"
     if slurm_dir.is_dir():
         assert (slurm_dir / "logs").is_dir()

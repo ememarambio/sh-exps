@@ -28,7 +28,7 @@ test_results/
 *.probes/
 probe_bundle/
 paper_output/
-paper_companion/node_modules/
-paper_companion/dist/
-paper_companion/public/bundle/
+dev.py
+presentation/
+paper_companion/
 slurm/

@@ -1,5 +1,0 @@
-node_modules/
-dist/
-.slidev/
-psfr-transformer-seminar*.pdf
-data/*.npz
