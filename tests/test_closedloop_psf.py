@@ -6474,9 +6474,68 @@ def test_psfr_beta1_muon_momentum_lr_range_and_sobol_sweep_array_parity(
     assert len(pre_csv_rows) == 4
     for col in ("step", "lr", "train_loss", "smooth_train_loss", "spots_loss", "dm_loss", "muon_grad_norm", "adamw_grad_norm", "val_loss"):
         assert col in pre_csv_rows[0]
+    for row in pre_csv_rows:
+        assert math.isfinite(float(row["train_loss"]))
+        assert math.isfinite(float(row["smooth_train_loss"]))
+        assert math.isfinite(float(row["muon_grad_norm"])) and float(row["muon_grad_norm"]) > 0.0
+        assert math.isfinite(float(row["adamw_grad_norm"])) and float(row["adamw_grad_norm"]) > 0.0
     pre_sugg = json.loads((lrr_pre_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
     assert pre_sugg["objective"] == "pretrain"
     assert 0.0 < pre_sugg["lr_low"] <= pre_sugg["lr_high"]
+
+    # Live lr-range -> CPU --recompute-only -> psfr sobol-sweep (reading psfr_lr_suggestion.json directly) on every target device
+    assert cli_main(["psfr", "lr-range", "--recompute-only", "--outdir", str(lrr_pre_dir)]) == 0
+    pre_sugg_recomp = json.loads((lrr_pre_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
+    assert pre_sugg_recomp["objective"] == "pretrain"
+    assert pre_sugg_recomp["lr_low"] == pytest.approx(pre_sugg["lr_low"], rel=1e-12)
+    assert pre_sugg_recomp["lr_high"] == pytest.approx(pre_sugg["lr_high"], rel=1e-12)
+    assert pre_sugg_recomp["anchor_lr"] == pytest.approx(pre_sugg["anchor_lr"], rel=1e-12)
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "sobol-sweep",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "pretrain",
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--max-targets",
+                "4",
+                "--grad-accum",
+                "2",
+                "--qr-draws",
+                "2",
+                "--sweep-steps",
+                "2",
+                "--trial-index",
+                "0",
+                "--device",
+                device,
+                "--outdir",
+                str(lrr_pre_dir),
+            ]
+        )
+        == 0
+    )
+    dev_trial0 = json.loads((lrr_pre_dir / "trials" / "trial_0000.json").read_text(encoding="utf-8"))
+    assert dev_trial0["diverged"] is False
+    assert math.isfinite(float(dev_trial0["val_loss"]))
+    assert pre_sugg_recomp["lr_low"] <= float(dev_trial0["lr"]) <= pre_sugg_recomp["lr_high"]
+    dev_trace0 = list(csv.DictReader((lrr_pre_dir / "traces" / "trial_0000.csv").open(encoding="utf-8")))
+    assert len(dev_trace0) == 2
+    for row in dev_trace0:
+        assert math.isfinite(float(row["train_loss"]))
+        assert math.isfinite(float(row["muon_grad_norm"])) and float(row["muon_grad_norm"]) > 0.0
+        assert math.isfinite(float(row["adamw_grad_norm"])) and float(row["adamw_grad_norm"]) > 0.0
 
     lrr_sup_dir = tmp_path / f"lrr_sup_{device}"
     assert (
@@ -6521,6 +6580,11 @@ def test_psfr_beta1_muon_momentum_lr_range_and_sobol_sweep_array_parity(
     assert len(sup_csv_rows) == 4
     for col in ("step", "lr", "train_loss", "smooth_train_loss", "phase_loss", "shape_loss", "flux_loss", "muon_grad_norm", "adamw_grad_norm"):
         assert col in sup_csv_rows[0]
+    for row in sup_csv_rows:
+        assert math.isfinite(float(row["train_loss"]))
+        assert math.isfinite(float(row["smooth_train_loss"]))
+        assert math.isfinite(float(row["muon_grad_norm"])) and float(row["muon_grad_norm"]) > 0.0
+        assert math.isfinite(float(row["adamw_grad_norm"])) and float(row["adamw_grad_norm"]) > 0.0
     sup_sugg = json.loads((lrr_sup_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
     assert 0.0 < sup_sugg["lr_low"] <= sup_sugg["lr_high"]
 

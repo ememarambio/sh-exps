@@ -12,4 +12,4 @@
 
 ## 3. Cross-Device Integration Verification
 
-- [ ] 3.1 Run end-to-end `psfr lr-range` (live and `--recompute-only`) into `psfr sobol-sweep` across available target devices (`cpu` and `mps`/`cuda` where available), execute `openspec validate fix-psfr-lr-range-window --strict`, and run the full `pytest` suite to verify zero regressions.
+- [x] 3.1 Run end-to-end `psfr lr-range` (live and `--recompute-only`) into `psfr sobol-sweep` across available target devices (`cpu` and `mps`/`cuda` where available), execute `openspec validate fix-psfr-lr-range-window --strict`, and run the full `pytest` suite to verify zero regressions.
