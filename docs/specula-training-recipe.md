@@ -264,13 +264,19 @@ apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src --
   python -m ultimate_project psfr index "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/observations" \
   --output-dir "/cfca-work/${CFCA_USER:-$USER}/specula-psfr/manifests" --num-workers 8
 
-# Stage 1: Exponential LR-range finder (--objective pretrain, dim=256, heads=8, num_registers=16) suggesting [lr_low, lr_high]
+# Stage 1: Exponential LR-range finder (--objective pretrain, dim=256, heads=8, num_registers=16, default --lr-beta 0.90)
+# Estimates [lr_low, lr_high] from zero-phase log(lr) steepest descent to the 96%-drop valley knee
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
   python -m ultimate_project psfr lr-range manifests/train.csv --val-manifest manifests/val.csv \
   --objective pretrain --encoder-attention interleaved \
   --dim 256 --heads 8 --num-registers 16 --subaperture-pitch-m "$PITCH_M" --frame-chunk 100 \
   --val-windows-per-obs 2 --lr-min 1e-6 --lr-max 3e-2 --lr-test-steps 200 \
   --outdir sweeps/pretrain_interleaved --tb-logdir runs/tb/lr_range_pretrain_interleaved
+
+# Stage 1b (optional, zero-GPU CPU refresh): recompute float64 smooth_train_loss (--lr-beta 0.90) and
+# psfr_lr_suggestion.json from an existing psfr_lr_range.csv without a training manifest or GPU allocation
+apptainer exec --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
+  python -m ultimate_project psfr lr-range --recompute-only --outdir sweeps/pretrain_interleaved
 
 # Stage 2: Slurm-array 3D scrambled Sobol sweep (--trial-index 0..15) + summary aggregation
 apptainer exec --nv --bind /cfca-work --bind "$PWD:/src" --env PYTHONPATH=/src/src "$SIF" \
@@ -360,7 +366,7 @@ Pass `--tb-logdir <dir>` to `psfr pretrain`, `psfr train`, `psfr lr-range`, or `
 
 - **Lazy import & DDP rank-0 isolation:** When `--tb-logdir` is omitted, `tensorboard` is never imported. When `--tb-logdir` is passed, all DDP ranks validate `tensorboard` availability at startup (failing fast with `ImportError` if missing inside `.sif`; if an immutable `.sif` image omits `tensorboard`, install it once onto Lustre via `apptainer exec --bind /cfca-work --env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local" "$SIF" pip install --user tensorboard` and pass `--env PYTHONUSERBASE="/cfca-work/${CFCA_USER:-$USER}/.local"` without rebuilding `.sif`) while only rank 0 creates directories and opens event files. Parameter and gradient histograms are intentionally omitted (`LayerScale` RMS is logged as lightweight `model/layerscale_rms*` scalars).
 - **Zero-extra-forward WSD probe figures & `SIGUSR1` continuity:** `psfr pretrain` and `psfr train` render headless `Agg` (`dpi=110`, `float32`) diagnostic figures (`probes/multimae_spots_and_dm` and `probes/phase_psf_mtf`) directly from the in-memory WSD probe dict with zero extra GPU forward passes (`--no-probes` streams scalars only). On `--resume` past step `0`, `SummaryWriter(..., purge_step=start_global_step)` discards uncommitted steps `>= start_global_step` after `SIGUSR1` preemption; on `--branch-from <stem>.stable.pt`, pass a new `--tb-logdir` so steps `>= start_global_step` fork cleanly without mutating parent event files.
-- **Sweep curves & Slurm-array `HParams`:** `psfr lr-range` logs `lr_range/*` step curves and suggested `[lr_low, lr_high]` bounds (`lr_range/suggested_lr_low`, `lr_range/suggested_lr_high`, `lr_range/anchor_lr`). `psfr sobol-sweep` isolates each trial `k` into `<tb_logdir>/trial_{k:04d}/` (collision-free across concurrent Slurm `--array` tasks) and records finite-sanitized `HParams` (`lr`, `beta1`, `weight_decay`, `objective` -> `hparam/best_val_loss`, `hparam/final_train_loss`, `hparam/diverged`, `run_name="."`), while `--aggregate-only` leaves trial event files untouched.
+- **Sweep curves & Slurm-array `HParams`:** `psfr lr-range` (default `--lr-beta 0.90`, bracketing `[lr_low, lr_high]` via `float64` zero-phase `log(lr)` Gaussian smoothing from steepest descent to the `96%`-drop valley knee) logs `lr_range/*` step curves and suggested `[lr_low, lr_high]` bounds (`lr_range/suggested_lr_low`, `lr_range/suggested_lr_high`, `lr_range/anchor_lr`); CPU `--recompute-only --outdir <dir>` refreshes `smooth_train_loss` and `psfr_lr_suggestion.json` in place without touching TensorBoard files unless `--tb-logdir` is explicitly passed. `psfr sobol-sweep` isolates each trial `k` into `<tb_logdir>/trial_{k:04d}/` (collision-free across concurrent Slurm `--array` tasks) and records finite-sanitized `HParams` (`lr`, `beta1`, `weight_decay`, `objective` -> `hparam/best_val_loss`, `hparam/final_train_loss`, `hparam/diverged`, `run_name="."`), while `--aggregate-only` leaves trial event files untouched.
 - **CfCA `g00` login-node etiquette & localhost SSH tunnel (`ensurepip`-free bootstrap):** Because `g00.cfca.nao.ac.jp` lacks `squashfuse` (cannot execute Apptainer `.sif` images), omits Ubuntu's `python3-venv`/`ensurepip` package (causing bare `python3 -m venv` to fail), and is shared by all cluster users, bootstrap `tensorboard` strictly in user space under `/cfca-work/${CFCA_USER:-$USER}/.venvs/tb` with `PIP_CACHE_DIR` and `UV_CACHE_DIR` under `/cfca-work/${CFCA_USER:-$USER}/.cache` using standalone `uv` (or `python3 -m venv --without-pip` + `get-pip.py`), bind strictly to loopback `--host 127.0.0.1` on an unallocated high port (`16006`, checking availability via Python `socket` first), cap CPU/RAM and Lustre metadata load (`OMP_NUM_THREADS=1`, `--reload_interval 30`, `--samples_per_plugin "images=8,scalars=1000"`, `--load_fast=false`), and run in the foreground under `ssh -t` + `timeout 2h` (never persistent `nohup`/`tmux` daemons) so `Ctrl+C`, VPN disconnect (`SIGHUP`), or idle timeout cleanly reaps the server:
 
 ```sh

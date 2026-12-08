@@ -51,6 +51,20 @@ def _add_runtime_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--no-tqdm", action="store_true", help="Disable tqdm progress bars.")
 
 
+class _TrackExplicitAction(argparse.Action):
+    """Store an option value while marking ``_<dest>_explicit = True`` when supplied on the CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def _add_train_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
@@ -838,10 +852,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     mode.add_argument("--mps-bf16", action="store_true", help="Profile on Apple MPS using bfloat16 autocast.")
 
     def _add_psfr_sweep_common_args(sp: argparse.ArgumentParser) -> None:
+        sp.set_defaults(_objective_explicit=False)
         sp.add_argument(
             "--objective",
             choices=("supervised", "pretrain"),
             default="supervised",
+            action=_TrackExplicitAction,
             help="Closed-loop sweep objective: supervised (default) or pretrain.",
         )
         sp.add_argument(
@@ -970,18 +986,29 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "lr-range",
         help="Run closed-loop exponential LR-range finder for supervised or MultiMAE pretrain objectives.",
     )
-    psfr_lr_range.add_argument("manifest", type=Path, help="CSV manifest listing training SPECULA exposures.")
+    psfr_lr_range.add_argument(
+        "manifest",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="CSV manifest listing training SPECULA exposures (required unless --recompute-only is set).",
+    )
     psfr_lr_range.add_argument(
         "--val-manifest",
         type=Path,
         default=None,
         help="Optional held-out CSV manifest for periodic validation during LR-range sweep.",
     )
+    psfr_lr_range.add_argument(
+        "--recompute-only",
+        action="store_true",
+        help="Recompute smooth_train_loss and psfr_lr_suggestion.json on CPU from <outdir>/<lr_log_csv> without training.",
+    )
     _add_psfr_sweep_common_args(psfr_lr_range)
     psfr_lr_range.add_argument("--lr-min", type=float, default=1e-6, help="Minimum sweep LR (default: 1e-6).")
     psfr_lr_range.add_argument("--lr-max", type=float, default=3e-2, help="Maximum sweep LR (default: 3e-2).")
     psfr_lr_range.add_argument("--lr-test-steps", type=int, default=200, help="Number of LR-range updates (default: 200).")
-    psfr_lr_range.add_argument("--lr-beta", type=float, default=0.98, help="EMA smoothing factor (default: 0.98).")
+    psfr_lr_range.add_argument("--lr-beta", type=float, default=0.90, help="EMA smoothing factor (default: 0.90).")
     psfr_lr_range.add_argument("--diverge-factor", type=float, default=4.0, help="Early-stop divergence factor (default: 4.0).")
     psfr_lr_range.add_argument("--val-every", type=int, default=0, help="Validate every N steps when > 0 (default: 0).")
     psfr_lr_range.add_argument("--weight-decay", type=float, default=0.05, help="Decoupled weight decay (default: 0.05).")
@@ -1537,9 +1564,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--max-video-frames must be positive")
     elif args.command == "psfr" and args.psfr_command in ("lr-range", "sobol-sweep"):
         is_agg = args.psfr_command == "sobol-sweep" and bool(args.aggregate_only)
+        is_recompute = args.psfr_command == "lr-range" and bool(args.recompute_only)
         if is_agg and args.trial_index is not None:
             parser.error("--aggregate-only and --trial-index are mutually exclusive")
-        if not is_agg:
+        if is_recompute:
+            if args.manifest is not None:
+                parser.error("psfr lr-range --recompute-only cannot be combined with a training manifest")
+            if not (math.isfinite(args.lr_beta) and 0.0 < args.lr_beta < 1.0):
+                parser.error("--lr-beta must be in (0, 1)")
+        elif not is_agg:
             if args.manifest is None:
                 parser.error(f"psfr {args.psfr_command} requires a training manifest CSV")
             if args.psfr_command == "sobol-sweep" and args.val_manifest is None:

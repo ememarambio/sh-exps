@@ -10030,14 +10030,182 @@ def test_suggest_psfr_lr_window_analytical_sigmoid_invariances_and_guards() -> N
     assert sugg_short["anchor_lr"] == pytest.approx(math.sqrt(2.5e-4 * 1e-3), rel=1e-6)
 
 
+def test_psfr_lr_range_recompute_only_cli_roundtrip_and_guards(tmp_path: Path) -> None:
+    """Verify manifest-free CPU --recompute-only CSV/JSON refresh, column/metadata preservation, TB isolation, and guards."""
+    import csv
+    import hashlib
+    import json
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.training.psfr_sweep import run_psfr_lr_range
+    from ultimate_project.training.schedules import exp_lr
 
+    lr_min = 1e-6
+    lr_max = 3e-2
+    n_steps = 200
+    lr_0 = 6e-4
+    fieldnames = [
+        "step",
+        "lr",
+        "train_loss",
+        "smooth_train_loss",
+        "spots_loss",
+        "dm_loss",
+        "muon_grad_norm",
+        "adamw_grad_norm",
+        "val_loss",
+    ]
 
+    orig_rows: list[dict[str, str]] = []
+    expected_smooth_090: list[float] = []
+    ema_098 = 0.0
+    ema_090 = 0.0
+    for step_idx in range(n_steps):
+        lr_val = exp_lr(step_idx, n_steps, lr_min, lr_max)
+        sig = 1.0 / (1.0 + (lr_val / lr_0) ** 3.5)
+        spots = 1.30 + 2.24 * sig
+        dm = 1.00 + 0.10 * sig
+        raw_loss = spots + dm
+        ema_098 = 0.98 * ema_098 + 0.02 * raw_loss
+        smooth_098 = ema_098 / (1.0 - 0.98 ** (step_idx + 1))
+        ema_090 = 0.90 * ema_090 + 0.10 * raw_loss
+        expected_smooth_090.append(ema_090 / (1.0 - 0.90 ** (step_idx + 1)))
+        orig_rows.append(
+            {
+                "step": str(step_idx),
+                "lr": repr(lr_val),
+                "train_loss": repr(raw_loss),
+                "smooth_train_loss": repr(smooth_098),
+                "spots_loss": repr(spots),
+                "dm_loss": repr(dm),
+                "muon_grad_norm": f"{0.42 + 0.001 * step_idx:.6f}",
+                "adamw_grad_norm": f"{1.15 + 0.002 * step_idx:.6f}",
+                "val_loss": "",
+            }
+        )
 
+    outdir = tmp_path / "lrr_recompute"
+    outdir.mkdir()
+    csv_path = outdir / "psfr_lr_range.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(orig_rows)
 
+    stale_json = {
+        "objective": "pretrain",
+        "anchor_lr": 0.03,
+        "lr_low": 0.0075,
+        "lr_high": 0.03,
+        "test_lrs": [0.0075, 0.015, 0.03],
+        "num_steps_completed": n_steps,
+        "diverged": False,
+    }
+    json_path = outdir / "psfr_lr_suggestion.json"
+    json_path.write_text(json.dumps(stale_json, indent=2) + "\n", encoding="utf-8")
 
+    # Pre-existing TB directory must remain untouched when --tb-logdir is omitted.
+    existing_tb = outdir / "tb_existing"
+    existing_tb.mkdir()
+    sentinel_tb = existing_tb / "events.out.tfevents.sentinel"
+    sentinel_tb.write_bytes(b"existing-tb-bytes")
+    tb_before = (sentinel_tb.stat().st_mtime_ns, hashlib.sha256(sentinel_tb.read_bytes()).hexdigest())
 
+    # 1. Manifest-free CLI --recompute-only (no --objective, default --lr-beta 0.90)
+    assert cli_main(["psfr", "lr-range", "--recompute-only", "--outdir", str(outdir)]) == 0
+    assert (sentinel_tb.stat().st_mtime_ns, hashlib.sha256(sentinel_tb.read_bytes()).hexdigest()) == tb_before
+    assert list(existing_tb.iterdir()) == [sentinel_tb]
 
+    with csv_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        assert list(reader.fieldnames or []) == fieldnames
+        refreshed_rows = list(reader)
+    assert len(refreshed_rows) == n_steps
+    for i, (orig, new_row) in enumerate(zip(orig_rows, refreshed_rows, strict=True)):
+        assert float(new_row["smooth_train_loss"]) == pytest.approx(expected_smooth_090[i], rel=0.0, abs=1e-7)
+        for col in fieldnames:
+            if col != "smooth_train_loss":
+                assert new_row[col] == orig[col]
 
+    refreshed_sugg = json.loads(json_path.read_text(encoding="utf-8"))
+    assert refreshed_sugg["objective"] == "pretrain"
+    assert refreshed_sugg["diverged"] is False
+    assert refreshed_sugg["num_steps_completed"] == n_steps
+    assert refreshed_sugg["lr_low"] <= lr_0 <= refreshed_sugg["lr_high"] <= 1e-2
+    assert refreshed_sugg["lr_high"] < lr_max
+    assert refreshed_sugg["anchor_lr"] == pytest.approx(
+        math.sqrt(refreshed_sugg["lr_low"] * refreshed_sugg["lr_high"]), rel=1e-6
+    )
 
+    # 2. Header-based "pretrain" inference without prior JSON + explicit --tb-logdir summary logging
+    no_json_dir = tmp_path / "lrr_no_json"
+    no_json_dir.mkdir()
+    (no_json_dir / "psfr_lr_range.csv").write_bytes(csv_path.read_bytes())
+    tb_recomp = tmp_path / "tb_recomp"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                "--recompute-only",
+                "--outdir",
+                str(no_json_dir),
+                "--tb-logdir",
+                str(tb_recomp),
+            ]
+        )
+        == 0
+    )
+    inferred_sugg = json.loads((no_json_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
+    assert inferred_sugg["objective"] == "pretrain"
+    assert inferred_sugg["diverged"] is False
+    assert inferred_sugg["lr_low"] == pytest.approx(refreshed_sugg["lr_low"], rel=1e-12)
+    assert inferred_sugg["lr_high"] == pytest.approx(refreshed_sugg["lr_high"], rel=1e-12)
 
+    ea = EventAccumulator(str(tb_recomp), size_guidance={"scalars": 0, "tensors": 0})
+    ea.Reload()
+    scalar_tags = set(ea.Tags().get("scalars", []))
+    for req_tag in (
+        "lr_range/suggested_lr_low",
+        "lr_range/suggested_lr_high",
+        "lr_range/anchor_lr",
+        "lr_range/diverged",
+    ):
+        assert req_tag in scalar_tags
+    assert ea.Scalars("lr_range/suggested_lr_low")[-1].value == pytest.approx(inferred_sugg["lr_low"], rel=1e-6)
+    assert ea.Scalars("lr_range/suggested_lr_high")[-1].value == pytest.approx(inferred_sugg["lr_high"], rel=1e-6)
+    assert "lr_range/suggestion/text_summary" in set(ea.Tags().get("tensors", []))
+
+    # Explicit --objective override supersedes existing JSON / header inference
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "lr-range",
+                "--recompute-only",
+                "--objective",
+                "supervised",
+                "--outdir",
+                str(no_json_dir),
+            ]
+        )
+        == 0
+    )
+    override_sugg = json.loads((no_json_dir / "psfr_lr_suggestion.json").read_text(encoding="utf-8"))
+    assert override_sugg["objective"] == "supervised"
+
+    # 3. Direct runner ValueError guards: missing CSV, manifest + recompute_only conflict, missing required columns
+    with pytest.raises(ValueError, match="Could not find LR-range CSV"):
+        run_psfr_lr_range(types.SimpleNamespace(recompute_only=True, outdir=tmp_path / "does_not_exist"))
+
+    with pytest.raises(ValueError, match="cannot be combined with a training manifest"):
+        run_psfr_lr_range(
+            types.SimpleNamespace(recompute_only=True, manifest=tmp_path / "train.csv", outdir=outdir)
+        )
+
+    bad_csv_dir = tmp_path / "bad_csv"
+    bad_csv_dir.mkdir()
+    (bad_csv_dir / "psfr_lr_range.csv").write_text("step,lr\n0,1e-5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required columns"):
+        run_psfr_lr_range(types.SimpleNamespace(recompute_only=True, outdir=bad_csv_dir))
 

@@ -927,8 +927,176 @@ def _evaluate_sweep_validation(
     return float(v_ref)
 
 
+def _recompute_psfr_lr_range_csv(
+    args: Any,
+    *,
+    beta: float,
+    tb_logdir: Any,
+) -> dict[str, Any]:
+    if getattr(args, "manifest", None) is not None:
+        raise ValueError("psfr lr-range --recompute-only cannot be combined with a training manifest")
+
+    outdir = Path(getattr(args, "outdir", "psfr_sweep"))
+    csv_name = str(getattr(args, "lr_log_csv", "psfr_lr_range.csv"))
+    json_name = str(getattr(args, "lr_suggestion_json", "psfr_lr_suggestion.json"))
+    csv_path = outdir / csv_name
+    json_path = outdir / json_name
+    if not csv_path.is_file():
+        raise ValueError(f"Could not find LR-range CSV at {csv_path}")
+
+    with csv_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        fieldnames = list(reader.fieldnames or [])
+        raw_rows = list(reader)
+
+    required_cols = {"step", "lr", "train_loss", "smooth_train_loss"}
+    missing_cols = sorted(required_cols - set(fieldnames))
+    if missing_cols:
+        raise ValueError(f"LR-range CSV {csv_path} is missing required columns: {missing_cols}")
+
+    existing_json: dict[str, Any] | None = None
+    if json_path.is_file():
+        try:
+            loaded_json = json.loads(json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_json, dict):
+                existing_json = loaded_json
+        except (OSError, ValueError):
+            existing_json = None
+
+    if hasattr(args, "_objective_explicit"):
+        objective_explicit = bool(getattr(args, "_objective_explicit"))
+    else:
+        objective_explicit = hasattr(args, "objective") and getattr(args, "objective") is not None
+
+    if objective_explicit:
+        resolved_objective = str(getattr(args, "objective")).strip().lower()
+        if resolved_objective not in PSFR_SWEEP_OBJECTIVES:
+            raise ValueError(
+                f"Unsupported objective {resolved_objective!r}; expected one of {PSFR_SWEEP_OBJECTIVES}"
+            )
+    elif (
+        existing_json is not None
+        and isinstance(existing_json.get("objective"), str)
+        and existing_json["objective"].strip().lower() in PSFR_SWEEP_OBJECTIVES
+    ):
+        resolved_objective = existing_json["objective"].strip().lower()
+    elif "spots_loss" in fieldnames or "dm_loss" in fieldnames:
+        resolved_objective = "pretrain"
+    else:
+        resolved_objective = "supervised"
+
+    avg_loss = 0.0
+    finite_count = 0
+    valid_count = 0
+    first_valid_lr: float | None = None
+    updated_rows: list[dict[str, Any]] = []
+    for row in raw_rows:
+        out_row: dict[str, Any] = {col: row.get(col, "") for col in fieldnames}
+        lr_val = _parse_optional_finite_float(out_row.get("lr"))
+        raw_loss = _parse_optional_finite_float(out_row.get("train_loss"))
+        if raw_loss is not None:
+            finite_count += 1
+            avg_loss = beta * avg_loss + (1.0 - beta) * raw_loss
+            smooth = avg_loss / (1.0 - beta**finite_count)
+            out_row["smooth_train_loss"] = float(smooth)
+            if lr_val is not None and lr_val > 0.0:
+                valid_count += 1
+                if first_valid_lr is None:
+                    first_valid_lr = lr_val
+        elif lr_val is not None and lr_val > 0.0:
+            if _parse_optional_finite_float(out_row.get("smooth_train_loss")) is not None:
+                valid_count += 1
+                if first_valid_lr is None:
+                    first_valid_lr = lr_val
+        updated_rows.append(out_row)
+
+    if existing_json is not None and isinstance(existing_json.get("diverged"), bool):
+        resolved_diverged = bool(existing_json["diverged"])
+    else:
+        resolved_diverged = valid_count == 0
+
+    raw_lr_min = float(getattr(args, "lr_min", 1e-6))
+    if not (math.isfinite(raw_lr_min) and raw_lr_min > 0.0):
+        raise ValueError("Expected finite lr-min > 0")
+    lr_min_fb = first_valid_lr if first_valid_lr is not None else raw_lr_min
+
+    suggestion = _suggest_psfr_lr_window(
+        updated_rows,
+        lr_min=lr_min_fb,
+        objective=resolved_objective,
+        diverged=resolved_diverged,
+    )
+    _atomic_write_csv(updated_rows, fieldnames, csv_path)
+    _atomic_write_json(suggestion, json_path)
+
+    if tb_logdir is not None:
+        tb_writer = create_psfr_summary_writer(tb_logdir, is_rank_zero=True)
+        if tb_writer is not None:
+            try:
+                summary_step = 0
+                if updated_rows:
+                    parsed_step = _parse_optional_finite_float(updated_rows[-1].get("step"))
+                    if parsed_step is not None:
+                        summary_step = int(parsed_step)
+                tb_writer.add_scalar(
+                    "lr_range/suggested_lr_low",
+                    float(suggestion["lr_low"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/suggested_lr_high",
+                    float(suggestion["lr_high"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/anchor_lr",
+                    float(suggestion["anchor_lr"]),
+                    global_step=summary_step,
+                )
+                tb_writer.add_scalar(
+                    "lr_range/diverged",
+                    float(1.0 if suggestion.get("diverged", False) else 0.0),
+                    global_step=summary_step,
+                )
+                tb_writer.add_text(
+                    "lr_range/suggestion",
+                    json.dumps(suggestion, sort_keys=True),
+                    global_step=summary_step,
+                )
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
+
+    print(
+        f"Recomputed PSFR LR-range CSV at {csv_path} and suggestion JSON at {json_path} "
+        f"(lr_low={suggestion['lr_low']:.3e}, lr_high={suggestion['lr_high']:.3e})",
+        flush=True,
+    )
+    return {
+        "objective": resolved_objective,
+        "csv_path": str(csv_path),
+        "suggestion_path": str(json_path),
+        "records": updated_rows,
+        "suggestion": suggestion,
+    }
+
+
 def run_psfr_lr_range(args: Any) -> dict[str, Any]:
-    """Run an exponential LR-range sweep for closed-loop PSFR ``supervised`` or ``pretrain`` objectives."""
+    """Run an exponential LR-range sweep (or CPU ``--recompute-only`` CSV refresh) for closed-loop PSFR."""
+    raw_beta = getattr(args, "lr_beta", 0.90)
+    beta = float(raw_beta)
+    if isinstance(raw_beta, bool) or not math.isfinite(beta) or not (0.0 < beta < 1.0):
+        raise ValueError("lr-beta must be in (0, 1)")
+
+    tb_logdir = getattr(args, "tb_logdir", None)
+    if tb_logdir is not None:
+        if not str(os.fspath(tb_logdir)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        ensure_tensorboard_available()
+
+    if bool(getattr(args, "recompute_only", False)):
+        return _recompute_psfr_lr_range_csv(args, beta=beta, tb_logdir=tb_logdir)
+
     objective = str(getattr(args, "objective", "supervised")).strip().lower()
     if objective not in PSFR_SWEEP_OBJECTIVES:
         raise ValueError(f"Unsupported objective {objective!r}; expected one of {PSFR_SWEEP_OBJECTIVES}")
@@ -936,7 +1104,6 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
     lr_min = float(getattr(args, "lr_min", 1e-6))
     lr_max = float(getattr(args, "lr_max", 3e-2))
     lr_test_steps = int(getattr(args, "lr_test_steps", 200))
-    beta = float(getattr(args, "lr_beta", 0.90))
     diverge_factor = float(getattr(args, "diverge_factor", 4.0))
     val_every = int(getattr(args, "val_every", 0))
     weight_decay = float(getattr(args, "weight_decay", 0.05))
@@ -950,8 +1117,6 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
         raise ValueError("Expected finite 0 < lr-min <= lr-max")
     if isinstance(getattr(args, "lr_test_steps", 200), bool) or lr_test_steps < 1:
         raise ValueError("lr-test-steps must be positive")
-    if not (0.0 < beta < 1.0):
-        raise ValueError("lr-beta must be in (0, 1)")
     if not math.isfinite(diverge_factor) or diverge_factor <= 1.0:
         raise ValueError("diverge-factor must be > 1.0")
     if val_every < 0:
@@ -962,11 +1127,6 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
         raise ValueError("clip-grad must be nonnegative")
     if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
         raise ValueError("grad-accum must be positive")
-    tb_logdir = getattr(args, "tb_logdir", None)
-    if tb_logdir is not None:
-        if not str(os.fspath(tb_logdir)).strip():
-            raise ValueError("tb-logdir must be a non-empty path")
-        ensure_tensorboard_available()
 
     ctx = _prepare_closedloop_context(args, objective, require_val=False)
     outdir = Path(getattr(args, "outdir", "psfr_sweep"))

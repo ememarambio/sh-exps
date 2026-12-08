@@ -7,8 +7,8 @@
 
 ## 2. Manifest-Free CLI `--recompute-only` Refresh and Runbook Documentation
 
-- [ ] 2.1 Update `psfr lr-range` CLI arguments in `src/ultimate_project/cli.py` (optional positional `manifest` required unless `--recompute-only` is set, `--recompute-only` flag, `--lr-beta` default `0.90`) and implement CPU CSV-to-JSON recomputation in `run_psfr_lr_range` (recomputing `float64` `smooth_train_loss` while preserving all per-term loss and `Muon`/`AdamW` gradient-norm CSV columns plus existing or header-inferred `objective` and `diverged` metadata, and logging optional `--tb-logdir` summary scalars only when explicitly requested); verify CLI validation and `--recompute-only` round-trip tests pass in `tests/test_cli.py` and `tests/test_closedloop_psf.py`.
-- [ ] 2.2 Document the `--lr-beta 0.90` default and login-node `psfr lr-range --recompute-only` CSV/JSON refresh workflow in `docs/specula-training-recipe.md` and `slurm/README.md` (keeping `slurm/03_sobol_sweep.slurm` untouched); verify Slurm runbook/script contract tests in `tests/test_cli.py` pass via `pytest`.
+- [x] 2.1 Update `psfr lr-range` CLI arguments in `src/ultimate_project/cli.py` (optional positional `manifest` required unless `--recompute-only` is set, `--recompute-only` flag, `--lr-beta` default `0.90`) and implement CPU CSV-to-JSON recomputation in `run_psfr_lr_range` (recomputing `float64` `smooth_train_loss` while preserving all per-term loss and `Muon`/`AdamW` gradient-norm CSV columns plus existing or header-inferred `objective` and `diverged` metadata, and logging optional `--tb-logdir` summary scalars only when explicitly requested); verify CLI validation and `--recompute-only` round-trip tests pass in `tests/test_cli.py` and `tests/test_closedloop_psf.py`.
+- [x] 2.2 Document the `--lr-beta 0.90` default and login-node `psfr lr-range --recompute-only` CSV/JSON refresh workflow in `docs/specula-training-recipe.md` and `slurm/README.md` (keeping `slurm/03_sobol_sweep.slurm` untouched); verify Slurm runbook/script contract tests in `tests/test_cli.py` pass via `pytest`.
 
 ## 3. Cross-Device Integration Verification
 

@@ -464,8 +464,24 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     )
     assert ns_psfr_lrr.psfr_command == "lr-range"
     assert ns_psfr_lrr.objective == "pretrain"
+    assert ns_psfr_lrr._objective_explicit is True
+    assert ns_psfr_lrr.recompute_only is False
+    assert ns_psfr_lrr.lr_beta == pytest.approx(0.90)
     assert ns_psfr_lrr.lr_test_steps == 20
     assert ns_psfr_lrr.tb_logdir is None
+    ns_psfr_lrr_default = parse_args(["psfr", "lr-range", str(manifest)])
+    assert ns_psfr_lrr_default.objective == "supervised"
+    assert ns_psfr_lrr_default._objective_explicit is False
+    assert ns_psfr_lrr_default.lr_beta == pytest.approx(0.90)
+    ns_psfr_lrr_recomp = parse_args(["psfr", "lr-range", "--recompute-only", "--outdir", str(tmp_path / "lrr_out")])
+    assert ns_psfr_lrr_recomp.recompute_only is True
+    assert ns_psfr_lrr_recomp.manifest is None
+    assert ns_psfr_lrr_recomp._objective_explicit is False
+    assert ns_psfr_lrr_recomp.lr_beta == pytest.approx(0.90)
+    ns_single_lrr = parse_args(
+        ["lr-range", "--model", "vit", "--shards", "a.tar", "--stats-path", "s.txt", "--n-subaps", "8"]
+    )
+    assert ns_single_lrr.lr_beta == pytest.approx(0.98)
     ns_psfr_lrr_tb = parse_args(
         [
             "psfr",
@@ -516,6 +532,10 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_agg.manifest is None
 
     for bad_sweep_argv in (
+        ["psfr", "lr-range"],  # missing manifest without --recompute-only
+        ["psfr", "lr-range", str(manifest), "--recompute-only"],  # manifest + --recompute-only conflict
+        ["psfr", "lr-range", "--recompute-only", "--lr-beta", "1.0"],  # invalid --lr-beta under --recompute-only
+        ["psfr", "lr-range", "--recompute-only", "--lr-beta", "0.0"],  # invalid --lr-beta under --recompute-only
         ["psfr", "sobol-sweep", str(manifest)],  # missing --val-manifest without --aggregate-only
         ["psfr", "sobol-sweep", "--aggregate-only", "--trial-index", "0"],  # mutually exclusive
         ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--qr-draws", "4", "--trial-index", "4"],
