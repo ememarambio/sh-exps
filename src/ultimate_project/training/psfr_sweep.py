@@ -76,7 +76,6 @@ from ultimate_project.training.schedules import (
     load_lr_test_records,
     psfr_schedule_lr,
     sobol_sample_adamw,
-    suggest_lr_window,
     validate_psfr_schedule,
 )
 
@@ -137,6 +136,21 @@ def _reduce_scalar_mean(val: float, device: torch.device, distributed: bool, wor
     return float(t.item() / float(world_size))
 
 
+def _parse_optional_finite_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped.lower() in ("none", "nan"):
+            return None
+        value = stripped
+    try:
+        vf = float(value)
+    except (TypeError, ValueError):
+        return None
+    return vf if math.isfinite(vf) else None
+
+
 def _suggest_psfr_lr_window(
     records: list[dict[str, Any]],
     *,
@@ -144,7 +158,18 @@ def _suggest_psfr_lr_window(
     objective: str,
     diverged: bool,
 ) -> dict[str, Any]:
-    valid = [r for r in records if math.isfinite(float(r["smooth_train_loss"]))]
+    valid: list[tuple[dict[str, Any], float, float]] = []
+    for rec in records:
+        lr_val = _parse_optional_finite_float(rec.get("lr"))
+        if lr_val is None or lr_val <= 0.0:
+            continue
+        loss_val = _parse_optional_finite_float(rec.get("train_loss"))
+        if loss_val is None:
+            loss_val = _parse_optional_finite_float(rec.get("smooth_train_loss"))
+        if loss_val is None:
+            continue
+        valid.append((rec, lr_val, loss_val))
+
     if not valid:
         low_fb = float(lr_min) / 4.0
         high_fb = float(lr_min)
@@ -159,33 +184,76 @@ def _suggest_psfr_lr_window(
             "diverged_immediately": True,
         }
 
-    base = suggest_lr_window(valid)
-    if base is not None:
-        anchor_lr = float(base["anchor_lr"])
-        test_lrs = [float(x) for x in base["test_lrs"]]
-    else:
-        with_val = [r for r in valid if r.get("val_loss") is not None and math.isfinite(float(r["val_loss"]))]
-        anchor = (
-            min(with_val, key=lambda r: float(r["val_loss"]))
-            if with_val
-            else min(valid, key=lambda r: float(r["smooth_train_loss"]))
-        )
-        anchor_lr = float(anchor["lr"])
-        low = anchor_lr / 4.0
-        high_cand = min(anchor_lr * 2.0, max(float(valid[-1]["lr"]), anchor_lr / 2.0))
-        test_lrs = sorted({low, anchor_lr / 2.0, anchor_lr, high_cand})
+    m_steps = len(valid)
+    lrs = np.asarray([item[1] for item in valid], dtype=np.float64)
+    y = np.asarray([item[2] for item in valid], dtype=np.float64)
+    x = np.log(lrs)
 
-    lr_low = float(min(test_lrs))
-    lr_high = float(max(test_lrs))
-    if lr_high < lr_low:
-        lr_high = lr_low
+    diffs = np.diff(x)
+    pos_diffs = diffs[diffs > 0.0]
+    dx_med = float(np.median(pos_diffs)) if pos_diffs.size > 0 else 0.12 * math.log(10.0)
+    sigma_x = max(0.12 * math.log(10.0), 1.25 * dx_med)
+
+    scaled_diff = (x[:, None] - x[None, :]) / sigma_x
+    weights = np.exp(-0.5 * (scaled_diff * scaled_diff))
+    y_hat = (weights @ y) / np.sum(weights, axis=1)
+
+    i_min = int(np.argmin(y_hat))
+    y_min = float(y_hat[i_min])
+    eta_min = float(lrs[i_min])
+
+    with_val: list[tuple[float, float]] = []
+    for rec, lr_val, _ in valid:
+        val_v = _parse_optional_finite_float(rec.get("val_loss"))
+        if val_v is not None:
+            with_val.append((lr_val, val_v))
+    if with_val:
+        eta_val_min = float(min(with_val, key=lambda pair: pair[1])[0])
+        eta_ceil = min(eta_min, eta_val_min)
+    else:
+        eta_ceil = eta_min
+
+    y_init = float(np.mean(y_hat[: max(1, m_steps // 10)]))
+    drop = y_init - y_min
+    if m_steps < 10 or i_min < 2 or drop <= 1e-12 * max(1.0, abs(y_init)):
+        lr_high = eta_ceil
+        lr_low = eta_ceil / 4.0
+        anchor_lr = math.sqrt(lr_low * lr_high)
+    else:
+        half_span = max(1, int(round(sigma_x / dx_med)))
+        slopes = np.empty(i_min + 1, dtype=np.float64)
+        for i in range(i_min + 1):
+            lo = max(0, i - half_span)
+            hi = min(i_min, i + half_span)
+            slopes[i] = -(y_hat[hi] - y_hat[lo]) / max(float(x[hi] - x[lo]), 1e-15)
+        i_steep = int(np.argmax(slopes))
+        eta_steep = float(lrs[i_steep])
+
+        y_thresh = y_min + 0.04 * drop
+        i_knee = i_min
+        for i in range(i_steep, i_min + 1):
+            if float(y_hat[i]) <= y_thresh:
+                i_knee = i
+                break
+        eta_knee = float(lrs[i_knee])
+
+        lr_low = max(float(lrs[0]), eta_steep / math.sqrt(2.0))
+        lr_high = min(eta_ceil, max(eta_knee, min(eta_min, lr_low * 4.0)))
+        if lr_high < lr_low:
+            lr_high = eta_ceil
+            lr_low = max(float(lrs[0]) / 4.0, eta_ceil / 4.0)
+            if lr_low > lr_high:
+                lr_low = eta_ceil / 4.0
+        anchor_lr = math.sqrt(lr_low * lr_high)
+
+    test_lrs = sorted({float(v) for v in np.geomspace(lr_low, lr_high, 4)})
     return {
         "objective": objective,
-        "anchor_lr": anchor_lr,
-        "lr_low": lr_low,
-        "lr_high": lr_high,
+        "anchor_lr": float(anchor_lr),
+        "lr_low": float(lr_low),
+        "lr_high": float(lr_high),
         "test_lrs": test_lrs,
-        "num_steps_completed": len(valid),
+        "num_steps_completed": m_steps,
         "diverged": bool(diverged),
     }
 
@@ -868,7 +936,7 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
     lr_min = float(getattr(args, "lr_min", 1e-6))
     lr_max = float(getattr(args, "lr_max", 3e-2))
     lr_test_steps = int(getattr(args, "lr_test_steps", 200))
-    beta = float(getattr(args, "lr_beta", 0.98))
+    beta = float(getattr(args, "lr_beta", 0.90))
     diverge_factor = float(getattr(args, "diverge_factor", 4.0))
     val_every = int(getattr(args, "val_every", 0))
     weight_decay = float(getattr(args, "weight_decay", 0.05))

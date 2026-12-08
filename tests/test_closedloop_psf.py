@@ -9909,6 +9909,128 @@ def test_command_scale_input_normalization_and_checkpoint_preservation(tmp_path:
     assert (tmp_path / "legacy_sup_eval" / "summary.json").is_file()
 
 
+def test_suggest_psfr_lr_window_analytical_sigmoid_invariances_and_guards() -> None:
+    """Verify zero-phase log-LR smoothing, steepest-descent-to-knee window, affine/shelf invariances, and val ceiling."""
+    import numpy as np
+    from ultimate_project.training.psfr_sweep import _suggest_psfr_lr_window
+    from ultimate_project.training.schedules import exp_lr
+
+    lr_min = 1e-6
+    lr_max = 3e-2
+    n_steps = 200
+    lr_0 = 6e-4
+
+    def _multimae_curve(lr_val: float) -> tuple[float, float, float]:
+        sig = 1.0 / (1.0 + (lr_val / lr_0) ** 3.5)
+        spots = 1.30 + 2.24 * sig  # 3.54 -> 1.30 (asinh(electrons) background resolution)
+        dm = 1.00 + 0.10 * sig  # 1.10 -> 1.00 (unit-variance normalized DM)
+        return spots + dm, spots, dm  # 4.64 -> 2.30 flat shelf across [2e-3, 3e-2]
+
+    def _build_records(
+        lrs_seq: list[float],
+        *,
+        scale: float = 1.0,
+        offset: float = 0.0,
+        beta_recorded: float = 0.98,
+        val_min_idx: int | None = None,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        ema = 0.0
+        for step_idx, lr_val in enumerate(lrs_seq):
+            total, spots, dm = _multimae_curve(lr_val)
+            raw_loss = scale * total + offset
+            ema = beta_recorded * ema + (1.0 - beta_recorded) * raw_loss
+            smooth_lagged = ema / (1.0 - beta_recorded ** (step_idx + 1))
+            val_loss: float | None = None
+            if val_min_idx is not None and (step_idx % 10 == 0 or step_idx == val_min_idx):
+                dist_dec = abs(math.log10(lr_val / lrs_seq[val_min_idx]))
+                val_loss = scale * (2.40 + 1.5 * (dist_dec**2)) + offset
+            rows.append(
+                {
+                    "step": step_idx,
+                    "lr": lr_val,
+                    "train_loss": raw_loss,
+                    "smooth_train_loss": smooth_lagged,
+                    "spots_loss": spots,
+                    "dm_loss": dm,
+                    "val_loss": val_loss,
+                }
+            )
+        return rows
+
+    base_lrs = [exp_lr(i, n_steps, lr_min, lr_max) for i in range(n_steps)]
+    base_records = _build_records(base_lrs, beta_recorded=0.98)
+    sugg = _suggest_psfr_lr_window(base_records, lr_min=lr_min, objective="pretrain", diverged=False)
+
+    assert sugg["objective"] == "pretrain"
+    assert sugg["num_steps_completed"] == n_steps
+    assert sugg["diverged"] is False
+    assert sugg["lr_low"] <= lr_0 <= sugg["lr_high"] <= 1e-2
+    assert sugg["lr_high"] < lr_max
+    assert sugg["anchor_lr"] == pytest.approx(math.sqrt(sugg["lr_low"] * sugg["lr_high"]), rel=1e-6)
+    assert len(sugg["test_lrs"]) == 4
+    assert sugg["test_lrs"][0] == pytest.approx(sugg["lr_low"], rel=1e-12)
+    assert sugg["test_lrs"][-1] == pytest.approx(sugg["lr_high"], rel=1e-12)
+
+    # Positive affine loss-rescaling invariance (e.g. supervised vs pretrain loss magnitudes)
+    rescaled_records = _build_records(base_lrs, scale=0.02, offset=0.01, beta_recorded=0.98)
+    sugg_affine = _suggest_psfr_lr_window(rescaled_records, lr_min=lr_min, objective="supervised", diverged=False)
+    assert sugg_affine["lr_low"] == pytest.approx(sugg["lr_low"], rel=1e-6)
+    assert sugg_affine["lr_high"] == pytest.approx(sugg["lr_high"], rel=1e-6)
+    assert sugg_affine["anchor_lr"] == pytest.approx(sugg["anchor_lr"], rel=1e-6)
+
+    # High-LR flat-shelf extension invariance (extending 3e-2 -> 1e-1 at matching log-LR density)
+    log_step = math.log(lr_max / lr_min) / float(n_steps - 1)
+    n_ext = int(round(math.log(1e-1 / lr_min) / log_step)) + 1
+    ext_lrs = [lr_min * math.exp(i * log_step) for i in range(n_ext)]
+    assert ext_lrs[-1] == pytest.approx(1e-1, rel=5e-2)
+    ext_records = _build_records(ext_lrs, beta_recorded=0.98)
+    sugg_ext = _suggest_psfr_lr_window(ext_records, lr_min=lr_min, objective="pretrain", diverged=False)
+    assert sugg_ext["lr_low"] == pytest.approx(sugg["lr_low"], rel=5e-2)
+    assert sugg_ext["lr_high"] == pytest.approx(sugg["lr_high"], rel=5e-2)
+
+    # Sparse val_loss minimum upper-ceiling capping (minimum at ~1.2e-3 caps lr_high <= 1.2e-3)
+    val_cap_idx = max(i for i, lr_v in enumerate(base_lrs) if lr_v <= 1.2e-3)
+    val_cap_lr = base_lrs[val_cap_idx]
+    val_records = _build_records(base_lrs, beta_recorded=0.98, val_min_idx=val_cap_idx)
+    sugg_val = _suggest_psfr_lr_window(val_records, lr_min=lr_min, objective="pretrain", diverged=False)
+    assert sugg_val["lr_high"] <= val_cap_lr + 1e-15
+    assert sugg_val["lr_high"] <= 1.2e-3
+    assert sugg_val["lr_low"] <= sugg_val["lr_high"]
+    assert sugg_val["anchor_lr"] == pytest.approx(math.sqrt(sugg_val["lr_low"] * sugg_val["lr_high"]), rel=1e-6)
+
+    # Early val_loss minimum below lr_low triggers safe fallback [eta_ceil/4, eta_ceil]
+    early_val_idx = max(i for i, lr_v in enumerate(base_lrs) if lr_v <= 2e-4)
+    early_val_lr = base_lrs[early_val_idx]
+    early_val_records = _build_records(base_lrs, beta_recorded=0.98, val_min_idx=early_val_idx)
+    sugg_early_val = _suggest_psfr_lr_window(early_val_records, lr_min=lr_min, objective="pretrain", diverged=False)
+    assert sugg_early_val["lr_high"] == pytest.approx(early_val_lr, rel=1e-12)
+    assert sugg_early_val["lr_low"] == pytest.approx(early_val_lr / 4.0, rel=1e-12)
+    assert sugg_early_val["anchor_lr"] == pytest.approx(
+        math.sqrt(sugg_early_val["lr_low"] * sugg_early_val["lr_high"]), rel=1e-6
+    )
+
+    # Step-0 immediate divergence fallback and short (<10-step) trace guard
+    sugg_empty = _suggest_psfr_lr_window([], lr_min=2e-5, objective="pretrain", diverged=True)
+    assert sugg_empty["diverged"] is True
+    assert sugg_empty["diverged_immediately"] is True
+    assert sugg_empty["num_steps_completed"] == 0
+    assert sugg_empty["lr_low"] == pytest.approx(5e-6)
+    assert sugg_empty["lr_high"] == pytest.approx(2e-5)
+    assert sugg_empty["anchor_lr"] == pytest.approx(2e-5)
+
+    short_records = [
+        {"step": i, "lr": float(lr_v), "smooth_train_loss": 4.0 - 0.3 * i, "val_loss": None}
+        for i, lr_v in enumerate(np.geomspace(1e-5, 1e-3, 5))
+    ]
+    sugg_short = _suggest_psfr_lr_window(short_records, lr_min=1e-5, objective="supervised", diverged=False)
+    assert sugg_short["num_steps_completed"] == 5
+    assert sugg_short["lr_high"] == pytest.approx(1e-3, rel=1e-12)
+    assert sugg_short["lr_low"] == pytest.approx(2.5e-4, rel=1e-12)
+    assert sugg_short["anchor_lr"] == pytest.approx(math.sqrt(2.5e-4 * 1e-3), rel=1e-6)
+
+
+
 
 
 

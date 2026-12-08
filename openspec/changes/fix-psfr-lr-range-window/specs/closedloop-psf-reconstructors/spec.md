@@ -1,0 +1,16 @@
+# closedloop-psf-reconstructors Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Closed-loop exponential LR finder and Slurm-array Sobol hyperparameter sweep
+Closed-loop optimizers SHALL accept `--beta1` (`0.9`) and `--muon-momentum` (`0.95`). `psfr lr-range` (`--lr-beta 0.90`) SHALL sweep `--objective {supervised,pretrain}` (or refresh CSVs via `--recompute-only`), logging losses and `Muon`/`AdamW` norms and bracketing `[lr_low, lr_high]` from zero-phase `log(lr)` steepest descent to valley knee. `psfr sobol-sweep` SHALL run 3D scrambled Sobol `(lr, beta1, weight_decay)` trials with `--trial-index`, DDP, and divergence stopping.
+
+#### Scenario: Closed-loop LR-range suggestion and reproducible single-trial vs all-trial Sobol sweep execution
+- **GIVEN** miniature indexed SPECULA `train.csv` and `val.csv` manifests (`[B, T, 224, 224]` `electrons` at `700 nm`, `1`-step delayed DM commands, `1250 nm` `rad` phase, and `128 x 128` J/K PSFs)
+- **WHEN** `ultimate-project psfr lr-range` runs for both `--objective supervised` and `--objective pretrain`, and `ultimate-project psfr sobol-sweep` runs `--qr-draws 4` across all trials versus single-trial `--trial-index 2`
+- **THEN** `psfr lr-range` writes step CSV logs containing `step`, `lr`, smoothed/raw total and per-term losses, `muon_grad_norm`, and `adamw_grad_norm` plus a JSON/CSV suggested `[lr_low, lr_high]` window, `psfr sobol-sweep --trial-index 2` evaluates the exact same deterministic `(lr, beta1, weight_decay)` draw and trace CSV (`trial_0002.csv` + per-trial summary) as trial `2` of the full sweep without overwriting sibling array trials, and `psfr train`/`psfr pretrain` propagate `--beta1` into `AdamW` `betas=(beta1, 0.95)` and `--muon-momentum` into `Muon`
+
+#### Scenario: Plateau-invariant steepest-descent-to-knee window estimation and manifest-free CSV recomputation
+- **GIVEN** a `200`-step closed-loop MultiMAE LR-range CSV (`1e-6` to `3e-2`, `[B, T, 224, 224]` `700 nm` SHWFS `electrons` and `[B, T, 702]` `1`-step delayed DM commands in `nm` RMS wavefront OPD at `2 ms` cadence on Subaru `D = 7.92223 m`) whose raw loss follows an analytical sigmoid transition from `4.64` (`asinh(electrons)` spot background `3.54` plus unit-variance normalized DM `1.10`) with steepest descent centered at `lr_0 = 6e-4` down to a flat high-LR shelf `2.30` across `[2e-3, 3e-2]` originally recorded under `--lr-beta 0.98`
+- **WHEN** `ultimate-project psfr lr-range --recompute-only --outdir <dir>` executes on CPU without a training manifest (using default `--lr-beta 0.90`), and when the loss trajectory is positively affine-rescaled (`a * L(lr) + b` with `a > 0`) or its flat high-LR shelf is extended from `3e-2` to `1e-1`
+- **THEN** `--recompute-only` exits `0` without GPU or manifest allocation, rewrites `smooth_train_loss` with `beta = 0.90` (`atol=1e-7`) while preserving all per-term (`spots_loss`, `dm_loss`) and `muon_grad_norm`/`adamw_grad_norm` columns, emits `lr_low <= 6e-4 <= lr_high <= 1e-2` strictly below the `3e-2` boundary with `anchor_lr == sqrt(lr_low * lr_high)` (`rtol=1e-6`), and keeps `[lr_low, lr_high]` invariant under positive affine loss rescaling (`rtol=1e-6`) and high-LR flat-shelf extension (`rtol=5e-2`)
