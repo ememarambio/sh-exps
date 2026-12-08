@@ -7,12 +7,17 @@ Defines closed-loop multi-frame Shack-Hartmann wavefront sensor and deformable-m
 ## Requirements
 
 ### Requirement: Pupil-selective closed-loop telemetry tokenization
-The exposure encoder SHALL tokenize `[B, T, 224, 224]` SHWFS frames in `electrons` (`32 x 32` subapertures of `7 x 7` pixels at `lambda_WFS = 700 nm`, `asinh`-compressed, with subaperture Fourier positional gain initialized to `1.0`) strictly over the `A` illuminated subapertures whose `[256, 256]` pupil `8 x 8` tile has any amplitude `> 0`, paired with `[B, T, 702]` applied DM commands (`12` tokens/frame), `4` registers/frame, and uniformly initialized `[B, N, F]` auxiliary telemetry streams.
+The exposure encoder SHALL tokenize `[B, T, 224, 224]` SHWFS frames in `electrons` (`32 x 32` subapertures of `7 x 7` pixels at `lambda_WFS = 700 nm`, `asinh`-compressed, Fourier positional gain `1.0`) strictly over the `A` illuminated subapertures whose `[256, 256]` pupil `8 x 8` tile has amplitude `> 0`, paired with per-mode `command_scale`-normalized `[B, T, 702]` applied DM commands (`12` tokens/frame), per-frame registers, and uniformly initialized `[B, N, F]` auxiliary telemetry.
 
 #### Scenario: Exact invariance to dark-subaperture detector perturbations
 - **GIVEN** a `[256, 256]` static pupil with at least one completely dark `8 x 8` subaperture tile (`pupil == 0` throughout the tile)
 - **WHEN** arbitrary electron offsets (`+500 electrons`) are added to the corresponding `7 x 7` SHWFS detector pixels across `[B, T, 224, 224]`
 - **THEN** both encoded exposure representations and decoded phase and PSF outputs remain bitwise identical (`rtol=0, atol=0`)
+
+#### Scenario: Per-mode DM command_scale input normalization invariance
+- **GIVEN** an exposure encoder and a positive finite `[modes]` `float32` `command_scale` buffer (defaulting to `1.0` and fitted to training-set per-mode DM RMS during pretraining or fresh supervised training)
+- **WHEN** `[B, T, modes]` applied DM commands are multiplied per mode by `command_scale` and evaluated with `encoder.spatial.command_scale == command_scale` versus unscaled commands with unit `command_scale == 1.0`
+- **THEN** encoded `subapertures` and `commands` memory tokens and decoded `phase_j_rad` and `psf` outputs match within `float32` division tolerance (`rtol=1e-6, atol=1e-6`, and bitwise `rtol=0, atol=0` for power-of-two scales or zeroed `--command-mode zero` inputs)
 
 #### Scenario: Asynchronous auxiliary telemetry ingestion at fractional frame positions
 - **WHEN** an auxiliary telemetry stream of shape `[B, N, F]` with finite fractional frame positions `[B, N]` is supplied alongside `[B, T, 224, 224]` SHWFS frames and `[B, T, 702]` DM commands
@@ -228,8 +233,8 @@ Supervised `psfr train` SHALL fit and checkpoint training-set piston-free `phase
 
 #### Scenario: End-to-end supervised training with pretrained encoder transfer and .stable.pt consistency branching
 - **GIVEN** miniature SPECULA train/val exposure directories (`2 ms` cadence, `1`-step DM lag, `residual_phase.npy` in `1250 nm` `rad`, `n_frames`-summed `psf_j.npy`/`psf_k.npy`, and `probe.npz` auxiliary telemetry) and a `psfr pretrain` checkpoint
-- **WHEN** `psfr train` runs with `--pretrained-encoder` (preserving pretrained `TelemetryAdapter` `target_scale`) under `--schedule wsd` to produce `<stem>.stable.pt` and `<stem>.best.pt`, and a second run invokes `--branch-from <stem>.stable.pt` with `--consistency-weight 0.1` into a new `--checkpoint`
-- **THEN** both runs complete with finite losses, bitwise-preserved pretrained `target_scale` buffers, valid resumed `Muon` + 2-group `AdamW` states, detached on-axis consistency updates in the branched run, and `<stem>.best.pt` selected strictly by unweighted `L_phase + L_hellinger + L_flux`
+- **WHEN** `psfr train` runs with `--pretrained-encoder` (preserving pretrained `encoder.spatial.command_scale` and `TelemetryAdapter` `target_scale`) under `--schedule wsd` to produce `<stem>.stable.pt` and `<stem>.best.pt`, and a second run invokes `--branch-from <stem>.stable.pt` with `--consistency-weight 0.1` into a new `--checkpoint`
+- **THEN** both runs complete with finite losses, bitwise-preserved pretrained `command_scale` and `target_scale` buffers, valid resumed `Muon` + 2-group `AdamW` states, detached on-axis consistency updates in the branched run, and `<stem>.best.pt` selected strictly by unweighted `L_phase + L_hellinger + L_flux`
 
 #### Scenario: Fail-fast rejection of long_psf exposures and shared run_id splits in supervised training
 - **GIVEN** a manifest containing an exposure with `meta.json` `sample_kind == "long_psf"` (`5,000` frames) or a `--val-manifest` sharing `meta.json` `run_id` with `train.csv`

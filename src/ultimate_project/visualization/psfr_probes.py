@@ -2027,7 +2027,12 @@ def _load_supervised_ckpt_model(
     }
     pupil_t = saved["model"]["pupil"].cpu()
     model = PSFReconstructionTransformer(pupil_t, cfg, telemetry_adapters=adapters)
-    model.load_state_dict(saved["model"], strict=True)
+    model_sd = dict(saved["model"])
+    model_sd.setdefault(
+        "encoder.spatial.command_scale",
+        torch.ones(cfg.modes, dtype=torch.float32),
+    )
+    model.load_state_dict(model_sd, strict=True)
     model = model.to(device).eval()
     return model, settings, saved
 
@@ -2758,7 +2763,12 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             telemetry_adapters=pre_adapters,
         )
         pretrainer = TubeMaskPretrainer(sci_tmp)
-        pretrainer.load_state_dict(pre_saved["pretrainer"], strict=True)
+        pretrainer_sd = dict(pre_saved["pretrainer"])
+        pretrainer_sd.setdefault(
+            "encoder.spatial.command_scale",
+            torch.ones(pre_cfg.modes, dtype=torch.float32),
+        )
+        pretrainer.load_state_dict(pretrainer_sd, strict=True)
         pretrainer = pretrainer.to(device).eval()
         del sci_tmp, pre_saved
         pre_tel = {k: telemetry[k] for k in pre_feats if k in telemetry}
@@ -2777,9 +2787,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         del pretrainer
     else:
         # Instantiate fresh readout heads around the trained encoder for structural wind-tube mask visualization
-        cmd_rms = np.sqrt(np.mean(dm_raw_np.astype(np.float64) ** 2, axis=0))
-        cmd_scale = np.where(cmd_rms > 0.0, cmd_rms, 1.0).astype(np.float32)
-        pre_wrap = TubeMaskPretrainer(model, command_scale=cmd_scale).to(device).eval()
+        pre_wrap = TubeMaskPretrainer(model).to(device).eval()
         mm_out = decode_full_frame_multimae_probes(
             pre_wrap,
             frames,

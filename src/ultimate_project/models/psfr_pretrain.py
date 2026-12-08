@@ -248,14 +248,23 @@ class TelemetryReadout(nn.Module):
 class TubeMaskPretrainer(nn.Module):
     """Reconstruct hidden detector spots and telemetry readings from one shared encoder."""
 
-    def __init__(self, model: PSFReconstructionTransformer, *, command_scale: Any = 1.0) -> None:
+    def __init__(self, model: PSFReconstructionTransformer, *, command_scale: Any = None) -> None:
         super().__init__()
         self.encoder = model.encoder
         cfg = self.encoder.cfg
         self.register_buffer("registered_pupil", model.query_pupil.detach().clone())
-        scale = torch.as_tensor(command_scale, dtype=torch.float32).expand(cfg.modes).clone()
-        if not scale.isfinite().all() or (scale <= 0).any():
-            raise ValueError("Each command mode needs a finite, positive reconstruction scale")
+        if command_scale is None:
+            scale = self.encoder.spatial.command_scale.detach().float().clone()
+        else:
+            scale = torch.as_tensor(command_scale, dtype=torch.float32).expand(cfg.modes).clone()
+            if not scale.isfinite().all() or (scale <= 0).any():
+                raise ValueError("Each command mode needs a finite, positive reconstruction scale")
+            self.encoder.spatial.command_scale.copy_(
+                scale.to(
+                    device=self.encoder.spatial.command_scale.device,
+                    dtype=self.encoder.spatial.command_scale.dtype,
+                )
+            )
         self.register_buffer("command_scale", scale)
         self.query_position = FourierPosEmbed((cfg.patch_grid, cfg.patch_grid), cfg.dim)
         self.spot_pos_embed = FourierPosEmbed((cfg.patch_grid, cfg.patch_grid), cfg.dim)

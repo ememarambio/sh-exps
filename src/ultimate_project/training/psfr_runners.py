@@ -655,7 +655,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                 name: TelemetryAdapter(len(scales[name]), cfg.dim, target_scale=scales[name])
                 for name in names
             }
-            science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+            science = PSFReconstructionTransformer(
+                pupil,
+                cfg,
+                telemetry_adapters=adapters,
+                command_scale=scales["dm"],
+            )
             base_trainer = TubeMaskPretrainer(science, command_scale=scales["dm"]).to(device).train()
             del science
 
@@ -845,7 +850,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                         f"Checkpoint {checkpoint_path} is already at epoch={start_epoch} (global_step={global_step}); "
                         f"specify a larger --epochs or --max-steps"
                     )
-                base_trainer.load_state_dict(saved["pretrainer"])
+                pretrainer_sd = dict(saved["pretrainer"])
+                pretrainer_sd.setdefault(
+                    "encoder.spatial.command_scale",
+                    torch.ones(cfg.modes, dtype=torch.float32),
+                )
+                base_trainer.load_state_dict(pretrainer_sd, strict=True)
                 muon.load_state_dict(saved_opts["muon"])
                 adamw.load_state_dict(adamw_state)
                 optimizer_to_device(muon, device)
@@ -1654,10 +1664,20 @@ def run_psfr_pretrain_eval(
             check_mps_bf16()
         use_bf16 = device.type == "mps" or (device.type == "cuda" and torch.cuda.is_bf16_supported())
 
-        science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+        science = PSFReconstructionTransformer(
+            pupil,
+            cfg,
+            telemetry_adapters=adapters,
+            command_scale=command_scale_t,
+        )
         base_trainer = TubeMaskPretrainer(science, command_scale=command_scale_t)
         del science
-        base_trainer.load_state_dict(saved["pretrainer"], strict=True)
+        pretrainer_sd = dict(saved["pretrainer"])
+        pretrainer_sd.setdefault(
+            "encoder.spatial.command_scale",
+            torch.ones(cfg.modes, dtype=torch.float32),
+        )
+        base_trainer.load_state_dict(pretrainer_sd, strict=True)
         base_trainer = base_trainer.to(device).eval()
 
         regimes = ("multimae", "full_dm_dropout")
@@ -2257,6 +2277,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 delay_steps=command_delay_steps,
             )
         adapter_target_scales = {name: 1.0 for name in names}
+        dm_command_scale: Any = 1.0
     elif pretrained_path is not None:
         pre_saved = torch.load(pretrained_path, map_location="cpu", weights_only=True)
         if not isinstance(pre_saved, dict) or "encoder" not in pre_saved or "settings" not in pre_saved:
@@ -2284,6 +2305,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             delay_steps=command_delay_steps,
         )
         adapter_target_scales = {name: 1.0 for name in names}
+        dm_command_scale = 1.0
     else:
         scales = training_scales(
             records,
@@ -2294,6 +2316,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
         )
         telemetry_features = {name: int(len(scales[name])) for name in names}
         adapter_target_scales = {name: scales[name] for name in names}
+        dm_command_scale = 1.0 if command_mode == "zero" else scales["dm"]
 
     if val_records is not None and not resume:
         training_scales(
@@ -2350,7 +2373,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 )
                 for name in names
             }
-            base_model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+            base_model = PSFReconstructionTransformer(
+                pupil,
+                cfg,
+                telemetry_adapters=adapters,
+                command_scale=dm_command_scale,
+            )
 
             settings = dict(
                 objective="supervised-v1",
@@ -2379,7 +2407,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     raise ValueError(
                         "Pretrained encoder configuration, cadence, or command delay differs from requested settings"
                     )
-                base_model.encoder.load_state_dict(pre_saved["encoder"], strict=True)
+                encoder_sd = dict(pre_saved["encoder"])
+                encoder_sd.setdefault(
+                    "spatial.command_scale",
+                    torch.ones(cfg.modes, dtype=torch.float32),
+                )
+                base_model.encoder.load_state_dict(encoder_sd, strict=True)
                 del pre_saved
 
             base_model = base_model.to(device).train()
@@ -2533,7 +2566,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     if settings.get("pretrained_encoder") is None and saved_settings.get("pretrained_encoder") is not None:
                         settings["pretrained_encoder"] = saved_settings["pretrained_encoder"]
 
-                base_model.load_state_dict(saved["model"], strict=True)
+                model_sd = dict(saved["model"])
+                model_sd.setdefault(
+                    "encoder.spatial.command_scale",
+                    torch.ones(cfg.modes, dtype=torch.float32),
+                )
+                base_model.load_state_dict(model_sd, strict=True)
                 muon.load_state_dict(muon_state)
                 adamw.load_state_dict(adamw_state)
                 optimizer_to_device(muon, device)

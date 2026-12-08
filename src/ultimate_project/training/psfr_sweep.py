@@ -404,8 +404,11 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
             raise ValueError(
                 "Pretrained encoder configuration, cadence, or command delay differs from requested settings"
             )
-        pretrained_encoder_state = pre_saved["encoder"]
+        encoder_sd = dict(pre_saved["encoder"])
+        encoder_sd.setdefault("spatial.command_scale", torch.ones(cfg.modes, dtype=torch.float32))
+        pretrained_encoder_state = encoder_sd
         adapter_scales: dict[str, torch.Tensor | float] = {name: 1.0 for name in names}
+        dm_command_scale: torch.Tensor | float = 1.0
     else:
         scales_sup = training_scales(
             train_records_sup,
@@ -416,6 +419,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
         )
         telemetry_features = {name: int(len(scales_sup[name])) for name in names}
         adapter_scales = {name: scales_sup[name] for name in names}
+        dm_command_scale = 1.0 if command_mode == "zero" else scales_sup["dm"]
 
     if val_records_sup is not None:
         training_scales(
@@ -440,6 +444,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
         "val_records": val_records_sup,
         "telemetry_features": telemetry_features,
         "adapter_scales": adapter_scales,
+        "command_scale": dm_command_scale,
         "pretrained_encoder_state": pretrained_encoder_state,
         "phase_rms": phase_rms,
         "command_mode": command_mode,
@@ -479,7 +484,12 @@ def _instantiate_sweep_model_and_optimizers(
             name: TelemetryAdapter(len(scales[name]), cfg.dim, target_scale=scales[name])
             for name in names
         }
-        science = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters)
+        science = PSFReconstructionTransformer(
+            pupil,
+            cfg,
+            telemetry_adapters=adapters,
+            command_scale=scales["dm"],
+        )
         base_model: torch.nn.Module = TubeMaskPretrainer(science, command_scale=scales["dm"]).to(device).train()
         del science
         forward_model: torch.nn.Module = base_model
@@ -508,7 +518,12 @@ def _instantiate_sweep_model_and_optimizers(
         name: TelemetryAdapter(telemetry_features[name], cfg.dim, target_scale=adapter_scales[name])
         for name in names
     }
-    sup_model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters_sup)
+    sup_model = PSFReconstructionTransformer(
+        pupil,
+        cfg,
+        telemetry_adapters=adapters_sup,
+        command_scale=ctx["command_scale"],
+    )
     if ctx["pretrained_encoder_state"] is not None:
         sup_model.encoder.load_state_dict(ctx["pretrained_encoder_state"], strict=True)
     sup_model = sup_model.to(device).train()

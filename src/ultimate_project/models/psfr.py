@@ -94,7 +94,7 @@ class ExposureConfig:
 class CommandFrameEncoder(ViT5encoder):
     """Jointly embed one detector image and the mirror command applied to it."""
 
-    def __init__(self, cfg: ExposureConfig) -> None:
+    def __init__(self, cfg: ExposureConfig, *, command_scale: Any = 1.0) -> None:
         super().__init__(
             img_size=cfg.frame_size,
             nSubaps=cfg.patch_grid,
@@ -113,6 +113,10 @@ class CommandFrameEncoder(ViT5encoder):
         nn.init.trunc_normal_(self.command_proj.weight, std=0.02)
         self.command_ids = nn.Parameter(torch.empty(1, cfg.command_tokens, cfg.dim))
         nn.init.trunc_normal_(self.command_ids, std=0.02)
+        scale = torch.as_tensor(command_scale, dtype=torch.float32).expand(cfg.modes).clone()
+        if not scale.isfinite().all() or (scale <= 0).any():
+            raise ValueError("Each command mode needs a finite, positive scale")
+        self.register_buffer("command_scale", scale)
         # Dense ViT accepts rotary angles through its coordinate interface.
         # Zeros give command queries and keys the identity rotation on both axes.
         command_origins = self.patch_coords.new_zeros(cfg.command_tokens, 2)
@@ -131,7 +135,8 @@ class CommandFrameEncoder(ViT5encoder):
         coords = self.patch_coords[ids]
         parts = [patches]
         if commands is not None:
-            applied = self.command_proj(commands.to(self.command_proj.weight.dtype))
+            scaled_commands = (commands.float() / self.command_scale).to(self.command_proj.weight.dtype)
+            applied = self.command_proj(scaled_commands)
             parts.append(applied.unflatten(-1, (self.command_count, self.embed_dim)) + self.command_ids)
             origins = self.command_origins.expand(*ids.shape[:2], -1, -1)
             coords = torch.cat((coords, origins), dim=2)
@@ -288,10 +293,12 @@ class InterleavedExposureEncoder(nn.Module):
         self,
         cfg: ExposureConfig,
         telemetry_adapters: Mapping[str, nn.Module] | None = None,
+        *,
+        command_scale: Any = 1.0,
     ) -> None:
         super().__init__()
         self.cfg = cfg
-        self.spatial = CommandFrameEncoder(cfg)
+        self.spatial = CommandFrameEncoder(cfg, command_scale=command_scale)
         self.frame_blocks = nn.ModuleList([
             ViT5Block(cfg.dim, cfg.heads, layerscale_init=1e-4) for _ in range(cfg.encoder_pairs)
         ])
@@ -782,6 +789,7 @@ class PSFReconstructionTransformer(nn.Module):
         *,
         phase_pupil_amplitude: Any | None = None,
         telemetry_adapters: Mapping[str, nn.Module] | None = None,
+        command_scale: Any = 1.0,
     ) -> None:
         super().__init__()
         query_pupil = calibrated_amplitude(pupil_amplitude)
@@ -791,7 +799,7 @@ class PSFReconstructionTransformer(nn.Module):
         self.cfg = cfg
         self.register_buffer("pupil", pupil)  # Phase output, supervision, and Fourier propagation.
         self.register_buffer("_separate_query_pupil", query_pupil if phase_pupil_amplitude is not None else None)
-        self.encoder = InterleavedExposureEncoder(cfg, telemetry_adapters)
+        self.encoder = InterleavedExposureEncoder(cfg, telemetry_adapters, command_scale=command_scale)
         self.phase_decoder = OnAxisPhaseDecoder(cfg, pupil, query_pupil_shape=query_pupil.shape)
         self.psf_decoder = FieldPSFDecoder(cfg, has_context=bool(telemetry_adapters))
 

@@ -9605,6 +9605,311 @@ def test_ddp_psfr_pretrain_eval_only_two_rank_gloo_parity(tmp_path: Path) -> Non
             )
 
 
+def test_command_scale_input_normalization_and_checkpoint_preservation(tmp_path: Path) -> None:
+    """Verify per-mode DM command_scale input normalization, transfer preservation, and legacy backfill."""
+    import numpy as np
+    from ultimate_project.cli import parse_args
+    from ultimate_project.data import read_exposures, read_supervised_exposures, training_scales
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training.optimizers import (
+        partition_exposure_parameters,
+        partition_pretrainer_parameters,
+    )
+    from ultimate_project.training.psfr_runners import (
+        run_psfr_pretrain,
+        run_psfr_pretrain_eval,
+        run_psfr_train,
+    )
+
+    cfg = _mini_config(
+        frame_size=28,
+        patch_grid=4,
+        modes=8,
+        command_tokens=2,
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        stamp=8,
+        fft_size=64,
+    )
+    pupil = torch.ones(32, 32)
+
+    # 1. Invalid command_scale values fail fast on both PSFReconstructionTransformer and TubeMaskPretrainer.
+    for bad_scale in (0.0, -2.0, float("nan"), float("inf"), [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]):
+        with pytest.raises(ValueError, match="scale"):
+            PSFReconstructionTransformer(pupil, cfg, command_scale=bad_scale)
+        with pytest.raises(ValueError, match="scale"):
+            TubeMaskPretrainer(PSFReconstructionTransformer(pupil, cfg), command_scale=bad_scale)
+
+    # 2. Exact power-of-two scale invariance, zero-command invariance, and buffer-only parameter partitioning.
+    pow2_scale = torch.tensor([512.0, 256.0, 128.0, 64.0, 32.0, 16.0, 4.0, 2.0], dtype=torch.float32)
+    torch.manual_seed(404)
+    model_unit = PSFReconstructionTransformer(pupil, cfg).eval()
+    torch.manual_seed(404)
+    model_scaled = PSFReconstructionTransformer(pupil, cfg, command_scale=pow2_scale).eval()
+
+    assert "encoder.spatial.command_scale" in model_scaled.state_dict()
+    assert not any(name.endswith("command_scale") for name, _ in model_scaled.named_parameters())
+    m_u, d_u, nd_u = partition_exposure_parameters(model_unit)
+    m_s, d_s, nd_s = partition_exposure_parameters(model_scaled)
+    assert (len(m_u), len(d_u), len(nd_u)) == (len(m_s), len(d_s), len(nd_s))
+
+    # TubeMaskPretrainer inherits model.encoder.spatial.command_scale when command_scale is omitted,
+    # and syncs encoder.spatial.command_scale when command_scale is supplied explicitly.
+    pre_inherit = TubeMaskPretrainer(PSFReconstructionTransformer(pupil, cfg, command_scale=pow2_scale))
+    torch.testing.assert_close(pre_inherit.command_scale, pow2_scale, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(pre_inherit.encoder.spatial.command_scale, pow2_scale, rtol=0.0, atol=0.0)
+    pre_sync = TubeMaskPretrainer(PSFReconstructionTransformer(pupil, cfg), command_scale=pow2_scale)
+    torch.testing.assert_close(pre_sync.command_scale, pow2_scale, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(pre_sync.encoder.spatial.command_scale, pow2_scale, rtol=0.0, atol=0.0)
+    pm_i, pd_i, pnd_i = partition_pretrainer_parameters(pre_inherit)
+    assert len(pm_i) + len(pd_i) + len(pnd_i) == sum(1 for _ in pre_inherit.parameters())
+
+    torch.manual_seed(505)
+    frames = torch.rand(2, 3, 28, 28)
+    cmds_unit = torch.randn(2, 3, cfg.modes)
+    cmds_nm = cmds_unit * pow2_scale
+    cmds_zero = torch.zeros_like(cmds_unit)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [3.5, -2.0, 2200.0]]]).expand(2, -1, -1)
+
+    with torch.no_grad():
+        mem_u = model_unit.encode(frames, cmds_unit)
+        mem_s = model_scaled.encode(frames, cmds_nm)
+        torch.testing.assert_close(mem_s.subapertures, mem_u.subapertures, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(mem_s.commands, mem_u.commands, rtol=0.0, atol=0.0)
+
+        out_u = model_unit(frames, cmds_unit, queries)
+        out_s = model_scaled(frames, cmds_nm, queries)
+        torch.testing.assert_close(out_s["phase_j_rad"], out_u["phase_j_rad"], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(out_s["psf"], out_u["psf"], rtol=0.0, atol=0.0)
+
+        out_z_u = model_unit(frames, cmds_zero, queries)
+        out_z_s = model_scaled(frames, cmds_zero, queries)
+        torch.testing.assert_close(out_z_s["phase_j_rad"], out_z_u["phase_j_rad"], rtol=0.0, atol=0.0)
+        torch.testing.assert_close(out_z_s["psf"], out_z_u["psf"], rtol=0.0, atol=0.0)
+
+    # 3. End-to-end pretrain -> supervised --pretrained-encoder preservation vs. fresh supervised fitting
+    #    plus legacy checkpoint backfill across pretrain --eval-only, train --pretrained-encoder, and eval.
+    pupil_256 = torch.zeros(256, 256, dtype=torch.float32)
+    pupil_256[0:16, 0:16] = 1.0
+    pre_dir_0 = tmp_path / "pre_0"
+    pre_dir_1 = tmp_path / "pre_1"
+    sup_dir_0 = tmp_path / "sup_0"
+    val_dir_0 = tmp_path / "val_0"
+    _write_mini_supervised_specula_exposure(
+        pre_dir_0, pupil_256, seed=101, run_id="run_pre_0", t_steps=3, n_fields=20
+    )
+    _write_mini_supervised_specula_exposure(
+        pre_dir_1, pupil_256, seed=102, run_id="run_pre_1", t_steps=3, n_fields=20
+    )
+    _write_mini_supervised_specula_exposure(
+        sup_dir_0, pupil_256, seed=203, run_id="run_sup_0", t_steps=3, n_fields=20
+    )
+    _write_mini_supervised_specula_exposure(
+        val_dir_0, pupil_256, seed=304, run_id="run_val_0", t_steps=3, n_fields=20
+    )
+    # Rescale sup_dir_0 DM commands by 10x so Stage-1 and Stage-2 manifests have distinct DM RMS scales!
+    sup_dm = np.load(sup_dir_0 / "dm_commands.npy")
+    np.save(sup_dir_0 / "dm_commands.npy", sup_dm * 10.0)
+
+    pre_csv = tmp_path / "pre_train.csv"
+    pre_csv.write_text(
+        "exposure_dir,max_wind_mps\npre_0,12.0\npre_1,14.0\n",
+        encoding="utf-8",
+    )
+    sup_csv = tmp_path / "sup_train.csv"
+    sup_csv.write_text("exposure_dir\nsup_0\n", encoding="utf-8")
+    val_csv = tmp_path / "val.csv"
+    val_csv.write_text("exposure_dir,max_wind_mps\nval_0,11.0\n", encoding="utf-8")
+
+    expected_pre_dm_scale = torch.as_tensor(
+        training_scales(read_exposures(pre_csv), [], 702, cadence_s=0.002, delay_steps=1)["dm"],
+        dtype=torch.float32,
+    )
+    expected_sup_dm_scale = torch.as_tensor(
+        training_scales(
+            read_supervised_exposures(sup_csv, reject_long_psf=True), [], 702, cadence_s=0.002, delay_steps=1
+        )["dm"],
+        dtype=torch.float32,
+    )
+    assert not torch.allclose(expected_pre_dm_scale, expected_sup_dm_scale)
+
+    pre_ckpt = tmp_path / "pre.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(pre_csv),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--subaperture-pitch-m",
+                "0.24757",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--epochs",
+                "1",
+                "--grad-accum",
+                "2",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    pre_saved = torch.load(pre_ckpt, map_location="cpu", weights_only=True)
+    torch.testing.assert_close(pre_saved["encoder"]["spatial.command_scale"], expected_pre_dm_scale, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(
+        pre_saved["pretrainer"]["encoder.spatial.command_scale"], expected_pre_dm_scale, rtol=0.0, atol=0.0
+    )
+
+    # Stage-2 with --pretrained-encoder MUST preserve Stage-1's command_scale bitwise!
+    sup_transfer_ckpt = tmp_path / "sup_transfer.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(sup_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--pretrained-encoder",
+                str(pre_ckpt),
+                "--checkpoint",
+                str(sup_transfer_ckpt),
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--val-queries",
+                "4",
+                "--epochs",
+                "1",
+                "--grad-accum",
+                "1",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    sup_transfer_saved = torch.load(sup_transfer_ckpt, map_location="cpu", weights_only=True)
+    torch.testing.assert_close(
+        sup_transfer_saved["model"]["encoder.spatial.command_scale"], expected_pre_dm_scale, rtol=0.0, atol=0.0
+    )
+    torch.testing.assert_close(
+        sup_transfer_saved["encoder"]["spatial.command_scale"], expected_pre_dm_scale, rtol=0.0, atol=0.0
+    )
+
+    # Fresh Stage-2 without --pretrained-encoder MUST fit sup_csv's DM command_scale!
+    sup_fresh_ckpt = tmp_path / "sup_fresh.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(sup_csv),
+                "--checkpoint",
+                str(sup_fresh_ckpt),
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--epochs",
+                "1",
+                "--grad-accum",
+                "1",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    sup_fresh_saved = torch.load(sup_fresh_ckpt, map_location="cpu", weights_only=True)
+    torch.testing.assert_close(
+        sup_fresh_saved["model"]["encoder.spatial.command_scale"], expected_sup_dm_scale, rtol=0.0, atol=0.0
+    )
+
+    # Legacy checkpoints without command_scale buffer keys load cleanly with unit fallback scale.
+    legacy_pre_ckpt = tmp_path / "legacy_pre.pt"
+    legacy_pre_payload = dict(pre_saved)
+    legacy_pre_payload["encoder"] = {
+        k: v for k, v in pre_saved["encoder"].items() if k != "spatial.command_scale"
+    }
+    legacy_pre_payload["pretrainer"] = {
+        k: v for k, v in pre_saved["pretrainer"].items() if k != "encoder.spatial.command_scale"
+    }
+    torch.save(legacy_pre_payload, legacy_pre_ckpt)
+
+    run_psfr_pretrain_eval(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                "--eval-only",
+                "--checkpoint",
+                str(legacy_pre_ckpt),
+                "--val-manifest",
+                str(val_csv),
+                "--eval-output-dir",
+                str(tmp_path / "legacy_pre_eval"),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert (tmp_path / "legacy_pre_eval" / "summary.json").is_file()
+
+    legacy_sup_ckpt = tmp_path / "legacy_sup.pt"
+    legacy_sup_payload = dict(sup_fresh_saved)
+    legacy_sup_payload["model"] = {
+        k: v for k, v in sup_fresh_saved["model"].items() if k != "encoder.spatial.command_scale"
+    }
+    torch.save(legacy_sup_payload, legacy_sup_ckpt)
+
+    run_psfr_eval(
+        parse_args(
+            [
+                "psfr",
+                "eval",
+                str(val_csv),
+                "--checkpoint",
+                str(legacy_sup_ckpt),
+                "--output-dir",
+                str(tmp_path / "legacy_sup_eval"),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert (tmp_path / "legacy_sup_eval" / "summary.json").is_file()
+
+
+
 
 
 

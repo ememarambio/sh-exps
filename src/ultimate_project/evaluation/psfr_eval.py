@@ -1082,7 +1082,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 for name in telemetry_names
             }
             model = PSFReconstructionTransformer(pupil_np, cfg, telemetry_adapters=adapters)
-            model.load_state_dict(saved["model"], strict=True)
+            model_sd = dict(saved["model"])
+            model_sd.setdefault(
+                "encoder.spatial.command_scale",
+                torch.ones(cfg.modes, dtype=torch.float32),
+            )
+            model.load_state_dict(model_sd, strict=True)
             model = model.to(device).eval()
             del saved
         else:
