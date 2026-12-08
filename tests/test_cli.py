@@ -1292,7 +1292,7 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
     if slurm_dir.is_dir():
         assert (slurm_dir / "logs").is_dir()
         slurm_files = sorted(slurm_dir.glob("*.slurm"))
-        assert len(slurm_files) == 7
+        assert len(slurm_files) == 8
         for slurm_file in slurm_files:
             body = slurm_file.read_text(encoding="utf-8")
             assert "#SBATCH --output=slurm/logs/" in body
@@ -1323,8 +1323,11 @@ def test_psfr_lazy_imports_and_optional_dependency_isolation(tmp_path: Path) -> 
                 assert 'PYTHONUSERBASE=/cfca-work/${CFCA_USER}/.local' in body
                 assert "--tb-logdir" in body
             if slurm_file.name == "03_sobol_sweep.slurm":
-                agg_block = body.split("if [[ \"${AGGREGATE_ONLY:-0}\" == \"1\" ]]; then", 1)[1].split("fi", 1)[0]
-                assert "--tb-logdir" not in agg_block
+                assert "AGGREGATE_ONLY" not in body
+            if slurm_file.name == "03b_sobol_summary.slurm":
+                assert "#SBATCH --time=00:05:00" in body
+                assert "--aggregate-only" in body
+                assert "--tb-logdir" not in body
             chk = subprocess.run(["bash", "-n", str(slurm_file)], capture_output=True, text=True, check=False)
             assert chk.returncode == 0, chk.stderr
 
