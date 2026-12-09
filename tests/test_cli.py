@@ -636,6 +636,55 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_train.val_queries == "64"
     assert ns_psfr_train.query_chunk == 256
     assert ns_psfr_train.schedule == "wsd"
+    assert ns_psfr_train.val_every_steps == 0
+    assert ns_psfr_train.sobol_summary is None
+    assert ns_psfr_train.lr == pytest.approx(2e-4)
+    assert ns_psfr_train.beta1 == pytest.approx(0.9)
+    assert ns_psfr_train.weight_decay == pytest.approx(0.05)
+
+    ns_psfr_train_sobol = parse_args(
+        [
+            "psfr",
+            "train",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--val-every-steps",
+            "500",
+            "--sobol-summary",
+            str(sobol_csv),
+        ]
+    )
+    assert ns_psfr_train_sobol.val_every_steps == 500
+    assert ns_psfr_train_sobol.sobol_summary == sobol_csv
+    assert ns_psfr_train_sobol.lr is None
+    assert ns_psfr_train_sobol.beta1 is None
+    assert ns_psfr_train_sobol.weight_decay is None
+    assert ns_psfr_train_sobol._explicit_lr is False
+    assert ns_psfr_train_sobol._explicit_beta1 is False
+    assert ns_psfr_train_sobol._explicit_weight_decay is False
+
+    ns_psfr_train_sobol_ov = parse_args(
+        [
+            "psfr",
+            "train",
+            str(manifest),
+            "--checkpoint",
+            str(new_ckpt),
+            "--sobol-summary",
+            str(sobol_csv),
+            "--lr",
+            "6e-4",
+            "--weight-decay",
+            "0.02",
+        ]
+    )
+    assert ns_psfr_train_sobol_ov.lr == pytest.approx(6e-4)
+    assert ns_psfr_train_sobol_ov._explicit_lr is True
+    assert ns_psfr_train_sobol_ov.beta1 is None
+    assert ns_psfr_train_sobol_ov._explicit_beta1 is False
+    assert ns_psfr_train_sobol_ov.weight_decay == pytest.approx(0.02)
+    assert ns_psfr_train_sobol_ov._explicit_weight_decay is True
 
     ns_psfr_eval = parse_args(
         [
@@ -759,6 +808,11 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--dim", "24", "--decoder-dim", "18", "--heads", "2"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--telemetry-source", "dm"],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--no-consistency-detach"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--val-every-steps", "-1"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--sobol-summary", ""],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--sobol-summary", str(sobol_csv), "--lr", "0.0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--sobol-summary", str(sobol_csv), "--beta1", "1.0"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--sobol-summary", str(sobol_csv), "--weight-decay", "-0.01"],
         ["psfr", "eval", str(manifest)],
         ["psfr", "eval", str(manifest), "--check-gt-propagation", "--query-chunk", "0"],
         ["psfr", "eval", str(manifest), "--check-gt-propagation", "--frame-chunk", "0"],

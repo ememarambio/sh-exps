@@ -418,21 +418,11 @@ def resolve_pretrain_sobol_hyperparams(sobol_summary_path: str | os.PathLike[str
     return candidates[0][2]
 
 
-def run_psfr_pretrain(args: Any) -> dict[str, Any]:
-    """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
-    if bool(getattr(args, "eval_only", False)):
-        return run_psfr_pretrain_eval(args)
-    if getattr(args, "manifest", None) is None:
-        raise ValueError("manifest is required unless --eval-only is set")
-    if getattr(args, "subaperture_pitch_m", None) is None:
-        raise ValueError("--subaperture-pitch-m is required unless --eval-only is set")
-    if args.epochs < 1 or args.max_targets < 1:
-        raise ValueError("epochs and max-targets must be positive")
-    if args.command_delay_steps < 0:
-        raise ValueError("command-delay-steps must be nonnegative")
-    if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
-        raise ValueError("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+resolve_sobol_hyperparams = resolve_pretrain_sobol_hyperparams
 
+
+def _resolve_psfr_optim_hyperparams(args: Any) -> tuple[float, float, float, float]:
+    """Resolve (lr, beta1, muon_momentum, weight_decay) with CLI > --sobol-summary > fallback precedence."""
     sobol_summary = getattr(args, "sobol_summary", None)
     sobol_best: dict[str, Any] | None = None
     if sobol_summary is not None:
@@ -451,6 +441,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     if raw_beta1 is None:
         raw_beta1 = sobol_best["beta1"] if sobol_best is not None else 0.9
     raw_muon_momentum = getattr(args, "muon_momentum", 0.95)
+    if raw_muon_momentum is None:
+        raw_muon_momentum = 0.95
     if isinstance(raw_beta1, bool) or not math.isfinite(float(raw_beta1)) or not (0.0 < float(raw_beta1) < 1.0):
         raise ValueError("beta1 must be in (0, 1)")
     if (
@@ -468,6 +460,25 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     if isinstance(raw_weight_decay, bool) or not math.isfinite(float(raw_weight_decay)) or float(raw_weight_decay) < 0.0:
         raise ValueError("weight-decay must be finite and nonnegative")
     weight_decay = float(raw_weight_decay)
+    return lr, beta1, muon_momentum, weight_decay
+
+
+def run_psfr_pretrain(args: Any) -> dict[str, Any]:
+    """Pretrain the shared closed-loop telemetry encoder on SPECULA exposures listed in a CSV manifest."""
+    if bool(getattr(args, "eval_only", False)):
+        return run_psfr_pretrain_eval(args)
+    if getattr(args, "manifest", None) is None:
+        raise ValueError("manifest is required unless --eval-only is set")
+    if getattr(args, "subaperture_pitch_m", None) is None:
+        raise ValueError("--subaperture-pitch-m is required unless --eval-only is set")
+    if args.epochs < 1 or args.max_targets < 1:
+        raise ValueError("epochs and max-targets must be positive")
+    if args.command_delay_steps < 0:
+        raise ValueError("command-delay-steps must be nonnegative")
+    if not 0 < args.mask_fraction < 1 or not 0 <= args.source_dropout <= 1:
+        raise ValueError("Use 0 < mask-fraction < 1 and 0 <= source-dropout <= 1")
+
+    lr, beta1, muon_momentum, weight_decay = _resolve_psfr_optim_hyperparams(args)
     clip_grad = float(getattr(args, "clip_grad", 1.0))
     raw_grad_accum = getattr(args, "grad_accum", None)
     schedule_raw = getattr(args, "schedule", "wsd")
@@ -773,20 +784,27 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     if isinstance(saved_pre_sched, dict)
                     else updates_per_epoch
                 )
+                saved_ga = (
+                    int(saved_pre_sched.get("grad_accum", grad_accum))
+                    if isinstance(saved_pre_sched, dict)
+                    else grad_accum
+                )
+                if saved_ga < 1:
+                    raise ValueError("Invalid checkpoint schedule grad_accum")
                 start_epoch = int(saved["epoch"])
                 global_step = int(saved.get("global_step", start_epoch * saved_upe))
                 raw_cursor = saved.get("window_cursor")
                 if raw_cursor is not None:
-                    start_window_cursor = int(raw_cursor)
+                    if isinstance(raw_cursor, bool):
+                        raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                    raw_cursor_int = int(raw_cursor)
+                    if raw_cursor_int < 0 or raw_cursor_int % saved_ga != 0:
+                        raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                    start_window_cursor = (raw_cursor_int // saved_ga) * grad_accum
                 elif global_step > start_epoch * saved_upe:
                     completed_in_epoch = global_step - start_epoch * saved_upe
-                    saved_ga = (
-                        int(saved_pre_sched.get("grad_accum", grad_accum))
-                        if isinstance(saved_pre_sched, dict)
-                        else grad_accum
-                    )
                     start_window_cursor = (
-                        completed_in_epoch * saved_ga
+                        completed_in_epoch * grad_accum
                         if 0 < completed_in_epoch < saved_upe
                         else 0
                     )
@@ -798,9 +816,12 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     cmp_pre_sched.setdefault("updates_per_epoch", math.ceil(len(records) / saved_ga_def))
                     cmp_pre_sched.setdefault("effective_batch", saved_ga_def)
                     cmp_pre_sched.setdefault("max_steps", None)
+                    cmp_pre_sched.pop("grad_accum", None)
                     cmp_pre_sched.pop("val_every_steps", None)
                     cmp_curr_sched = {
-                        k: v for k, v in current_pretrain_schedule.items() if k != "val_every_steps"
+                        k: v
+                        for k, v in current_pretrain_schedule.items()
+                        if k not in ("grad_accum", "val_every_steps")
                     }
                     non_horizon_saved = {
                         k: v for k, v in cmp_pre_sched.items() if k not in ("total_updates", "max_steps")
@@ -812,8 +833,8 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
                     }
                     if non_horizon_saved != non_horizon_curr:
                         raise ValueError(
-                            "Checkpoint schedule, learning rate, beta1/muon_momentum, grad_accum, or world_size "
-                            "differs from requested --resume configuration"
+                            "Checkpoint schedule, learning rate, beta1/muon_momentum, effective_batch, "
+                            "updates_per_epoch, or world_size differs from requested --resume configuration"
                         )
                     if start_window_cursor > 0 and cmp_pre_sched != cmp_curr_sched:
                         raise ValueError(
@@ -1961,7 +1982,7 @@ def _branch_compatible_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
     comparable = dict(schedule)
     comparable.setdefault("beta1", 0.9)
     comparable.setdefault("muon_momentum", 0.95)
-    for key in ("total_updates", "max_steps", "freeze_encoder_epochs", "grad_accum"):
+    for key in ("total_updates", "max_steps", "freeze_encoder_epochs", "grad_accum", "val_every_steps"):
         comparable.pop(key, None)
     return comparable
 
@@ -2084,23 +2105,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     if phase_weight + shape_weight + flux_weight + consistency_weight <= 0.0:
         raise ValueError("At least one loss weight must be positive")
 
-    lr = float(getattr(args, "lr", 2e-4))
-    raw_sup_beta1 = getattr(args, "beta1", 0.9)
-    raw_sup_muon_momentum = getattr(args, "muon_momentum", 0.95)
-    if (
-        isinstance(raw_sup_beta1, bool)
-        or not math.isfinite(float(raw_sup_beta1))
-        or not (0.0 < float(raw_sup_beta1) < 1.0)
-    ):
-        raise ValueError("beta1 must be in (0, 1)")
-    if (
-        isinstance(raw_sup_muon_momentum, bool)
-        or not math.isfinite(float(raw_sup_muon_momentum))
-        or not (0.0 < float(raw_sup_muon_momentum) < 1.0)
-    ):
-        raise ValueError("muon-momentum must be in (0, 1)")
-    beta1 = float(raw_sup_beta1)
-    muon_momentum = float(raw_sup_muon_momentum)
+    lr, beta1, muon_momentum, weight_decay = _resolve_psfr_optim_hyperparams(args)
     encoder_lr_scale = float(getattr(args, "encoder_lr_scale", 1.0))
     if (
         isinstance(getattr(args, "encoder_lr_scale", 1.0), bool)
@@ -2114,10 +2119,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
         raise ValueError("freeze-encoder-epochs must be a nonnegative integer")
     freeze_encoder_epochs = int(raw_freeze_epochs)
 
-    weight_decay = float(getattr(args, "weight_decay", 0.05))
     clip_grad = float(getattr(args, "clip_grad", 1.0))
-    if not math.isfinite(weight_decay) or weight_decay < 0.0:
-        raise ValueError("weight-decay must be finite and nonnegative")
     if not math.isfinite(clip_grad) or clip_grad < 0.0:
         raise ValueError("clip-grad must be finite and nonnegative")
 
@@ -2142,6 +2144,10 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     if isinstance(raw_save_every_steps, bool) or int(raw_save_every_steps) < 0:
         raise ValueError("save-every-steps must be a nonnegative integer")
     save_every_steps = int(raw_save_every_steps)
+    raw_val_every_steps = getattr(args, "val_every_steps", 0)
+    if isinstance(raw_val_every_steps, bool) or int(raw_val_every_steps) < 0:
+        raise ValueError("val-every-steps must be a nonnegative integer")
+    val_every_steps = int(raw_val_every_steps)
     raw_max_steps = getattr(args, "max_steps", None)
     if raw_max_steps is not None and (isinstance(raw_max_steps, bool) or int(raw_max_steps) < 1):
         raise ValueError("max-steps must be a positive integer")
@@ -2473,6 +2479,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 min_lr_ratio=min_lr_ratio,
                 max_steps=max_steps,
                 total_updates=total_updates,
+                val_every_steps=val_every_steps,
             )
 
             stable_path = companion_checkpoint_path(checkpoint_path, "stable")
@@ -2498,6 +2505,9 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 saved_schedule = saved.get("schedule")
                 if not isinstance(saved_schedule, dict):
                     raise ValueError(f"Checkpoint {load_target} is missing 'schedule' metadata")
+                saved_ga = int(saved_schedule.get("grad_accum", grad_accum))
+                if saved_ga < 1:
+                    raise ValueError("Invalid checkpoint schedule grad_accum")
 
                 if resume:
                     # Inherit lineage fields on --resume when omitted on CLI, while rejecting conflicting explicit values.
@@ -2525,9 +2535,29 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_saved_sched.setdefault("max_steps", None)
                     cmp_saved_sched.setdefault("beta1", 0.9)
                     cmp_saved_sched.setdefault("muon_momentum", 0.95)
-                    if cmp_saved_sched != current_schedule:
+                    cmp_saved_sched.setdefault("updates_per_epoch", math.ceil(len(records) / saved_ga))
+                    cmp_saved_sched.setdefault("effective_batch", saved_ga)
+                    cmp_saved_sched.pop("grad_accum", None)
+                    cmp_saved_sched.pop("val_every_steps", None)
+                    cmp_curr_sched = {
+                        k: v
+                        for k, v in current_schedule.items()
+                        if k not in ("grad_accum", "val_every_steps")
+                    }
+                    non_horizon_saved = {
+                        k: v for k, v in cmp_saved_sched.items() if k not in ("total_updates", "max_steps")
+                    }
+                    non_horizon_curr = {
+                        k: v for k, v in cmp_curr_sched.items() if k not in ("total_updates", "max_steps")
+                    }
+                    if non_horizon_saved != non_horizon_curr:
                         raise ValueError(
-                            "Checkpoint schedule, learning rate, grad_accum, or total_updates differs from "
+                            "Checkpoint schedule, learning rate, beta1/muon_momentum, effective_batch, "
+                            "updates_per_epoch, or world_size differs from requested --resume configuration"
+                        )
+                    if cmp_saved_sched != cmp_curr_sched:
+                        raise ValueError(
+                            "Checkpoint schedule, learning rate, effective_batch, or total_updates differs from "
                             "requested --resume configuration; use --branch-from to change training horizon"
                         )
                 else:
@@ -2566,6 +2596,57 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     if settings.get("pretrained_encoder") is None and saved_settings.get("pretrained_encoder") is not None:
                         settings["pretrained_encoder"] = saved_settings["pretrained_encoder"]
 
+                saved_upe = int(saved_schedule.get("updates_per_epoch", updates_per_epoch))
+                start_epoch = int(saved["epoch"])
+                global_step = int(saved.get("global_step", start_epoch * saved_upe))
+                raw_cursor = saved.get("window_cursor")
+                if raw_cursor is not None:
+                    if isinstance(raw_cursor, bool):
+                        raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                    raw_cursor_int = int(raw_cursor)
+                    if raw_cursor_int < 0 or raw_cursor_int % saved_ga != 0:
+                        raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                    start_window_cursor = (raw_cursor_int // saved_ga) * grad_accum
+                elif global_step > start_epoch * saved_upe:
+                    completed_in_epoch = global_step - start_epoch * saved_upe
+                    start_window_cursor = (
+                        completed_in_epoch * grad_accum
+                        if 0 < completed_in_epoch < saved_upe
+                        else 0
+                    )
+                if start_window_cursor < 0 or (start_window_cursor > 0 and start_window_cursor >= steps_per_epoch):
+                    raise ValueError("Invalid checkpoint window_cursor for requested training split")
+                if global_step > total_updates or start_epoch > effective_epochs:
+                    raise ValueError(
+                        f"Checkpoint {load_target} is already at epoch={start_epoch} (global_step={global_step}); "
+                        f"specify a larger --epochs or --max-steps"
+                    )
+                if resume and (
+                    global_step == total_updates
+                    or (max_steps is None and start_epoch == effective_epochs and start_window_cursor == 0)
+                ):
+                    if main_process:
+                        print(
+                            f"Checkpoint {checkpoint_path} already completed global_step={global_step}/{total_updates}; "
+                            "nothing to resume.",
+                            flush=True,
+                        )
+                    if distributed:
+                        dist.barrier()
+                    return dict(
+                        epoch=start_epoch,
+                        window_cursor=start_window_cursor,
+                        global_step=global_step,
+                        best_val_loss=float(saved.get("best_val_loss", math.inf)),
+                        phase_rms=float(phase_rms),
+                        settings=settings,
+                    )
+                if start_epoch >= effective_epochs or global_step >= total_updates:
+                    raise ValueError(
+                        f"Checkpoint {load_target} is already at epoch={start_epoch} (global_step={global_step}); "
+                        f"specify --epochs > {start_epoch}"
+                    )
+
                 model_sd = dict(saved["model"])
                 model_sd.setdefault(
                     "encoder.spatial.command_scale",
@@ -2577,25 +2658,6 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 optimizer_to_device(muon, device)
                 optimizer_to_device(adamw, device)
 
-                start_epoch = int(saved["epoch"])
-                global_step = int(saved.get("global_step", start_epoch * updates_per_epoch))
-                if start_epoch >= effective_epochs or global_step >= total_updates:
-                    raise ValueError(
-                        f"Checkpoint {load_target} is already at epoch={start_epoch} (global_step={global_step}); "
-                        f"specify --epochs > {start_epoch}"
-                    )
-                raw_cursor = saved.get("window_cursor")
-                if raw_cursor is not None:
-                    start_window_cursor = int(raw_cursor)
-                elif global_step > start_epoch * updates_per_epoch:
-                    completed_in_epoch = global_step - start_epoch * updates_per_epoch
-                    start_window_cursor = (
-                        completed_in_epoch * grad_accum
-                        if 0 < completed_in_epoch < updates_per_epoch
-                        else 0
-                    )
-                if start_window_cursor < 0 or (start_window_cursor > 0 and start_window_cursor >= steps_per_epoch):
-                    raise ValueError("Invalid checkpoint window_cursor for requested training split")
                 if start_window_cursor > 0 and main_process:
                     resume_epoch_totals = {
                         str(k): float(v) for k, v in dict(saved.get("epoch_train_totals", {})).items()
@@ -2846,8 +2908,9 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                         is_closing_window = is_epoch_last_window or is_horizon_end
 
                         step_phase = _step_schedule_phase(step_s, warmup_steps, cooldown_start, schedule_mode)
+                        update_rec: dict[str, Any] | None = None
                         if main_process:
-                            update_rec: dict[str, Any] = {
+                            update_rec = {
                                 "global_step": step_s,
                                 "epoch": epoch + 1,
                                 "lr": float(last_lr),
@@ -2870,6 +2933,72 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                 update_rec,
                                 loss_total=window_loss_sum / float(k_window),
                             )
+
+                        if (
+                            val_every_steps > 0
+                            and val_records is not None
+                            and global_step % val_every_steps == 0
+                            and not is_closing_window
+                        ):
+                            mid_reduced_val, mid_v_ref = _evaluate_supervised_validation(
+                                base_model,
+                                val_records,
+                                pupil,
+                                names,
+                                cfg.modes,
+                                cadence_s=cadence_s,
+                                command_delay_steps=command_delay_steps,
+                                command_mode=command_mode,
+                                phase_rms=phase_rms,
+                                val_queries=val_queries,
+                                query_chunk=query_chunk,
+                                device=device,
+                                rank=rank,
+                                world_size=world_size,
+                                distributed=distributed,
+                            )
+                            if math.isfinite(mid_v_ref) and mid_v_ref < best_val_loss:
+                                best_val_loss = mid_v_ref
+                                mid_val_running = _reduce_source_counters(
+                                    totals, counts, train_keys, device, distributed
+                                )
+                                if main_process:
+                                    _atomic_save_checkpoint(
+                                        _make_state(epoch, window_start + grad_accum, mid_val_running),
+                                        best_path,
+                                    )
+                            if main_process and update_rec is not None:
+                                update_rec["val_metrics"] = {
+                                    "v_ref": float(mid_v_ref),
+                                    **{
+                                        name: float(loss_sum / cnt)
+                                        for name, (loss_sum, cnt) in sorted(mid_reduced_val.items())
+                                    },
+                                }
+                                if tb_writer is not None:
+                                    if math.isfinite(mid_v_ref):
+                                        tb_writer.add_scalar(
+                                            "val/loss_ref_total", float(mid_v_ref), global_step=step_s
+                                        )
+                                    for name in ("phase", "hellinger", "flux"):
+                                        if name in mid_reduced_val:
+                                            val_term = float(mid_reduced_val[name][0] / mid_reduced_val[name][1])
+                                            if math.isfinite(val_term):
+                                                tb_writer.add_scalar(f"val/loss_{name}", val_term, global_step=step_s)
+                                    tb_writer.flush()
+                                mid_val_parts = ", ".join(
+                                    f"{name}={loss_sum / cnt:.6g}"
+                                    for name, (loss_sum, cnt) in sorted(mid_reduced_val.items())
+                                )
+                                print(
+                                    f"Step {global_step}/{total_updates} mid-epoch val V_ref={mid_v_ref:.6g} "
+                                    f"({mid_val_parts})",
+                                    flush=True,
+                                )
+                            if distributed:
+                                dist.barrier()
+
+                        if main_process and update_rec is not None:
                             if is_closing_window:
                                 pending_epoch_rec = update_rec
                             else:
@@ -3206,6 +3335,7 @@ __all__ = [
     "compute_layerscale_rms",
     "encoder_training_settings",
     "resolve_pretrain_sobol_hyperparams",
+    "resolve_sobol_hyperparams",
     "run_psfr_pretrain",
     "run_psfr_pretrain_eval",
     "run_psfr_profile",
