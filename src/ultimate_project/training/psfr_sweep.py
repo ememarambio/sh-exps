@@ -920,6 +920,7 @@ def _evaluate_sweep_validation(
         val_queries=ctx["val_queries"],
         query_chunk=ctx["query_chunk"],
         device=device,
+        use_bf16=use_bf16,
         rank=rank,
         world_size=world_size,
         distributed=distributed,

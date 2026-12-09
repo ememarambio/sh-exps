@@ -1987,7 +1987,7 @@ def _branch_compatible_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
     return comparable
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _evaluate_supervised_validation(
     base_model: PSFReconstructionTransformer,
     val_records: list[Path],
@@ -2002,11 +2002,16 @@ def _evaluate_supervised_validation(
     val_queries: int | str,
     query_chunk: int,
     device: torch.device,
+    use_bf16: bool | None = None,
     rank: int,
     world_size: int,
     distributed: bool,
 ) -> tuple[dict[str, tuple[float, int]], float]:
     """Evaluate canonical unweighted V_ref = L_phase + L_hellinger + L_flux in float32 via encode-once chunked queries."""
+    if use_bf16 is None:
+        use_bf16 = device.type == "mps" or (
+            device.type == "cuda" and torch.cuda.is_bf16_supported()
+        )
     was_training = base_model.training
     base_model.eval()
     totals: Counter[str] = Counter()
@@ -2034,13 +2039,19 @@ def _evaluate_supervised_validation(
                 device=device,
                 frames_expected=frames.shape[1],
             )
-            memory = base_model.encode(frames, commands, telemetry=telemetry)
-            phase_pred = base_model.decode_phase(memory).float()
-            psf_parts = [
-                base_model.psf_decoder(memory, q_chunk).float()
-                for q_chunk in queries.split(query_chunk, dim=1)
-            ]
-            psf_pred = torch.cat(psf_parts, dim=1)
+            with _sdpa_backend_context(device), torch.autocast(
+                device.type,
+                dtype=torch.bfloat16,
+                enabled=use_bf16,
+            ):
+                memory = base_model.encode(frames, commands, telemetry=telemetry)
+                phase_pred = base_model.decode_phase(memory).float()
+                psf_parts = [
+                    base_model.psf_decoder(memory, q_chunk).float()
+                    for q_chunk in queries.split(query_chunk, dim=1)
+                ]
+            psf_pred = torch.cat(psf_parts, dim=1).float()
+            phase_pred = phase_pred.float()
             l_phase, l_hellinger, l_flux = supervised_losses(
                 {"phase_j_rad": phase_pred, "psf": psf_pred},
                 target_phase,
@@ -2953,6 +2964,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                 val_queries=val_queries,
                                 query_chunk=query_chunk,
                                 device=device,
+                                use_bf16=use_bf16,
                                 rank=rank,
                                 world_size=world_size,
                                 distributed=distributed,
@@ -3021,6 +3033,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                     lr=last_lr,
                                     schedule_phase=step_phase,
                                     device=device,
+                                    use_bf16=use_bf16,
+                                    query_chunk=query_chunk,
                                 )
                                 _atomic_save_probe_npz(probes_dir, step_s, probe_payload)
                                 if tb_writer is not None:
@@ -3091,6 +3105,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                         val_queries=val_queries,
                         query_chunk=query_chunk,
                         device=device,
+                        use_bf16=use_bf16,
                         rank=rank,
                         world_size=world_size,
                         distributed=distributed,

@@ -3373,7 +3373,7 @@ def test_psfr_train_transfer_freeze_branching_and_command_modes(
         for key, tensor in branch_state["model"].items():
             torch.testing.assert_close(tensor, branch_unint_state["model"][key], rtol=0.0, atol=0.0)
 
-    # Verify best_val_loss equals exact pure-FP32 unweighted L_phase + L_hellinger + L_flux on CPU and MPS!
+    # Verify best_val_loss equals unweighted L_phase + L_hellinger + L_flux (BF16 autocast forward on MPS/CUDA, FP32 loss)!
     from ultimate_project.data import exposure_frames, exposure_phase_and_psf_queries, exposure_readings, batch_tensor
 
     best_loaded = torch.load(branch_best, map_location="cpu", weights_only=True)
@@ -3384,7 +3384,9 @@ def test_psfr_train_transfer_freeze_branching_and_command_modes(
         telemetry_adapters={"probe": TelemetryAdapter(3, eval_cfg.dim)},
     ).to(device).eval()
     eval_mdl.load_state_dict(best_loaded["model"])
-    with torch.no_grad():
+    eval_dev = torch.device(device)
+    eval_bf16 = eval_dev.type == "mps" or (eval_dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    with torch.inference_mode():
         v_frames = exposure_frames(tmp_path / "sup_val_0", pupil.numpy(), 0.002).to(device)
         v_read = exposure_readings(tmp_path / "sup_val_0", ["probe"], 702, 3, cadence_s=0.002, delay_steps=1)
         v_cmds = batch_tensor(v_read.pop("dm")[0], device)
@@ -3392,9 +3394,11 @@ def test_psfr_train_transfer_freeze_branching_and_command_modes(
         v_phase_gt, v_q, v_stamps_gt = exposure_phase_and_psf_queries(
             tmp_path / "sup_val_0", pupil.numpy(), mode="val", num_fields=8, device=device, frames_expected=3
         )
-        v_mem = eval_mdl.encode(v_frames, v_cmds, telemetry=v_tel)
-        v_ph_pred = eval_mdl.decode_phase(v_mem).float()
-        v_psf_pred = torch.cat([eval_mdl.psf_decoder(v_mem, qc).float() for qc in v_q.split(6, dim=1)], dim=1)
+        with torch.autocast(eval_dev.type, dtype=torch.bfloat16, enabled=eval_bf16):
+            v_mem = eval_mdl.encode(v_frames, v_cmds, telemetry=v_tel)
+            v_ph_pred = eval_mdl.decode_phase(v_mem).float()
+            v_psf_parts = [eval_mdl.psf_decoder(v_mem, qc).float() for qc in v_q.split(6, dim=1)]
+        v_psf_pred = torch.cat(v_psf_parts, dim=1).float()
     lp, lh, lf = supervised_losses(
         {"phase_j_rad": v_ph_pred, "psf": v_psf_pred},
         v_phase_gt,
@@ -10891,5 +10895,389 @@ def test_psfr_cross_gpu_effective_batch_invariant_mid_epoch_resume(
         if pre_ref["pretrainer"][k].is_floating_point()
     )
     assert max_pre_update > 1e-5
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_supervised_bf16_sdpa_inference_and_physical_invariants(
+    tmp_path: Path, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+    import shutil
+    from types import SimpleNamespace
+    import numpy as np
+    from ultimate_project.evaluation import (
+        compute_stamp_wing_and_mtf_metrics,
+        psfr_eval,
+        run_psfr_eval,
+    )
+    from ultimate_project.models.psfr import FieldPSFDecoder, PSFReconstructionTransformer
+    from ultimate_project.optics.propagation import integrated_on_axis_psf
+    from ultimate_project.training import (
+        build_exposure_optimizers,
+        psfr_runners,
+        psfr_telemetry,
+        run_psfr_train,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for supervised BF16 inference test")
+
+    dev = torch.device(device)
+    expected_bf16 = dev.type == "mps" or (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    train_dir = tmp_path / "bf16_tr_0"
+    val_dir = tmp_path / "bf16_va_0"
+    _write_mini_supervised_specula_exposure(
+        train_dir, pupil, seed=1600, run_id="bf16_tr_run", with_probe=False
+    )
+    _write_mini_supervised_specula_exposure(
+        val_dir, pupil, seed=1601, run_id="bf16_va_run", with_probe=False
+    )
+
+    # Second validation copy with arbitrary per-frame piston offsets on pupil > 0 for piston-invariance audit.
+    val_piston_dir = tmp_path / "bf16_va_piston"
+    shutil.copytree(val_dir, val_piston_dir)
+    orig_phase = np.load(val_piston_dir / "residual_phase.npy").copy()
+    piston_offsets = np.linspace(-2.3, 1.9, orig_phase.shape[0], dtype=np.float32)
+    illum_mask = pupil.numpy() > 0
+    for t_i, delta_c in enumerate(piston_offsets.tolist()):
+        orig_phase[t_i, illum_mask] += delta_c
+    np.save(val_piston_dir / "residual_phase.npy", orig_phase)
+
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    val_piston_csv = tmp_path / "val_piston.csv"
+    train_csv.write_text("exposure_dir\nbf16_tr_0\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nbf16_va_0\n", encoding="utf-8")
+    val_piston_csv.write_text("exposure_dir\nbf16_va_piston\n", encoding="utf-8")
+
+    # 1. Train 2 steps with mid-epoch validation (--val-every-steps 1) + WSD probes to verify
+    #    @torch.inference_mode() -> base_model.train() -> backward() -> optimizer.step() transitions cleanly!
+    ckpt = tmp_path / f"bf16_sup_{device}.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            checkpoint=ckpt,
+            no_probes=False,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            val_queries="4",
+            query_chunk=4,
+            grad_accum=1,
+            epochs=2,
+            val_every_steps=1,
+            max_steps=2,
+            device=device,
+            seed=41,
+        )
+    )
+    assert ckpt.is_file()
+
+    # Load trained model for direct spy audits across all 3 supervised inference paths.
+    saved = torch.load(ckpt, map_location="cpu", weights_only=True)
+    cfg = ExposureConfig(**saved["settings"]["config"])
+    model = PSFReconstructionTransformer(pupil.numpy(), cfg)
+    model.load_state_dict(saved["model"], strict=True)
+    model = model.to(dev).train()
+
+    sdpa_depth = 0
+    orig_sdpa = psfr_runners._sdpa_backend_context
+
+    @contextmanager
+    def _spy_sdpa(d: torch.device):
+        nonlocal sdpa_depth
+        sdpa_depth += 1
+        try:
+            with orig_sdpa(d):
+                yield
+        finally:
+            sdpa_depth -= 1
+
+    monkeypatch.setattr(psfr_runners, "_sdpa_backend_context", _spy_sdpa)
+
+    call_log: list[tuple[str, bool, bool, bool, torch.dtype | None]] = []
+    orig_encode = PSFReconstructionTransformer.encode
+    orig_decode_phase = PSFReconstructionTransformer.decode_phase
+    orig_psf_forward = FieldPSFDecoder.forward
+
+    def _record_call(tag: str) -> None:
+        ac_on = torch.is_autocast_enabled(dev.type)
+        ac_dt = torch.get_autocast_dtype(dev.type) if ac_on else None
+        call_log.append((tag, sdpa_depth > 0, torch.is_inference_mode_enabled(), ac_on, ac_dt))
+
+    def _spy_encode(self, *c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        _record_call("encode")
+        return orig_encode(self, *c_args, **c_kwargs)
+
+    def _spy_decode_phase(self, *c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        _record_call("decode_phase")
+        return orig_decode_phase(self, *c_args, **c_kwargs)
+
+    def _spy_psf_forward(self, *c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        _record_call("psf_decoder")
+        return orig_psf_forward(self, *c_args, **c_kwargs)
+
+    monkeypatch.setattr(PSFReconstructionTransformer, "encode", _spy_encode)
+    monkeypatch.setattr(PSFReconstructionTransformer, "decode_phase", _spy_decode_phase)
+    monkeypatch.setattr(FieldPSFDecoder, "forward", _spy_psf_forward)
+
+    loss_checks: list[tuple[bool, torch.dtype, torch.dtype]] = []
+    orig_sup_losses = psfr_runners.supervised_losses
+
+    def _spy_sup_losses(outputs, *c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        loss_checks.append(
+            (
+                torch.is_autocast_enabled(dev.type),
+                outputs["phase_j_rad"].dtype,
+                outputs["psf"].dtype,
+            )
+        )
+        return orig_sup_losses(outputs, *c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_runners, "supervised_losses", _spy_sup_losses)
+
+    gt_prop_autocast: list[bool] = []
+    orig_gt_prop = psfr_eval.integrated_on_axis_psf
+
+    def _spy_gt_prop(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        gt_prop_autocast.append(torch.is_autocast_enabled(dev.type))
+        return orig_gt_prop(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_eval, "integrated_on_axis_psf", _spy_gt_prop)
+
+    eval_batch_checks: list[tuple[bool, np.dtype, np.dtype, np.dtype]] = []
+    orig_eval_batch = psfr_eval.evaluate_psf_stamp_batch
+
+    def _spy_eval_batch(pred_stamps, *c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        res = orig_eval_batch(pred_stamps, *c_args, **c_kwargs)
+        pred_dt = (
+            pred_stamps.detach().cpu().numpy().dtype
+            if torch.is_tensor(pred_stamps)
+            else np.asarray(pred_stamps).dtype
+        )
+        eval_batch_checks.append(
+            (
+                torch.is_autocast_enabled(dev.type),
+                pred_dt,
+                np.asarray(res["hellinger"]).dtype,
+                np.asarray(res["radial_dex_super_nyquist_wings"]).dtype,
+            )
+        )
+        return res
+
+    monkeypatch.setattr(psfr_eval, "evaluate_psf_stamp_batch", _spy_eval_batch)
+
+    def _assert_bf16_calls(label: str) -> None:
+        tags = {entry[0] for entry in call_log}
+        assert {"encode", "decode_phase", "psf_decoder"} <= tags, f"{label}: missing calls {tags}"
+        for tag, in_sdpa, in_inf, ac_on, ac_dt in call_log:
+            assert in_sdpa, f"{label}:{tag} did not run inside _sdpa_backend_context"
+            assert in_inf, f"{label}:{tag} did not run inside torch.inference_mode()"
+            assert ac_on is expected_bf16, f"{label}:{tag} autocast={ac_on} != {expected_bf16}"
+            if expected_bf16:
+                assert ac_dt == torch.bfloat16, f"{label}:{tag} autocast dtype={ac_dt}"
+
+    # 2. Path A: _evaluate_supervised_validation + target piston invariance + post-inference training backward.
+    call_log.clear()
+    loss_checks.clear()
+    red_orig, v_ref_orig = psfr_runners._evaluate_supervised_validation(
+        model,
+        [val_dir],
+        pupil.numpy(),
+        [],
+        cfg.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        phase_rms=float(saved["phase_rms"]),
+        val_queries=4,
+        query_chunk=4,
+        device=dev,
+        rank=0,
+        world_size=1,
+        distributed=False,
+    )
+    _assert_bf16_calls("_evaluate_supervised_validation")
+    assert loss_checks == [(False, torch.float32, torch.float32)]
+    assert model.training is True
+
+    red_piston, v_ref_piston = psfr_runners._evaluate_supervised_validation(
+        model,
+        [val_piston_dir],
+        pupil.numpy(),
+        [],
+        cfg.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        phase_rms=float(saved["phase_rms"]),
+        val_queries=4,
+        query_chunk=4,
+        device=dev,
+        rank=0,
+        world_size=1,
+        distributed=False,
+    )
+    assert v_ref_piston == pytest.approx(v_ref_orig, rel=0.0, abs=1e-6)
+    assert (red_piston["phase"][0] / red_piston["phase"][1]) == pytest.approx(
+        red_orig["phase"][0] / red_orig["phase"][1], rel=0.0, abs=1e-6
+    )
+
+    # 3. Path B: _capture_supervised_probe under BF16 SDPA autocast.
+    call_log.clear()
+    probe_payload = psfr_telemetry._capture_supervised_probe(
+        model,
+        val_dir,
+        pupil.numpy(),
+        [],
+        cfg.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        step_idx=1,
+        epoch_one_based=1,
+        lr=2e-4,
+        schedule_phase="stable",
+        device=dev,
+        query_chunk=4,
+    )
+    _assert_bf16_calls("_capture_supervised_probe")
+    assert model.training is True
+    assert math.isfinite(float(probe_payload["phase_rms_rad"]))
+    assert math.isfinite(float(probe_payload["hellinger_j"]))
+
+    # Verify a live training forward + backward + optimizer step right after @torch.inference_mode() validation & probe!
+    muon, adamw = build_exposure_optimizers(model, lr=1e-4)
+    frames, commands, telemetry = psfr_telemetry._load_exposure_inputs(
+        train_dir, pupil.numpy(), [], cfg.modes, 0.002, 1, dev
+    )
+    target_phase, queries, target_stamps = psfr_runners.exposure_phase_and_psf_queries(
+        train_dir, pupil.numpy(), mode="val", num_fields=4, device=dev, frames_expected=frames.shape[1]
+    )
+    muon.zero_grad(set_to_none=True)
+    adamw.zero_grad(set_to_none=True)
+    with orig_sdpa(dev), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=expected_bf16):
+        out_train = model(frames, commands, queries, telemetry=telemetry)
+    l_p, l_h, l_f = orig_sup_losses(
+        out_train, target_phase, target_stamps, model.pupil, phase_rms=float(saved["phase_rms"])
+    )
+    (l_p + l_h + l_f).backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters() if p.requires_grad)
+    muon.step()
+    adamw.step()
+
+    # 4. Path C: run_psfr_eval under BF16 SDPA autocast with FP64 metric reductions, GT prop outside BF16,
+    #    piston invariance, Parseval/unit-flux bounds, and u > D/lambda zero MTF!
+    call_log.clear()
+    gt_prop_autocast.clear()
+    eval_batch_checks.clear()
+    eval_out_orig = tmp_path / f"eval_orig_{device}"
+    summary_orig = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=eval_out_orig,
+            train_manifest=None,
+            check_gt_propagation=True,
+            save_predictions=True,
+            query_chunk=4,
+            frame_chunk=2,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            device=device,
+        )
+    )
+    _assert_bf16_calls("run_psfr_eval")
+    assert gt_prop_autocast == [False, False]  # J and K GT propagation strictly outside BF16 autocast!
+    # First evaluate_psf_stamp_batch call is model PSF eval: outside autocast, float32 decoded stamps -> float64 metrics!
+    assert eval_batch_checks[0] == (False, np.dtype(np.float32), np.dtype(np.float64), np.dtype(np.float64))
+
+    eval_out_piston = tmp_path / f"eval_piston_{device}"
+    summary_piston = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_piston_csv,
+            checkpoint=ckpt,
+            output_dir=eval_out_piston,
+            train_manifest=None,
+            check_gt_propagation=False,
+            save_predictions=False,
+            query_chunk=4,
+            frame_chunk=2,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            device=device,
+        )
+    )
+    assert summary_piston["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+        summary_orig["model"]["phase"]["phase_rms_rad"], rel=0.0, abs=1e-6
+    )
+
+    # Verify float32 predictions, Parseval/unit-flux bounds, and 3-regime radial dex/Hellinger.
+    pred_files = sorted((eval_out_orig / "predictions").glob("*.npz"))
+    assert len(pred_files) == 1
+    pred_npz = np.load(pred_files[0])
+    assert pred_npz["phase_j_rad"].dtype == np.float32
+    assert pred_npz["psf_j"].dtype == np.float32
+    assert pred_npz["psf_k"].dtype == np.float32
+    for band_key in ("psf_j", "psf_k"):
+        stamps = pred_npz[band_key]
+        assert np.isfinite(stamps).all()
+        assert (stamps >= 0.0).all()
+        sums = stamps.sum(axis=(-2, -1))
+        assert (sums > 0.0).all() and (sums <= 1.0 + 1e-4).all()
+
+    overall = summary_orig["model"]["psf"]["overall"]
+    for key in (
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+    ):
+        assert math.isfinite(float(overall[key])) and float(overall[key]) >= 0.0
+    assert (
+        overall["hellinger_sq_core"]
+        + overall["hellinger_sq_ao_control"]
+        + overall["hellinger_sq_super_nyquist_wings"]
+    ) == pytest.approx(overall["hellinger_sq"], rel=0.0, abs=1e-12)
+
+    # Propagate BF16-decoded float32 phase through Fraunhofer optics on device -> Parseval unit flux & zero MTF for u > D/lambda!
+    yy_p, xx_p = np.ogrid[-32:32, -32:32]
+    circ_pupil = torch.tensor((xx_p * xx_p + yy_p * yy_p <= 32 * 32).astype(np.float32), device=dev)
+    decoded_phase_sub = torch.from_numpy(pred_npz["phase_j_rad"][:, :64, :64]).unsqueeze(0).to(dev)
+    prop_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    prop_cfg_full = ExposureConfig(frame_size=224, patch_grid=32, stamp=128, fft_size=128)
+    psf_prop = integrated_on_axis_psf(
+        decoded_phase_sub.to(prop_dtype),
+        circ_pupil,
+        torch.tensor([1250.0], device=dev, dtype=prop_dtype),
+        prop_cfg_full,
+    )[0]
+    assert float(psf_prop.min().item()) >= 0.0
+    assert float(psf_prop.sum().item()) == pytest.approx(1.0, rel=0.0, abs=1e-6)
+    mtf_res = compute_stamp_wing_and_mtf_metrics(
+        psf_prop,
+        psf_prop,
+        pixel_scale_mas=16.27262,
+        pupil_diameter_px=64,
+        fft_size=128,
+        patch_grid=32,
+    )
+    assert mtf_res["mtf_beyond_cutoff_pred"] == pytest.approx(0.0, abs=1e-6)
+    assert np.allclose(
+        mtf_res["mtf_pred_radial"][~mtf_res["geometry"].mtf_passband_mask],
+        0.0,
+        atol=1e-6,
+    )
+
 
 

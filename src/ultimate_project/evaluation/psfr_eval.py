@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 import json
 import math
@@ -991,6 +992,12 @@ def _load_eval_stamps_and_phase(
     return phase, field_ids, field_xy, true_stamps, on_axis_rows, n_frames
 
 
+def _sdpa_backend_context(device: torch.device) -> AbstractContextManager[Any]:
+    from ultimate_project.training import psfr_runners
+
+    return psfr_runners._sdpa_backend_context(device)
+
+
 def run_psfr_eval(args: Any) -> dict[str, Any]:
     """Run wide-field closed-loop PSF evaluation and/or standalone GT Fraunhofer propagation audit."""
     checkpoint_arg = getattr(args, "checkpoint", None)
@@ -1052,6 +1059,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
     try:
+        if device.type == "mps":
+            from ultimate_project.training.psfr_runners import check_mps_bf16
+
+            check_mps_bf16()
+        use_bf16 = device.type == "mps" or (
+            device.type == "cuda" and torch.cuda.is_bf16_supported()
+        )
         model: PSFReconstructionTransformer | None = None
         cfg: ExposureConfig
         command_mode = "real"
@@ -1173,10 +1187,6 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         name: (batch_tensor(vals, device), batch_tensor(ts, device))
                         for name, (vals, ts) in readings.items()
                     }
-                    # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries in float32.
-                    memory = model.encode(frames, commands, telemetry=telemetry)
-                    phase_pred_t = model.decode_phase(memory).float()
-
                     q_arr = np.empty((2 * n_fields, 3), dtype=np.float32)
                     q_arr[0::2, :2] = field_xy
                     q_arr[1::2, :2] = field_xy
@@ -1184,17 +1194,27 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     q_arr[1::2, 2] = float(bands_nm[1])
                     queries_t = torch.from_numpy(q_arr).unsqueeze(0).to(device)
 
-                    psf_chunks = [
-                        model.psf_decoder(memory, q_chunk).float()
-                        for q_chunk in queries_t.split(query_chunk, dim=1)
-                    ]
+                    # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
+                    # upcasting decoded phase and PSF stamps immediately to float32 before float64 metric reductions.
+                    with _sdpa_backend_context(device), torch.autocast(
+                        device.type,
+                        dtype=torch.bfloat16,
+                        enabled=use_bf16,
+                    ):
+                        memory = model.encode(frames, commands, telemetry=telemetry)
+                        phase_pred_t = model.decode_phase(memory).float()
+                        psf_chunks = [
+                            model.psf_decoder(memory, q_chunk).float()
+                            for q_chunk in queries_t.split(query_chunk, dim=1)
+                        ]
                     psf_pred_np = (
                         torch.cat(psf_chunks, dim=1)[0]
+                        .float()
                         .cpu()
                         .numpy()
                         .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
                     )
-                    phase_pred_np = phase_pred_t[0].cpu().numpy()
+                    phase_pred_np = phase_pred_t[0].float().cpu().numpy()
 
                     if save_predictions:
                         pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_ref.safe_name}.npz"

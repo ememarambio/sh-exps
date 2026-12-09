@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 import json
 import math
 import os
@@ -336,7 +337,13 @@ def _load_exposure_inputs(
     return frames, commands, telemetry
 
 
-@torch.no_grad()
+def _sdpa_backend_context(device: torch.device) -> AbstractContextManager[Any]:
+    from ultimate_project.training import psfr_runners
+
+    return psfr_runners._sdpa_backend_context(device)
+
+
+@torch.inference_mode()
 def _capture_supervised_probe(
     base_model: PSFReconstructionTransformer,
     probe_dir: ExposureLike,
@@ -352,8 +359,14 @@ def _capture_supervised_probe(
     lr: float,
     schedule_phase: str,
     device: torch.device,
+    use_bf16: bool | None = None,
+    query_chunk: int = 256,
 ) -> dict[str, Any]:
     """Capture compact float16/float32 supervised phase, PSF, radial dex, and MTF probe arrays."""
+    if use_bf16 is None:
+        use_bf16 = device.type == "mps" or (
+            device.type == "cuda" and torch.cuda.is_bf16_supported()
+        )
     was_training = base_model.training
     base_model.eval()
     try:
@@ -380,9 +393,19 @@ def _capture_supervised_probe(
                 frames_expected=frames.shape[1],
             )
             sel_indices = select_stratified_field_indices(field_ids, field_xy, n_panel)
-            memory = base_model.encode(frames, commands, telemetry=telemetry)
-            phase_pred = base_model.decode_phase(memory).float()
-            psf_pred = base_model.psf_decoder(memory, queries).float()
+            with _sdpa_backend_context(device), torch.autocast(
+                device.type,
+                dtype=torch.bfloat16,
+                enabled=use_bf16,
+            ):
+                memory = base_model.encode(frames, commands, telemetry=telemetry)
+                phase_pred = base_model.decode_phase(memory).float()
+                psf_parts = [
+                    base_model.psf_decoder(memory, q_chunk).float()
+                    for q_chunk in queries.split(query_chunk, dim=1)
+                ]
+            psf_pred = torch.cat(psf_parts, dim=1).float()
+            phase_pred = phase_pred.float()
 
             bands_nm = exposure_bands_nm(probe_dir)
             cfg = base_model.cfg
