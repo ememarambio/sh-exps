@@ -11280,4 +11280,339 @@ def test_supervised_bf16_sdpa_inference_and_physical_invariants(
     )
 
 
+def _ddp_psfr_eval_tb_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    args_dict: dict[str, object],
+    per_rank_tb_root: Path | None,
+) -> None:
+    import argparse
+    import os
+    from ultimate_project.evaluation import run_psfr_eval
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    local_args = dict(args_dict)
+    if per_rank_tb_root is not None:
+        local_args["tb_logdir"] = per_rank_tb_root / f"rank_{rank}"
+    try:
+        run_psfr_eval(argparse.Namespace(**local_args))
+    finally:
+        for key in ("MASTER_ADDR", "MASTER_PORT", "WORLD_SIZE", "RANK", "LOCAL_RANK"):
+            os.environ.pop(key, None)
+
+
+def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import socket
+    import sys
+    from types import SimpleNamespace
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    import torch.multiprocessing as mp
+    from ultimate_project.evaluation import psfr_eval, run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+    from ultimate_project.training.psfr_telemetry import EVAL_WIDEFIELD_FIGURE_TAG
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for psfr eval DDP baseline cache and TB test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(3):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ev3_tr_{i}", pupil, seed=1700 + i, run_id=f"ev3_tr_run_{i}", with_probe=False
+        )
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ev3_va_{i}", pupil, seed=1750 + i, run_id=f"ev3_va_run_{i}", with_probe=False
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir"] + [f"ev3_tr_{i}" for i in range(3)]) + "\n", encoding="utf-8")
+    val_csv.write_text("\n".join(["exposure_dir"] + [f"ev3_va_{i}" for i in range(2)]) + "\n", encoding="utf-8")
+
+    ckpt = tmp_path / "ev3_sup.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=53,
+        )
+    )
+    assert ckpt.is_file()
+
+    # 1. Single-process psfr eval with --train-manifest, --baseline-cache, --tb-logdir, and --check-gt-propagation.
+    figs_before = set(plt.get_fignums())
+    out_1r = tmp_path / "eval_1r"
+    cache_1r = tmp_path / "baseline_1r.npz"
+    tb_1r = tmp_path / "tb_1r"
+    summary_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=cache_1r,
+            tb_logdir=tb_1r,
+            check_gt_propagation=True,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            device="cpu",
+        )
+    )
+    assert set(plt.get_fignums()) == figs_before
+    assert cache_1r.is_file()
+    assert summary_1r["baseline_cache"] == str(cache_1r.resolve())
+    with np.load(cache_1r, allow_pickle=False) as c1:
+        assert c1["mean_psf_stamps"].dtype == np.float64
+        assert int(c1["num_exposures"]) == 3
+        stamps_1r = c1["mean_psf_stamps"].copy()
+
+    ea_1r = EventAccumulator(str(tb_1r), size_guidance={"images": 0, "scalars": 0})
+    ea_1r.Reload()
+    scalar_tags_1r = set(ea_1r.Tags().get("scalars", []))
+    image_tags_1r = set(ea_1r.Tags().get("images", []))
+    assert EVAL_WIDEFIELD_FIGURE_TAG in image_tags_1r
+    required_scalars = {
+        "eval/phase/phase_rms_rad",
+        "eval/phase/abs_piston_rad",
+        "eval/phase/signed_piston_rad",
+        "eval/psf/overall/hellinger",
+        "eval/psf/j/radial_dex_super_nyquist_wings",
+        "eval/psf/k/mtf_rel_error",
+        "eval/psf/j/wing_ellipticity_error",
+        "eval/outer_field/j/hellinger_super_nyquist_wings",
+        "eval/outer_field/k/radial_dex_super_nyquist_wings",
+        "eval/baseline/psf/overall/hellinger",
+        "eval/baseline/psf/j/radial_dex_super_nyquist_wings",
+        "eval/baseline/outer_field/k/hellinger_super_nyquist_wings",
+        "eval/gt_propagation/overall/hellinger",
+        "eval/gt_propagation/j/mtf_rel_error",
+        "eval/gt_propagation/k/flux_abs_error",
+    }
+    assert required_scalars <= scalar_tags_1r
+    for tag in required_scalars:
+        evs = ea_1r.Scalars(tag)
+        assert len(evs) == 1
+        assert int(evs[0].step) == 1  # matches checkpoint global_step == 1
+        assert math.isfinite(float(evs[0].value))
+
+    # 2. Two-rank gloo DDP psfr eval: exact rtol=1e-6/atol=1e-7 parity + rank-0-only TensorBoard output.
+    out_2r = tmp_path / "eval_2r"
+    cache_2r = tmp_path / "baseline_2r.npz"
+    tb_2r_root = tmp_path / "tb_2r"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=train_csv,
+        baseline_cache=cache_2r,
+        check_gt_propagation=True,
+        save_predictions=False,
+        query_chunk=8,
+        frame_chunk=2,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r_root), nprocs=2, join=True)
+
+    summary_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    with np.load(cache_2r, allow_pickle=False) as c2:
+        np.testing.assert_allclose(c2["mean_psf_stamps"], stamps_1r, rtol=1e-6, atol=1e-7)
+    for sec_name in ("model", "baseline"):
+        for k in (
+            "hellinger",
+            "hellinger_core",
+            "hellinger_ao_control",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "mtf_rel_error",
+            "flux_abs_error",
+            "centroid_error_mas",
+            "wing_ellipticity_error",
+        ):
+            assert summary_2r[sec_name]["psf"]["overall"][k] == pytest.approx(
+                summary_1r[sec_name]["psf"]["overall"][k], rel=1e-6, abs=1e-7
+            )
+    assert summary_2r["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+        summary_1r["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
+    )
+    assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
+    assert not (tb_2r_root / "rank_1").exists()
+
+    # 3. Cached second run reusing --baseline-cache WITHOUT --train-manifest (and zero train.csv rescan).
+    accum_calls: list[int] = []
+    orig_accum = psfr_eval.accumulate_mean_psf_baseline_shard
+
+    def _spy_accum(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        accum_calls.append(1)
+        return orig_accum(*c_args, **c_kwargs)
+
+    monkeypatch.setattr(psfr_eval, "accumulate_mean_psf_baseline_shard", _spy_accum)
+    out_cached = tmp_path / "eval_cached"
+    summary_cached = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_cached,
+            train_manifest=None,
+            baseline_cache=cache_2r,
+            tb_logdir=None,
+            check_gt_propagation=False,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            device="cpu",
+        )
+    )
+    assert accum_calls == []
+    for k in ("hellinger", "radial_dex_super_nyquist_wings", "mtf_rel_error", "flux_abs_error"):
+        assert summary_cached["baseline"]["psf"]["overall"][k] == pytest.approx(
+            summary_1r["baseline"]["psf"]["overall"][k], rel=1e-6, abs=1e-7
+        )
+
+    # 4. Cache validation guards: missing cache without --train-manifest, pupil mismatch, field-catalog mismatch.
+    with pytest.raises(ValueError, match="does not exist"):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt,
+                output_dir=tmp_path / "eval_missing_cache",
+                train_manifest=None,
+                baseline_cache=tmp_path / "no_such_cache.npz",
+                device="cpu",
+            )
+        )
+
+    bad_pupil_cache = tmp_path / "bad_pupil_cache.npz"
+    with np.load(cache_2r, allow_pickle=False) as c2:
+        bad_p = c2["pupil"].copy()
+        bad_p[0, 0] = 0.0
+        np.savez_compressed(
+            bad_pupil_cache,
+            mean_psf_stamps=c2["mean_psf_stamps"],
+            field_ids=c2["field_ids"],
+            field_xy=c2["field_xy"],
+            pupil=bad_p,
+            num_exposures=c2["num_exposures"],
+        )
+    with pytest.raises(ValueError, match="pupil"):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt,
+                output_dir=tmp_path / "eval_bad_pupil",
+                train_manifest=None,
+                baseline_cache=bad_pupil_cache,
+                device="cpu",
+            )
+        )
+
+    bad_fields_cache = tmp_path / "bad_fields_cache.npz"
+    with np.load(cache_2r, allow_pickle=False) as c2:
+        bad_xy = c2["field_xy"].copy()
+        bad_xy[0, 0] += 0.5
+        np.savez_compressed(
+            bad_fields_cache,
+            mean_psf_stamps=c2["mean_psf_stamps"],
+            field_ids=c2["field_ids"],
+            field_xy=bad_xy,
+            pupil=c2["pupil"],
+            num_exposures=c2["num_exposures"],
+        )
+    with pytest.raises(ValueError, match="field catalog"):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt,
+                output_dir=tmp_path / "eval_bad_fields",
+                train_manifest=None,
+                baseline_cache=bad_fields_cache,
+                device="cpu",
+            )
+        )
+
+    # 5. Standalone GT-propagation-only TensorBoard figure & fail-fast ImportError when tensorboard is blocked.
+    tb_gt = tmp_path / "tb_gt_only"
+    run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=None,
+            output_dir=tmp_path / "eval_gt_only",
+            train_manifest=None,
+            baseline_cache=None,
+            tb_logdir=tb_gt,
+            check_gt_propagation=True,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    ea_gt = EventAccumulator(str(tb_gt), size_guidance={"images": 0, "scalars": 0})
+    ea_gt.Reload()
+    assert EVAL_WIDEFIELD_FIGURE_TAG in set(ea_gt.Tags().get("images", []))
+    assert "eval/gt_propagation/overall/hellinger" in set(ea_gt.Tags().get("scalars", []))
+
+    monkeypatch.setitem(sys.modules, "tensorboard", None)
+    monkeypatch.setitem(sys.modules, "torch.utils.tensorboard", None)
+    with pytest.raises(ImportError):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=None,
+                output_dir=tmp_path / "eval_blocked_tb",
+                tb_logdir=tmp_path / "blocked_tb_dir",
+                check_gt_propagation=True,
+                device="cpu",
+            )
+        )
+    # Without --tb-logdir, psfr eval succeeds cleanly even with tensorboard blocked!
+    gt_no_tb = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=None,
+            output_dir=tmp_path / "eval_no_tb_ok",
+            tb_logdir=None,
+            check_gt_propagation=True,
+            device="cpu",
+        )
+    )
+    assert math.isfinite(float(gt_no_tb["gt_propagation"]["overall"]["hellinger"]))
+
+
+
 

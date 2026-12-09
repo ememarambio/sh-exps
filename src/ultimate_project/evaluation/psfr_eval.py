@@ -16,6 +16,7 @@ import torch.distributed as dist
 
 from ultimate_project.data.specula import (
     ExposureLike,
+    accumulate_mean_psf_baseline_shard,
     batch_tensor,
     coerce_exposure_ref,
     exposure_bands_nm,
@@ -1041,23 +1042,35 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     train_manifest_arg = getattr(args, "train_manifest", None)
     train_manifest_path = Path(train_manifest_arg) if train_manifest_arg is not None else None
 
+    baseline_cache_arg = getattr(args, "baseline_cache", None)
+    baseline_cache: Path | None = None
+    if baseline_cache_arg is not None:
+        if not str(os.fspath(baseline_cache_arg)).strip():
+            raise ValueError("baseline-cache must be a non-empty path")
+        baseline_cache = Path(baseline_cache_arg)
+
+    tb_logdir_arg = getattr(args, "tb_logdir", None)
+    tb_logdir: Path | None = None
+    if tb_logdir_arg is not None:
+        if not str(os.fspath(tb_logdir_arg)).strip():
+            raise ValueError("tb-logdir must be a non-empty path")
+        tb_logdir = Path(tb_logdir_arg)
+        from ultimate_project.training.psfr_telemetry import ensure_tensorboard_available
+
+        ensure_tensorboard_available()
+
+    if baseline_cache is not None and not baseline_cache.is_file() and train_manifest_path is None:
+        raise ValueError(
+            f"Baseline cache {baseline_cache} does not exist and --train-manifest was not supplied"
+        )
+
     eval_records = read_supervised_exposures(manifest_path, reject_long_psf=(checkpoint_path is not None))
     pupil_np = calibrated_amplitude(exposure_pupil(eval_records[0])).numpy()
-
-    baseline_stamps: np.ndarray | None = None
-    baseline_field_ids: np.ndarray | None = None
-    baseline_field_xy: np.ndarray | None = None
-    if train_manifest_path is not None:
-        train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
-        for tr_dir in train_records:
-            tr_p = calibrated_amplitude(exposure_pupil(tr_dir)).numpy()
-            if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
-                raise ValueError(f"Training baseline pupil in {tr_dir} differs from evaluation pupil")
-        baseline_stamps = streaming_mean_psf_baseline(train_records)
-        baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
+    eval_ref_field_ids, eval_ref_field_xy = exposure_field_catalog(eval_records[0])
 
     distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
+    tb_writer: Any = None
     try:
         if device.type == "mps":
             from ultimate_project.training.psfr_runners import check_mps_bf16
@@ -1066,7 +1079,119 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         use_bf16 = device.type == "mps" or (
             device.type == "cuda" and torch.cuda.is_bf16_supported()
         )
+
+        baseline_stamps: np.ndarray | None = None
+        baseline_field_ids: np.ndarray | None = None
+        baseline_field_xy: np.ndarray | None = None
+        if baseline_cache is not None and baseline_cache.is_file():
+            with np.load(baseline_cache, allow_pickle=False) as cached:
+                required_cache_keys = {"mean_psf_stamps", "field_ids", "field_xy", "pupil"}
+                missing_keys = sorted(required_cache_keys - set(cached.files))
+                if missing_keys:
+                    raise ValueError(
+                        f"Baseline cache {baseline_cache} is missing required keys: {missing_keys}"
+                    )
+                cached_pupil = calibrated_amplitude(np.asarray(cached["pupil"], dtype=np.float32)).numpy()
+                if cached_pupil.shape != pupil_np.shape or not np.allclose(
+                    cached_pupil, pupil_np, rtol=0.0, atol=1e-7
+                ):
+                    raise ValueError(
+                        f"Baseline cache pupil in {baseline_cache} differs from evaluation pupil"
+                    )
+                baseline_field_ids = np.asarray(cached["field_ids"], dtype=np.int64)
+                baseline_field_xy = np.asarray(cached["field_xy"], dtype=np.float32)
+                if not np.array_equal(baseline_field_ids, eval_ref_field_ids) or not np.allclose(
+                    baseline_field_xy, eval_ref_field_xy, rtol=0.0, atol=1e-6
+                ):
+                    raise ValueError(
+                        f"Baseline cache field catalog in {baseline_cache} differs from evaluation manifest"
+                    )
+                baseline_stamps = np.asarray(cached["mean_psf_stamps"], dtype=np.float64)
+                if (
+                    baseline_stamps.ndim != 4
+                    or baseline_stamps.shape[0] != len(baseline_field_ids)
+                    or baseline_stamps.shape[1] != 2
+                    or baseline_stamps.shape[2] != baseline_stamps.shape[3]
+                    or baseline_stamps.shape[2] < 2
+                    or not np.isfinite(baseline_stamps).all()
+                    or (baseline_stamps < 0.0).any()
+                ):
+                    raise ValueError(
+                        f"Baseline cache {baseline_cache} contains invalid mean_psf_stamps array "
+                        f"with shape {baseline_stamps.shape}"
+                    )
+        elif train_manifest_path is not None:
+            train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
+            baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
+            if not np.array_equal(baseline_field_ids, eval_ref_field_ids) or not np.allclose(
+                baseline_field_xy, eval_ref_field_xy, rtol=0.0, atol=1e-6
+            ):
+                raise ValueError(
+                    "Training baseline field catalog differs from evaluation manifest"
+                )
+            j0_probe, _ = exposure_psf_stamps(train_records[0], indices=slice(0, 1), dtype=np.float32)
+            if j0_probe.ndim != 3 or j0_probe.shape[1] != j0_probe.shape[2] or j0_probe.shape[1] < 2:
+                raise ValueError(f"Invalid psf_j.npy shape {j0_probe.shape} in {train_records[0]}")
+            base_stamp_side = int(j0_probe.shape[1])
+
+            local_train_records = train_records[rank::world_size]
+            local_err: str | None = None
+            local_sum: np.ndarray | None = None
+            local_count = 0
+            try:
+                local_sum, local_count = accumulate_mean_psf_baseline_shard(
+                    local_train_records,
+                    pupil_np=pupil_np,
+                    ref_field_ids=baseline_field_ids,
+                    ref_field_xy=baseline_field_xy,
+                    stamp_side=base_stamp_side,
+                )
+            except Exception as exc:
+                local_err = f"{type(exc).__name__}: {exc}"
+                if not (distributed and dist.is_available() and dist.is_initialized()):
+                    raise
+
+            if distributed and dist.is_available() and dist.is_initialized():
+                gathered_errs: list[str | None] = [None for _ in range(world_size)]
+                dist.all_gather_object(gathered_errs, local_err)
+                first_err = next((e for e in gathered_errs if e is not None), None)
+                if first_err is not None:
+                    raise ValueError(first_err)
+                assert local_sum is not None
+                reduce_dev = device if device.type == "cuda" else torch.device("cpu")
+                sum_t = torch.from_numpy(local_sum).to(device=reduce_dev, dtype=torch.float64)
+                cnt_t = torch.tensor([local_count], dtype=torch.int64, device=reduce_dev)
+                dist.all_reduce(sum_t, op=dist.ReduceOp.SUM)
+                dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM)
+                total_count = int(cnt_t.item())
+                if total_count <= 0:
+                    raise ValueError("Cannot compute mean PSF baseline from zero exposures")
+                baseline_stamps = (sum_t.to(device="cpu", dtype=torch.float64) / float(total_count)).numpy()
+                del sum_t, cnt_t
+            else:
+                assert local_sum is not None
+                total_count = int(local_count)
+                if total_count <= 0:
+                    raise ValueError("Cannot compute mean PSF baseline from zero exposures")
+                baseline_stamps = local_sum / float(total_count)
+
+            if baseline_cache is not None:
+                if main_process:
+                    _atomic_write_npz(
+                        {
+                            "mean_psf_stamps": baseline_stamps.astype(np.float64, copy=False),
+                            "field_ids": np.asarray(baseline_field_ids, dtype=np.int64),
+                            "field_xy": np.asarray(baseline_field_xy, dtype=np.float32),
+                            "pupil": np.asarray(pupil_np, dtype=np.float32),
+                            "num_exposures": np.asarray(total_count, dtype=np.int64),
+                        },
+                        baseline_cache,
+                    )
+                if distributed:
+                    dist.barrier()
+
         model: PSFReconstructionTransformer | None = None
+        ckpt_global_step = 0
         cfg: ExposureConfig
         command_mode = "real"
         cadence_s = cadence_s_arg
@@ -1103,6 +1228,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             )
             model.load_state_dict(model_sd, strict=True)
             model = model.to(device).eval()
+            ckpt_global_step = int(saved.get("global_step", 0))
             del saved
         else:
             # Infer stamp & fft_size from exposure metadata; never read meta['grid_size'] as patch_grid
@@ -1322,6 +1448,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             "num_exposures": len(ordered),
             "checkpoint": str(checkpoint_path.resolve()) if checkpoint_path is not None else None,
             "train_manifest": str(train_manifest_path.resolve()) if train_manifest_path is not None else None,
+            "baseline_cache": str(baseline_cache.resolve()) if baseline_cache is not None else None,
             "check_gt_propagation": check_gt_prop,
             "save_predictions": save_predictions and model is not None,
             "optical_geometry": {
@@ -1440,12 +1567,31 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             output_dir.mkdir(parents=True, exist_ok=True)
             _atomic_write_json(summary, output_dir / "summary.json")
             _atomic_write_npz(npz_payload, output_dir / "metrics.npz")
+            if tb_logdir is not None:
+                from ultimate_project.training.psfr_telemetry import (
+                    create_psfr_summary_writer,
+                    log_psfr_eval_to_tensorboard,
+                )
+
+                tb_writer = create_psfr_summary_writer(tb_logdir, is_rank_zero=True)
+                log_psfr_eval_to_tensorboard(
+                    tb_writer,
+                    summary,
+                    npz_payload,
+                    step_idx=ckpt_global_step,
+                )
+                tb_writer.flush()
             print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
         if distributed:
             dist.barrier()
 
         return summary
     finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+            finally:
+                tb_writer.close()
         cleanup_distributed(distributed)
 
 

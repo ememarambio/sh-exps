@@ -1602,6 +1602,98 @@ def streaming_mean_psf_baseline(
     return accum
 
 
+def accumulate_mean_psf_baseline_shard(
+    records: Sequence[tuple[ExposureLike, float] | ExposureLike],
+    *,
+    pupil_np: np.ndarray,
+    ref_field_ids: np.ndarray,
+    ref_field_xy: np.ndarray,
+    stamp_side: int,
+    flux_atol: float = 1e-4,
+    field_chunk: int = 256,
+) -> tuple[np.ndarray, int]:
+    """Accumulate float64 ``[N_fields, 2, S, S]`` step-mean PSF stamp sums and exposure count on a shard.
+
+    Validates each exposure's pupil against ``pupil_np`` (deduplicating indexed ``.tar`` archives by
+    ``(tar_path, index_file)`` while always checking standalone directories individually) and enforces
+    exact ``(ref_field_ids, ref_field_xy)`` and ``stamp_side`` parity.
+    """
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.training.psfr_losses import normalize_psf_stamps
+
+    if isinstance(field_chunk, bool) or int(field_chunk) < 1:
+        raise ValueError("field_chunk must be a positive integer")
+    if isinstance(stamp_side, bool) or int(stamp_side) < 2:
+        raise ValueError("stamp_side must be an integer >= 2")
+    chunk_size = int(field_chunk)
+    side = int(stamp_side)
+    n_fields = int(len(ref_field_ids))
+
+    accum = np.zeros((n_fields, 2, side, side), dtype=np.float64)
+    count = 0
+    validated_tar_keys: set[tuple[Path, Path]] = set()
+
+    for entry in records:
+        ref = coerce_exposure_ref(entry)
+        if (
+            ref.tar_path is not None
+            and ref.index_file is not None
+            and ref.index_file.is_file()
+            and _has_member(ref, "pupil.npy")
+        ):
+            dedup_key = (ref.tar_path, ref.index_file)
+            if dedup_key not in validated_tar_keys:
+                tr_p = calibrated_amplitude(exposure_pupil(ref)).numpy()
+                if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
+                    raise ValueError(f"Training baseline pupil in {ref} differs from evaluation pupil")
+                validated_tar_keys.add(dedup_key)
+        else:
+            tr_p = calibrated_amplitude(exposure_pupil(ref)).numpy()
+            if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
+                raise ValueError(f"Training baseline pupil in {ref} differs from evaluation pupil")
+
+        field_ids, field_xy = exposure_field_catalog(ref)
+        if not np.array_equal(field_ids, ref_field_ids) or not np.allclose(
+            field_xy, ref_field_xy, rtol=0.0, atol=1e-6
+        ):
+            raise ValueError(f"Field grid mismatch across baseline exposures in {ref}")
+
+        meta = exposure_meta(ref)
+        n_frames = _resolve_exposure_n_frames(ref, meta)
+
+        j_shape, _ = _member_shape_and_dtype(ref, "psf_j.npy")
+        k_shape, _ = _member_shape_and_dtype(ref, "psf_k.npy")
+        if (
+            len(j_shape) != 3
+            or k_shape != j_shape
+            or j_shape[0] != n_fields
+            or j_shape[1] != side
+            or j_shape[2] != side
+        ):
+            raise ValueError(
+                f"Expected matching [{n_fields}, {side}, {side}] psf_j.npy and psf_k.npy in {ref}"
+            )
+
+        for start in range(0, n_fields, chunk_size):
+            stop = min(start + chunk_size, n_fields)
+            j_chunk, k_chunk = exposure_psf_stamps(ref, indices=slice(start, stop), dtype=np.float64)
+            j_norm = normalize_psf_stamps(
+                torch.from_numpy(j_chunk),
+                n_frames=n_frames,
+                flux_atol=flux_atol,
+            ).numpy()
+            k_norm = normalize_psf_stamps(
+                torch.from_numpy(k_chunk),
+                n_frames=n_frames,
+                flux_atol=flux_atol,
+            ).numpy()
+            accum[start:stop, 0] += j_norm
+            accum[start:stop, 1] += k_norm
+        count += 1
+
+    return accum, count
+
+
 def _discover_completed_observation_dirs(observations_root: Path) -> list[Path]:
     root = observations_root.resolve()
     if not root.is_dir():
@@ -2981,6 +3073,7 @@ __all__ = [
     "SpeculaPretrainDataset",
     "SpeculaSupervisedDataset",
     "TarArraySlice",
+    "accumulate_mean_psf_baseline_shard",
     "batch_tensor",
     "build_specula_dataloader",
     "coerce_exposure_ref",

@@ -763,6 +763,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Optional training CSV manifest for streaming step-mean PSF baseline comparison.",
     )
     psfr_eval.add_argument(
+        "--baseline-cache",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional .npz cache path to reuse or atomically save the float64 training-mean PSF baseline.",
+    )
+    psfr_eval.add_argument(
+        "--tb-logdir",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional TensorBoard event directory for rank-0 eval/* wide-field scalars and figure (lazy-imports tensorboard).",
+    )
+    psfr_eval.add_argument(
         "--check-gt-propagation",
         action="store_true",
         help="Verify on-axis Fraunhofer propagation of residual_phase.npy against psf_j.npy and psf_k.npy.",

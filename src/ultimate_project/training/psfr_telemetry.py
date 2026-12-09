@@ -45,6 +45,7 @@ PSFR_TB_LOG10_EPS: float = 1e-12
 SUPERVISED_PROBE_FIGURE_TAG: str = "probes/phase_psf_mtf"
 PRETRAIN_PROBE_FIGURE_TAG: str = "probes/multimae_spots_and_dm"
 PRETRAIN_EVAL_MODAL_FIGURE_TAG: str = "eval/dm_mode_rmse_nm"
+EVAL_WIDEFIELD_FIGURE_TAG: str = "eval/widefield_wing_and_mtf"
 
 _SUPERVISED_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
     ("probe/phase_rms_rad", "phase_rms_rad"),
@@ -1348,5 +1349,302 @@ def log_pretrain_eval_to_tensorboard(
     fig = render_pretrain_eval_modal_figure(summary, dpi=dpi)
     try:
         writer.add_figure(PRETRAIN_EVAL_MODAL_FIGURE_TAG, fig, global_step=step, close=True)
+    finally:
+        plt.close(fig)
+
+
+def render_psfr_eval_figure(
+    summary: Mapping[str, Any],
+    npz_payload: Mapping[str, Any],
+    *,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> Any:
+    """Render a compact 1x2 headless ``Agg`` figure for ``eval/widefield_wing_and_mtf``.
+
+    Panel 1 plots wide-field (``all`` zone) J/K 1D radial PSF profile ``dex`` error vs. angular radius
+    (``lam/D``) with ``2.44 lam/D`` core and ``16.0 lam/D`` AO Nyquist vertical markers, overlaying
+    model and mean-PSF baseline when available. Panel 2 plots wide-field J/K radial MTF & relative
+    error vs. ``u/(D/lam)`` out to the ``1.0`` optical diffraction cutoff.
+    """
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    r_lam_d = _as_float32_array(
+        npz_payload["radial_bin_centers_lam_d"], name="radial_bin_centers_lam_d"
+    ).reshape(-1)
+    u_norm = _as_float32_array(
+        npz_payload["mtf_bin_centers_u_norm"], name="mtf_bin_centers_u_norm"
+    ).reshape(-1)
+    bands_arr = np.asarray(npz_payload.get("bands_nm", [1250.0, 2200.0]), dtype=np.float64).reshape(-1)
+    j_nm = float(bands_arr[0]) if bands_arr.size >= 1 else 1250.0
+    k_nm = float(bands_arr[1]) if bands_arr.size >= 2 else 2200.0
+
+    opt_geom = summary.get("optical_geometry", {}) if isinstance(summary.get("optical_geometry"), Mapping) else {}
+    core_r = float(opt_geom.get("core_radius_lam_d", 2.44))
+    nyq_r = float(opt_geom.get("ao_nyquist_radius_lam_d", 16.0))
+    diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+    n_exp = int(summary.get("num_exposures", 0))
+
+    has_model = "model_radial_dex_by_band_zone" in npz_payload
+    has_base = "baseline_radial_dex_by_band_zone" in npz_payload
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.8,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "legend.fontsize": 7.2,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(10.5, 4.4), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 2)
+        try:
+            ax_dex, ax_mtf = axes[0], axes[1]
+
+            # Panel 1: Wide-field 1D radial PSF profile dex error vs. angular radius (lam/D).
+            if has_model or has_base:
+                if has_model:
+                    m_dex = _as_float32_array(
+                        npz_payload["model_radial_dex_by_band_zone"], name="model_radial_dex_by_band_zone"
+                    )
+                    ax_dex.plot(r_lam_d, m_dex[0, 0], color="#193D51", linewidth=1.6, label=f"PSFR J ({j_nm:.0f} nm)")
+                    ax_dex.plot(r_lam_d, m_dex[1, 0], color="#CF7970", linewidth=1.5, label=f"PSFR K ({k_nm:.0f} nm)")
+                if has_base:
+                    b_dex = _as_float32_array(
+                        npz_payload["baseline_radial_dex_by_band_zone"], name="baseline_radial_dex_by_band_zone"
+                    )
+                    ax_dex.plot(
+                        r_lam_d,
+                        b_dex[0, 0],
+                        color="#48B0DA",
+                        linestyle="--",
+                        linewidth=1.3,
+                        label=f"Mean-PSF J ({j_nm:.0f} nm)",
+                    )
+                    ax_dex.plot(
+                        r_lam_d,
+                        b_dex[1, 0],
+                        color="#D99B52",
+                        linestyle="--",
+                        linewidth=1.3,
+                        label=f"Mean-PSF K ({k_nm:.0f} nm)",
+                    )
+                ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
+                ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
+                ax_dex.set_xlabel("Angular radius (lam/D)")
+                ax_dex.set_ylabel("Wide-field 1D radial error (dex)")
+                ax_dex.set_title("Wide-Field J/K Radial Wing Profile Error (dex)")
+                ax_dex.grid(True, alpha=0.25, linewidth=0.5)
+                ax_dex.legend(loc="upper right", frameon=False)
+            elif isinstance(summary.get("gt_propagation"), Mapping):
+                gt_bands = summary["gt_propagation"].get("by_band", {})
+                x_pos = np.arange(3, dtype=np.float64)
+                width = 0.35
+                j_vals = [
+                    float(gt_bands.get("J", {}).get(k, 0.0))
+                    for k in ("radial_dex_core", "radial_dex_ao_control", "radial_dex_super_nyquist_wings")
+                ]
+                k_vals = [
+                    float(gt_bands.get("K", {}).get(k, 0.0))
+                    for k in ("radial_dex_core", "radial_dex_ao_control", "radial_dex_super_nyquist_wings")
+                ]
+                ax_dex.bar(x_pos - 0.5 * width, j_vals, width=width, color="#193D51", label=f"GT Prop J ({j_nm:.0f} nm)")
+                ax_dex.bar(x_pos + 0.5 * width, k_vals, width=width, color="#CF7970", label=f"GT Prop K ({k_nm:.0f} nm)")
+                ax_dex.set_xticks(x_pos)
+                ax_dex.set_xticklabels([f"Core\n(<={core_r:.2f})", f"AO Control\n(<={nyq_r:.1f})", f"Wings\n(>{nyq_r:.1f})"])
+                ax_dex.set_ylabel("On-axis GT prop radial error (dex)")
+                ax_dex.set_title("GT Fraunhofer Propagation Radial Error (dex)")
+                ax_dex.grid(True, axis="y", alpha=0.25, linewidth=0.5)
+                ax_dex.legend(loc="upper right", frameon=False)
+
+            # Panel 2: Wide-field J/K radial MTF & relative error vs. u/(D/lam) out to 1.0 cutoff.
+            if has_model or has_base:
+                pass_mask = u_norm <= 1.05
+                u_plot = u_norm[pass_mask] if pass_mask.any() else u_norm
+                true_key = (
+                    "model_mtf_true_radial_by_band_zone"
+                    if "model_mtf_true_radial_by_band_zone" in npz_payload
+                    else "baseline_mtf_true_radial_by_band_zone"
+                )
+                if true_key in npz_payload:
+                    mtf_true = _as_float32_array(npz_payload[true_key], name=true_key)
+                    t_j = mtf_true[0, 0][pass_mask] if pass_mask.any() else mtf_true[0, 0]
+                    t_k = mtf_true[1, 0][pass_mask] if pass_mask.any() else mtf_true[1, 0]
+                    ax_mtf.plot(u_plot, t_j, color="#19272E", linewidth=1.4, label=f"GT MTF J ({j_nm:.0f} nm)")
+                    ax_mtf.plot(u_plot, t_k, color="#697276", linewidth=1.3, linestyle="-.", label=f"GT MTF K ({k_nm:.0f} nm)")
+                if has_model and "model_mtf_pred_radial_by_band_zone" in npz_payload:
+                    m_mtf = _as_float32_array(
+                        npz_payload["model_mtf_pred_radial_by_band_zone"], name="model_mtf_pred_radial_by_band_zone"
+                    )
+                    m_rel = _as_float32_array(
+                        npz_payload["model_mtf_rel_error_curve_by_band_zone"],
+                        name="model_mtf_rel_error_curve_by_band_zone",
+                    )
+                    p_j = m_mtf[0, 0][pass_mask] if pass_mask.any() else m_mtf[0, 0]
+                    p_k = m_mtf[1, 0][pass_mask] if pass_mask.any() else m_mtf[1, 0]
+                    r_j = np.clip(m_rel[0, 0][pass_mask] if pass_mask.any() else m_rel[0, 0], 0.0, 1.5)
+                    r_k = np.clip(m_rel[1, 0][pass_mask] if pass_mask.any() else m_rel[1, 0], 0.0, 1.5)
+                    ax_mtf.plot(u_plot, p_j, color="#48B0DA", linestyle="--", linewidth=1.4, label="PSFR MTF J")
+                    ax_mtf.plot(u_plot, p_k, color="#CF7970", linestyle="--", linewidth=1.4, label="PSFR MTF K")
+                    ax_mtf.plot(u_plot, r_j, color="#193D51", linestyle=":", linewidth=1.2, label="|dMTF|/MTF J")
+                    ax_mtf.plot(u_plot, r_k, color="#A8383B", linestyle=":", linewidth=1.2, label="|dMTF|/MTF K")
+                if has_base and "baseline_mtf_rel_error_curve_by_band_zone" in npz_payload:
+                    b_rel = _as_float32_array(
+                        npz_payload["baseline_mtf_rel_error_curve_by_band_zone"],
+                        name="baseline_mtf_rel_error_curve_by_band_zone",
+                    )
+                    br_j = np.clip(b_rel[0, 0][pass_mask] if pass_mask.any() else b_rel[0, 0], 0.0, 1.5)
+                    ax_mtf.plot(u_plot, br_j, color="#D99B52", linestyle=":", linewidth=1.1, label="Base |dMTF|/MTF J")
+                ax_mtf.axvline(1.0, color="#697276", linestyle="--", linewidth=0.9, label="u = D/lam cutoff")
+                ax_mtf.set_xlim(0.0, 1.05)
+                ax_mtf.set_ylim(-0.02, 1.15)
+                ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_mtf.set_ylabel("Radial MTF / relative error")
+                ax_mtf.set_title("Wide-Field J/K Radial MTF & Relative Error")
+                ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
+                ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+            elif isinstance(summary.get("gt_propagation"), Mapping):
+                gt_bands = summary["gt_propagation"].get("by_band", {})
+                x_pos = np.arange(2, dtype=np.float64)
+                width = 0.35
+                j_vals = [
+                    float(gt_bands.get("J", {}).get("mtf_rel_error", 0.0)),
+                    float(gt_bands.get("J", {}).get("hellinger", 0.0)),
+                ]
+                k_vals = [
+                    float(gt_bands.get("K", {}).get("mtf_rel_error", 0.0)),
+                    float(gt_bands.get("K", {}).get("hellinger", 0.0)),
+                ]
+                ax_mtf.bar(x_pos - 0.5 * width, j_vals, width=width, color="#193D51", label=f"J ({j_nm:.0f} nm)")
+                ax_mtf.bar(x_pos + 0.5 * width, k_vals, width=width, color="#CF7970", label=f"K ({k_nm:.0f} nm)")
+                ax_mtf.set_xticks(x_pos)
+                ax_mtf.set_xticklabels(["MTF rel err\n(u <= D/lam)", "Hellinger"])
+                ax_mtf.set_ylabel("Discrepancy")
+                ax_mtf.set_title(f"GT Propagation MTF & Hellinger (D={diam_m:.5f} m)")
+                ax_mtf.grid(True, axis="y", alpha=0.25, linewidth=0.5)
+                ax_mtf.legend(loc="upper right", frameon=False)
+
+            title_bits = [f"PSF-Reconstruction Transformer Wide-Field Eval (N={n_exp} exposures)"]
+            if isinstance(summary.get("model"), Mapping):
+                m_psf = summary["model"].get("psf", {}).get("overall", {})
+                h_val = _scalar_float_or_none(m_psf.get("hellinger"))
+                p_rms = _scalar_float_or_none(summary["model"].get("phase", {}).get("phase_rms_rad"))
+                if h_val is not None:
+                    title_bits.append(f"Hellinger={h_val:.4f}")
+                if p_rms is not None:
+                    title_bits.append(f"Phase RMS={p_rms:.3f} rad")
+            fig.suptitle(" | ".join(title_bits), fontsize=9.0, fontweight="bold")
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def log_psfr_eval_to_tensorboard(
+    writer: Any,
+    summary: Mapping[str, Any],
+    npz_payload: Mapping[str, Any],
+    *,
+    step_idx: int = 0,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+) -> None:
+    """Log rank-0 wide-field ``psfr eval`` scalars and ``eval/widefield_wing_and_mtf`` figure."""
+    if writer is None:
+        return
+    step = int(step_idx)
+    psf_scalar_keys = (
+        "hellinger",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "mtf_rel_error",
+        "centroid_error_mas",
+        "flux_abs_error",
+        "wing_ellipticity_error",
+    )
+    outer_scalar_keys = (
+        "hellinger_super_nyquist_wings",
+        "radial_dex_super_nyquist_wings",
+    )
+
+    def _log_psf_report(prefix: str, report: Mapping[str, Any]) -> None:
+        psf_sec = report.get("psf")
+        if not isinstance(psf_sec, Mapping):
+            return
+        overall = psf_sec.get("overall")
+        if isinstance(overall, Mapping):
+            for key in psf_scalar_keys:
+                val = _scalar_float_or_none(overall.get(key))
+                if val is not None:
+                    writer.add_scalar(f"{prefix}/psf/overall/{key}", float(val), global_step=step)
+        by_band = psf_sec.get("by_band")
+        if isinstance(by_band, Mapping):
+            for band_name, band_tag in (("J", "j"), ("K", "k")):
+                b_sec = by_band.get(band_name)
+                if not isinstance(b_sec, Mapping):
+                    continue
+                for key in psf_scalar_keys:
+                    val = _scalar_float_or_none(b_sec.get(key))
+                    if val is not None:
+                        writer.add_scalar(f"{prefix}/psf/{band_tag}/{key}", float(val), global_step=step)
+        by_bz = psf_sec.get("by_band_and_zone")
+        if isinstance(by_bz, Mapping):
+            for band_name, band_tag in (("J", "j"), ("K", "k")):
+                outer_sec = by_bz.get(band_name, {}).get("outer_field") if isinstance(by_bz.get(band_name), Mapping) else None
+                if not isinstance(outer_sec, Mapping):
+                    continue
+                for key in outer_scalar_keys:
+                    val = _scalar_float_or_none(outer_sec.get(key))
+                    if val is not None:
+                        writer.add_scalar(f"{prefix}/outer_field/{band_tag}/{key}", float(val), global_step=step)
+
+    model_sec = summary.get("model")
+    if isinstance(model_sec, Mapping):
+        phase_sec = model_sec.get("phase")
+        if isinstance(phase_sec, Mapping):
+            for key in ("phase_rms_rad", "abs_piston_rad", "signed_piston_rad"):
+                val = _scalar_float_or_none(phase_sec.get(key))
+                if val is not None:
+                    writer.add_scalar(f"eval/phase/{key}", float(val), global_step=step)
+        _log_psf_report("eval", model_sec)
+
+    base_sec = summary.get("baseline")
+    if isinstance(base_sec, Mapping):
+        _log_psf_report("eval/baseline", base_sec)
+
+    gt_sec = summary.get("gt_propagation")
+    if isinstance(gt_sec, Mapping):
+        gt_keys = ("hellinger", "flux_abs_error", "mtf_rel_error")
+        gt_overall = gt_sec.get("overall")
+        if isinstance(gt_overall, Mapping):
+            for key in gt_keys:
+                val = _scalar_float_or_none(gt_overall.get(key))
+                if val is not None:
+                    writer.add_scalar(f"eval/gt_propagation/overall/{key}", float(val), global_step=step)
+        gt_bands = gt_sec.get("by_band")
+        if isinstance(gt_bands, Mapping):
+            for band_name, band_tag in (("J", "j"), ("K", "k")):
+                b_sec = gt_bands.get(band_name)
+                if not isinstance(b_sec, Mapping):
+                    continue
+                for key in gt_keys:
+                    val = _scalar_float_or_none(b_sec.get(key))
+                    if val is not None:
+                        writer.add_scalar(f"eval/gt_propagation/{band_tag}/{key}", float(val), global_step=step)
+
+    _, _, _, plt = _import_agg_figure_tools()
+    fig = render_psfr_eval_figure(summary, npz_payload, dpi=dpi)
+    try:
+        writer.add_figure(EVAL_WIDEFIELD_FIGURE_TAG, fig, global_step=step, close=True)
     finally:
         plt.close(fig)

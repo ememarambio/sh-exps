@@ -614,17 +614,23 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     )
     assert ns_psfr_train_tb.tb_logdir == tmp_path / "tb_train"
 
-    # Reject empty/whitespace --tb-logdir and reject --tb-logdir on non-training/non-sweep psfr subcommands.
+    # Reject empty/whitespace --tb-logdir / --baseline-cache and reject them on unsupported psfr subcommands.
     for bad_tb_argv in (
         ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--tb-logdir", ""],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--tb-logdir", "   "],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--tb-logdir", ""],
+        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--baseline-cache", "   "],
         ["psfr", "lr-range", str(manifest), "--tb-logdir", ""],
         ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--tb-logdir", ""],
         ["psfr", "index", str(tmp_path / "obs_root"), "--tb-logdir", str(tmp_path / "tb")],
         ["psfr", "profile", "--cpu-smoke", "--tb-logdir", str(tmp_path / "tb")],
-        ["psfr", "eval", str(manifest), "--check-gt-propagation", "--tb-logdir", str(tmp_path / "tb")],
         ["psfr", "probes", "--demo", "--tb-logdir", str(tmp_path / "tb")],
         ["psfr", "render-paper", str(tmp_path / "bundle"), "--tb-logdir", str(tmp_path / "tb")],
+        ["psfr", "index", str(tmp_path / "obs_root"), "--baseline-cache", str(tmp_path / "b.npz")],
+        ["psfr", "profile", "--cpu-smoke", "--baseline-cache", str(tmp_path / "b.npz")],
+        ["psfr", "probes", "--demo", "--baseline-cache", str(tmp_path / "b.npz")],
+        ["psfr", "render-paper", str(tmp_path / "bundle"), "--baseline-cache", str(tmp_path / "b.npz")],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--baseline-cache", str(tmp_path / "b.npz")],
     ):
         with pytest.raises(SystemExit):
             parse_args(bad_tb_argv)
@@ -700,6 +706,8 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_eval.checkpoint == existing_ckpt
     assert ns_psfr_eval.output_dir == Path("psfr_eval_results")
     assert ns_psfr_eval.train_manifest is None
+    assert ns_psfr_eval.baseline_cache is None
+    assert ns_psfr_eval.tb_logdir is None
     assert ns_psfr_eval.check_gt_propagation is False
     assert ns_psfr_eval.save_predictions is False
     assert ns_psfr_eval.query_chunk == 256
@@ -709,6 +717,22 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_eval.patch_grid == 32
     assert ns_psfr_eval.diameter_m == pytest.approx(7.92223)
     assert ns_psfr_eval.device == "auto"
+
+    ns_psfr_eval_cache_tb = parse_args(
+        [
+            "psfr",
+            "eval",
+            str(manifest),
+            "--checkpoint",
+            str(existing_ckpt),
+            "--baseline-cache",
+            str(tmp_path / "mean_psf_cache.npz"),
+            "--tb-logdir",
+            str(tmp_path / "tb_eval"),
+        ]
+    )
+    assert ns_psfr_eval_cache_tb.baseline_cache == tmp_path / "mean_psf_cache.npz"
+    assert ns_psfr_eval_cache_tb.tb_logdir == tmp_path / "tb_eval"
 
     ns_psfr_gt = parse_args(
         [
@@ -1483,6 +1507,7 @@ for is_r0 in (True, False):
 for tb_cli in (
     ["psfr", "pretrain", {str(tmp_path / "m.csv")!r}, "--checkpoint", {str(tmp_path / "c1.pt")!r}, "--subaperture-pitch-m", "0.24757", "--tb-logdir", missing_tb_dir],
     ["psfr", "train", {str(tmp_path / "m.csv")!r}, "--checkpoint", {str(tmp_path / "c2.pt")!r}, "--tb-logdir", missing_tb_dir],
+    ["psfr", "eval", {str(tmp_path / "m.csv")!r}, "--check-gt-propagation", "--tb-logdir", missing_tb_dir],
     ["psfr", "lr-range", {str(tmp_path / "m.csv")!r}, "--tb-logdir", missing_tb_dir],
     ["psfr", "sobol-sweep", {str(tmp_path / "m.csv")!r}, "--val-manifest", {str(tmp_path / "v.csv")!r}, "--tb-logdir", missing_tb_dir],
 ):
