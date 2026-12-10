@@ -18,7 +18,7 @@
 
 ## 4. Paper Figures, Multi-Token Query-Sliced Probes & Interactive Web Companion
 
-- [ ] 4.1 Update `extract_psf_query_sliced_attention` and `_extract_veran_otf_fov_decomposition` in `src/ultimate_project/visualization/psfr_probes.py` for the multi-token (`G_q^2 + 1` tokens per field) `VeranFieldPSFDecoder` (computing chunked `float32` query-row attention probabilities averaged across each queried field's `G_q^2 + 1` tokens so `[B, T, H, N_sel, K_t]` rows sum to `1.0` without `[heads, N_all, N_all]` allocation, and extracting the upgraded `R_coh` / `R_uncert` FoV decomposition for `fig08_polychromatic.npz`), verifying `< 100 MB` bundle size, attention row parity (`rtol=1e-5, atol=1e-6`), and 8-figure `psfr render-paper` + `paper_companion` build checks in `tests/test_closedloop_psf.py` and `tests/test_digital_paper.py`.
+- [x] 4.1 Update `extract_psf_query_sliced_attention` and `_extract_veran_otf_fov_decomposition` in `src/ultimate_project/visualization/psfr_probes.py` for the multi-token (`G_q^2 + 1` tokens per field) `VeranFieldPSFDecoder` (computing chunked `float32` query-row attention probabilities averaged across each queried field's `G_q^2 + 1` tokens so `[B, T, H, N_sel, K_t]` rows sum to `1.0` without `[heads, N_all, N_all]` allocation, and extracting the upgraded `R_coh` / `R_uncert` FoV decomposition for `fig08_polychromatic.npz`), verifying `< 100 MB` bundle size, attention row parity (`rtol=1e-5, atol=1e-6`), and 8-figure `psfr render-paper` + `paper_companion` build checks in `tests/test_closedloop_psf.py` and `tests/test_digital_paper.py`.
 
 ## 5. End-to-End Integration & Validation
 

@@ -313,9 +313,16 @@ def test_veran_psf_query_sliced_attention_parity_and_dispersion(device_name: str
         atol=1e-6,
     )
     torch.testing.assert_close(sliced_res["psf"], ref_psf, rtol=1e-5, atol=1e-6)
-    assert (sliced_res["value_dispersion"] >= 0.0).all()
-    assert sliced_res["value_dispersion"].isfinite().all()
-    assert sliced_res["coherent_mean"].isfinite().all()
+    assert sliced_res["spatial_tokens"].shape == (
+        1,
+        3,
+        len(sel_idx),
+        model.psf_decoder.num_spatial_tokens,
+        cfg.effective_decoder_dim,
+    )
+    assert sliced_res["spatial_tokens"].isfinite().all()
+    assert sliced_res["summary_tokens"].shape == (1, 3, len(sel_idx), cfg.effective_decoder_dim)
+    assert sliced_res["summary_tokens"].isfinite().all()
     assert sliced_res["d_sigma2"].shape == (1, len(sel_idx), 63, 63)
     assert (sliced_res["d_sigma2"] >= 0.0).all()
     gauge_sum = sliced_res["spot_fraction"] + sliced_res["dm_fraction"] + sliced_res["context_fraction"]

@@ -137,13 +137,23 @@ def extract_psf_query_sliced_attention(
         batch = int(memory.subapertures.shape[0])
         t_frames = int(memory.subapertures.shape[1])
         a_spots = int(memory.subapertures.shape[2])
-        field = queries[..., :2] / cfg.field_radius_arcsec
-        q_base = psf_decoder.embed(field.to(memory.subapertures.dtype))
-        q = q_base.unsqueeze(1).expand(batch, t_frames, n_sel, -1).reshape(batch * t_frames, n_sel, -1)
+        tpf = int(psf_decoder.tokens_per_field)
+        n_spatial = int(psf_decoder.num_spatial_tokens)
+        n_q_tokens = n_sel * tpf
+
+        q_base = psf_decoder._build_field_query_tokens(
+            queries[..., :2],
+            memory.subapertures.dtype,
+        )  # [B, N_sel, TPF, dec_dim]
+        q = (
+            q_base.unsqueeze(1)
+            .expand(batch, t_frames, n_sel, tpf, -1)
+            .reshape(batch * t_frames, n_q_tokens, -1)
+        )
         memory_tokens, key_pos = psf_decoder._build_per_frame_memory_and_key_pos(memory)
 
         for block in psf_decoder.blocks[:-1]:
-            q = block(q, memory_tokens, key_pos, return_dispersion=False)
+            q = block(q, memory_tokens, key_pos)
 
         last_block = psf_decoder.blocks[-1]
         cross = last_block.cross
@@ -151,7 +161,7 @@ def extract_psf_query_sliced_attention(
         k_in = v_in + key_pos.to(v_in.dtype)
         q_normed = last_block.norm_q(q)
 
-        q_h = cross.q_norm(cross._reshape_heads(cross.q_proj(q_normed))).float()  # [B*T, H, N_sel, d_h]
+        q_h = cross.q_norm(cross._reshape_heads(cross.q_proj(q_normed))).float()  # [B*T, H, N_sel*TPF, d_h]
         k_h = cross.k_norm(cross._reshape_heads(cross.k_proj(k_in))).float()      # [B*T, H, K_t, d_h]
         v_h = cross._reshape_heads(cross.v_proj(v_in)).float()                    # [B*T, H, K_t, d_h]
 
@@ -159,36 +169,51 @@ def extract_psf_query_sliced_attention(
         scale = 1.0 / math.sqrt(float(cross.head_dim))
         bt_total = batch * t_frames
         max_elems = 16 * 1024 * 1024
-        per_row = max(1, cross.num_heads * n_sel * k_t * cross.head_dim)
-        bt_step = max(1, min(32, max_elems // per_row))
+        per_field = max(1, cross.num_heads * tpf * k_t)
+        f_step = max(1, min(n_sel, max_elems // per_field))
+        bt_step = max(1, min(32, max_elems // (per_field * f_step)))
 
-        attn_chunks: list[torch.Tensor] = []
+        attn_field_chunks: list[torch.Tensor] = []
         mean_chunks: list[torch.Tensor] = []
-        var_chunks: list[torch.Tensor] = []
         for s_i in range(0, bt_total, bt_step):
             e_i = min(s_i + bt_step, bt_total)
-            q_c = q_h[s_i:e_i]
+            bc = e_i - s_i
             k_c = k_h[s_i:e_i]
             v_c = v_h[s_i:e_i]
-            logits_c = torch.matmul(q_c, k_c.transpose(-2, -1)) * scale
-            attn_c = torch.softmax(logits_c, dim=-1)
-            mean_c = torch.matmul(attn_c, v_c)
-            diff_c = v_c.unsqueeze(2) - mean_c.unsqueeze(3)
-            var_c = (attn_c.unsqueeze(-1) * diff_c.square()).sum(dim=-2).clamp_min(0.0)
-            attn_chunks.append(attn_c)
-            mean_chunks.append(mean_c)
-            var_chunks.append(var_c)
+            k_ct = k_c.transpose(-2, -1)
+            if f_step >= n_sel:
+                q_c = q_h[s_i:e_i]
+                logits_c = torch.matmul(q_c, k_ct) * scale
+                attn_c = torch.softmax(logits_c, dim=-1)
+                mean_c = torch.matmul(attn_c, v_c)
+                attn_field_c = attn_c.reshape(bc, cross.num_heads, n_sel, tpf, k_t).mean(dim=-2)
+                attn_field_chunks.append(attn_field_c)
+                mean_chunks.append(mean_c)
+            else:
+                f_attn_parts: list[torch.Tensor] = []
+                f_mean_parts: list[torch.Tensor] = []
+                for f_start in range(0, n_sel, f_step):
+                    f_stop = min(f_start + f_step, n_sel)
+                    fc = f_stop - f_start
+                    q_c = q_h[s_i:e_i, :, f_start * tpf : f_stop * tpf]
+                    logits_c = torch.matmul(q_c, k_ct) * scale
+                    attn_c = torch.softmax(logits_c, dim=-1)
+                    mean_c = torch.matmul(attn_c, v_c)
+                    f_attn_parts.append(attn_c.reshape(bc, cross.num_heads, fc, tpf, k_t).mean(dim=-2))
+                    f_mean_parts.append(mean_c)
+                attn_field_chunks.append(torch.cat(f_attn_parts, dim=2))
+                mean_chunks.append(torch.cat(f_mean_parts, dim=2))
 
-        attn_per_frame = torch.cat(attn_chunks, dim=0).reshape(batch, t_frames, cross.num_heads, n_sel, k_t)
-        mean_full = torch.cat(mean_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_sel, q.shape[-1])
-        var_full = torch.cat(var_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_sel, q.shape[-1])
+        attn_per_frame = torch.cat(attn_field_chunks, dim=0).reshape(batch, t_frames, cross.num_heads, n_sel, k_t)
+        mean_full = torch.cat(mean_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_q_tokens, q.shape[-1])
 
         merged = cross.proj(mean_full.to(q.dtype))
         q_final = q + last_block.ls1(merged)
         q_final = q_final + last_block.ls2(last_block.mlp(last_block.norm2(q_final)))
-        m_t = psf_decoder.norm(q_final).reshape(batch, t_frames, n_sel, -1)
-        v_t = var_full.reshape(batch, t_frames, n_sel, -1)
-        d_sigma2 = psf_decoder.predict_uncertainty_structure_function(m_t, v_t)
+        q_out = psf_decoder.norm(q_final).reshape(batch, t_frames, n_sel, tpf, -1)
+        spatial_t = q_out[:, :, :, :n_spatial, :]
+        summary_t = q_out[:, :, :, n_spatial, :]
+        d_sigma2 = psf_decoder.predict_uncertainty_structure_function(summary_t, queries[..., :2])
         psf = psf_decoder(memory, queries)
 
         has_cmd_keys = psf_decoder.command_key_ids is not None and memory.commands.shape[1] > 0
@@ -225,8 +250,8 @@ def extract_psf_query_sliced_attention(
             "dm_fraction": dm_fraction,
             "context_fraction": context_fraction,
             "psf": psf,
-            "coherent_mean": m_t,
-            "value_dispersion": v_t,
+            "spatial_tokens": spatial_t,
+            "summary_tokens": summary_t,
             "d_sigma2": d_sigma2,
         }
 
@@ -1423,9 +1448,18 @@ def _extract_veran_otf_fov_decomposition(
     """Extract ``|R_coh|``, ``R_uncert``, ``|R_total|``, and radial ``D_sigma2`` at 3 FoV points."""
     device = memory.subapertures.device
     fov_t = torch.from_numpy(np.asarray(fov_xy, dtype=np.float32)).unsqueeze(0).to(device)  # [1, Q_f, 2]
-    m_t, v_t = decoder.decode_field_latents(memory, fov_t)
-    d_sigma2 = decoder.predict_uncertainty_structure_function(m_t, v_t)[0]  # [Q_f, 2*H-1, 2*W-1]
-    r_coh = decoder._coherent_otfs_for_wavelength_requests(m_t, [(float(wavelength_nm), None)])[0][0]
+    spatial_t, summary_t = decoder.decode_field_latents(memory, fov_t)
+    d_sigma2 = decoder.predict_uncertainty_structure_function(summary_t, fov_t)[0]  # [Q_f, 2*H-1, 2*W-1]
+    phase_bqt = decoder.predict_coherent_phase(spatial_t.transpose(1, 2))
+    r_coh = coherent_pupil_lag_otf(
+        phase_bqt,
+        decoder.pupil,
+        float(wavelength_nm),
+        ref_nm=float(decoder.cfg.ref_nm),
+        n_fft=decoder.n_fft_otf,
+        frame_chunk=decoder.cfg.frame_chunk,
+        validate_pupil=False,
+    )[0]
     r_unc = uncertainty_pupil_lag_otf(d_sigma2, float(wavelength_nm), ref_nm=float(decoder.cfg.ref_nm))
     r_tot = r_coh * r_unc.to(r_coh.dtype)
 
@@ -2397,6 +2431,7 @@ def _load_supervised_ckpt_model(
     cfg_dict.setdefault("num_registers", 4)
     cfg_dict.setdefault("psf_head", "pixel_softmax")
     cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_dict.setdefault("zernike_max_order", 6)
     cfg_dict.setdefault("uncert_polar_rings", 6)
     cfg = ExposureConfig(**cfg_dict)
     if frame_chunk_override is not None:
