@@ -22,4 +22,4 @@
 
 ## 5. End-to-End Integration & Validation
 
-- [ ] 5.1 Run the full `pytest` suite, `python -m ultimate_project psfr profile --cpu-smoke --consistency`, `python -m ultimate_project psfr profile --cpu-smoke --psf-head veran_otf --consistency`, and `openspec validate polychromatic-otf-psf-decoder --strict`, verifying exit code `0` across all checks with untracked/gitignored repo-root paths left clean by CLI tests.
+- [x] 5.1 Run the full `pytest` suite, `python -m ultimate_project psfr profile --cpu-smoke --consistency`, `python -m ultimate_project psfr profile --cpu-smoke --psf-head veran_otf --consistency`, and `openspec validate polychromatic-otf-psf-decoder --strict`, verifying exit code `0` across all checks with untracked/gitignored repo-root paths left clean by CLI tests.
