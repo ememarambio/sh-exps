@@ -2020,3 +2020,114 @@ sys.exit(0)
     assert "tb_g00.sh" in ssh_argv[-1]
 
 
+def test_cli_psf_head_filter_curve_profile_and_slurm_ablation(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --psf-head scoping, --filter-curve parsing, veran_otf profile JSON, and Slurm PSF_HEAD paths."""
+    import json
+    from ultimate_project.cli import main, parse_args
+
+    repo_root = Path(__file__).resolve().parents[1]
+    untracked_sentinels = [repo_root / p for p in ("dev.py", "presentation", "paper_companion", "slurm")]
+    mtimes_before = {p: p.stat().st_mtime_ns for p in untracked_sentinels if p.exists()}
+
+    # 1. --psf-head is accepted with default pixel_softmax on train/profile/lr-range/sobol-sweep
+    for argv, expected_head in (
+        (["psfr", "train", "train.csv", "--checkpoint", str(tmp_path / "m.pt")], "pixel_softmax"),
+        (["psfr", "train", "train.csv", "--checkpoint", str(tmp_path / "m.pt"), "--psf-head", "veran_otf"], "veran_otf"),
+        (["psfr", "profile", "--cpu-smoke"], "pixel_softmax"),
+        (["psfr", "profile", "--cpu-smoke", "--psf-head", "veran_otf"], "veran_otf"),
+        (["psfr", "lr-range", "train.csv"], "pixel_softmax"),
+        (["psfr", "lr-range", "train.csv", "--objective", "supervised", "--psf-head", "veran_otf"], "veran_otf"),
+        (["psfr", "sobol-sweep", "train.csv", "--val-manifest", "val.csv"], "pixel_softmax"),
+        (
+            ["psfr", "sobol-sweep", "train.csv", "--val-manifest", "val.csv", "--objective", "supervised", "--psf-head", "veran_otf"],
+            "veran_otf",
+        ),
+    ):
+        parsed = parse_args(argv)
+        assert parsed.psf_head == expected_head
+
+    # Invalid choice rejected
+    with pytest.raises(SystemExit) as exc_bad:
+        parse_args(["psfr", "profile", "--cpu-smoke", "--psf-head", "invalid_head"])
+    assert exc_bad.value.code == 2
+
+    # --psf-head MUST NOT be registered on pretrain, index, eval, probes, or render-paper
+    for forbidden_argv in (
+        ["psfr", "pretrain", "train.csv", "--subaperture-pitch-m", "0.25", "--checkpoint", str(tmp_path / "p.pt"), "--psf-head", "veran_otf"],
+        ["psfr", "index", str(tmp_path), "--output-dir", str(tmp_path / "idx"), "--psf-head", "veran_otf"],
+        ["psfr", "eval", "val.csv", "--check-gt-propagation", "--psf-head", "veran_otf"],
+        ["psfr", "probes", "--demo", "--output-dir", str(tmp_path / "pb"), "--psf-head", "veran_otf"],
+        ["psfr", "render-paper", str(tmp_path / "pb"), "--output-dir", str(tmp_path / "figs"), "--psf-head", "veran_otf"],
+    ):
+        with pytest.raises(SystemExit) as exc_forb:
+            parse_args(forbidden_argv)
+        assert exc_forb.value.code == 2
+
+    # 2. --filter-curve parsing on psfr eval (single, repeatable, and empty-path rejection)
+    ev_none = parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation"])
+    assert ev_none.filter_curve is None
+    ev_multi = parse_args(
+        [
+            "psfr",
+            "eval",
+            "val.csv",
+            "--check-gt-propagation",
+            "--filter-curve",
+            str(tmp_path / "f1.csv"),
+            "--filter-curve",
+            str(tmp_path / "f2.npz"),
+        ]
+    )
+    assert ev_multi.filter_curve == [tmp_path / "f1.csv", tmp_path / "f2.npz"]
+    with pytest.raises(SystemExit) as exc_empty_fc:
+        parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation", "--filter-curve", "   "])
+    assert exc_empty_fc.value.code == 2
+
+    # 3. Live psfr profile --cpu-smoke --psf-head veran_otf reports psf_head and illuminated_subapertures
+    rc = main(
+        [
+            "psfr",
+            "profile",
+            "--cpu-smoke",
+            "--psf-head",
+            "veran_otf",
+            "--dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--steps",
+            "1",
+            "--consistency",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["psf_head"] == "veran_otf"
+    assert payload["illuminated_subapertures"] == 16
+    assert payload["consistency"] is True
+    assert payload["last_loss"] > 0.0
+
+    # 4. Verify gitignored slurm/ PSF_HEAD collision-free suffix logic when present
+    slurm_dir = repo_root / "slurm"
+    if slurm_dir.is_dir():
+        for fname in ("01_profile.slurm", "02_lr_range.slurm", "03_sobol_sweep.slurm", "03b_sobol_summary.slurm", "05_train.slurm"):
+            body = (slurm_dir / fname).read_text(encoding="utf-8")
+            assert 'PSF_HEAD="${PSF_HEAD:-pixel_softmax}"' in body
+            if fname != "03b_sobol_summary.slurm":
+                assert '--psf-head "${PSF_HEAD}"' in body
+
+    # 5. Verify untracked/gitignored repo-root paths were never mutated by CLI invocation
+    for p, prev_mtime in mtimes_before.items():
+        assert p.stat().st_mtime_ns == prev_mtime
+
+
+

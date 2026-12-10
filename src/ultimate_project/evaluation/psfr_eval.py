@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+import csv
 from dataclasses import dataclass, replace
 import json
 import math
@@ -38,6 +39,13 @@ from ultimate_project.models import (
     TelemetryAdapter,
 )
 from ultimate_project.optics import SUBARU_DIAMETER_M
+from ultimate_project.optics.polychromatic import (
+    SpectralFilter,
+    canonical_h_filter,
+    canonical_j_filter,
+    canonical_ks_filter,
+    integrated_polychromatic_on_axis_psf,
+)
 from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
 from ultimate_project.training.distributed import (
     cleanup_distributed,
@@ -1059,6 +1067,36 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
 
         ensure_tensorboard_available()
 
+    raw_filter_curves = getattr(args, "filter_curve", None)
+    filter_curve_paths: list[Path] = []
+    if raw_filter_curves is not None:
+        if isinstance(raw_filter_curves, (str, os.PathLike)):
+            raw_str = str(os.fspath(raw_filter_curves)).strip()
+            if not raw_str:
+                raise ValueError("filter-curve must be a non-empty path")
+            filter_curve_paths.append(Path(raw_str))
+        else:
+            for item_p in raw_filter_curves:
+                if item_p is None:
+                    continue
+                raw_str = str(os.fspath(item_p)).strip()
+                if not raw_str:
+                    raise ValueError("filter-curve must be a non-empty path")
+                filter_curve_paths.append(Path(raw_str))
+
+    custom_filters: list[tuple[str, SpectralFilter]] = []
+    seen_filter_names: set[str] = {"J", "H", "Ks"}
+    for fc_path in filter_curve_paths:
+        filt = load_filter_curve(fc_path, diameter_m=diameter_m)
+        fname = filt.name or fc_path.stem
+        if fname in seen_filter_names:
+            suffix_idx = 2
+            while f"{fname}_{suffix_idx}" in seen_filter_names:
+                suffix_idx += 1
+            fname = f"{fname}_{suffix_idx}"
+        seen_filter_names.add(fname)
+        custom_filters.append((fname, filt))
+
     if baseline_cache is not None and not baseline_cache.is_file() and train_manifest_path is None:
         raise ValueError(
             f"Baseline cache {baseline_cache} does not exist and --train-manifest was not supplied"
@@ -1206,7 +1244,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             if not np.array_equal(ckpt_pupil, pupil_np):
                 raise ValueError("Evaluation manifest pupil differs from checkpoint pupil")
             saved_settings = dict(saved["settings"])
-            cfg = ExposureConfig(**saved_settings["config"])
+            ckpt_cfg_dict = dict(saved_settings["config"])
+            ckpt_cfg_dict.setdefault("num_registers", 4)
+            ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax")
+            ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+            ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
+            cfg = ExposureConfig(**ckpt_cfg_dict)
             if frame_chunk_override is not None:
                 cfg = replace(cfg, frame_chunk=frame_chunk_override)
             command_mode = str(saved_settings.get("command_mode", "real"))
@@ -1254,6 +1297,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             fft_size=cfg.fft_size,
             patch_grid=cfg.patch_grid,
         )
+        poly_filters: list[tuple[str, SpectralFilter]] = [
+            ("J", canonical_j_filter(num_wavelengths=11, diameter_m=diameter_m)),
+            ("H", canonical_h_filter(num_wavelengths=11, diameter_m=diameter_m)),
+            ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=diameter_m)),
+            *custom_filters,
+        ]
 
         if main_process and save_predictions and model is not None:
             (output_dir / "predictions").mkdir(parents=True, exist_ok=True)
@@ -1365,6 +1414,42 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         n_fields,
                         exp_zones,
                     )
+
+                    # Zero-shot on-axis broadband polychromatic evaluation (J, H, Ks + custom --filter-curve).
+                    on_axis_xy_t = (
+                        torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])
+                        .unsqueeze(0)
+                        .to(device=device, dtype=torch.float32)
+                    )
+                    phase_gt_poly_t = torch.from_numpy(phase_gt).unsqueeze(0).to(device=device, dtype=torch.float32)
+                    pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
+                    poly_exp: dict[str, dict[str, Any]] = {}
+                    for filt_name, filt in poly_filters:
+                        with _sdpa_backend_context(device), torch.autocast(
+                            device.type,
+                            dtype=torch.bfloat16,
+                            enabled=use_bf16,
+                        ):
+                            pred_poly_np = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0].cpu().numpy()
+                        gt_poly_np = (
+                            integrated_polychromatic_on_axis_psf(phase_gt_poly_t, pupil_poly_t, filt, cfg)[0]
+                            .float()
+                            .cpu()
+                            .numpy()
+                        )
+                        px_mas = filt.resolve_pixel_scale_mas(
+                            pupil_diameter_px=int(pupil_np.shape[0]),
+                            fft_size=cfg.fft_size,
+                        )
+                        f_metrics = evaluate_psf_stamp_batch(
+                            pred_poly_np,
+                            gt_poly_np,
+                            pixel_scales_mas=px_mas,
+                            geometry=geom,
+                        )
+                        f_metrics.pop("geometry", None)
+                        poly_exp[filt_name] = f_metrics
+                    item["polychromatic_on_axis"] = poly_exp
 
                 if baseline_stamps is not None:
                     assert baseline_field_ids is not None and baseline_field_xy is not None
@@ -1514,8 +1599,19 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 phase_per_exp=phase_list,
             )
             model_report["command_mode"] = command_mode
+            model_report["psf_head"] = cfg.psf_head
+            poly_report, poly_arrays = _summarize_polychromatic_on_axis(
+                ordered,
+                poly_filters,
+                campaigns=campaigns,
+                pupil_diameter_px=int(pupil_np.shape[0]),
+                fft_size=cfg.fft_size,
+            )
+            model_report["polychromatic_on_axis"] = poly_report
+            summary["polychromatic_on_axis"] = poly_report
             summary["model"] = model_report
             summary["by_campaign"] = model_report["by_campaign"]
+            npz_payload.update(poly_arrays)
 
             npz_payload["phase_rms_rad"] = np.array([p["phase_rms_rad"] for p in phase_list], dtype=np.float64)
             npz_payload["signed_piston_rad"] = np.array([p["signed_piston_rad"] for p in phase_list], dtype=np.float64)
@@ -1716,6 +1812,225 @@ def _summarize_gt_propagation(
     return report, arrays
 
 
+def load_filter_curve(
+    path: str | os.PathLike[str],
+    *,
+    diameter_m: float = SUBARU_DIAMETER_M,
+) -> SpectralFilter:
+    """Load a custom ``(wavelength_nm, throughput)`` filter curve from a ``.csv`` or ``.npz`` file."""
+    curve_path = Path(path)
+    if not curve_path.is_file():
+        raise ValueError(f"Filter curve file does not exist: {curve_path}")
+
+    suffix = curve_path.suffix.lower()
+    if suffix == ".npz":
+        with np.load(curve_path, allow_pickle=False) as data:
+            keys = set(data.files)
+            wl_key = "wavelengths_nm" if "wavelengths_nm" in keys else ("wavelength_nm" if "wavelength_nm" in keys else None)
+            if wl_key is None or "throughput" not in keys:
+                raise ValueError(
+                    f"Filter curve .npz {curve_path} must contain 'wavelengths_nm' (or 'wavelength_nm') and 'throughput'"
+                )
+            wl = np.asarray(data[wl_key], dtype=np.float64)
+            tr = np.asarray(data["throughput"], dtype=np.float64)
+            px_scale = None
+            if "pixel_scale_mas" in keys:
+                px_scale = float(np.asarray(data["pixel_scale_mas"]).item())
+            name = str(np.asarray(data["name"]).item()) if "name" in keys else curve_path.stem
+        return SpectralFilter.from_throughput(
+            wl,
+            tr,
+            pixel_scale_mas=px_scale,
+            diameter_m=diameter_m,
+            name=name,
+        )
+
+    if suffix == ".csv":
+        raw_lines = [
+            ln.strip()
+            for ln in curve_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if not raw_lines:
+            raise ValueError(f"Filter curve .csv {curve_path} is empty")
+        first_cells = [c.strip() for c in next(csv.reader([raw_lines[0]]))]
+        has_header = False
+        try:
+            float(first_cells[0])
+        except (ValueError, IndexError):
+            has_header = True
+
+        wl_vals: list[float] = []
+        tr_vals: list[float] = []
+        if has_header:
+            reader = csv.DictReader(raw_lines)
+            if reader.fieldnames is None:
+                raise ValueError(f"Filter curve .csv {curve_path} is missing column headers")
+            norm_map = {str(col).strip().lower(): col for col in reader.fieldnames if col is not None}
+            wl_col = norm_map.get("wavelength_nm") or norm_map.get("wavelengths_nm")
+            tr_col = norm_map.get("throughput")
+            if wl_col is None or tr_col is None:
+                raise ValueError(
+                    f"Filter curve .csv {curve_path} must include 'wavelength_nm' (or 'wavelengths_nm') and 'throughput' columns"
+                )
+            for row in reader:
+                wl_vals.append(float(row[wl_col]))
+                tr_vals.append(float(row[tr_col]))
+        else:
+            for row_cells in csv.reader(raw_lines):
+                if len(row_cells) < 2:
+                    raise ValueError(f"Filter curve .csv {curve_path} rows must have at least 2 numeric columns")
+                wl_vals.append(float(row_cells[0]))
+                tr_vals.append(float(row_cells[1]))
+        if not wl_vals:
+            raise ValueError(f"Filter curve .csv {curve_path} has no data rows")
+        return SpectralFilter.from_throughput(
+            np.asarray(wl_vals, dtype=np.float64),
+            np.asarray(tr_vals, dtype=np.float64),
+            diameter_m=diameter_m,
+            name=curve_path.stem,
+        )
+
+    raise ValueError(f"Unsupported filter curve format {suffix!r} for {curve_path}; expected .csv or .npz")
+
+
+def _summarize_polychromatic_on_axis(
+    ordered: list[dict[str, Any]],
+    poly_filters: list[tuple[str, SpectralFilter]],
+    *,
+    campaigns: list[str],
+    pupil_diameter_px: int,
+    fft_size: int,
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Aggregate zero-shot on-axis polychromatic filter metrics across exposures and campaigns."""
+    mean_keys = (
+        "flux_abs_error",
+        "centroid_error_mas",
+        "hellinger",
+        "hellinger_sq",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+        "hellinger_sq_core",
+        "hellinger_sq_ao_control",
+        "hellinger_sq_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "core_ellipticity_error",
+        "core_r2_rel_error",
+        "wing_ellipticity_error",
+        "wing_r2_rel_error",
+        "mtf_rel_error",
+    )
+    all_scalar_keys = mean_keys + ("flux_sq_error", "mtf_beyond_cutoff_pred", "mtf_beyond_cutoff_true")
+
+    n_exp = len(ordered)
+    n_filt = len(poly_filters)
+    filt_names = [name for name, _ in poly_filters]
+    stacked: dict[str, np.ndarray] = {
+        k: np.empty((n_exp, n_filt), dtype=np.float64) for k in all_scalar_keys
+    }
+
+    rad_dex_by_filt: list[np.ndarray] = []
+    mtf_pred_by_filt: list[np.ndarray] = []
+    mtf_true_by_filt: list[np.ndarray] = []
+
+    for f_idx, (fname, _) in enumerate(poly_filters):
+        for e_idx, entry in enumerate(ordered):
+            rec = entry["polychromatic_on_axis"][fname]
+            for k in all_scalar_keys:
+                stacked[k][e_idx, f_idx] = float(rec[k])
+        rad_dex_by_filt.append(
+            np.mean([entry["polychromatic_on_axis"][fname]["radial_dex"] for entry in ordered], axis=0)
+        )
+        mtf_pred_by_filt.append(
+            np.mean([entry["polychromatic_on_axis"][fname]["mtf_pred_radial"] for entry in ordered], axis=0)
+        )
+        mtf_true_by_filt.append(
+            np.mean([entry["polychromatic_on_axis"][fname]["mtf_true_radial"] for entry in ordered], axis=0)
+        )
+
+    def _agg(mask: np.ndarray) -> dict[str, float | int]:
+        count = int(mask.sum())
+        if count == 0:
+            return {"count": 0}
+        out: dict[str, float | int] = {"count": count}
+        for k in mean_keys:
+            out[k] = float(np.mean(stacked[k][mask]))
+        out["flux_rmse"] = float(np.sqrt(np.mean(stacked["flux_sq_error"][mask])))
+        out["mtf_beyond_cutoff_pred"] = float(np.max(stacked["mtf_beyond_cutoff_pred"][mask]))
+        out["mtf_beyond_cutoff_true"] = float(np.max(stacked["mtf_beyond_cutoff_true"][mask]))
+        return out
+
+    full_mask = np.ones((n_exp, n_filt), dtype=bool)
+    unique_campaigns = sorted(set(campaigns))
+    camp_arr = np.asarray(campaigns)
+
+    by_filter: dict[str, Any] = {}
+    eff_wl_list: list[float] = []
+    px_scale_list: list[float] = []
+    for f_idx, (fname, filt) in enumerate(poly_filters):
+        f_mask = np.zeros_like(full_mask)
+        f_mask[:, f_idx] = True
+        px_mas = float(filt.resolve_pixel_scale_mas(pupil_diameter_px=pupil_diameter_px, fft_size=fft_size))
+        eff_wl = float(filt.effective_wavelength_nm)
+        eff_wl_list.append(eff_wl)
+        px_scale_list.append(px_mas)
+
+        f_by_camp: dict[str, Any] = {}
+        for camp in unique_campaigns:
+            cmask = np.zeros_like(full_mask)
+            cmask[camp_arr == camp, f_idx] = True
+            f_by_camp[camp] = _agg(cmask)
+
+        by_filter[fname] = {
+            "wavelength_range_nm": [float(filt.wavelengths_nm[0].item()), float(filt.wavelengths_nm[-1].item())],
+            "effective_wavelength_nm": eff_wl,
+            "num_wavelengths": int(filt.num_wavelengths),
+            "pixel_scale_mas": px_mas,
+            **_agg(f_mask),
+            "by_campaign": f_by_camp,
+        }
+
+    by_campaign: dict[str, Any] = {}
+    for camp in unique_campaigns:
+        cmask = np.zeros_like(full_mask)
+        cmask[camp_arr == camp, :] = True
+        by_campaign[camp] = _agg(cmask)
+
+    report = {
+        "filters": filt_names,
+        "overall": _agg(full_mask),
+        "by_filter": by_filter,
+        "by_campaign": by_campaign,
+    }
+    npz_keys = (
+        "hellinger",
+        "hellinger_core",
+        "hellinger_ao_control",
+        "hellinger_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "mtf_rel_error",
+        "flux_abs_error",
+        "centroid_error_mas",
+        "wing_ellipticity_error",
+    )
+    arrays: dict[str, np.ndarray] = {
+        "polychromatic_filter_names": np.asarray(filt_names),
+        "polychromatic_effective_wavelength_nm": np.asarray(eff_wl_list, dtype=np.float64),
+        "polychromatic_pixel_scale_mas": np.asarray(px_scale_list, dtype=np.float64),
+        "polychromatic_radial_dex_by_filter": np.stack(rad_dex_by_filt, axis=0),
+        "polychromatic_mtf_pred_radial_by_filter": np.stack(mtf_pred_by_filt, axis=0),
+        "polychromatic_mtf_true_radial_by_filter": np.stack(mtf_true_by_filt, axis=0),
+    }
+    for k in npz_keys:
+        arrays[f"polychromatic_{k}"] = stacked[k].astype(np.float32)
+    return report, arrays
+
+
 __all__ = [
     "BAND_NAMES",
     "FIELD_ZONES",
@@ -1726,6 +2041,7 @@ __all__ = [
     "compute_stamp_wing_and_mtf_metrics",
     "evaluate_phase_window",
     "evaluate_psf_stamp_batch",
+    "load_filter_curve",
     "resolve_exposure_pixel_scales_mas",
     "run_psfr_eval",
 ]

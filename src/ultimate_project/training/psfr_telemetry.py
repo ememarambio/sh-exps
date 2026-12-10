@@ -1642,6 +1642,35 @@ def log_psfr_eval_to_tensorboard(
                     if val is not None:
                         writer.add_scalar(f"eval/gt_propagation/{band_tag}/{key}", float(val), global_step=step)
 
+    poly_sec = summary.get("polychromatic_on_axis")
+    if isinstance(poly_sec, Mapping):
+        poly_keys = (
+            "hellinger",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "mtf_rel_error",
+            "flux_abs_error",
+            "centroid_error_mas",
+        )
+        poly_overall = poly_sec.get("overall")
+        if isinstance(poly_overall, Mapping):
+            for key in poly_keys:
+                val = _scalar_float_or_none(poly_overall.get(key))
+                if val is not None:
+                    writer.add_scalar(f"eval/polychromatic/overall/{key}", float(val), global_step=step)
+        poly_by_filter = poly_sec.get("by_filter")
+        if isinstance(poly_by_filter, Mapping):
+            for filt_name, f_sec in poly_by_filter.items():
+                if not isinstance(f_sec, Mapping):
+                    continue
+                tag = str(filt_name).lower()
+                for key in poly_keys:
+                    val = _scalar_float_or_none(f_sec.get(key))
+                    if val is not None:
+                        writer.add_scalar(f"eval/polychromatic/{tag}/{key}", float(val), global_step=step)
+
     _, _, _, plt = _import_agg_figure_tools()
     fig = render_psfr_eval_figure(summary, npz_payload, dpi=dpi)
     try:

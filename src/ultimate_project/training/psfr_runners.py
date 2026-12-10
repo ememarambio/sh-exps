@@ -101,7 +101,16 @@ def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
     config.setdefault("num_registers", 4)
     # MultiMAE checkpoints contain the encoder and telemetry reconstruction heads;
     # ignore decoder-only and memory-chunking keys so pre-ablation checkpoints resume/transfer cleanly.
-    for key in ("phase_depth", "psf_depth", "decoder_dim", "psf_use_commands", "frame_chunk"):
+    for key in (
+        "phase_depth",
+        "psf_depth",
+        "decoder_dim",
+        "psf_use_commands",
+        "frame_chunk",
+        "psf_head",
+        "coherent_fourier_max_cycles",
+        "uncert_polar_rings",
+    ):
         config.pop(key, None)
     return {**settings, "config": config}
 
@@ -1622,6 +1631,9 @@ def run_psfr_pretrain_eval(
     saved_settings = dict(saved["settings"])
     cfg_dict = dict(saved_settings["config"])
     cfg_dict.setdefault("num_registers", 4)
+    cfg_dict.setdefault("psf_head", "pixel_softmax")
+    cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_dict.setdefault("uncert_polar_rings", 6)
     if raw_frame_chunk is not None:
         cfg_dict["frame_chunk"] = int(raw_frame_chunk)
     cfg = ExposureConfig(**cfg_dict)
@@ -1903,6 +1915,13 @@ def _resolve_psf_use_commands(args: Any) -> bool:
     return val
 
 
+def _resolve_psf_head(args: Any) -> str:
+    val = getattr(args, "psf_head", "pixel_softmax")
+    if type(val) is not str or val not in ("pixel_softmax", "veran_otf"):
+        raise ValueError("psf_head must be 'pixel_softmax' or 'veran_otf'")
+    return val
+
+
 def _validate_telemetry_names(raw_names: Any) -> list[str]:
     names = sorted(raw_names or [])
     if (
@@ -1958,6 +1977,9 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
     comparable = dict(settings)
     cfg_copy = dict(comparable["config"])
     cfg_copy.setdefault("num_registers", 4)
+    cfg_copy.setdefault("psf_head", "pixel_softmax")
+    cfg_copy.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_copy.setdefault("uncert_polar_rings", 6)
     cfg_copy.pop("frame_chunk", None)
     comparable["config"] = cfg_copy
     for key in (
@@ -2267,10 +2289,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
         saved_fc = dict(saved_resume_or_branch["settings"].get("config", {})).get("frame_chunk")
         if saved_fc is not None:
             overrides["frame_chunk"] = int(saved_fc)
+    psf_head = _resolve_psf_head(args)
     cfg = ExposureConfig(
         **overrides,
         encoder_attention=getattr(args, "encoder_attention", "interleaved"),
         psf_use_commands=psf_use_commands,
+        psf_head=psf_head,
     )
 
     # Validate applied DM command timestamps & fit auxiliary telemetry scales on training split before updates.
@@ -2534,6 +2558,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_curr_cfg = dict(cmp_curr.get("config", {}))
                     cmp_saved_cfg.setdefault("num_registers", 4)
                     cmp_curr_cfg.setdefault("num_registers", 4)
+                    cmp_saved_cfg.setdefault("psf_head", "pixel_softmax")
+                    cmp_curr_cfg.setdefault("psf_head", "pixel_softmax")
+                    cmp_saved_cfg.setdefault("coherent_fourier_max_cycles", 32)
+                    cmp_curr_cfg.setdefault("coherent_fourier_max_cycles", 32)
+                    cmp_saved_cfg.setdefault("uncert_polar_rings", 6)
+                    cmp_curr_cfg.setdefault("uncert_polar_rings", 6)
                     cmp_saved_cfg.pop("frame_chunk", None)
                     cmp_curr_cfg.pop("frame_chunk", None)
                     cmp_saved["config"] = cmp_saved_cfg
@@ -3232,11 +3262,13 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         and v is not None
     }
     psf_use_commands = _resolve_psf_use_commands(args)
+    psf_head = _resolve_psf_head(args)
     cfg = ExposureConfig(
         **geometry,
         **overrides,
         encoder_attention=args.encoder_attention,
         psf_use_commands=psf_use_commands,
+        psf_head=psf_head,
     )
     t = 2 if args.cpu_smoke else profile_frames
     side = 8 * cfg.patch_grid
@@ -3305,6 +3337,7 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         illuminated_subapertures=int(illuminated_subapertures(model.query_pupil, cfg.patch_grid).numel()),
         phase_depth=cfg.phase_depth,
         psf_depth=cfg.psf_depth,
+        psf_head=cfg.psf_head,
         psf_use_commands=cfg.psf_use_commands,
         frames=t,
         queries=32,

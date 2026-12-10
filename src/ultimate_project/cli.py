@@ -558,6 +558,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Cross-frame attention schedule (default: interleaved).",
     )
     psfr_train.add_argument(
+        "--psf-head",
+        choices=("pixel_softmax", "veran_otf"),
+        default="pixel_softmax",
+        help="Wide-field PSF decoder head: pixel_softmax (default) or veran_otf (CNN-free Bayesian OTF + Matrix DTFT).",
+    )
+    psfr_train.add_argument(
         "--command-mode",
         choices=COMMAND_MODE_CHOICES,
         default="real",
@@ -775,6 +781,13 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Optional TensorBoard event directory for rank-0 eval/* wide-field scalars and figure (lazy-imports tensorboard).",
     )
     psfr_eval.add_argument(
+        "--filter-curve",
+        type=_optional_nonempty_path,
+        action="append",
+        default=None,
+        help="Optional custom filter throughput curve (.csv or .npz) for zero-shot on-axis polychromatic evaluation (repeatable).",
+    )
+    psfr_eval.add_argument(
         "--check-gt-propagation",
         action="store_true",
         help="Verify on-axis Fraunhofer propagation of residual_phase.npy against psf_j.npy and psf_k.npy.",
@@ -846,6 +859,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Cross-frame attention schedule (default: interleaved).",
     )
     profile.add_argument(
+        "--psf-head",
+        choices=("pixel_softmax", "veran_otf"),
+        default="pixel_softmax",
+        help="Wide-field PSF decoder head: pixel_softmax (default) or veran_otf.",
+    )
+    profile.add_argument(
         "--profile-frames",
         type=int,
         help="Frames per accelerator exposure, 1 to 100 (CUDA default 100, MPS default 2).",
@@ -914,6 +933,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
             choices=("interleaved", "omega"),
             default="interleaved",
             help="Cross-frame attention schedule (default: interleaved).",
+        )
+        sp.add_argument(
+            "--psf-head",
+            choices=("pixel_softmax", "veran_otf"),
+            default="pixel_softmax",
+            help="Wide-field PSF decoder head for supervised sweeps: pixel_softmax (default) or veran_otf.",
         )
         sp.add_argument(
             "--command-mode",
@@ -1520,6 +1545,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 },
                 encoder_attention=args.encoder_attention,
                 psf_use_commands=args.psf_use_commands,
+                psf_head=args.psf_head,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -1560,6 +1586,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 },
                 encoder_attention=args.encoder_attention,
                 psf_use_commands=args.psf_use_commands,
+                psf_head=args.psf_head,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -1678,6 +1705,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                     **{k: v for k, v in vars(args).items() if k in cfg_keys and v is not None},
                     encoder_attention=args.encoder_attention,
                     psf_use_commands=args.psf_use_commands,
+                    psf_head=(args.psf_head if args.objective == "supervised" else "pixel_softmax"),
                 )
             except ValueError as exc:
                 parser.error(str(exc))

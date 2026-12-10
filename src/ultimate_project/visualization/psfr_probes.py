@@ -2015,7 +2015,12 @@ def _load_supervised_ckpt_model(
     if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
         raise ValueError(f"Checkpoint {ckpt_path} is not a valid supervised PSFR checkpoint")
     settings = dict(saved["settings"])
-    cfg = ExposureConfig(**settings["config"])
+    cfg_dict = dict(settings["config"])
+    cfg_dict.setdefault("num_registers", 4)
+    cfg_dict.setdefault("psf_head", "pixel_softmax")
+    cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_dict.setdefault("uncert_polar_rings", 6)
+    cfg = ExposureConfig(**cfg_dict)
     if frame_chunk_override is not None:
         cfg = replace(cfg, frame_chunk=int(frame_chunk_override))
     telemetry_features = {

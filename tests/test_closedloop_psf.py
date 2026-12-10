@@ -11416,6 +11416,13 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
         "eval/gt_propagation/overall/hellinger",
         "eval/gt_propagation/j/mtf_rel_error",
         "eval/gt_propagation/k/flux_abs_error",
+        "eval/polychromatic/overall/hellinger",
+        "eval/polychromatic/overall/radial_dex_super_nyquist_wings",
+        "eval/polychromatic/j/hellinger",
+        "eval/polychromatic/h/hellinger",
+        "eval/polychromatic/h/mtf_rel_error",
+        "eval/polychromatic/ks/flux_abs_error",
+        "eval/polychromatic/ks/centroid_error_mas",
     }
     assert required_scalars <= scalar_tags_1r
     for tag in required_scalars:
@@ -11470,6 +11477,21 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
     assert summary_2r["model"]["phase"]["phase_rms_rad"] == pytest.approx(
         summary_1r["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
     )
+    assert summary_2r["model"]["psf_head"] == summary_1r["model"]["psf_head"] == "pixel_softmax"
+    for filt_key in ("J", "H", "Ks"):
+        for pk in (
+            "hellinger",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "mtf_rel_error",
+            "flux_abs_error",
+            "centroid_error_mas",
+        ):
+            assert summary_2r["polychromatic_on_axis"]["by_filter"][filt_key][pk] == pytest.approx(
+                summary_1r["polychromatic_on_axis"]["by_filter"][filt_key][pk], rel=1e-6, abs=1e-7
+            )
     assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
     assert not (tb_2r_root / "rank_1").exists()
 
@@ -11614,6 +11636,524 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
         )
     )
     assert math.isfinite(float(gt_no_tb["gt_propagation"]["overall"]["hellinger"]))
+
+
+def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_eval(
+    tmp_path: Path,
+) -> None:
+    """Verify --psf-head veran_otf transfer/resume/branch, legacy fallback & mismatch guards, and polychromatic J/H/Ks + custom filter eval."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.evaluation.psfr_eval import _summarize_polychromatic_on_axis, load_filter_curve, run_psfr_eval
+    from ultimate_project.training import run_psfr_pretrain, run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for veran_otf end-to-end training & eval test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vo_tr_{i}", pupil, seed=3100 + i, run_id=f"vo_tr_run_{i}", with_probe=False
+        )
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vo_va_{i}", pupil, seed=3200 + i, run_id=f"vo_va_run_{i}", with_probe=False
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir", "vo_tr_0", "vo_tr_1"]) + "\n", encoding="utf-8")
+    val_csv.write_text("\n".join(["exposure_dir", "vo_va_0", "vo_va_1"]) + "\n", encoding="utf-8")
+
+    # 1. Stage-1 MultiMAE pretrain checkpoint transfers cleanly into Stage-2 --psf-head veran_otf.
+    from ultimate_project.cli import parse_args
+
+    pre_ckpt = tmp_path / "pretrain_enc.pt"
+    run_psfr_pretrain(
+        parse_args(
+            [
+                "psfr",
+                "pretrain",
+                str(train_csv),
+                "--checkpoint",
+                str(pre_ckpt),
+                "--no-probes",
+                "--subaperture-pitch-m",
+                "0.25",
+                "--max-wind-mps",
+                "10.0",
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "1",
+                "--device",
+                "cpu",
+                "--seed",
+                "11",
+            ]
+        )
+    )
+    assert pre_ckpt.is_file()
+
+    veran_ckpt = tmp_path / "sup_veran.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            pretrained_encoder=pre_ckpt,
+            checkpoint=veran_ckpt,
+            no_probes=True,
+            psf_head="veran_otf",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            save_every_steps=1,
+            device="cpu",
+            seed=13,
+        )
+    )
+    assert veran_ckpt.is_file()
+    saved_veran = torch.load(veran_ckpt, map_location="cpu", weights_only=True)
+    assert saved_veran["settings"]["config"]["psf_head"] == "veran_otf"
+
+    # 2. --resume and --branch-from succeed when psf_head matches, and raise ValueError on mismatch.
+    with pytest.raises(ValueError, match="differ"):
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=train_csv,
+                val_manifest=val_csv,
+                checkpoint=veran_ckpt,
+                resume=True,
+                no_probes=True,
+                psf_head="pixel_softmax",
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=1,
+                max_steps=1,
+                device="cpu",
+                seed=13,
+            )
+        )
+
+    # Matching --resume exits idempotently at max_steps=1
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            checkpoint=veran_ckpt,
+            resume=True,
+            no_probes=True,
+            psf_head="veran_otf",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=13,
+        )
+    )
+
+    # Mismatched --branch-from raises ValueError; matching --branch-from succeeds
+    with pytest.raises(ValueError, match="differ"):
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=train_csv,
+                val_manifest=val_csv,
+                branch_from=veran_ckpt,
+                checkpoint=tmp_path / "branch_bad.pt",
+                no_probes=True,
+                psf_head="pixel_softmax",
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=1,
+                max_steps=2,
+                device="cpu",
+                seed=13,
+            )
+        )
+
+    branch_ok = tmp_path / "branch_veran.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            branch_from=veran_ckpt,
+            checkpoint=branch_ok,
+            no_probes=True,
+            psf_head="veran_otf",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=2,
+            device="cpu",
+            seed=13,
+        )
+    )
+    assert branch_ok.is_file()
+
+    # 3. Legacy supervised checkpoint omitting psf_head/coherent_fourier_max_cycles/uncert_polar_rings
+    #    restores cleanly as pixel_softmax under --resume, --branch-from, and psfr eval, and rejects veran_otf.
+    pix_ckpt = tmp_path / "sup_pixel.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            checkpoint=pix_ckpt,
+            no_probes=True,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=17,
+        )
+    )
+    legacy_ckpt = tmp_path / "sup_legacy.pt"
+    legacy_state = torch.load(pix_ckpt, map_location="cpu", weights_only=True)
+    for k in ("psf_head", "coherent_fourier_max_cycles", "uncert_polar_rings"):
+        legacy_state["settings"]["config"].pop(k, None)
+    torch.save(legacy_state, legacy_ckpt)
+
+    # Legacy checkpoint resumes cleanly under default pixel_softmax
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=val_csv,
+            checkpoint=legacy_ckpt,
+            resume=True,
+            no_probes=True,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=17,
+        )
+    )
+    # Legacy checkpoint rejects --psf-head veran_otf on --branch-from
+    with pytest.raises(ValueError, match="differ"):
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=train_csv,
+                val_manifest=val_csv,
+                branch_from=legacy_ckpt,
+                checkpoint=tmp_path / "legacy_branch_bad.pt",
+                no_probes=True,
+                psf_head="veran_otf",
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=1,
+                max_steps=2,
+                device="cpu",
+                seed=17,
+            )
+        )
+
+    # 4. Custom .csv and .npz filter curves + zero-shot polychromatic J/H/Ks evaluation on BOTH veran_otf and legacy pixel_softmax
+    custom_csv = tmp_path / "custom_yband.csv"
+    custom_csv.write_text(
+        "wavelength_nm,throughput\n950.0,0.0\n980.0,0.5\n1020.0,1.0\n1070.0,0.4\n1120.0,0.0\n",
+        encoding="utf-8",
+    )
+    custom_npz = tmp_path / "custom_nb164.npz"
+    np.savez(
+        custom_npz,
+        wavelengths_nm=np.array([1620.0, 1640.0, 1660.0], dtype=np.float64),
+        throughput=np.array([0.3, 1.0, 0.3], dtype=np.float64),
+    )
+
+    for label, ckpt_path, expected_head in (
+        ("veran", veran_ckpt, "veran_otf"),
+        ("legacy_pix", legacy_ckpt, "pixel_softmax"),
+    ):
+        eval_dir = tmp_path / f"eval_{label}"
+        tb_dir = tmp_path / f"tb_{label}"
+        summary = run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt_path,
+                output_dir=eval_dir,
+                train_manifest=None,
+                baseline_cache=None,
+                tb_logdir=tb_dir,
+                filter_curve=[custom_csv, custom_npz],
+                check_gt_propagation=False,
+                save_predictions=False,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        assert summary["model"]["psf_head"] == expected_head
+        poly = summary["polychromatic_on_axis"]
+        assert poly == summary["model"]["polychromatic_on_axis"]
+        assert poly["filters"] == ["J", "H", "Ks", "custom_yband", "custom_nb164"]
+        assert set(poly["by_filter"].keys()) == {"J", "H", "Ks", "custom_yband", "custom_nb164"}
+        assert math.isfinite(poly["overall"]["hellinger"])
+        for fname in ("J", "H", "Ks", "custom_yband", "custom_nb164"):
+            fsec = poly["by_filter"][fname]
+            assert fsec["count"] == 2
+            assert len(fsec["wavelength_range_nm"]) == 2
+            assert fsec["effective_wavelength_nm"] > 0.0
+            assert fsec["pixel_scale_mas"] > 0.0
+            assert fsec["num_wavelengths"] >= 1
+            assert isinstance(fsec["by_campaign"], dict) and len(fsec["by_campaign"]) >= 1
+            for mk in (
+                "hellinger",
+                "hellinger_super_nyquist_wings",
+                "radial_dex_core",
+                "radial_dex_ao_control",
+                "radial_dex_super_nyquist_wings",
+                "mtf_rel_error",
+                "flux_abs_error",
+                "centroid_error_mas",
+            ):
+                assert math.isfinite(fsec[mk])
+
+        # Verify summary.json & metrics.npz polychromatic arrays
+        on_disk = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+        assert on_disk["polychromatic_on_axis"]["filters"] == poly["filters"]
+        with np.load(eval_dir / "metrics.npz", allow_pickle=False) as mz:
+            assert list(mz["polychromatic_filter_names"].tolist()) == poly["filters"]
+            assert mz["polychromatic_hellinger"].shape == (2, 5)
+            assert mz["polychromatic_radial_dex_super_nyquist_wings"].shape == (2, 5)
+            assert mz["polychromatic_mtf_rel_error"].shape == (2, 5)
+            assert np.isfinite(mz["polychromatic_hellinger"]).all()
+
+        # Verify rank-0 TensorBoard polychromatic scalars
+        ea = EventAccumulator(str(tb_dir), size_guidance={"images": 0, "scalars": 0})
+        ea.Reload()
+        tb_tags = set(ea.Tags().get("scalars", []))
+        for prefix in ("overall", "j", "h", "ks", "custom_yband", "custom_nb164"):
+            for mk in (
+                "hellinger",
+                "hellinger_super_nyquist_wings",
+                "radial_dex_core",
+                "radial_dex_ao_control",
+                "radial_dex_super_nyquist_wings",
+                "mtf_rel_error",
+                "flux_abs_error",
+                "centroid_error_mas",
+            ):
+                tag = f"eval/polychromatic/{prefix}/{mk}"
+                assert tag in tb_tags, f"Missing TB tag {tag}"
+                evs = ea.Scalars(tag)
+                assert len(evs) == 1 and math.isfinite(float(evs[0].value))
+
+    # 5. Supervised psfr lr-range with --psf-head veran_otf & --pretrained-encoder
+    from ultimate_project.training.psfr_sweep import run_psfr_lr_range
+
+    lr_dir = tmp_path / "lr_veran"
+    run_psfr_lr_range(
+        parse_args(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "supervised",
+                "--psf-head",
+                "veran_otf",
+                "--pretrained-encoder",
+                str(pre_ckpt),
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--lr-test-steps",
+                "2",
+                "--outdir",
+                str(lr_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert (lr_dir / "psfr_lr_range.csv").is_file()
+
+    # Invalid filter curves fail loudly (missing file and unsupported extension)
+    with pytest.raises(ValueError, match="does not exist"):
+        load_filter_curve(tmp_path / "missing_curve.csv")
+    bad_ext = tmp_path / "bad_curve.txt"
+    bad_ext.write_text("1250.0,1.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported"):
+        load_filter_curve(bad_ext)
+
+
+def test_psfr_eval_polychromatic_veran_otf_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
+    """1-rank vs 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for veran_otf polychromatic J/H/Ks + custom filter eval."""
+    import json
+    import socket
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.evaluation import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for veran_otf DDP eval parity test")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vd_tr_{i}", pupil, seed=3400 + i, run_id=f"vd_tr_run_{i}", with_probe=False
+        )
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vd_va_{i}", pupil, seed=3500 + i, run_id=f"vd_va_run_{i}", with_probe=False
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir", "vd_tr_0", "vd_tr_1"]) + "\n", encoding="utf-8")
+    val_csv.write_text("\n".join(["exposure_dir", "vd_va_0", "vd_va_1"]) + "\n", encoding="utf-8")
+
+    ckpt = tmp_path / "veran_ddp.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="veran_otf",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=29,
+        )
+    )
+    custom_csv = tmp_path / "ddp_filter.csv"
+    custom_csv.write_text("wavelength_nm,throughput\n1550.0,0.4\n1620.0,1.0\n1700.0,0.5\n", encoding="utf-8")
+
+    out_1r = tmp_path / "eval_veran_1r"
+    tb_1r = tmp_path / "tb_veran_1r"
+    summary_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=None,
+            baseline_cache=None,
+            tb_logdir=tb_1r,
+            filter_curve=[custom_csv],
+            check_gt_propagation=False,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "eval_veran_2r"
+    tb_2r_root = tmp_path / "tb_veran_2r"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=None,
+        baseline_cache=None,
+        filter_curve=[custom_csv],
+        check_gt_propagation=False,
+        save_predictions=False,
+        query_chunk=8,
+        frame_chunk=2,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r_root), nprocs=2, join=True)
+
+    summary_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    assert summary_2r["model"]["psf_head"] == "veran_otf"
+    for fname in ("J", "H", "Ks", "ddp_filter"):
+        for pk in (
+            "hellinger",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "mtf_rel_error",
+            "flux_abs_error",
+            "centroid_error_mas",
+        ):
+            assert summary_2r["polychromatic_on_axis"]["by_filter"][fname][pk] == pytest.approx(
+                summary_1r["polychromatic_on_axis"]["by_filter"][fname][pk], rel=1e-6, abs=1e-7
+            )
+    assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
+    assert not (tb_2r_root / "rank_1").exists()
+
 
 
 

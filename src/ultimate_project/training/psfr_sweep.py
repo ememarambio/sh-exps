@@ -65,6 +65,7 @@ from ultimate_project.training.psfr_runners import (
     _move_telemetry_to_device,
     _parse_val_queries_spec,
     _reduce_source_counters,
+    _resolve_psf_head,
     _resolve_psf_use_commands,
     _sdpa_backend_context,
     _shared_encoder_contract,
@@ -327,6 +328,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
 
     names = _validate_telemetry_names(getattr(args, "telemetry_source", []))
     psf_use_commands = _resolve_psf_use_commands(args)
+    psf_head = _resolve_psf_head(args)
     overrides = {
         k: v
         for k, v in vars(args).items()
@@ -334,7 +336,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
         and v is not None
     }
     if objective == "pretrain":
-        for dec_only in ("decoder_dim", "phase_depth", "psf_depth"):
+        for dec_only in ("decoder_dim", "phase_depth", "psf_depth", "psf_head"):
             overrides.pop(dec_only, None)
         cfg = ExposureConfig(
             **overrides,
@@ -345,6 +347,7 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
             **overrides,
             encoder_attention=getattr(args, "encoder_attention", "interleaved"),
             psf_use_commands=psf_use_commands,
+            psf_head=psf_head,
         )
 
     if objective == "pretrain":
