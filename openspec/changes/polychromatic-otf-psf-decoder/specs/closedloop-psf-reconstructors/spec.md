@@ -1,0 +1,132 @@
+# closedloop-psf-reconstructors Specification Delta
+
+## ADDED Requirements
+
+### Requirement: Polychromatic filter throughput integration and separable Matrix DTFT optics
+The optical subsystem SHALL integrate exact non-zero user `(wavelength_nm, throughput)` filter slices verbatim by default via trapezoidal `T_m * d_lambda_m` weights (supporting shared `[N]` and per-star `[B, Q, N]` throughput, optional `max_wavelengths` downsampling, and `pixel_scale_mas` defaulting to `0.5 * lambda_eff / D`) onto a shared `[128, 128]` angular detector grid via IEEE `float32` (`allow_tf32=False`) separable cosine/sine Matrix DTFT with solid-angle Jacobian `gamma_m^2 / N_fft^2`.
+
+#### Scenario: Exact single-wavelength parity with 512x512 Fraunhofer propagation and signed tip-tilt scaling
+- **GIVEN** a `[B, T, 256, 256]` J-band residual phase sequence (`1250 nm` `rad`) on an illuminated `[256, 256]` aperture (`D = 7.92223 m`) with zero posterior uncertainty (`D_sigma2 == 0`) and linear tip/tilt phase ramps
+- **WHEN** `1`-point filter throughput queries at `1250 nm` and `2200 nm` with default `pixel_scale_mas=None` (`gamma == 1.0`) are evaluated via pupil-lag autocorrelation and IEEE `float32` separable Matrix DTFT
+- **THEN** the resulting `[B, 128, 128]` intensities match `integrated_on_axis_psf` (`fft_size=512, stamp=128`) within `atol=1e-6`, preserving peak location `(row=64, col=64)` for flat phase, signed `(+8.0, 0.0) px` (`1250 nm`) and `(+4.545, 0.0) px` (`2200 nm`) centroids, and Parseval crop flux conservation
+
+#### Scenario: Exact incoherent spectral linearity, radial chromatic speckle stretching, and verbatim slice evaluation
+- **GIVEN** a multi-wavelength filter throughput curve `(wavelengths_nm, throughput)` with non-uniform spacing and zero-throughput padding tails, plus per-star `[B, Q, N]` `SED * Filter` throughput weights evaluated at a fixed detector `pixel_scale_mas = 20.6`
+- **WHEN** polychromatic integration runs verbatim (`max_wavelengths=None`) versus weighted superposition of monochromatic evaluations at the same `pixel_scale_mas = 20.6`
+- **THEN** zero-throughput padding bins are dropped without resampling the active slices, polychromatic output equals the trapezoidal-weighted sum of monochromatic `20.6 mas/px` slices within `atol=1e-6`, Airy dark-ring pixel radii scale linearly as `lambda_m / lambda_eff` (`gamma_m = Delta_theta_out / (0.5 * lambda_m / D)`), and IEEE `float32` (`allow_tf32=False`) wing error relative to `float64` reference DTFT stays below `atol=1e-7`
+
+### Requirement: Short-exposure coherent Fourier speckle and uncertainty Polar-PSD OTF decomposition
+The default wide-field PSF decoder (`veran_otf`) SHALL extract per-frame cross-attention mean `m_t` and centered `float32` dispersion `v_t` across all `T` frames without CNNs to predict zero-piston `|kappa|^(-11/6)` pupil Fourier wavefronts (`0 < |kappa| <= 32 cycles/D`, `irfft2` -> `R_coh`) and an overlapping `30`-mode even Polar-Fourier uncertainty PSD (`float32` `softplus`, `-3.0` init bias, `0.5 * s_m^2 * D_sigma2 <= 40.0` -> `R_uncert`), fusing `R_total = R_coh * R_uncert`.
+
+#### Scenario: Step-0 gradient flow across symmetric defocus, anti-shielding initialization, and cancellation-free dispersion
+- **GIVEN** a freshly initialized `veran_otf` PSF decoder (`trunc_normal(std=0.02)` on Fourier phase readout, `-3.0` bias on uncertainty `softplus`) evaluated on a centrosymmetric pupil against an even defocus target PSF and extreme peak attention contrast `[[0.0, -20.0]]` under `bfloat16` autocast
+- **WHEN** forward and backward passes execute
+- **THEN** centered two-pass attention dispersion `v_t = sum_i A_{t,i} * (V_{t,i} - m_t)^2` is finite and non-negative (`>= 0.0`, `NaN`-free), step-0 `R_uncert` exceeds `0.90` at mid-pupil lags so `R_coh` gradients are unshielded, and both coherent Fourier weights and uncertainty Polar-PSD weights receive finite non-zero gradients (`abs().max() > 0`)
+
+#### Scenario: Bochner PSF non-negativity, exact diffraction bandlimit cutoff, and short-exposure speckle retention
+- **GIVEN** arbitrary finite `[B, T, Q, dec_dim]` latent states (`T = 100` frames) and broadband or monochromatic filter queries across `900..2500 nm`
+- **WHEN** `VeranFieldPSFDecoder` synthesizes `[B, Q, 128, 128]` PSF stamps
+- **THEN** every output pixel is finite and non-negative (`>= 0.0`), stamp total flux lies strictly in `(0.0, 1.0 + 1e-5]`, radial MTF of every monochromatic slice vanishes beyond `u = D / lambda_m` (`atol=1e-6`), and no `nn.Conv2d` or `nn.ConvTranspose2d` modules exist inside `psf_decoder`
+
+## MODIFIED Requirements
+
+### Requirement: Frame-order-invariant wide-field PSF decoding
+The PSF decoder SHALL map `[B, Q, 2]` sky queries + filter throughput (or `[B, Q, 3]` `(x_arcsec, y_arcsec, wavelength_nm)` queries deduplicating shared `(x, y)`) to `[B, Q, 128, 128]` step-mean stamps via `Pre-RMSNorm` + `QK-RMSNorm` + `LayerScale(1e-4)` cross-attention over spot, DM, and context keys (`K`-only `[-1, 1]^2` Fourier/modality embeddings, `V` unshifted), defaulting to the `T`-frame OTF + Matrix DTFT head while retaining `log1p` softmax * `sigmoid` flux under `pixel_softmax`.
+
+#### Scenario: Exact frame-order permutation symmetry of integrated PSF predictions
+- **GIVEN** an encoded exposure memory `(subapertures [B, T, A, dim], commands [B, T, 12, dim], patch_ids [B, T, A])` sharing one static pupil across `T` frames under either `psf_head="veran_otf"` (monochromatic `[B, Q, 3]` and polychromatic `SpectralFilter` queries) or `psf_head="pixel_softmax"`
+- **WHEN** the same arbitrary permutation `pi` along the time axis `T` is applied simultaneously to `subapertures` and `commands` before calling the PSF decoder
+- **THEN** the predicted `[B, Q, 128, 128]` PSF stamps match the unpermuted predictions within `float32` reduction tolerance (`rtol=1e-5, atol=1e-6`) across any `T >= 1`
+
+#### Scenario: Paired-coordinate deduplication parity and speedup on monochromatic J/K queries
+- **GIVEN** an encoded exposure memory under default `psf_head="veran_otf"` and `[B, 2*Q_f, 3]` paired `(x, y, 1250.0)` and `(x, y, 2200.0)` queries sharing `Q_f` distinct sky coordinates
+- **WHEN** `psf_decoder(memory, paired_queries)` is compared against evaluating each single query row `[B, 1, 3]` independently
+- **THEN** cross-attention executes strictly for `Q_f` unique sky coordinates per frame while decoded `[B, 2*Q_f, 128, 128]` stamps match single-row evaluations within `rtol=1e-5, atol=1e-6`
+
+#### Scenario: Float32 gradient preservation at diffraction-limited peak contrast
+- **GIVEN** flat pixel logits with extreme peak contrast `[[0.0, -20.0]]` in `float32` or `bfloat16`
+- **WHEN** the spatial PSF softmax normalizer (`psf_spatial_softmax`, used by `psf_head="pixel_softmax"`) and its gradient with respect to the logits are evaluated
+- **THEN** the gradient matches exact `float64` softmax derivatives `(p_0 * p_1, -p_0 * p_1)` within `rtol=1e-5` without underflowing to zero
+
+#### Scenario: Active applied DM command conditioning and key-slot gradient flow
+- **GIVEN** an encoded exposure memory with non-empty applied DM command tokens `[B, T, command_tokens, dim]` and finite science queries under both `psf_head="veran_otf"` and `psf_head="pixel_softmax"`
+- **WHEN** `memory.commands` is perturbed while holding `memory.subapertures` and `memory.context` fixed, and a scalar PSF loss is backpropagated
+- **THEN** predicted `[B, Q, 128, 128]` PSF stamps strictly change (`max abs diff > 0`) and the learned DM command key-slot embeddings receive finite non-zero gradients (`abs().max() > 0`)
+
+### Requirement: Native ultimate_project package integration and state_dict parity
+The closed-loop exposure transformer (`[B, T, 224, 224]` `700 nm` `electrons`, `[B, T, 702]` DM commands, filter or `[B, Q, 3]` `±10.5 arcsec` queries -> `[B, Q, 128, 128]` PSFs and `[B, T, 256, 256]` `1250 nm` `rad` phase), MultiMAE pretrainer, propagators, losses, SPECULA readers, and `Muon + AdamW` partitioners SHALL import from `ultimate_project` without `marimo`, matching `dev.py` bitwise (`rtol=0, atol=0`) under `pixel_softmax` with `MODEL_CHOICES == ("vit", "unet")`.
+
+#### Scenario: Acyclic zero-marimo package imports and single-frame registry preservation
+- **GIVEN** a Python process with `marimo` unavailable (`sys.modules["marimo"] = None`)
+- **WHEN** `ultimate_project.models`, `ultimate_project.optics`, `ultimate_project.training`, and `ultimate_project.data` are imported in any order (`models` before `training` and `training` before `models`)
+- **THEN** all imports succeed without circular or `marimo` import errors, `ultimate_project.models` exposes `PSFReconstructionTransformer`, `VeranFieldPSFDecoder`, `FieldPSFDecoder`, `ExposureConfig`, `ExposureMemory`, `TelemetryAdapter`, and `TubeMaskPretrainer`, `ultimate_project.optics` exposes `SpectralFilter` and `integrated_polychromatic_on_axis_psf`, and single-frame `MODEL_CHOICES` equals `("vit", "unet")`
+
+#### Scenario: Exact state_dict and bitwise numerical parity with thin dev.py notebook
+- **GIVEN** a fixed RNG seed and synthetic `[B, T, 28, 28]` `electrons`, `[B, T, M]` applied DM commands, `[32, 32]` calibrated pupil amplitude, and `[B, Q, 3]` `1250/2200 nm` field queries
+- **WHEN** `PSFReconstructionTransformer` (`ExposureConfig(..., psf_head="pixel_softmax")`) and `TubeMaskPretrainer` are instantiated via `ultimate_project.models` versus via the local `dev.py` notebook (when present) and evaluated on identical inputs
+- **THEN** `state_dict()` key sets and tensor shapes match exactly, encoded memories, `phase_j_rad`, `psf` stamps, `512 x 512` Fraunhofer propagation outputs (preserving Parseval unit-flux conservation and piston invariance), and supervised/pretraining losses match bitwise (`rtol=0, atol=0`), and `1, 3, 12`-pair `interleaved` and `omega` attention schedule traces pass under `pytest`
+
+### Requirement: Closed-loop architecture and telemetry ablation controls
+The exposure model SHALL support configurable `psf_head` (`"veran_otf"` default, `"pixel_softmax"` option with legacy checkpoint fallback), asymmetric `decoder_dim`, configurable per-frame `num_registers` (default `4`), optional omission of direct PSF DM command keys (`psf_use_commands=False`), zeroed-command telemetry (`--command-mode zero`), and `poppy`-backed Subaru AO188+IRCS pupil profiling in `psfr profile` (`788` illuminated subapertures at `256 x 256`).
+
+#### Scenario: Asymmetric encoder-to-decoder cross-attention width and default bitwise parity
+- **GIVEN** a default `ExposureConfig()` (`psf_head == "veran_otf"`), an asymmetric configuration `dim=24, decoder_dim=16, heads=2` under both `veran_otf` and `pixel_softmax` on miniature `[B, T, 28, 28]` SHWFS frames (`electrons`), `[B, T, M]` DM commands, `[32, 32]` pupil, and `[B, Q, 3]` `1250/2200 nm` queries, plus a saved supervised checkpoint omitting `"psf_head"` in `settings`
+- **WHEN** forward and backward passes execute, `partition_exposure_parameters` inspects trainable weights, and the legacy checkpoint is loaded for `--resume`, `--branch-from`, `psfr eval`, or `psfr probes`
+- **THEN** fresh models default to `VeranFieldPSFDecoder` (`psf_head="veran_otf"`), `decoder_dim=16` routes `[16, 24]` cross-attention `k_proj`/`v_proj` matrices inside `psf_decoder.blocks` to `Muon` and linear optical readout matrices to `AdamW` with zero overlap or omission and finite gradients across all parameters, `pixel_softmax` with `decoder_dim=None` preserves `dev.py` `state_dict` parity, and checkpoints omitting `"psf_head"` restore cleanly as `"pixel_softmax"`
+
+#### Scenario: Direct PSF command-key exclusion leaves zero unused parameters and preserves command-mode zero slots
+- **GIVEN** an exposure model with `psf_use_commands=False` alongside a model run under `--command-mode zero` (`psf_use_commands=True`) across both `veran_otf` and `pixel_softmax`
+- **WHEN** a supervised loss is backpropagated on `psf_use_commands=False`, and `encode` runs under `--command-mode zero`
+- **THEN** `psf_use_commands=False` omits `command_key_ids` from `state_dict()` so every trainable parameter receives a non-None gradient, while `--command-mode zero` feeds zeroed DM coefficients yet retains `[B, T, 12, dim]` command tokens and learned slot identities in both encoder and PSF decoder
+
+#### Scenario: Configurable VGGT-Omega register count and poppy Subaru pupil profiling
+- **GIVEN** an exposure configuration with `num_registers=16` (`4 x 4` virtual `10^3`-base 2D-RoPE grid) versus a legacy checkpoint config omitting `"num_registers"`, and `psfr profile` invoked with `--cpu-smoke` (`patch_grid = 4`, `32 x 32`) or full `patch_grid = 32` (`256 x 256` on Subaru `D = 7.92223 m`, `D_sec = 2.59767 m`, `51.75 deg` asymmetric `0.224 m` spiders)
+- **WHEN** `omega` register attention is evaluated at `num_registers=16`, legacy checkpoint settings pass through `encoder_training_settings`, and `psfr profile` executes
+- **THEN** `num_registers=16` produces `[S_reg, heads, 16*T, 16*T]` `float32` register attention rows summing to `1.0` (`atol=1e-6`), legacy checkpoint configs default `"num_registers"` to `4` without mismatch errors, and `psfr profile` constructs the Subaru AO188+IRCS pupil via `poppy` (`generate_subaru_pupil`), reporting `psf_head`, `num_registers`, and `illuminated_subapertures` (`788` at `patch_grid = 32`, `16` at `--cpu-smoke` `patch_grid = 4`) in JSON
+
+### Requirement: Wing and super-Nyquist spatial-frequency wide-field PSF evaluation
+Closed-loop `psfr eval` SHALL decode under `bfloat16` autocast with `float32`/`float64` reductions across all `1,025` J/K fields (`1250/2200 nm`) to report piston-free phase RMS/piston (`rad`), flux/centroid (`mas`) errors, 1D radial `dex` across core (`<=2.44 lam/D`), AO-control (`<=16 lam/D`), and super-Nyquist (`>16 lam/D`) wings, 2D zone Hellinger + ellipticity `(e1, e2, R^2)`, radial MTF error, DDP `--baseline-cache`, GT propagation, and zero-shot on-axis broadband J/H/Ks filter metrics.
+
+#### Scenario: Analytical sensitivity to super-Nyquist wing perturbations, radial MTF cutoff, and 2D wing ellipticity
+- **GIVEN** synthetic step-mean J (`1250 nm`) and K (`2200 nm`) stamps on a `128 x 128` (`0.5 * lambda / D`, `D = 7.92223 m`) grid where candidate A perturbs only outer seeing wings at `r > 16 lambda/D` (`> 32 px`) by `+25%` (`0.0969 dex`) or stretches outer wings along `+x` (`e1 > 0`), and candidate B matches ground truth
+- **WHEN** wing and spatial-frequency evaluation metrics are computed
+- **THEN** candidate A's `super_nyquist_wings` radial `dex` error matches `log10(1.25)` (`atol=1e-4`) while `core` (`<=2.44 lam/D`) and `ao_control` (`2.44..16 lam/D`) radial `dex` errors remain `0.0` (`atol=1e-7`), anisotropic `+x` wing stretching strictly increases wing `e1` (`> 0`) and 2D `super_nyquist_wings` Hellinger error even if azimuthally rescaled, and radial MTF vanishes beyond `u = D / lambda` (`atol=1e-6`)
+
+#### Scenario: Standalone ground-truth Fraunhofer propagation audit and stratified summary/NPZ output
+- **GIVEN** miniature SPECULA exposures whose on-axis (`field_ids == -1`) J and K stamps equal `n_frames * integrated_on_axis_psf(residual_phase)` alongside off-axis stamps across `[-10.5", +10.5"]^2` and distinct `meta.json` `run_id`s
+- **WHEN** `psfr eval` runs both standalone with `--check-gt-propagation` (without `--checkpoint`) and with a trained `--checkpoint` (plus optional `--train-manifest` and optional `--filter-curve`)
+- **THEN** standalone `--check-gt-propagation` exits `0` with near-zero on-axis propagation discrepancy (`atol=1e-6`), model evaluation writes `summary.json` and `metrics.npz` stratified by band (`J`, `K`), zone (`on_axis`, `off_axis`, `inner_field <= 7.5"`, `outer_field > 7.5"`), `campaign`, and `run_id` plus `polychromatic_on_axis` zero-shot broadband filter metrics (`J`: `1170..1330 nm`, unseen `H`: `1490..1780 nm`, `Ks`: `1990..2310 nm`, and any `--filter-curve` against exact `T`-frame MFT propagation of `residual_phase.npy`), and omits raw prediction cubes unless `--save-predictions` is passed
+
+#### Scenario: DDP-sharded mean-PSF baseline caching and rank-0 wide-field TensorBoard reporting
+- **GIVEN** miniature indexed SPECULA `train.csv` and `val.csv` manifests (`[B, T, 224, 224]` `700 nm` SHWFS `electrons`, `[B, T, M]` `1`-step delayed DM commands in `nm` OPD, `1250 nm` `rad` `residual_phase`, and `128 x 128` `0.5 * lambda / D` J/K stamps across `±10.5 arcsec` on `D = 7.92223 m`) and a saved supervised checkpoint
+- **WHEN** `psfr eval` executes on 1 process versus 2-rank `gloo` DDP with `--train-manifest train.csv --baseline-cache <cache.npz> --tb-logdir <tb_dir>`, and a second `psfr eval` run reuses `--baseline-cache <cache.npz>` without `--train-manifest` (and is also tested against a mismatched pupil or field grid)
+- **THEN** 1-rank and 2-rank DDP baseline, J/K wide-field, and `polychromatic_on_axis` J/H/Ks metrics match within `rtol=1e-6, atol=1e-7`, the cached second run matches the first run's `baseline_psf` metrics without rescanning `train.csv` while raising `ValueError` on pupil or field-catalog mismatch, and rank 0 logs finite `eval/*` wide-field J/K and polychromatic J/H/Ks scalars plus `eval/widefield_wing_and_mtf` to TensorBoard with zero event files created by non-zero DDP ranks
+
+### Requirement: Memory-bounded query-sliced probe bundle export
+The `psfr probes` workflow SHALL export a `< 100 MB` `probe_bundle/` on `cpu`, `mps`, or `cuda` without FFmpeg or Node in `--demo` or checkpoint mode, stacking `run_id`-matched `0.2 s` windows (`--max-stack-windows`, `--long-psf-dir`) in `O(1)` memory per window while extracting `float32` query-sliced cross-attention (`<= 32` PSF queries, `<= 8` phase tiles), `omega` register maps, top-3 PCA RGB tokens, and polychromatic OTF slices without `[heads, N_all, N_all]` allocation.
+
+#### Scenario: Exact float32 query-sliced attention parity without full-exposure matrix materialization
+- **GIVEN** a **PSF-Reconstruction Transformer** (`encoder_pairs >= 1`, under either default `psf_head="veran_otf"` or `psf_head="pixel_softmax"`) on an exposure with `T` frames, `A` illuminated subapertures (`32 x 32` grid on `D = 7.92223 m`), `num_registers >= 1` per-frame registers, and `12` DM command tokens per frame (`702` modes in `nm` RMS wavefront OPD)
+- **WHEN** query-sliced attention extraction runs for `N_sel <= 32` PSF queries (`±10.5 arcsec`, `1250..2200 nm`), `N_sel <= 8` `8 x 8` pupil-tile phase queries, and up to `min(3, encoder_pairs)` register stages (`(2, 6, 10)` at `encoder_pairs = 12`)
+- **THEN** extracted `float32` query-row attention probabilities sum to `1.0` (`atol=1e-6`), match row slices of dense reference cross-attention within `rtol=1e-5, atol=1e-6`, produce `[S_reg, heads, num_registers*T, num_registers*T]` register maps, export physical wave-optics / filter-throughput chromatic raycast arrays (`fig04_query_raycast.npz`) and broadband `J/H/Ks` + `R_coh`/`R_uncert` OTF regime arrays (`fig08_polychromatic.npz`), and never allocate `[heads, N_all, N_all]`
+
+#### Scenario: Demo preview seeding, O(1) multi-window long-exposure stacking, and progressive ablation export
+- **GIVEN** either `--demo` mode (`50 x 0.2 s = 10.0 s` windows seeded from read-only `presentation/data/specula_insets.npz` when present or synthetic fallback) or checkpoint mode with one primary `--checkpoint`, `W >= 1` consecutive `run_id`-matched `0.2 s` windows (up to `--max-stack-windows`, default `50`), and optional `--long-psf-dir`, `--omega-checkpoint`, `--zero-dm-checkpoint`, `--pretrainer-checkpoint`, `--mse-run`, `--consistency-run`, and `--eval-metrics`
+- **WHEN** `ultimate-project psfr probes` executes on `cpu`
+- **THEN** total `probe_bundle/` size is `< 100 MB` with zero unread `.npz` keys across `fig01` through `fig08`, multi-window stacking accumulates frame-weighted `I_hat_{1:k} = sum(N_w * I_hat_w) / sum(N_w)` sequentially in `O(1)` memory per window (matching `--long-psf-dir` `sample_kind="long_psf"` stamps when all `W` windows of that `run_id` are stacked), `--demo` sets `bundle_manifest.json["is_preview"] == true`, single-checkpoint mode succeeds without optional checkpoints while recording `has_pretrained_readout == false`, and supplying optional ablation paths populates comparative arrays cleanly
+
+### Requirement: Journal-native multi-figure static and video rendering
+The `psfr render-paper` workflow SHALL render all 8 **PSF-Reconstruction Transformer** figures (`fig01` through `fig08`) on CPU from `probe_bundle/` at `7.1 in` (`180 mm`) width as 300 DPI `.pdf` and `.png` twins plus even-pixel 20 fps `yuv420p` H.264 `.mp4` movies (with `.webp`/`.gif` fallback), preserving `D = 7.92223 m` optical scales, explicit physical units, locked editorial colors, and a `PREVIEW DATA` badge when `is_preview=true`.
+
+#### Scenario: Seven-figure physical accuracy, dimensions, even-pixel video geometry, and fallback
+- **GIVEN** a `probe_bundle/` generated in `--demo` or checkpoint mode
+- **WHEN** `ultimate-project psfr render-paper` runs with `imageio-ffmpeg` available and when `imageio-ffmpeg` is unavailable
+- **THEN** all 8 figure stems (`fig01_exposure_cinema` through `fig07_wsd_frequency_waterfall` plus `fig08_polychromatic_filter_otf`) emit `7.1 in`-wide (`2130 px` at `300 DPI`) `.pdf` (`Type 42` fonts) and `.png` twins plus even-dimension (`W % 2 == 0, H % 2 == 0`) `20 fps` `.mp4` animations (or `.webp`/`.gif` fallback without `imageio-ffmpeg`), every figure calls the neural model **PSF-Reconstruction Transformer** (never calling the model `SPECULA`), labels DM commands in `nm` RMS wavefront OPD, SHWFS in `electrons` at `700 nm`, phase in `rad` at `1250 nm`, filter throughput `T(lambda)` vs `nm`, and angles/frequencies in `arcsec`, `mas`, `lam/D`, `dex`, and `u/(D/lam)`, displays `"PREVIEW DATA"` iff `is_preview == true` (and `"UNTRAINED READOUT"` in `fig06` when `not is_preview and not has_pretrained_readout`), renders broadband `J/H/Ks` filter-throughput synthesis, radial chromatic speckle streaking, and `R_coh` vs `R_uncert` Bayesian OTF decomposition across the FoV in `fig08_polychromatic_filter_otf`, verifies `core <= 2.44 lam/D`, `ao_control <= 16 lam/D`, `super_nyquist_wings > 16 lam/D`, and `MTF == 0` for `u > D / lambda`, and recovers cumulative `0.2 -> 10.0 s` `Δmag = 4.5` companion `SNR(T)` improvement in `fig05_science_subtraction`
+
+### Requirement: Interactive digital paper web companion delivery
+The standalone Vite + Vue 3 web companion in `paper_companion/` SHALL consume compact JSON and PNG/WebP assets exported by `psfr render-paper` to present a scrollable interactive article on the **PSF-Reconstruction Transformer** (never naming the model `SPECULA`), providing a `Light Editorial <-> Dark Observatory` theme toggle, a `PREVIEW DATA` badge when `is_preview=true`, and interactive controls across all 8 closed-loop adaptive-optics visualizations.
+
+#### Scenario: Production Vite build and interactive 7-figure companion asset contract
+- **GIVEN** companion JSON and image assets exported by `psfr render-paper --companion-dir` into `paper_companion/public/bundle`
+- **WHEN** `npm run build` executes inside `paper_companion/` (when present) and `render-paper --companion-dir` exports bundle JSONs
+- **THEN** `fig01.json` through `fig08.json` are emitted with valid schema keys (including broadband `J/H/Ks` filter throughput curves, polychromatic stamps, and `R_coh` vs `R_uncert` OTF panels in `fig08.json`), and when `paper_companion/` is present `npm run build` compiles with exit code `0`, exposing interactive controls across all 8 figures, Light Editorial and Dark Observatory theme switching, and `"PREVIEW DATA"` surfacing when `is_preview == true`
