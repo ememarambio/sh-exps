@@ -15,6 +15,7 @@ SUBARU_SECONDARY_M = 2.59767
 _EXPORTS: dict[str, str] = {
     "SpectralFilter": "ultimate_project.optics.polychromatic",
     "analytical_pixel_scale_mas": "ultimate_project.optics.polychromatic",
+    "build_compact_hann_psd_templates": "ultimate_project.optics.polychromatic",
     "build_dtft_matrices": "ultimate_project.optics.polychromatic",
     "build_kl_modes": "ultimate_project.optics.kl_modes",
     "build_polar_psd_templates": "ultimate_project.optics.polychromatic",
@@ -22,8 +23,12 @@ _EXPORTS: dict[str, str] = {
     "canonical_h_filter": "ultimate_project.optics.polychromatic",
     "canonical_j_filter": "ultimate_project.optics.polychromatic",
     "canonical_ks_filter": "ultimate_project.optics.polychromatic",
+    "cholesky_tip_tilt_structure_function": "ultimate_project.optics.polychromatic",
     "coherent_pupil_lag_otf": "ultimate_project.optics.polychromatic",
+    "compact_hann_psd_from_logits": "ultimate_project.optics.polychromatic",
     "cov_matrix": "ultimate_project.optics.kl_modes",
+    "de_tilted_chebyshev_coherent_otf": "ultimate_project.optics.polychromatic",
+    "fit_exposure_mean_tilt": "ultimate_project.optics.polychromatic",
     "generate_subaru_pupil": "ultimate_project.optics.pupil",
     "integrated_on_axis_psf": "ultimate_project.optics.propagation",
     "integrated_polychromatic_on_axis_psf": "ultimate_project.optics.polychromatic",
@@ -33,6 +38,7 @@ _EXPORTS: dict[str, str] = {
     "save_pupil": "ultimate_project.optics.pupil",
     "separable_matrix_dtft": "ultimate_project.optics.polychromatic",
     "uncertainty_pupil_lag_otf": "ultimate_project.optics.polychromatic",
+    "uncertainty_structure_function_from_logits": "ultimate_project.optics.polychromatic",
 }
 
 __all__ = [
@@ -44,6 +50,7 @@ __all__ = [
     "SUBARU_SECONDARY_M",
     "SpectralFilter",
     "analytical_pixel_scale_mas",
+    "build_compact_hann_psd_templates",
     "build_dtft_matrices",
     "build_kl_modes",
     "build_polar_psd_templates",
@@ -51,8 +58,12 @@ __all__ = [
     "canonical_h_filter",
     "canonical_j_filter",
     "canonical_ks_filter",
+    "cholesky_tip_tilt_structure_function",
     "coherent_pupil_lag_otf",
+    "compact_hann_psd_from_logits",
     "cov_matrix",
+    "de_tilted_chebyshev_coherent_otf",
+    "fit_exposure_mean_tilt",
     "generate_subaru_pupil",
     "integrated_on_axis_psf",
     "integrated_polychromatic_on_axis_psf",
@@ -62,6 +73,7 @@ __all__ = [
     "save_pupil",
     "separable_matrix_dtft",
     "uncertainty_pupil_lag_otf",
+    "uncertainty_structure_function_from_logits",
 ]
 
 
