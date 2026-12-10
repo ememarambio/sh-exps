@@ -1,7 +1,7 @@
 """Cluster-safe pure-PyTorch/NumPy probe bundle exporter (``ultimate-project psfr probes``).
 
 Extracts query-sliced exact ``float32`` cross-attention, ``omega`` register self-attention,
-top-3 PCA subaperture token RGB trajectories, and all 7 figure datasets into a portable
+top-3 PCA subaperture token RGB trajectories, and all 8 figure datasets into a portable
 ``< 100 MB`` ``probe_bundle/`` without requiring FFmpeg, Pillow, or Node on cluster nodes.
 """
 
@@ -53,6 +53,7 @@ from ultimate_project.models import (
 from ultimate_project.models.densevit import LayerScale
 from ultimate_project.models.psfr import (
     FrameGroup,
+    VeranFieldPSFDecoder,
     apply_frame_block,
     detector_spots,
     exchange_global,
@@ -65,6 +66,15 @@ from ultimate_project.models.psfr import (
     validate_readings,
 )
 from ultimate_project.models.psfr_pretrain import sample_wind_tubes
+from ultimate_project.optics.polychromatic import (
+    SpectralFilter,
+    canonical_h_filter,
+    canonical_j_filter,
+    canonical_ks_filter,
+    coherent_pupil_lag_otf,
+    integrated_polychromatic_on_axis_psf,
+    uncertainty_pupil_lag_otf,
+)
 from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
 from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, generate_subaru_pupil
 from ultimate_project.training.psfr_losses import normalize_psf_stamps
@@ -123,6 +133,103 @@ def extract_psf_query_sliced_attention(
         raise ValueError("Query coordinates must be finite and wavelengths positive")
 
     cfg = psf_decoder.cfg
+    if isinstance(psf_decoder, VeranFieldPSFDecoder):
+        batch = int(memory.subapertures.shape[0])
+        t_frames = int(memory.subapertures.shape[1])
+        a_spots = int(memory.subapertures.shape[2])
+        field = queries[..., :2] / cfg.field_radius_arcsec
+        q_base = psf_decoder.embed(field.to(memory.subapertures.dtype))
+        q = q_base.unsqueeze(1).expand(batch, t_frames, n_sel, -1).reshape(batch * t_frames, n_sel, -1)
+        memory_tokens, key_pos = psf_decoder._build_per_frame_memory_and_key_pos(memory)
+
+        for block in psf_decoder.blocks[:-1]:
+            q = block(q, memory_tokens, key_pos, return_dispersion=False)
+
+        last_block = psf_decoder.blocks[-1]
+        cross = last_block.cross
+        v_in = last_block.norm_kv(memory_tokens)
+        k_in = v_in + key_pos.to(v_in.dtype)
+        q_normed = last_block.norm_q(q)
+
+        q_h = cross.q_norm(cross._reshape_heads(cross.q_proj(q_normed))).float()  # [B*T, H, N_sel, d_h]
+        k_h = cross.k_norm(cross._reshape_heads(cross.k_proj(k_in))).float()      # [B*T, H, K_t, d_h]
+        v_h = cross._reshape_heads(cross.v_proj(v_in)).float()                    # [B*T, H, K_t, d_h]
+
+        k_t = int(memory_tokens.shape[1])
+        scale = 1.0 / math.sqrt(float(cross.head_dim))
+        bt_total = batch * t_frames
+        max_elems = 16 * 1024 * 1024
+        per_row = max(1, cross.num_heads * n_sel * k_t * cross.head_dim)
+        bt_step = max(1, min(32, max_elems // per_row))
+
+        attn_chunks: list[torch.Tensor] = []
+        mean_chunks: list[torch.Tensor] = []
+        var_chunks: list[torch.Tensor] = []
+        for s_i in range(0, bt_total, bt_step):
+            e_i = min(s_i + bt_step, bt_total)
+            q_c = q_h[s_i:e_i]
+            k_c = k_h[s_i:e_i]
+            v_c = v_h[s_i:e_i]
+            logits_c = torch.matmul(q_c, k_c.transpose(-2, -1)) * scale
+            attn_c = torch.softmax(logits_c, dim=-1)
+            mean_c = torch.matmul(attn_c, v_c)
+            diff_c = v_c.unsqueeze(2) - mean_c.unsqueeze(3)
+            var_c = (attn_c.unsqueeze(-1) * diff_c.square()).sum(dim=-2).clamp_min(0.0)
+            attn_chunks.append(attn_c)
+            mean_chunks.append(mean_c)
+            var_chunks.append(var_c)
+
+        attn_per_frame = torch.cat(attn_chunks, dim=0).reshape(batch, t_frames, cross.num_heads, n_sel, k_t)
+        mean_full = torch.cat(mean_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_sel, q.shape[-1])
+        var_full = torch.cat(var_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_sel, q.shape[-1])
+
+        merged = cross.proj(mean_full.to(q.dtype))
+        q_final = q + last_block.ls1(merged)
+        q_final = q_final + last_block.ls2(last_block.mlp(last_block.norm2(q_final)))
+        m_t = psf_decoder.norm(q_final).reshape(batch, t_frames, n_sel, -1)
+        v_t = var_full.reshape(batch, t_frames, n_sel, -1)
+        d_sigma2 = psf_decoder.predict_uncertainty_structure_function(m_t, v_t)
+        psf = psf_decoder(memory, queries)
+
+        has_cmd_keys = psf_decoder.command_key_ids is not None and memory.commands.shape[1] > 0
+        if has_cmd_keys:
+            cmd_t = int(memory.commands.shape[1])
+            n_cmd_t = int(memory.commands.shape[2]) if cmd_t == t_frames else int(cmd_t * memory.commands.shape[2])
+        else:
+            n_cmd_t = 0
+
+        head_mean = attn_per_frame.mean(dim=2)  # [B, T, N_sel, K_t]
+        spot_slice = head_mean[..., :a_spots]
+        cmd_slice = head_mean[..., a_spots : a_spots + n_cmd_t]
+        ctx_slice = head_mean[..., a_spots + n_cmd_t :]
+
+        spot_fraction = spot_slice.sum(dim=-1).mean(dim=1)
+        dm_fraction = cmd_slice.sum(dim=-1).mean(dim=1) if n_cmd_t > 0 else torch.zeros_like(spot_fraction)
+        context_fraction = ctx_slice.sum(dim=-1).mean(dim=1) if ctx_slice.shape[-1] > 0 else torch.zeros_like(spot_fraction)
+
+        spot_by_subap = spot_slice.mean(dim=1)  # [B, N_sel, A]
+        pupil_grid = torch.zeros(
+            (batch, n_sel, cfg.patch_grid * cfg.patch_grid),
+            dtype=torch.float32,
+            device=queries.device,
+        )
+        for b_idx in range(batch):
+            ids_b = memory.patch_ids[b_idx, 0].long()
+            pupil_grid[b_idx].index_add_(1, ids_b, spot_by_subap[b_idx])
+        pupil_attn = pupil_grid.reshape(batch, n_sel, cfg.patch_grid, cfg.patch_grid)
+
+        return {
+            "weights": attn_per_frame,
+            "pupil_attn": pupil_attn,
+            "spot_fraction": spot_fraction,
+            "dm_fraction": dm_fraction,
+            "context_fraction": context_fraction,
+            "psf": psf,
+            "coherent_mean": m_t,
+            "value_dispersion": v_t,
+            "d_sigma2": d_sigma2,
+        }
+
     field = queries[..., :2] / cfg.field_radius_arcsec
     band = torch.log(queries[..., 2:] / cfg.ref_nm)
     q = psf_decoder.embed(torch.cat((field, band), dim=-1).to(memory.subapertures.dtype))
@@ -1252,6 +1359,109 @@ def _load_or_synthesize_demo_source(
     )
 
 
+def _downsample_lag_map(arr_2d: np.ndarray, grid_side: int = 65) -> np.ndarray:
+    """Resample a 2D pupil-lag map ``[2*H_p - 1, 2*W_p - 1]`` symmetrically onto ``[G, G]``."""
+    t = torch.from_numpy(np.asarray(arr_2d, dtype=np.float32))[None, None]
+    out = F.interpolate(t, size=(int(grid_side), int(grid_side)), mode="bilinear", align_corners=True)
+    return out[0, 0].numpy().astype(np.float32)
+
+
+def _radial_lag_profile(arr_2d: np.ndarray, num_bins: int = 24) -> tuple[np.ndarray, np.ndarray]:
+    """Compute radially averaged lag profile vs normalized pupil lag ``|ell| / D in [0, 1]``."""
+    arr = np.asarray(arr_2d, dtype=np.float64)
+    h_lag, w_lag = arr.shape
+    cy = 0.5 * float(h_lag - 1)
+    cx = 0.5 * float(w_lag - 1)
+    diam = max(float((min(h_lag, w_lag) + 1) // 2), 1.0)
+    yy = np.arange(h_lag, dtype=np.float64) - cy
+    xx = np.arange(w_lag, dtype=np.float64) - cx
+    r_norm = np.hypot(yy[:, None], xx[None, :]) / diam
+
+    edges = np.linspace(0.0, 1.0, int(num_bins) + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    prof = np.full(int(num_bins), np.nan, dtype=np.float64)
+    for b_i in range(int(num_bins)):
+        lo, hi = edges[b_i], edges[b_i + 1]
+        mask = (r_norm >= lo) & (r_norm <= hi if b_i == int(num_bins) - 1 else r_norm < hi)
+        if np.any(mask):
+            prof[b_i] = float(np.mean(arr[mask]))
+    valid = np.isfinite(prof)
+    if np.any(valid) and not np.all(valid):
+        prof = np.interp(centers, centers[valid], prof[valid])
+    elif not np.any(valid):
+        prof = np.zeros(int(num_bins), dtype=np.float64)
+    return centers.astype(np.float32), prof.astype(np.float32)
+
+
+def _fig08_canonical_filters(
+    *,
+    diameter_m: float,
+    num_wavelengths: int = 11,
+) -> tuple[list[tuple[str, SpectralFilter]], SpectralFilter]:
+    """Return canonical broadband ``(J, H, Ks)`` filters plus monochromatic H-band ``1635 nm`` reference."""
+    j_f = canonical_j_filter(num_wavelengths=num_wavelengths, diameter_m=diameter_m)
+    h_f = canonical_h_filter(num_wavelengths=num_wavelengths, diameter_m=diameter_m)
+    ks_f = canonical_ks_filter(num_wavelengths=num_wavelengths, diameter_m=diameter_m)
+    mono_h_f = SpectralFilter.monochromatic(
+        float(h_f.effective_wavelength_nm),
+        pixel_scale_mas=h_f.resolve_pixel_scale_mas(pupil_diameter_px=256, fft_size=512),
+        diameter_m=diameter_m,
+    )
+    return [("J", j_f), ("H", h_f), ("Ks", ks_f)], mono_h_f
+
+
+@torch.no_grad()
+def _extract_veran_otf_fov_decomposition(
+    decoder: VeranFieldPSFDecoder,
+    memory: ExposureMemory,
+    fov_xy: np.ndarray,
+    *,
+    wavelength_nm: float,
+    grid_side: int = 65,
+    num_lag_bins: int = 24,
+) -> dict[str, np.ndarray]:
+    """Extract ``|R_coh|``, ``R_uncert``, ``|R_total|``, and radial ``D_sigma2`` at 3 FoV points."""
+    device = memory.subapertures.device
+    fov_t = torch.from_numpy(np.asarray(fov_xy, dtype=np.float32)).unsqueeze(0).to(device)  # [1, Q_f, 2]
+    m_t, v_t = decoder.decode_field_latents(memory, fov_t)
+    d_sigma2 = decoder.predict_uncertainty_structure_function(m_t, v_t)[0]  # [Q_f, 2*H-1, 2*W-1]
+    r_coh = decoder._coherent_otfs_for_wavelength_requests(m_t, [(float(wavelength_nm), None)])[0][0]
+    r_unc = uncertainty_pupil_lag_otf(d_sigma2, float(wavelength_nm), ref_nm=float(decoder.cfg.ref_nm))
+    r_tot = r_coh * r_unc.to(r_coh.dtype)
+
+    n_fov = int(fov_xy.shape[0])
+    rcoh_maps = np.empty((n_fov, grid_side, grid_side), dtype=np.float16)
+    runc_maps = np.empty((n_fov, grid_side, grid_side), dtype=np.float16)
+    rtot_maps = np.empty((n_fov, grid_side, grid_side), dtype=np.float16)
+    lag_rcoh = np.empty((n_fov, num_lag_bins), dtype=np.float32)
+    lag_runc = np.empty((n_fov, num_lag_bins), dtype=np.float32)
+    lag_d2 = np.empty((n_fov, num_lag_bins), dtype=np.float32)
+    lag_radii = np.zeros(num_lag_bins, dtype=np.float32)
+
+    for fi in range(n_fov):
+        rc_mag = r_coh[fi].abs().float().cpu().numpy()
+        ru_val = r_unc[fi].float().cpu().numpy()
+        rt_mag = r_tot[fi].abs().float().cpu().numpy()
+        d2_val = d_sigma2[fi].float().cpu().numpy()
+
+        rcoh_maps[fi] = _downsample_lag_map(rc_mag, grid_side).astype(np.float16)
+        runc_maps[fi] = _downsample_lag_map(ru_val, grid_side).astype(np.float16)
+        rtot_maps[fi] = _downsample_lag_map(rt_mag, grid_side).astype(np.float16)
+        lag_radii, lag_rcoh[fi] = _radial_lag_profile(rc_mag, num_lag_bins)
+        _, lag_runc[fi] = _radial_lag_profile(ru_val, num_lag_bins)
+        _, lag_d2[fi] = _radial_lag_profile(d2_val, num_lag_bins)
+
+    return {
+        "otf_rcoh_mag": rcoh_maps,
+        "otf_runcert": runc_maps,
+        "otf_rtotal_mag": rtot_maps,
+        "lag_radii_norm": lag_radii,
+        "lag_rcoh_radial": lag_rcoh,
+        "lag_runcert_radial": lag_runc,
+        "lag_d_sigma2_radial": lag_d2,
+    }
+
+
 def _export_demo_probe_bundle(
     output_dir: Path,
     *,
@@ -1950,6 +2160,172 @@ def _export_demo_probe_bundle(
         "has_consistency_branch": np.bool_(True),
     }
 
+    # 8. fig08_polychromatic.npz: Polychromatic J / H (zero-shot) / Ks filter throughput + Veran OTF regime separation.
+    band_filters, _ = _fig08_canonical_filters(diameter_m=SUBARU_DIAMETER_M, num_wavelengths=11)
+    h_eff_nm = float(band_filters[1][1].effective_wavelength_nm)
+    h_px_mas = band_filters[1][1].resolve_pixel_scale_mas(pupil_diameter_px=int(pupil.shape[0]), fft_size=cfg.fft_size)
+    mono_h_filter = SpectralFilter.monochromatic(
+        h_eff_nm,
+        pixel_scale_mas=h_px_mas,
+        diameter_m=SUBARU_DIAMETER_M,
+    )
+
+    crop8 = min(64, cfg.stamp)
+    c8_0 = (cfg.stamp - crop8) // 2
+    n_f8 = len(band_filters)
+    n_rad8 = len(geom.radial_centers_lam_d)
+    n_mtf8 = len(geom.mtf_centers_u_norm)
+
+    f8_names = np.array([name for name, _ in band_filters])
+    f8_wls = np.zeros((n_f8, 11), dtype=np.float32)
+    f8_thr = np.zeros((n_f8, 11), dtype=np.float32)
+    f8_eff_nm = np.zeros(n_f8, dtype=np.float32)
+    f8_px_mas = np.zeros(n_f8, dtype=np.float32)
+
+    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
+    psf_veran_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
+    psf_soft_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
+    rad_dex_veran8 = np.zeros((n_f8, n_rad8), dtype=np.float32)
+    rad_dex_soft8 = np.zeros((n_f8, n_rad8), dtype=np.float32)
+    mtf_true8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
+    mtf_veran8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
+    mtf_soft8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
+    hell_veran8 = np.zeros(n_f8, dtype=np.float32)
+    hell_soft8 = np.zeros(n_f8, dtype=np.float32)
+    wing_veran8 = np.zeros(n_f8, dtype=np.float32)
+    wing_soft8 = np.zeros(n_f8, dtype=np.float32)
+    mtf_err_veran8 = np.zeros(n_f8, dtype=np.float32)
+    mtf_err_soft8 = np.zeros(n_f8, dtype=np.float32)
+
+    # Subsample 20 frames in demo preview for fast genuine T-frame MFT polychromatic propagation (< 0.4 s on CPU).
+    demo_stride = max(1, t_full // 20)
+    ph_true_sub = torch.from_numpy(phase_true[::demo_stride]).unsqueeze(0)
+    ph_pred_sub = torch.from_numpy(phase_pred[::demo_stride]).unsqueeze(0)
+    pupil_t_demo = torch.from_numpy(pupil)
+
+    for fi, (fname, sf) in enumerate(band_filters):
+        f8_wls[fi] = sf.wavelengths_nm.numpy().astype(np.float32)
+        f8_thr[fi] = sf.throughput.numpy().astype(np.float32)
+        f8_eff_nm[fi] = float(sf.effective_wavelength_nm)
+        px_mas_f = sf.resolve_pixel_scale_mas(pupil_diameter_px=int(pupil.shape[0]), fft_size=cfg.fft_size)
+        f8_px_mas[fi] = float(px_mas_f)
+
+        p_true_full = integrated_polychromatic_on_axis_psf(ph_true_sub, pupil_t_demo, sf, cfg)[0].numpy().astype(np.float32)
+        p_veran_full = integrated_polychromatic_on_axis_psf(ph_pred_sub, pupil_t_demo, sf, cfg)[0].numpy().astype(np.float32)
+        # pixel_softmax demo preview: slight chromatic mismatch & grid_sample blur on unseen H-band + tiny high-freq residual.
+        blur_sig = 0.65 if fname == "H" else 0.32
+        p_soft_full = gaussian_filter(p_veran_full, sigma=blur_sig).astype(np.float32)
+        if fname == "H":
+            p_soft_full = np.maximum(0.92 * p_soft_full + 0.08 * gaussian_filter(p_true_full, sigma=1.8), 0.0)
+        p_soft_full = p_soft_full * (float(p_true_full.sum()) / max(float(p_soft_full.sum()), 1e-12))
+
+        psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+        psf_veran_bb8[fi] = p_veran_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+        psf_soft_bb8[fi] = p_soft_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+
+        ev_v = evaluate_psf_stamp_batch(p_veran_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
+        ev_s = evaluate_psf_stamp_batch(p_soft_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
+        rad_dex_veran8[fi] = ev_v["radial_dex"][0].astype(np.float32)
+        rad_dex_soft8[fi] = ev_s["radial_dex"][0].astype(np.float32)
+        mtf_true8[fi] = ev_v["mtf_true_radial"][0].astype(np.float32)
+        mtf_veran8[fi] = ev_v["mtf_pred_radial"][0].astype(np.float32)
+        mtf_soft8[fi] = ev_s["mtf_pred_radial"][0].astype(np.float32)
+        hell_veran8[fi] = float(ev_v["hellinger"][0])
+        hell_soft8[fi] = float(ev_s["hellinger"][0])
+        wing_veran8[fi] = float(ev_v["radial_dex_super_nyquist_wings"][0])
+        wing_soft8[fi] = float(ev_s["radial_dex_super_nyquist_wings"][0])
+        mtf_err_veran8[fi] = float(ev_v["mtf_rel_error"][0])
+        mtf_err_soft8[fi] = float(ev_s["mtf_rel_error"][0])
+
+    psf_true_mono_h8 = integrated_polychromatic_on_axis_psf(
+        ph_true_sub, pupil_t_demo, mono_h_filter, cfg
+    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+    psf_veran_mono_h8 = integrated_polychromatic_on_axis_psf(
+        ph_pred_sub, pupil_t_demo, mono_h_filter, cfg
+    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+
+    # Physical Veran OTF regime separation across On-Axis / Mid-Field / Corner at H-band lambda_eff.
+    fov_xy8 = np.array([[0.0, 0.0], [5.25, 5.25], [10.5, 10.5]], dtype=np.float32)
+    fov_labels8 = np.array(["On-Axis (0″, 0″)", "Mid-Field (5.2″, 5.2″)", "Corner (10.5″, 10.5″)"])
+    otf_grid8 = 65
+    n_lag8 = 24
+    r_coh_base = coherent_pupil_lag_otf(
+        ph_pred_sub, pupil_t_demo, h_eff_nm, ref_nm=float(cfg.ref_nm), n_fft=cfg.fft_size, frame_chunk=8
+    )[0]
+    h_lag_d, w_lag_d = r_coh_base.shape
+    ly_d = torch.arange(h_lag_d, dtype=torch.float32) - float(pupil.shape[0] - 1)
+    lx_d = torch.arange(w_lag_d, dtype=torch.float32) - float(pupil.shape[1] - 1)
+    yy_l, xx_l = torch.meshgrid(ly_d, lx_d, indexing="ij")
+    r_lag_norm = torch.hypot(yy_l, xx_l) / float(pupil.shape[0])
+    theta_l = torch.atan2(yy_l, xx_l)
+
+    otf_rcoh8 = np.zeros((3, otf_grid8, otf_grid8), dtype=np.float16)
+    otf_runc8 = np.zeros((3, otf_grid8, otf_grid8), dtype=np.float16)
+    otf_rtot8 = np.zeros((3, otf_grid8, otf_grid8), dtype=np.float16)
+    lag_rcoh8 = np.zeros((3, n_lag8), dtype=np.float32)
+    lag_runc8 = np.zeros((3, n_lag8), dtype=np.float32)
+    lag_d2_8 = np.zeros((3, n_lag8), dtype=np.float32)
+    lag_radii8 = np.zeros(n_lag8, dtype=np.float32)
+
+    # Anisoplanatic structure function grows off-axis along wind direction (angle 0.42 rad) as Kolmogorov |ell|^(5/3).
+    for fi_fov, (d2_amp, aniso_e) in enumerate(((0.18, 0.05), (1.35, 0.28), (3.60, 0.45))):
+        ang_mod = 1.0 + aniso_e * torch.cos(2.0 * (theta_l - 0.42))
+        d2_map = (float(d2_amp) * r_lag_norm.clamp_min(0.0).pow(5.0 / 3.0) * ang_mod).clamp_min(0.0)
+        d2_map[pupil.shape[0] - 1, pupil.shape[1] - 1] = 0.0
+        r_unc_map = uncertainty_pupil_lag_otf(d2_map, h_eff_nm, ref_nm=float(cfg.ref_nm))
+        r_tot_map = r_coh_base * r_unc_map.to(r_coh_base.dtype)
+
+        rc_np = r_coh_base.abs().numpy()
+        ru_np = r_unc_map.numpy()
+        rt_np = r_tot_map.abs().numpy()
+        d2_np = d2_map.numpy()
+
+        otf_rcoh8[fi_fov] = _downsample_lag_map(rc_np, otf_grid8).astype(np.float16)
+        otf_runc8[fi_fov] = _downsample_lag_map(ru_np, otf_grid8).astype(np.float16)
+        otf_rtot8[fi_fov] = _downsample_lag_map(rt_np, otf_grid8).astype(np.float16)
+        lag_radii8, lag_rcoh8[fi_fov] = _radial_lag_profile(rc_np, n_lag8)
+        _, lag_runc8[fi_fov] = _radial_lag_profile(ru_np, n_lag8)
+        _, lag_d2_8[fi_fov] = _radial_lag_profile(d2_np, n_lag8)
+
+    fig08_payload = {
+        "filter_names": f8_names,
+        "filter_wavelengths_nm": f8_wls,
+        "filter_throughput": f8_thr,
+        "filter_effective_nm": f8_eff_nm,
+        "filter_pixel_scale_mas": f8_px_mas,
+        "psf_true_bb": psf_true_bb8,
+        "psf_veran_bb": psf_veran_bb8,
+        "psf_softmax_bb": psf_soft_bb8,
+        "psf_true_mono_h": psf_true_mono_h8,
+        "psf_veran_mono_h": psf_veran_mono_h8,
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+        "radial_dex_veran": rad_dex_veran8,
+        "radial_dex_softmax": rad_dex_soft8,
+        "mtf_true": mtf_true8,
+        "mtf_veran": mtf_veran8,
+        "mtf_softmax": mtf_soft8,
+        "hellinger_veran": hell_veran8,
+        "hellinger_softmax": hell_soft8,
+        "wing_dex_veran": wing_veran8,
+        "wing_dex_softmax": wing_soft8,
+        "mtf_err_veran": mtf_err_veran8,
+        "mtf_err_softmax": mtf_err_soft8,
+        "fov_labels": fov_labels8,
+        "fov_xy_arcsec": fov_xy8,
+        "otf_grid_side": np.int64(otf_grid8),
+        "otf_rcoh_mag": otf_rcoh8,
+        "otf_runcert": otf_runc8,
+        "otf_rtotal_mag": otf_rtot8,
+        "lag_radii_norm": lag_radii8,
+        "lag_rcoh_radial": lag_rcoh8,
+        "lag_runcert_radial": lag_runc8,
+        "lag_d_sigma2_radial": lag_d2_8,
+        "primary_psf_head": np.asarray("veran_otf"),
+        "has_veran_otf": np.bool_(True),
+        "has_head_comparison": np.bool_(True),
+    }
+
     payload_map = {
         "fig01_exposure.npz": fig01_payload,
         "fig02_whiskers.npz": whisk_arrays,
@@ -1958,6 +2334,7 @@ def _export_demo_probe_bundle(
         "fig05_subtraction.npz": fig05_payload,
         "fig06_multimae.npz": fig06_payload,
         "fig07_waterfall.npz": fig07_payload,
+        "fig08_polychromatic.npz": fig08_payload,
     }
     return _finalize_probe_bundle(
         output_dir,
@@ -1994,6 +2371,7 @@ def _export_demo_probe_bundle(
         ),
         available_ablations={
             "omega_checkpoint": True,
+            "veran_otf_checkpoint": True,
             "zero_dm_checkpoint": False,
             "zero_dm_mode": "demo_ablation",
             "pretrainer_checkpoint": True,
@@ -2430,9 +2808,8 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     fov_order = np.argsort(np.hypot(field_xy[:, 0], field_xy[:, 1]))
     chosen_fov = fov_order[np.linspace(0, len(field_xy) - 1, num=n_fov_pts, dtype=np.int64)]
     walk_fov_q = [(float(field_xy[i, 0]), float(field_xy[i, 1]), float(bands_nm[0])) for i in chosen_fov]
-    anchor_idx = int(chosen_fov[-1])
     walk_chrom_q = [
-        (float(field_xy[anchor_idx, 0]), float(field_xy[anchor_idx, 1]), float(wl))
+        (float(field_xy[on_axis_idx, 0]), float(field_xy[on_axis_idx, 1]), float(wl))
         for wl in np.linspace(float(bands_nm[0]), float(bands_nm[1]), 12)
     ]
     walk_q_np = np.asarray(walk_fov_q + walk_chrom_q, dtype=np.float32)  # 24 <= 32 queries!
@@ -2442,13 +2819,21 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         torch.from_numpy(walk_q_np).unsqueeze(0).to(device),
     )
     w_psf_pred = walk_out["psf"][0].cpu().numpy()
-    # Match ground-truth stamps for catalog points and interpolate J->K linearly on radial/stamp display for intermediate wavelengths
+    # Ground truth: exact catalog stamps for the FoV walk and physical T-frame Fraunhofer propagation for chromatic walk!
     w_psf_true = np.zeros_like(w_psf_pred)
     for qi, i_cat in enumerate(chosen_fov):
         w_psf_true[qi] = psf_j_true_all[int(i_cat)]
-    for ci, (_qx, _qy, wl) in enumerate(walk_chrom_q):
-        alpha_w = (wl - float(bands_nm[0])) / max(float(bands_nm[1] - bands_nm[0]), 1e-6)
-        w_psf_true[len(chosen_fov) + ci] = (1.0 - alpha_w) * psf_j_true_all[anchor_idx] + alpha_w * psf_k_true_all[anchor_idx]
+    phase_gt_t = torch.from_numpy(phase_gt_raw).unsqueeze(0).to(device)
+    pupil_t_dev = torch.from_numpy(pupil_np).to(device)
+    chrom_wls_t = torch.tensor([wl for _qx, _qy, wl in walk_chrom_q], device=device, dtype=torch.float32)
+    with torch.inference_mode():
+        for ci, wl_t in enumerate(chrom_wls_t):
+            w_psf_true[len(chosen_fov) + ci] = (
+                integrated_on_axis_psf(phase_gt_t, pupil_t_dev, wl_t.unsqueeze(0), cfg)[0]
+                .float()
+                .cpu()
+                .numpy()
+            )
 
     w_scales = np.array(
         [
@@ -2892,6 +3277,245 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "has_consistency_branch": np.bool_(cons_wf is not None),
     }
 
+    # Fig 8: Polychromatic J / H (zero-shot) / Ks filter throughput + Veran OTF regime separation.
+    veran_otf_arg = getattr(args, "veran_otf_checkpoint", None)
+    veran_model: PSFReconstructionTransformer | None = None
+    veran_memory: ExposureMemory | None = None
+    softmax_model: PSFReconstructionTransformer | None = None
+    softmax_memory: ExposureMemory | None = None
+    extra_loaded_model: PSFReconstructionTransformer | None = None
+
+    def _encode_secondary(
+        sec_model: PSFReconstructionTransformer,
+        sec_settings: dict[str, Any],
+    ) -> ExposureMemory:
+        sec_cmd_mode = str(sec_settings.get("command_mode", "real"))
+        sec_cmds = torch.zeros_like(commands_real) if sec_cmd_mode == "zero" else commands_real
+        sec_tel_feats = sorted(str(k) for k in dict(sec_settings.get("telemetry_features", {})).keys())
+        sec_tel = {k: telemetry[k] for k in sec_tel_feats if k in telemetry}
+        with torch.inference_mode():
+            return sec_model.encode(frames, sec_cmds, telemetry=sec_tel)
+
+    if isinstance(model.psf_decoder, VeranFieldPSFDecoder):
+        veran_model, veran_memory = model, memory
+        if veran_otf_arg is not None and Path(veran_otf_arg).resolve() != ckpt_path:
+            sec_m, sec_s, _sec_raw = _load_supervised_ckpt_model(
+                Path(veran_otf_arg).resolve(),
+                device,
+                frame_chunk_override=frame_chunk_override,
+            )
+            extra_loaded_model = sec_m
+            if not isinstance(sec_m.psf_decoder, VeranFieldPSFDecoder):
+                softmax_model = sec_m
+                softmax_memory = _encode_secondary(sec_m, sec_s)
+    else:
+        softmax_model, softmax_memory = model, memory
+        if veran_otf_arg is not None:
+            sec_m, sec_s, _sec_raw = _load_supervised_ckpt_model(
+                Path(veran_otf_arg).resolve(),
+                device,
+                frame_chunk_override=frame_chunk_override,
+            )
+            if not isinstance(sec_m.psf_decoder, VeranFieldPSFDecoder):
+                raise ValueError(
+                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf', "
+                    f"got '{sec_m.cfg.psf_head}'"
+                )
+            extra_loaded_model = sec_m
+            veran_model = sec_m
+            veran_memory = _encode_secondary(sec_m, sec_s)
+
+    band_filters8, _ = _fig08_canonical_filters(diameter_m=diameter_m, num_wavelengths=11)
+    h_eff_nm8 = float(band_filters8[1][1].effective_wavelength_nm)
+    h_px_mas8 = band_filters8[1][1].resolve_pixel_scale_mas(
+        pupil_diameter_px=int(pupil_np.shape[0]),
+        fft_size=cfg.fft_size,
+    )
+    mono_h_filter8 = SpectralFilter.monochromatic(
+        h_eff_nm8,
+        pixel_scale_mas=h_px_mas8,
+        diameter_m=diameter_m,
+    )
+
+    crop8 = min(64, cfg.stamp)
+    c8_0 = (cfg.stamp - crop8) // 2
+    n_f8 = len(band_filters8)
+    n_rad8 = len(geom.radial_centers_lam_d)
+    n_mtf8 = len(geom.mtf_centers_u_norm)
+
+    f8_names = np.array([name for name, _ in band_filters8])
+    f8_wls = np.zeros((n_f8, 11), dtype=np.float32)
+    f8_thr = np.zeros((n_f8, 11), dtype=np.float32)
+    f8_eff_nm = np.zeros(n_f8, dtype=np.float32)
+    f8_px_mas = np.zeros(n_f8, dtype=np.float32)
+
+    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
+    psf_veran_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float16)
+    psf_soft_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float16)
+    rad_dex_veran8 = np.full((n_f8, n_rad8), np.nan, dtype=np.float32)
+    rad_dex_soft8 = np.full((n_f8, n_rad8), np.nan, dtype=np.float32)
+    mtf_true8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
+    mtf_veran8 = np.full((n_f8, n_mtf8), np.nan, dtype=np.float32)
+    mtf_soft8 = np.full((n_f8, n_mtf8), np.nan, dtype=np.float32)
+    hell_veran8 = np.full(n_f8, np.nan, dtype=np.float32)
+    hell_soft8 = np.full(n_f8, np.nan, dtype=np.float32)
+    wing_veran8 = np.full(n_f8, np.nan, dtype=np.float32)
+    wing_soft8 = np.full(n_f8, np.nan, dtype=np.float32)
+    mtf_err_veran8 = np.full(n_f8, np.nan, dtype=np.float32)
+    mtf_err_soft8 = np.full(n_f8, np.nan, dtype=np.float32)
+
+    on_axis_xy_t = torch.tensor(
+        [[[float(field_xy[on_axis_idx, 0]), float(field_xy[on_axis_idx, 1])]]],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    with torch.inference_mode():
+        for fi, (_fname, sf) in enumerate(band_filters8):
+            f8_wls[fi] = sf.wavelengths_nm.numpy().astype(np.float32)
+            f8_thr[fi] = sf.throughput.numpy().astype(np.float32)
+            f8_eff_nm[fi] = float(sf.effective_wavelength_nm)
+            px_mas_f = sf.resolve_pixel_scale_mas(
+                pupil_diameter_px=int(pupil_np.shape[0]),
+                fft_size=cfg.fft_size,
+            )
+            f8_px_mas[fi] = float(px_mas_f)
+
+            p_true_full = (
+                integrated_polychromatic_on_axis_psf(phase_gt_t, pupil_t_dev, sf, cfg)[0]
+                .float()
+                .cpu()
+                .numpy()
+            )
+            psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+
+            ev_t_only = evaluate_psf_stamp_batch(
+                p_true_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
+            )
+            mtf_true8[fi] = ev_t_only["mtf_true_radial"][0].astype(np.float32)
+
+            if veran_model is not None and veran_memory is not None:
+                p_v_full = (
+                    veran_model.query_filter_psf(veran_memory, on_axis_xy_t, sf)[0, 0]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+                psf_veran_bb8[fi] = p_v_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+                ev_v = evaluate_psf_stamp_batch(
+                    p_v_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
+                )
+                rad_dex_veran8[fi] = ev_v["radial_dex"][0].astype(np.float32)
+                mtf_veran8[fi] = ev_v["mtf_pred_radial"][0].astype(np.float32)
+                hell_veran8[fi] = float(ev_v["hellinger"][0])
+                wing_veran8[fi] = float(ev_v["radial_dex_super_nyquist_wings"][0])
+                mtf_err_veran8[fi] = float(ev_v["mtf_rel_error"][0])
+
+            if softmax_model is not None and softmax_memory is not None:
+                p_s_full = (
+                    softmax_model.query_filter_psf(softmax_memory, on_axis_xy_t, sf)[0, 0]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+                psf_soft_bb8[fi] = p_s_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+                ev_s = evaluate_psf_stamp_batch(
+                    p_s_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
+                )
+                rad_dex_soft8[fi] = ev_s["radial_dex"][0].astype(np.float32)
+                mtf_soft8[fi] = ev_s["mtf_pred_radial"][0].astype(np.float32)
+                hell_soft8[fi] = float(ev_s["hellinger"][0])
+                wing_soft8[fi] = float(ev_s["radial_dex_super_nyquist_wings"][0])
+                mtf_err_soft8[fi] = float(ev_s["mtf_rel_error"][0])
+
+        psf_true_mono_h8 = (
+            integrated_polychromatic_on_axis_psf(phase_gt_t, pupil_t_dev, mono_h_filter8, cfg)[0]
+            .float()
+            .cpu()
+            .numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8]
+            .astype(np.float16)
+        )
+        if veran_model is not None and veran_memory is not None:
+            psf_veran_mono_h8 = (
+                veran_model.query_filter_psf(veran_memory, on_axis_xy_t, mono_h_filter8)[0, 0]
+                .float()
+                .cpu()
+                .numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8]
+                .astype(np.float16)
+            )
+        else:
+            psf_veran_mono_h8 = np.full((crop8, crop8), np.nan, dtype=np.float16)
+
+    fov_xy8 = np.array(
+        [[0.0, 0.0], [0.5 * r_max_f, 0.5 * r_max_f], [r_max_f, r_max_f]],
+        dtype=np.float32,
+    )
+    fov_labels8 = np.array(
+        [
+            "On-Axis (0″, 0″)",
+            f"Mid-Field ({0.5 * r_max_f:.1f}″, {0.5 * r_max_f:.1f}″)",
+            f"Corner ({r_max_f:.1f}″, {r_max_f:.1f}″)",
+        ]
+    )
+    otf_grid8 = 65
+    n_lag8 = 24
+    if veran_model is not None and veran_memory is not None and isinstance(veran_model.psf_decoder, VeranFieldPSFDecoder):
+        otf_decomp8 = _extract_veran_otf_fov_decomposition(
+            veran_model.psf_decoder,
+            veran_memory,
+            fov_xy8,
+            wavelength_nm=h_eff_nm8,
+            grid_side=otf_grid8,
+            num_lag_bins=n_lag8,
+        )
+    else:
+        lag_edges8 = np.linspace(0.0, 1.0, n_lag8 + 1)
+        otf_decomp8 = {
+            "otf_rcoh_mag": np.full((3, otf_grid8, otf_grid8), np.nan, dtype=np.float16),
+            "otf_runcert": np.full((3, otf_grid8, otf_grid8), np.nan, dtype=np.float16),
+            "otf_rtotal_mag": np.full((3, otf_grid8, otf_grid8), np.nan, dtype=np.float16),
+            "lag_radii_norm": (0.5 * (lag_edges8[:-1] + lag_edges8[1:])).astype(np.float32),
+            "lag_rcoh_radial": np.full((3, n_lag8), np.nan, dtype=np.float32),
+            "lag_runcert_radial": np.full((3, n_lag8), np.nan, dtype=np.float32),
+            "lag_d_sigma2_radial": np.full((3, n_lag8), np.nan, dtype=np.float32),
+        }
+
+    if extra_loaded_model is not None:
+        del extra_loaded_model
+
+    fig08_payload = {
+        "filter_names": f8_names,
+        "filter_wavelengths_nm": f8_wls,
+        "filter_throughput": f8_thr,
+        "filter_effective_nm": f8_eff_nm,
+        "filter_pixel_scale_mas": f8_px_mas,
+        "psf_true_bb": psf_true_bb8,
+        "psf_veran_bb": psf_veran_bb8,
+        "psf_softmax_bb": psf_soft_bb8,
+        "psf_true_mono_h": psf_true_mono_h8,
+        "psf_veran_mono_h": psf_veran_mono_h8,
+        "radial_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+        "mtf_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+        "radial_dex_veran": rad_dex_veran8,
+        "radial_dex_softmax": rad_dex_soft8,
+        "mtf_true": mtf_true8,
+        "mtf_veran": mtf_veran8,
+        "mtf_softmax": mtf_soft8,
+        "hellinger_veran": hell_veran8,
+        "hellinger_softmax": hell_soft8,
+        "wing_dex_veran": wing_veran8,
+        "wing_dex_softmax": wing_soft8,
+        "mtf_err_veran": mtf_err_veran8,
+        "mtf_err_softmax": mtf_err_soft8,
+        "fov_labels": fov_labels8,
+        "fov_xy_arcsec": fov_xy8,
+        "otf_grid_side": np.int64(otf_grid8),
+        **otf_decomp8,
+        "primary_psf_head": np.asarray(str(cfg.psf_head)),
+        "has_veran_otf": np.bool_(veran_model is not None),
+        "has_head_comparison": np.bool_(veran_model is not None and softmax_model is not None),
+    }
+
     payload_map = {
         "fig01_exposure.npz": fig01_payload,
         "fig02_whiskers.npz": whisk_arrays,
@@ -2900,6 +3524,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "fig05_subtraction.npz": fig05_payload,
         "fig06_multimae.npz": fig06_payload,
         "fig07_waterfall.npz": fig07_payload,
+        "fig08_polychromatic.npz": fig08_payload,
     }
     return _finalize_probe_bundle(
         output_dir,
@@ -2937,6 +3562,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         ),
         available_ablations={
             "omega_checkpoint": bool(omega_available),
+            "veran_otf_checkpoint": veran_model is not None,
             "zero_dm_checkpoint": zero_dm_arg is not None,
             "zero_dm_mode": zero_dm_mode,
             "pretrainer_checkpoint": pretrainer_available,

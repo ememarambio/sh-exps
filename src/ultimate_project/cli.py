@@ -1200,6 +1200,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Optional omega-attention supervised checkpoint for stage-(2,6,10) register attention comparison.",
     )
     probes.add_argument(
+        "--veran-otf-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional Bayesian OTF + Matrix DTFT (veran_otf) supervised checkpoint for Fig 8 polychromatic comparison.",
+    )
+    probes.add_argument(
         "--zero-dm-checkpoint",
         type=Path,
         default=None,
@@ -1275,7 +1281,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
 
     render_paper = psfr_sub.add_parser(
         "render-paper",
-        help="Render all 7 journal PDF/PNG static twins + 20 fps MP4 animations and optional web companion assets.",
+        help="Render all 8 journal PDF/PNG static twins + 20 fps MP4 animations and optional web companion assets.",
     )
     render_paper.add_argument(
         "bundle_dir",
@@ -1286,7 +1292,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "--output-dir",
         type=Path,
         default=Path("paper_output/figures"),
-        help="Directory to write 7 .pdf/.png static twins and .mp4 animations (default: paper_output/figures).",
+        help="Directory to write 8 .pdf/.png static twins and .mp4 animations (default: paper_output/figures).",
     )
     render_paper.add_argument(
         "--companion-dir",

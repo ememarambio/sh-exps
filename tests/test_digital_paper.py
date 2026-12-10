@@ -248,6 +248,87 @@ def test_query_sliced_psf_and_phase_attention_exact_float32_parity(device: str) 
         )
 
 
+@pytest.mark.parametrize("device_name", _available_devices())
+def test_veran_psf_query_sliced_attention_parity_and_dispersion(device_name: str) -> None:
+    torch.manual_seed(31)
+    device = torch.device(device_name)
+    pupil = torch.zeros(32, 32, dtype=torch.float32)
+    pupil[4:28, 4:28] = 1.0
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=12,
+        command_tokens=4,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=2,
+        phase_depth=1,
+        psf_depth=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="veran_otf",
+        coherent_fourier_max_cycles=6,
+        uncert_polar_rings=4,
+    )
+    adapters = {"aux": TelemetryAdapter(3, cfg.dim)}
+    model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters).to(device).eval()
+
+    frames = torch.rand(1, 3, 28, 28, device=device) * 40.0
+    commands = torch.randn(1, 3, 12, device=device)
+    aux_vals = torch.randn(1, 2, 3, device=device)
+    aux_times = torch.tensor([[0.5, 2.0]], device=device)
+    memory = model.encode(frames, commands, telemetry={"aux": (aux_vals, aux_times)})
+
+    all_queries = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 1250.0],
+                [5.0, -3.5, 1635.0],
+                [-8.0, 6.5, 2200.0],
+                [10.5, 10.5, 1250.0],
+            ]
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    full_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries)
+    sel_idx = [1, 3]
+    sliced_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries[:, sel_idx])
+    with torch.inference_mode():
+        ref_psf = model.psf_decoder(memory, all_queries[:, sel_idx]).float()
+
+    assert sliced_res["weights"].dtype == torch.float32
+    assert sliced_res["weights"].shape[:4] == (1, 3, cfg.heads, len(sel_idx))
+    torch.testing.assert_close(
+        sliced_res["weights"].sum(dim=-1),
+        torch.ones_like(sliced_res["weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        sliced_res["weights"],
+        full_res["weights"][:, :, :, sel_idx, :],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(sliced_res["psf"], ref_psf, rtol=1e-5, atol=1e-6)
+    assert (sliced_res["value_dispersion"] >= 0.0).all()
+    assert sliced_res["value_dispersion"].isfinite().all()
+    assert sliced_res["coherent_mean"].isfinite().all()
+    assert sliced_res["d_sigma2"].shape == (1, len(sel_idx), 63, 63)
+    assert (sliced_res["d_sigma2"] >= 0.0).all()
+    gauge_sum = sliced_res["spot_fraction"] + sliced_res["dm_fraction"] + sliced_res["context_fraction"]
+    torch.testing.assert_close(gauge_sum, torch.ones_like(gauge_sum), rtol=0.0, atol=1e-6)
+
+    with pytest.raises(ValueError, match="N_sel"):
+        extract_psf_query_sliced_attention(
+            model.psf_decoder,
+            memory,
+            all_queries.repeat(1, 9, 1),  # 36 > 32
+        )
+
+
 def test_encoder_pca_and_register_probes_miniature_and_12pair_zero_global_matrix() -> None:
     torch.manual_seed(29)
     pupil = torch.ones(32, 32, dtype=torch.float32)
@@ -408,7 +489,7 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     assert manifest_demo["stacking_summary"]["num_windows"] == 50
     assert manifest_demo["stacking_summary"]["total_frames"] == 5000
     assert manifest_demo["stacking_summary"]["total_integration_s"] == pytest.approx(10.0)
-    assert len(manifest_demo["files"]) == 7
+    assert len(manifest_demo["files"]) == 8
     for fname in manifest_demo["files"]:
         assert (demo_dir / fname).is_file()
 
@@ -454,6 +535,13 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     with np.load(demo_dir / "fig06_multimae.npz") as f06:
         assert int(f06["tube_frames"]) == 13
         assert bool(f06["has_pretrained_readout"]) is True
+    with np.load(demo_dir / "fig08_polychromatic.npz") as f08:
+        assert list(f08["filter_names"].astype(str)) == ["J", "H", "Ks"]
+        assert bool(f08["has_veran_otf"]) is True
+        assert bool(f08["has_head_comparison"]) is True
+        assert np.isfinite(f08["otf_rcoh_mag"]).all()
+        assert np.isfinite(f08["otf_runcert"]).all()
+        assert (f08["lag_d_sigma2_radial"] >= 0.0).all()
 
     # Verify zero exported .npz keys are dead weight relative to digital_paper.py!
     import re
@@ -646,8 +734,15 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     assert m_single["stacking_summary"]["total_frames"] == 4
     assert m_single["available_ablations"]["zero_dm_mode"] == "inference_ablation"
     assert m_single["available_ablations"]["pretrainer_checkpoint"] is False
-    # Verify single-window W == 1 graceful bar fallback in Fig 1 and Fig 5 renders cleanly without warnings!
+    assert m_single["available_ablations"]["veran_otf_checkpoint"] is False
+    # Verify single-window W == 1 graceful bar fallback in Fig 1, Fig 5, and pixel_softmax-only Fig 8 render cleanly!
     import matplotlib.pyplot as plt
+
+    with np.load(single_out / "fig08_polychromatic.npz") as f08_single:
+        assert bool(f08_single["has_veran_otf"]) is False
+        assert bool(f08_single["has_head_comparison"]) is False
+        fig8_s = dp_mod._render_fig08_frame({k: f08_single[k] for k in f08_single.files}, m_single, 1, 2, dpi=100)
+        plt.close(fig8_s)
 
     with np.load(single_out / "fig01_exposure.npz") as f01_single:
         fig1_s = dp_mod._render_fig01_frame({k: f01_single[k] for k in f01_single.files}, m_single, 0, 0, dpi=100)
@@ -682,7 +777,7 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
             plt.close(fig_untrained)
         assert any("UNTRAINED READOUT" in txt for txt in texts_single)
 
-    # Multi-ablation export (omega + zero-dm + pretrainer + eval-metrics + mse/consistency histories)
+    # Multi-ablation export (omega + veran_otf + zero-dm + pretrainer + eval-metrics + mse/consistency histories)
     omega_cfg_dict = dict(base_settings["config"], encoder_attention="omega")
     omega_mod = PSFReconstructionTransformer(pupil, ExposureConfig(**omega_cfg_dict))
     ckpt_omega = tmp_path / "omega.pt"
@@ -695,6 +790,24 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
             "model": omega_mod.state_dict(),
         },
         ckpt_omega,
+    )
+    veran_cfg_dict = dict(
+        base_settings["config"],
+        psf_head="veran_otf",
+        coherent_fourier_max_cycles=6,
+        uncert_polar_rings=4,
+    )
+    veran_mod = PSFReconstructionTransformer(pupil, ExposureConfig(**veran_cfg_dict))
+    ckpt_veran = tmp_path / "veran_otf.pt"
+    torch.save(
+        {
+            "epoch": 2,
+            "global_step": 4,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 4},
+            "settings": dict(base_settings, config=veran_cfg_dict, psf_head="veran_otf"),
+            "model": veran_mod.state_dict(),
+        },
+        ckpt_veran,
     )
     ckpt_zdm = tmp_path / "zdm.pt"
     torch.save(
@@ -769,6 +882,8 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
                 str(val_sup_csv),
                 "--omega-checkpoint",
                 str(ckpt_omega),
+                "--veran-otf-checkpoint",
+                str(ckpt_veran),
                 "--zero-dm-checkpoint",
                 str(ckpt_zdm),
                 "--pretrainer-checkpoint",
@@ -797,6 +912,7 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
     assert m_multi["stacking_summary"]["long_psf_stack_l1"] < 1e-6
     assert m_multi["available_ablations"] == {
         "omega_checkpoint": True,
+        "veran_otf_checkpoint": True,
         "zero_dm_checkpoint": True,
         "zero_dm_mode": "retrained_checkpoint",
         "pretrainer_checkpoint": True,
@@ -806,6 +922,13 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
         "long_psf_dir": True,
     }
     assert m_multi["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+    with np.load(multi_out / "fig08_polychromatic.npz") as f08_multi:
+        assert bool(f08_multi["has_veran_otf"]) is True
+        assert bool(f08_multi["has_head_comparison"]) is True
+        assert np.isfinite(f08_multi["otf_rcoh_mag"]).all()
+        assert np.isfinite(f08_multi["otf_runcert"]).all()
+        fig8_m = dp_mod._render_fig08_frame({k: f08_multi[k] for k in f08_multi.files}, m_multi, 1, 2, dpi=100)
+        plt.close(fig8_m)
     with np.load(multi_out / "fig06_multimae.npz") as f06_multi:
         assert bool(f06_multi["has_pretrained_readout"]) is True
         fig_trained = dp_mod._render_fig06_frame(
@@ -1113,7 +1236,7 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
     assert (comp_root / "src" / "utils" / "colormaps.js").is_file()
 
     component_files = sorted((comp_root / "src" / "components").glob("Fig0*.vue"))
-    assert len(component_files) == 7
+    assert len(component_files) == 8
 
     # 1. Strict Model vs Simulator naming across all Vue/HTML/JS sources
     all_src_files = [
@@ -1262,7 +1385,7 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
         dom_html = proc.stdout
         assert "TypeError" not in proc.stderr and "ReferenceError" not in proc.stderr
         assert "Companion bundle not yet populated" not in dom_html
-        for sec_id in ("fig01", "fig02", "fig03", "fig04", "fig05", "fig06", "fig07"):
+        for sec_id in ("fig01", "fig02", "fig03", "fig04", "fig05", "fig06", "fig07", "fig08"):
             assert f'id="{sec_id}"' in dom_html, f"Section #{sec_id} failed to mount in headless browser!"
         assert "PREVIEW DATA" in dom_html
         assert "2D Waterfall" in dom_html

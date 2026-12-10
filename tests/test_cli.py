@@ -757,6 +757,8 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             "25",
             "--long-psf-dir",
             str(tmp_path / "long_psf"),
+            "--veran-otf-checkpoint",
+            str(tmp_path / "veran_otf.best.pt"),
         ]
     )
     assert ns_probes.command == "psfr"
@@ -764,6 +766,7 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_probes.demo is True
     assert ns_probes.max_stack_windows == 25
     assert ns_probes.long_psf_dir == tmp_path / "long_psf"
+    assert ns_probes.veran_otf_checkpoint == tmp_path / "veran_otf.best.pt"
 
     bad_psfr = (
         ["psfr"],
@@ -1185,6 +1188,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
         "--exposure-dir",
         "--manifest",
         "--omega-checkpoint",
+        "--veran-otf-checkpoint",
         "--zero-dm-checkpoint",
         "--pretrainer-checkpoint",
         "--mse-run",

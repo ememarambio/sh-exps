@@ -36,7 +36,7 @@ src/ultimate_project/
 ├── models/               # `denseViT5`, `DensePhaseUNet`, `PSFReconstructionTransformer` (`psfr.py`), `TubeMaskPretrainer` (`psfr_pretrain.py`)
 ├── training/             # Single-frame loop, hybrid Muon+2-group AdamW, WSD schedules (`schedules.py`), PSFR losses/runners/telemetry
 ├── evaluation/           # Single-frame `rmse`/`klvariance` (`runners.py`) & closed-loop 2,050-query wing/MTF suite (`psfr_eval.py`)
-└── visualization/        # ViT attention rollout, query-sliced probe bundles (`psfr_probes.py`), 7-figure PDF/PNG/MP4 renderer (`digital_paper.py`)
+└── visualization/        # ViT attention rollout, query-sliced probe bundles (`psfr_probes.py`), 8-figure PDF/PNG/MP4 renderer (`digital_paper.py`)
 ```
 
 ## Installation
@@ -237,7 +237,7 @@ ultimate-project psfr profile --cpu-smoke --dim 16 --heads 2 --encoder-pairs 1 -
 python -m ultimate_project psfr profile --cluster-profile --encoder-attention omega --profile-frames 100
 ```
 
-Cluster-safe (`< 100 MB`, zero-FFmpeg/Node) query-sliced probe bundle export and local 7-figure journal `.pdf`/`.png`/`.mp4` + Vue 3 web companion rendering:
+Cluster-safe (`< 100 MB`, zero-FFmpeg/Node) query-sliced probe bundle export and local 8-figure journal `.pdf`/`.png`/`.mp4` + Vue 3 web companion rendering:
 
 ```bash
 ultimate-project psfr probes --demo --output-dir probe_bundle

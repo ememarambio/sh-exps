@@ -7031,8 +7031,8 @@ def test_psfr_cluster_tar_and_sweeps_end_to_end_pipeline(
         )
         == 0
     )
-    assert len(list(figs_dir.glob("*.pdf"))) == 7
-    assert len(list(figs_dir.glob("*.png"))) == 7
+    assert len(list(figs_dir.glob("*.pdf"))) == 8
+    assert len(list(figs_dir.glob("*.png"))) == 8
     assert (comp_dir / "companion_manifest.json").is_file()
 
 

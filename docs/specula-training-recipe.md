@@ -407,9 +407,9 @@ ssh -t -o ExitOnForwardFailure=yes -o ServerAliveInterval=60 \
     --samples_per_plugin "images=8,scalars=1000" --load_fast=false'
 ```
 
-### Cluster-safe probe bundle export (`psfr probes`) and local 7-figure rendering (`psfr render-paper`)
+### Cluster-safe probe bundle export (`psfr probes`) and local 8-figure rendering (`psfr render-paper`)
 
-On a headless GPU cluster (pure PyTorch + NumPy on `cpu`/`mps`/`cuda`, zero FFmpeg or Node.js required), export a `< 100 MB` `probe_bundle/` (`bundle_manifest.json` + 7 figure `.npz` files) using query-sliced exact `float32` cross-attention (`N_sel <= 32` PSF queries, `N_sel <= 8` pupil phase tiles, `[3, heads, 4*T, 4*T]` register attention at stages `2, 6, 10`, and sign-stabilized top-3 PCA -> RGB subaperture token trajectories—never materializing `[heads, N_all, N_all]` global attention):
+On a headless GPU cluster (pure PyTorch + NumPy on `cpu`/`mps`/`cuda`, zero FFmpeg or Node.js required), export a `< 100 MB` `probe_bundle/` (`bundle_manifest.json` + 8 figure `.npz` files) using query-sliced exact `float32` cross-attention (`N_sel <= 32` PSF queries, `N_sel <= 8` pupil phase tiles, `[3, heads, 4*T, 4*T]` register attention at stages `2, 6, 10`, and sign-stabilized top-3 PCA -> RGB subaperture token trajectories—never materializing `[heads, N_all, N_all]` global attention):
 
 ```sh
 # 1. Cluster export from a single supervised checkpoint (progressively adding optional ablations as runs finish)
@@ -417,6 +417,7 @@ srun python -m ultimate_project psfr probes \
   --checkpoint runs/base_real.best.pt --manifest val.csv \
   --max-stack-windows 50 --long-psf-dir data/specula_val_run01_long_psf \
   --omega-checkpoint runs/omega_real.best.pt \
+  --veran-otf-checkpoint runs/base_real_veran_otf.best.pt \
   --zero-dm-checkpoint runs/base_zero.best.pt \
   --pretrainer-checkpoint runs/interleaved.best.pt \
   --mse-run runs/shape_mse.history.jsonl \
@@ -427,14 +428,14 @@ srun python -m ultimate_project psfr probes \
 # 2. Deterministic preview bundle (--demo, sets is_preview=true and stamps "PREVIEW DATA")
 ultimate-project psfr probes --demo --output-dir paper_output/demo_probes
 
-# 3. Local CPU-only rendering of all 7 two-column (7.1 in, 300 DPI) .pdf/.png twins + 20 fps yuv420p H.264 .mp4 movies + Vue 3 web companion assets
+# 3. Local CPU-only rendering of all 8 two-column (7.1 in, 300 DPI) .pdf/.png twins + 20 fps yuv420p H.264 .mp4 movies + Vue 3 web companion assets
 pip install -e ".[dev,paper]"
 ultimate-project psfr render-paper paper_output/demo_probes \
   --output-dir paper_output/figures \
   --companion-dir paper_companion/public/bundle
 ```
 
-The standalone interactive web companion in `paper_companion/` (`cd paper_companion && npm install && npm run build`, or `npm run dev`) consumes `public/bundle/companion_manifest.json` to present all seven **PSF-Reconstruction Transformer** visualizations (`SPECULA` simulator telemetry, wide-field core/wing whisker weather, flowing pupil PCA & `Ω` register exchange, continuous `(x, y, λ)` FoV raycasting, `PRIME`-style crowded-field + `Δmag = 4.5` companion subtraction, wind-tube MultiMAE + `100%` DM dropout, and WSD spatial-frequency waterfalls) with a **Light Editorial <-> Dark Observatory** theme toggle.
+The standalone interactive web companion in `paper_companion/` (`cd paper_companion && npm install && npm run build`, or `npm run dev`) consumes `public/bundle/companion_manifest.json` to present all eight **PSF-Reconstruction Transformer** visualizations (`SPECULA` simulator telemetry, wide-field core/wing whisker weather, flowing pupil PCA & `Ω` register exchange, continuous `(x, y, λ)` FoV raycasting, `PRIME`-style crowded-field + `Δmag = 4.5` companion subtraction, wind-tube MultiMAE + `100%` DM dropout, WSD spatial-frequency waterfalls, and polychromatic `J / H / Ks` filter-throughput & `R_coh` / `R_uncert` Bayesian OTF regime separation) with a **Light Editorial <-> Dark Observatory** theme toggle.
 
 ## Reference ledger
 

@@ -1,4 +1,4 @@
-"""Journal-native 7-figure PDF/PNG + 20 fps H.264 MP4 renderer and web-companion exporter.
+"""Journal-native 8-figure PDF/PNG + 20 fps H.264 MP4 renderer and web-companion exporter.
 
 Consumes a portable ``probe_bundle/`` produced by ``ultimate-project psfr probes`` on CPU
 without requiring GPUs or raw ``SPECULA`` exposure cubes locally.
@@ -72,6 +72,7 @@ PAPER_FIGURE_STEMS: tuple[str, ...] = (
     "fig05_science_subtraction",
     "fig06_multimae_wind_tubes",
     "fig07_wsd_frequency_waterfall",
+    "fig08_polychromatic_filter_otf",
 )
 
 
@@ -1500,6 +1501,271 @@ def _render_fig07_frame(
     return fig
 
 
+def _render_fig08_frame(
+    data: Mapping[str, np.ndarray],
+    manifest: Mapping[str, Any],
+    filt_idx: int,
+    fov_idx: int,
+    *,
+    dpi: int,
+    show_mono_h: bool = False,
+) -> plt.Figure:
+    """Render polychromatic J / H (zero-shot) / Ks filter-throughput & Veran Bayesian OTF figure."""
+    fig = _new_journal_fig(5.60, dpi)
+    is_preview = bool(manifest.get("is_preview", False))
+
+    f_names = [str(x) for x in data["filter_names"]]
+    fi = int(np.clip(filt_idx, 0, max(0, len(f_names) - 1)))
+    f_name = f_names[fi]
+    lam_eff = float(data["filter_effective_nm"][fi])
+    px_mas = float(data["filter_pixel_scale_mas"][fi])
+    fov_labels = [str(x) for x in data["fov_labels"]]
+    fvi = int(np.clip(fov_idx, 0, max(0, len(fov_labels) - 1)))
+    fov_label = fov_labels[fvi]
+    fov_xy = data["fov_xy_arcsec"][fvi]
+    primary_head = str(data["primary_psf_head"])
+    head_display = "Veran OTF" if primary_head == "veran_otf" else "Softmax"
+    has_veran = bool(data["has_veran_otf"])
+    has_cmp = bool(data["has_head_comparison"])
+    grid_side = int(data["otf_grid_side"])
+
+    band_tag = f"{f_name} (zero-shot)" if f_name == "H" else f"{f_name}-band"
+    mode_tag = "Mono 1635 nm" if (show_mono_h and f_name == "H") else rf"$\lambda_{{\mathrm{{eff}}}}={lam_eff:.0f}$ nm"
+    _draw_figure_header(
+        fig,
+        f"{MODEL_DISPLAY_NAME} — Polychromatic Filter & Bayesian OTF",
+        f"{band_tag} | {mode_tag} ({px_mas:.1f} mas/px) | {fov_label} | {head_display}",
+        is_preview=is_preview,
+    )
+
+    gs_top = GridSpec(1, 3, figure=fig, left=0.085, right=0.905, top=0.875, bottom=0.575, wspace=0.45)
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.085, right=0.905, top=0.405, bottom=0.095, wspace=0.45)
+
+    # Top-0: Filter throughput T(lambda) + head-to-head Hellinger / Wing-dex / MTF-err summary
+    ax_flt = fig.add_subplot(gs_top[0, 0])
+    wls_all = data["filter_wavelengths_nm"].astype(np.float32)
+    thr_all = data["filter_throughput"].astype(np.float32)
+    f_colors = [PALETTE["spot"], PALETTE["omega"], PALETTE["dm"]]
+    for idx_f, name_f in enumerate(f_names):
+        col = f_colors[idx_f % len(f_colors)]
+        lw = 1.75 if idx_f == fi else 0.95
+        alp = 0.28 if idx_f == fi else 0.08
+        ax_flt.fill_between(wls_all[idx_f], 0.0, thr_all[idx_f], color=col, alpha=alp)
+        ax_flt.plot(wls_all[idx_f], thr_all[idx_f], color=col, lw=lw, label=name_f)
+    ax_flt.axvline(lam_eff, ymin=0.0, ymax=0.77, color=PALETTE["ink"], lw=1.0, ls="--")
+    ax_flt.set_ylim(0.0, 1.32)
+    ax_flt.set_title("Filter Throughput T(λ)", pad=5)
+    ax_flt.set_xlabel("Wavelength λ (nm)")
+    ax_flt.set_ylabel("Throughput T(λ)")
+    ax_flt.legend(loc="upper left", ncol=3, frameon=False, fontsize=7.4, handlelength=1.2, columnspacing=0.7)
+
+    # Compact metric badge inside filter panel
+    hv = float(data["hellinger_veran"][fi])
+    hs = float(data["hellinger_softmax"][fi])
+    wv = float(data["wing_dex_veran"][fi])
+    ws = float(data["wing_dex_softmax"][fi])
+    mv = float(data["mtf_err_veran"][fi])
+    ms = float(data["mtf_err_softmax"][fi])
+    metric_lines = []
+    if has_veran and math.isfinite(hv):
+        metric_lines.append(f"V: H={hv:.3f} W={wv:.2f} M={mv:.3f}")
+    if math.isfinite(hs):
+        metric_lines.append(f"S: H={hs:.3f} W={ws:.2f} M={ms:.3f}")
+    if metric_lines:
+        ax_flt.text(
+            0.04,
+            0.05,
+            "\n".join(metric_lines),
+            transform=ax_flt.transAxes,
+            fontsize=6.1,
+            va="bottom",
+            ha="left",
+            bbox={"boxstyle": "round,pad=0.18", "facecolor": PALETTE["bg"], "edgecolor": PALETTE["panel_border"], "alpha": 0.94},
+        )
+
+    # Top-1: Split-stamp comparison (Truth left vs Veran/Softmax right) with +y up (origin="lower")
+    ax_psf = fig.add_subplot(gs_top[0, 1])
+    if show_mono_h and f_name == "H":
+        raw_t = data["psf_true_mono_h"].astype(np.float32)
+        raw_p = data["psf_veran_mono_h"].astype(np.float32) if has_veran else data["psf_softmax_bb"][fi].astype(np.float32)
+        right_lbl = "Veran Mono" if has_veran else "Softmax"
+    else:
+        raw_t = data["psf_true_bb"][fi].astype(np.float32)
+        if has_veran and np.isfinite(data["psf_veran_bb"][fi]).all():
+            raw_p = data["psf_veran_bb"][fi].astype(np.float32)
+            right_lbl = "Veran OTF"
+        else:
+            raw_p = data["psf_softmax_bb"][fi].astype(np.float32)
+            right_lbl = "Softmax"
+    psf_t_log = _psf_log10(raw_t, floor_dex=-4.0)
+    psf_p_log = _psf_log10(np.nan_to_num(raw_p, nan=0.0), floor_dex=-4.0)
+    s_side = psf_t_log.shape[0]
+    half = s_side // 2
+    split_st = np.concatenate((psf_t_log[:, :half], psf_p_log[:, half:]), axis=1)
+    ext_arc = half * px_mas * 0.001
+    ax_psf.imshow(
+        split_st,
+        cmap="inferno",
+        vmin=-4.0,
+        vmax=0.0,
+        origin="lower",
+        extent=[-ext_arc, ext_arc, -ext_arc, ext_arc],
+    )
+    ax_psf.axvline(0.0, color="#FFFFFF", lw=0.95, ls="--")
+    ax_psf.text(-0.92 * ext_arc, 0.77 * ext_arc, "Truth", color="#FFFFFF", fontsize=7.6, fontweight="bold")
+    ax_psf.text(0.08 * ext_arc, 0.77 * ext_arc, right_lbl, color=PALETTE["query"], fontsize=7.6, fontweight="bold")
+    ax_psf.set_title(f"{f_name} Split PSF ({px_mas:.1f} mas/px)", pad=5)
+    ax_psf.set_xlabel("Δx (arcsec)")
+    ax_psf.set_ylabel("Δy (arcsec)")
+
+    # Top-2: Radial MTF vs u / (D/lambda_eff) + radial dex comparison inset box
+    ax_mtf = fig.add_subplot(gs_top[0, 2])
+    u_n = data["mtf_centers_u_norm"].astype(np.float32)
+    r_ld = data["radial_centers_lam_d"].astype(np.float32)
+    mtf_t_c = data["mtf_true"][fi].astype(np.float32)
+    mtf_v_c = data["mtf_veran"][fi].astype(np.float32)
+    mtf_s_c = data["mtf_softmax"][fi].astype(np.float32)
+    dex_v_c = data["radial_dex_veran"][fi].astype(np.float32)
+    dex_s_c = data["radial_dex_softmax"][fi].astype(np.float32)
+
+    ax_mtf.plot(u_n, mtf_t_c, color=PALETTE["ink"], lw=1.6, label="Truth")
+    if has_veran and np.isfinite(mtf_v_c).any():
+        ax_mtf.plot(u_n, mtf_v_c, color=PALETTE["spot"], lw=1.4, ls="--", label="Veran OTF")
+    if np.isfinite(mtf_s_c).any():
+        ax_mtf.plot(u_n, mtf_s_c, color=PALETTE["dm"], lw=1.25, ls=":", label="Softmax")
+    ax_mtf.axvline(1.0, color=PALETTE["navy"], lw=0.9, ls="--")
+    ax_mtf.set_xlim(0.0, min(1.35, float(u_n.max())))
+    ax_mtf.set_ylim(-0.02, max(0.45, float(np.nanmax(mtf_t_c)) * 1.12))
+    ax_mtf.set_title("Polychromatic MTF & Cutoff", pad=5)
+    ax_mtf.set_xlabel("Spatial Freq u / (D/λ)")
+    ax_mtf.set_ylabel("Radial MTF")
+    ax_mtf.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"], fontsize=7.0)
+
+    dex_parts = []
+    if has_veran and np.isfinite(dex_v_c).any():
+        dex_parts.append(f"V={float(np.nanmean(dex_v_c)):.2f}")
+    if has_cmp and np.isfinite(dex_s_c).any():
+        dex_parts.append(f"S={float(np.nanmean(dex_s_c)):.2f}")
+    if dex_parts and len(r_ld) > 0:
+        ax_mtf.text(
+            0.96,
+            0.52,
+            f"Mean dex ({float(r_ld[-1]):.0f} λ/D)\n" + ", ".join(dex_parts),
+            transform=ax_mtf.transAxes,
+            fontsize=6.5,
+            ha="right",
+            va="top",
+            color=PALETTE["ink"],
+            bbox={"boxstyle": "round,pad=0.20", "facecolor": PALETTE["bg"], "edgecolor": PALETTE["panel_border"], "alpha": 0.92},
+        )
+
+    # Bottom-0: |R_coh(ell)| 2D map
+    ax_rc = fig.add_subplot(gs_bot[0, 0])
+    rc_map = data["otf_rcoh_mag"][fvi].astype(np.float32)
+    ru_map = data["otf_runcert"][fvi].astype(np.float32)
+    rt_map = data["otf_rtotal_mag"][fvi].astype(np.float32)
+    if has_veran and np.isfinite(rc_map).any():
+        ax_rc.imshow(rc_map, cmap="viridis", vmin=0.0, vmax=1.0, origin="lower", extent=[-1.0, 1.0, -1.0, 1.0])
+        ax_rc.set_title(rf"$|R_{{\mathrm{{coh}}}}(\ell)|$ ({grid_side}×{grid_side})", pad=5)
+    else:
+        ax_rc.set_facecolor(PALETTE["panel"])
+        ax_rc.text(
+            0.5,
+            0.5,
+            "Pass --veran-otf-checkpoint\nfor coherent OTF map",
+            ha="center",
+            va="center",
+            fontsize=7.4,
+            color=PALETTE["muted"],
+            transform=ax_rc.transAxes,
+        )
+        ax_rc.set_title(r"$|R_{\mathrm{coh}}(\ell)|$ (N/A)", pad=5)
+    ax_rc.set_xlabel(r"Lag $\ell_x / D$")
+    ax_rc.set_ylabel(r"Lag $\ell_y / D$")
+
+    # Bottom-1: R_uncert(ell) 2D envelope map
+    ax_ru = fig.add_subplot(gs_bot[0, 1])
+    if has_veran and np.isfinite(ru_map).any():
+        ax_ru.imshow(ru_map, cmap="magma", vmin=0.0, vmax=1.0, origin="lower", extent=[-1.0, 1.0, -1.0, 1.0])
+        ax_ru.set_title(
+            rf"$R_{{\mathrm{{uncert}}}}(\ell)$ ({float(fov_xy[0]):+.1f}″, {float(fov_xy[1]):+.1f}″)",
+            pad=6,
+        )
+        ax_ru.text(
+            0.04,
+            0.06,
+            rf"$\min R_{{\mathrm{{unc}}}}={float(np.nanmin(ru_map)):.2f}$, $|R_{{\mathrm{{tot}}}}|_0={float(rt_map[grid_side // 2, grid_side // 2]):.2f}$",
+            transform=ax_ru.transAxes,
+            fontsize=6.4,
+            color="#FFFFFF",
+            bbox={"boxstyle": "round,pad=0.18", "facecolor": "#19272E", "alpha": 0.72, "edgecolor": "none"},
+        )
+    else:
+        ax_ru.set_facecolor(PALETTE["panel"])
+        ax_ru.text(
+            0.5,
+            0.5,
+            "Pass --veran-otf-checkpoint\nfor uncertainty envelope",
+            ha="center",
+            va="center",
+            fontsize=7.4,
+            color=PALETTE["muted"],
+            transform=ax_ru.transAxes,
+        )
+        ax_ru.set_title(r"$R_{\mathrm{uncert}}(\ell)$ (N/A)", pad=5)
+    ax_ru.set_xlabel(r"Lag $\ell_x / D$")
+    ax_ru.set_ylabel(r"Lag $\ell_y / D$")
+
+    # Bottom-2: Radial lag curves |R_coh|, R_uncert, |R_total|, and D_sigma2(ell)
+    ax_lag = fig.add_subplot(gs_bot[0, 2])
+    lag_r = data["lag_radii_norm"].astype(np.float32)
+    l_rc = data["lag_rcoh_radial"][fvi].astype(np.float32)
+    l_ru = data["lag_runcert_radial"][fvi].astype(np.float32)
+    l_d2 = data["lag_d_sigma2_radial"][fvi].astype(np.float32)
+    if has_veran and np.isfinite(l_rc).any():
+        h1, = ax_lag.plot(lag_r, l_rc, color=PALETTE["spot"], lw=1.45, label=r"$|R_{\mathrm{coh}}|$")
+        h2, = ax_lag.plot(lag_r, l_ru, color=PALETTE["dm"], lw=1.45, label=r"$R_{\mathrm{uncert}}$")
+        h3, = ax_lag.plot(lag_r, l_rc * l_ru, color=PALETTE["ink"], lw=1.35, ls="--", label=r"$|R_{\mathrm{total}}|$")
+        ax_lag.set_ylim(-0.02, 1.05)
+        ax_lag.set_xlim(0.0, 1.0)
+        ax_lag.set_ylabel("OTF Magnitude")
+        ax_d2 = ax_lag.twinx()
+        h4, = ax_d2.plot(lag_r, l_d2, color=PALETTE["omega_dark"], lw=1.25, ls=":", label=r"$D_{\sigma^2}$")
+        ax_d2.set_ylabel(r"$D_{\sigma^2}$ ($\mathrm{rad}^2$ @ J)", color=PALETTE["omega_dark"], fontsize=7.6, labelpad=4)
+        ax_d2.tick_params(axis="y", colors=PALETTE["omega_dark"], labelsize=7.4)
+        ax_d2.spines["top"].set_visible(False)
+        ax_lag.set_zorder(ax_d2.get_zorder() + 1)
+        ax_lag.patch.set_visible(False)
+        ax_lag.legend(
+            handles=[h1, h2, h3, h4],
+            loc="center left",
+            bbox_to_anchor=(0.06, 0.56),
+            frameon=True,
+            facecolor=PALETTE["bg"],
+            edgecolor=PALETTE["panel_border"],
+            framealpha=0.95,
+            fontsize=6.4,
+            handlelength=1.4,
+            borderpad=0.25,
+            labelspacing=0.22,
+        )
+    else:
+        ax_lag.set_facecolor(PALETTE["panel"])
+        ax_lag.text(
+            0.5,
+            0.5,
+            "OTF regime curves require\nVeran OTF checkpoint",
+            ha="center",
+            va="center",
+            fontsize=7.4,
+            color=PALETTE["muted"],
+            transform=ax_lag.transAxes,
+        )
+    ax_lag.set_title("Bayesian OTF Regime Split", pad=5)
+    ax_lag.set_xlabel(r"Pupil Lag $|\ell| / D$")
+    return fig
+
+
 def _save_uint8_webp_or_png(rgb_uint8: np.ndarray, out_stem: Path) -> str:
     from PIL import Image
 
@@ -1880,14 +2146,14 @@ def export_web_companion_bundle(
     (companion_dir / "fig06.json").write_text(json.dumps(fig06_json), encoding="utf-8")
 
     # 7. Fig 7 scrubbable WSD waterfall JSON (replace NaN with null for valid browser JSON!)
-    def _nan_to_none(arr: np.ndarray, decimals: int = 4) -> list[Any]:
-        rounded = np.round(arr.astype(np.float64), decimals)
+    def _nan_to_none(arr: np.ndarray, decimals: int = 4) -> Any:
+        rounded = np.round(np.asarray(arr, dtype=np.float64), decimals)
+        if rounded.ndim == 0:
+            val = float(rounded.item())
+            return None if not math.isfinite(val) else val
         if rounded.ndim == 1:
             return [None if not math.isfinite(float(v)) else float(v) for v in rounded]
-        return [
-            [None if not math.isfinite(float(v)) else float(v) for v in row]
-            for row in rounded
-        ]
+        return [_nan_to_none(sub, decimals) for sub in rounded]
 
     with np.load(bundle_dir / "fig07_waterfall.npz") as f07:
         fig07_json = {
@@ -1912,6 +2178,55 @@ def export_web_companion_bundle(
         }
     (companion_dir / "fig07.json").write_text(json.dumps(fig07_json), encoding="utf-8")
 
+    # 8. Fig 8 interactive polychromatic filter-throughput & Veran Bayesian OTF JSON
+    def _stamp_log10_or_none(stamp_arr: np.ndarray) -> Any:
+        arr_f = np.asarray(stamp_arr, dtype=np.float32)
+        if not np.isfinite(arr_f).any():
+            return None
+        return _nan_to_none(_psf_log10(np.nan_to_num(arr_f, nan=0.0), floor_dex=-4.0), 3)
+
+    with np.load(bundle_dir / "fig08_polychromatic.npz") as f08:
+        n_f8 = len(f08["filter_names"])
+        fig08_json = {
+            "filter_names": [str(x) for x in f08["filter_names"]],
+            "filter_wavelengths_nm": _nan_to_none(f08["filter_wavelengths_nm"], 1),
+            "filter_throughput": _nan_to_none(f08["filter_throughput"], 4),
+            "filter_effective_nm": _nan_to_none(f08["filter_effective_nm"], 2),
+            "filter_pixel_scale_mas": _nan_to_none(f08["filter_pixel_scale_mas"], 3),
+            "psf_true_bb_log10": [_stamp_log10_or_none(f08["psf_true_bb"][i]) for i in range(n_f8)],
+            "psf_veran_bb_log10": [_stamp_log10_or_none(f08["psf_veran_bb"][i]) for i in range(n_f8)],
+            "psf_softmax_bb_log10": [_stamp_log10_or_none(f08["psf_softmax_bb"][i]) for i in range(n_f8)],
+            "psf_true_mono_h_log10": _stamp_log10_or_none(f08["psf_true_mono_h"]),
+            "psf_veran_mono_h_log10": _stamp_log10_or_none(f08["psf_veran_mono_h"]),
+            "radial_centers_lam_d": _nan_to_none(f08["radial_centers_lam_d"], 3),
+            "mtf_centers_u_norm": _nan_to_none(f08["mtf_centers_u_norm"], 4),
+            "radial_dex_veran": _nan_to_none(f08["radial_dex_veran"], 4),
+            "radial_dex_softmax": _nan_to_none(f08["radial_dex_softmax"], 4),
+            "mtf_true": _nan_to_none(f08["mtf_true"], 4),
+            "mtf_veran": _nan_to_none(f08["mtf_veran"], 4),
+            "mtf_softmax": _nan_to_none(f08["mtf_softmax"], 4),
+            "hellinger_veran": _nan_to_none(f08["hellinger_veran"], 5),
+            "hellinger_softmax": _nan_to_none(f08["hellinger_softmax"], 5),
+            "wing_dex_veran": _nan_to_none(f08["wing_dex_veran"], 4),
+            "wing_dex_softmax": _nan_to_none(f08["wing_dex_softmax"], 4),
+            "mtf_err_veran": _nan_to_none(f08["mtf_err_veran"], 4),
+            "mtf_err_softmax": _nan_to_none(f08["mtf_err_softmax"], 4),
+            "fov_labels": [str(x) for x in f08["fov_labels"]],
+            "fov_xy_arcsec": _nan_to_none(f08["fov_xy_arcsec"], 2),
+            "otf_grid_side": int(f08["otf_grid_side"]),
+            "otf_rcoh_mag": _nan_to_none(f08["otf_rcoh_mag"], 3),
+            "otf_runcert": _nan_to_none(f08["otf_runcert"], 3),
+            "otf_rtotal_mag": _nan_to_none(f08["otf_rtotal_mag"], 3),
+            "lag_radii_norm": _nan_to_none(f08["lag_radii_norm"], 4),
+            "lag_rcoh_radial": _nan_to_none(f08["lag_rcoh_radial"], 4),
+            "lag_runcert_radial": _nan_to_none(f08["lag_runcert_radial"], 4),
+            "lag_d_sigma2_radial": _nan_to_none(f08["lag_d_sigma2_radial"], 4),
+            "primary_psf_head": str(f08["primary_psf_head"]),
+            "has_veran_otf": bool(f08["has_veran_otf"]),
+            "has_head_comparison": bool(f08["has_head_comparison"]),
+        }
+    (companion_dir / "fig08.json").write_text(json.dumps(fig08_json), encoding="utf-8")
+
     comp_manifest = {
         "schema_version": 1,
         "model_name": MODEL_DISPLAY_NAME,
@@ -1931,6 +2246,7 @@ def export_web_companion_bundle(
             "fig05": "fig05.json",
             "fig06": "fig06.json",
             "fig07": "fig07.json",
+            "fig08": "fig08.json",
         },
     }
     tmp_cm = companion_dir / f"companion_manifest.{os.getpid()}.tmp.json"
@@ -1949,7 +2265,7 @@ def render_paper_suite(
     video_dpi: int = 200,
     max_video_frames: int | None = None,
 ) -> dict[str, Any]:
-    """Render all 7 static 300 DPI ``.pdf``/``.png`` twins + 20 fps ``.mp4`` animations from ``bundle_dir``."""
+    """Render all 8 static 300 DPI ``.pdf``/``.png`` twins + 20 fps ``.mp4`` animations from ``bundle_dir``."""
     b_dir = Path(bundle_dir)
     out_dir = Path(output_dir)
     manifest_path = b_dir / "bundle_manifest.json"
@@ -2142,6 +2458,42 @@ def render_paper_suite(
         lambda d: _render_fig07_frame(d, manifest, len(d["steps"]) - 1, dpi=dpi),
         _fig07_video_makers,
         pace_fn=_pace_hold_with_end(4, 12),
+    )
+
+    # 8. fig08_polychromatic_filter_otf (sweeps J / mono-H / broadband-H / Ks & On-Axis -> Mid-Field -> Corner)
+    def _fig08_video_makers(d: Mapping[str, np.ndarray]) -> list[Callable[[], plt.Figure]]:
+        n_f = len(d["filter_names"])
+        n_fov = len(d["fov_labels"])
+        h_idx = min(1, n_f - 1)
+        ks_idx = min(2, n_f - 1)
+        mid_fov = min(1, n_fov - 1)
+        cor_fov = min(2, n_fov - 1)
+        seq = [
+            (0, 0, False),
+            (h_idx, 0, True),
+            (h_idx, 0, False),
+            (h_idx, mid_fov, False),
+            (h_idx, cor_fov, False),
+            (ks_idx, cor_fov, False),
+        ]
+        return [
+            (lambda fi=f_i, fvi=v_i, mh=m_h: _render_fig08_frame(d, manifest, fi, fvi, dpi=video_dpi, show_mono_h=mh))
+            for f_i, v_i, m_h in seq
+        ]
+
+    _run_figure(
+        "fig08_polychromatic_filter_otf",
+        "fig08_polychromatic.npz",
+        lambda d: _render_fig08_frame(
+            d,
+            manifest,
+            min(1, len(d["filter_names"]) - 1),
+            min(2, len(d["fov_labels"]) - 1),
+            dpi=dpi,
+            show_mono_h=False,
+        ),
+        _fig08_video_makers,
+        pace_fn=lambda n: [max(16, int(round(108 / max(1, n))))] * n,
     )
 
     report: dict[str, Any] = {
