@@ -663,3 +663,584 @@ def test_rectangular_pupil_and_input_validation_errors() -> None:
         separable_matrix_dtft(torch.ones((1, 10, 10)), 8, 16)
     with pytest.raises(ValueError, match="Provide both cos_y and sin_y"):
         separable_matrix_dtft(r_coh, 12, 48, cos_y=torch.ones((12, 2 * h_p - 1)))
+
+
+def test_exposure_config_veran_otf_defaults_and_validation() -> None:
+    """ExposureConfig defaults to pixel_softmax with strict veran_otf validation and models package exports."""
+    import ultimate_project.models as models_pkg
+    from ultimate_project.models import (
+        MODEL_CHOICES,
+        ExposureConfig,
+        FieldPSFDecoder,
+        PSFReconstructionTransformer,
+        VeranFieldPSFDecoder,
+    )
+
+    cfg = ExposureConfig()
+    assert cfg.psf_head == "pixel_softmax"
+    assert cfg.coherent_fourier_max_cycles == 32
+    assert cfg.uncert_polar_rings == 6
+    assert MODEL_CHOICES == ("vit", "unet")
+    assert hasattr(models_pkg, "VeranFieldPSFDecoder")
+    assert hasattr(models_pkg, "FieldPSFDecoder")
+
+    for bad_kwargs in (
+        {"psf_head": "unknown"},
+        {"psf_head": True},
+        {"psf_head": 1},
+        {"coherent_fourier_max_cycles": 0},
+        {"coherent_fourier_max_cycles": -4},
+        {"coherent_fourier_max_cycles": True},
+        {"coherent_fourier_max_cycles": 4.5},
+        {"uncert_polar_rings": 0},
+        {"uncert_polar_rings": -1},
+        {"uncert_polar_rings": True},
+        {"uncert_polar_rings": 2.5},
+    ):
+        with pytest.raises(ValueError):
+            ExposureConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+    mini_default = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=2,
+        stamp=8,
+        fft_size=64,
+    )
+    pupil = torch.ones((32, 32), dtype=torch.float32)
+    m_default = PSFReconstructionTransformer(pupil, mini_default)
+    assert isinstance(m_default.psf_decoder, FieldPSFDecoder)
+    m_veran = PSFReconstructionTransformer(
+        pupil,
+        ExposureConfig(
+            frame_size=28,
+            patch_grid=4,
+            modes=6,
+            command_tokens=3,
+            dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            stamp=8,
+            fft_size=64,
+            psf_head="veran_otf",
+        ),
+    )
+    assert isinstance(m_veran.psf_decoder, VeranFieldPSFDecoder)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_psf_cross_attention_centered_dispersion_extreme_contrast_bf16(device: torch.device) -> None:
+    """Two-pass centered float32 dispersion avoids cancellation at [[0.0, -20.0]] contrast under bf16 autocast."""
+    from ultimate_project.models.psfr import ExposureConfig, PSFCrossAttention, PSFQueryBlock
+
+    torch.manual_seed(17)
+    dim, heads = 16, 2
+    head_dim = dim // heads
+    attn = PSFCrossAttention(dim, heads).to(device)
+
+    # Configure q_norm/k_norm outputs so score_0 - score_1 == +20.0 (exact extreme [[0.0, -20.0]] contrast).
+    with torch.no_grad():
+        attn.q_proj.weight.copy_(torch.eye(dim, device=device))
+        attn.k_proj.weight.copy_(torch.eye(dim, device=device))
+        attn.v_proj.weight.copy_(torch.eye(dim, device=device))
+        # With all-ones inputs (RMS = 1), q_norm(q) @ k_norm(k) / sqrt(d) = sqrt(d) * target_scale^2.
+        # Choosing sqrt(10 / sqrt(d)) gives exact scores [+10, -10] -> contrast [0.0, -20.0].
+        target_scale = math.sqrt(10.0 / math.sqrt(head_dim))
+        attn.q_norm.weight.fill_(target_scale)
+        attn.k_norm.weight.fill_(target_scale)
+
+    q_in = torch.ones((2, 1, dim), device=device, dtype=torch.float32, requires_grad=True)
+
+    k_in = torch.ones((2, 2, dim), device=device, dtype=torch.float32)
+    k_in[:, 1, :] = -1.0   # score_0 = +10, score_1 = -10 -> exact [0.0, -20.0] contrast
+    k_in.requires_grad_(True)
+
+    v_in = torch.randn((2, 2, dim), device=device, dtype=torch.float32) * 3.0
+    v_in.requires_grad_(True)
+
+    amp_device = device.type if device.type in ("cpu", "cuda") else "cpu"
+    with torch.amp.autocast(amp_device, dtype=torch.bfloat16, enabled=(device.type in ("cpu", "cuda"))):
+        mean_out, disp = attn(q_in, k_in, v_in, return_dispersion=True)
+
+    assert disp.dtype == torch.float32
+    assert disp.shape == (2, 1, dim)
+    assert torch.isfinite(disp).all()
+    assert (disp >= 0.0).all()
+    assert disp.max().item() > 0.0
+
+    # Compare against exact float64 centered two-pass variance (both bf16-autocast & pure fp32).
+    with torch.no_grad():
+        _, disp_fp32 = attn(q_in, k_in, v_in, return_dispersion=True)
+        q64 = attn.q_norm(attn._reshape_heads(attn.q_proj(q_in))).double()
+        k64 = attn.k_norm(attn._reshape_heads(attn.k_proj(k_in))).double()
+        v64 = attn._reshape_heads(attn.v_proj(v_in)).double()
+        sc64 = torch.matmul(q64, k64.transpose(-2, -1)) / math.sqrt(head_dim)
+        # Confirm extreme ~20 logit gap!
+        gap = (sc64[..., 0] - sc64[..., 1]).mean().item()
+        assert gap >= 19.5
+        a64 = torch.softmax(sc64, dim=-1)
+        m64 = torch.matmul(a64, v64)
+        var64 = (a64.unsqueeze(-1) * (v64.unsqueeze(2) - m64.unsqueeze(3)).square()).sum(dim=-2)
+        var64_flat = var64.transpose(1, 2).reshape(2, 1, dim)
+        assert torch.allclose(disp_fp32.double(), var64_flat, rtol=1e-4, atol=1e-12)
+        # Under bf16 projection quantization, exp(-20*(1 +/- 0.004)) shifts by <= 10% while staying strictly >= 0.
+        assert torch.allclose(disp.double(), var64_flat, rtol=0.15, atol=1e-10)
+
+    # Backward gradients are finite and non-zero even at extreme contrast.
+    loss = mean_out.float().square().sum() + disp.sum()
+    loss.backward()
+    for t in (q_in, k_in, v_in, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight):
+        assert t.grad is not None and torch.isfinite(t.grad).all()
+        assert t.grad.abs().max().item() > 0.0
+
+    # PSFQueryBlock return_dispersion=False vs True mean parity
+    cfg = ExposureConfig(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=64,
+    )
+    blk = PSFQueryBlock(cfg).to(device).eval()
+    q_b = torch.randn((3, 4, 16), device=device)
+    mem_b = torch.randn((3, 10, 16), device=device)
+    pos_b = torch.randn((3, 10, 16), device=device)
+    with torch.no_grad():
+        out_plain = blk(q_b, mem_b, pos_b, return_dispersion=False)
+        out_disp, v_disp = blk(q_b, mem_b, pos_b, return_dispersion=True)
+    torch.testing.assert_close(out_plain, out_disp, rtol=1e-5, atol=1e-6)
+    assert v_disp.shape == (3, 4, 16) and (v_disp >= 0.0).all()
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(device: torch.device) -> None:
+    """VeranFieldPSFDecoder is CNN-free, Bochner-positive, diffraction-bandlimited, unshielded at step 0, and cleanly Muon/AdamW partitioned."""
+    from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer, VeranFieldPSFDecoder
+    from ultimate_project.training.optimizers import partition_exposure_parameters
+    from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
+
+    torch.manual_seed(31)
+    pupil_side, fft_size, stamp = 32, 64, 16
+    pupil = _circular_pupil(pupil_side, device=torch.device("cpu"), dtype=torch.float32)
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=2,
+        frame_chunk=2,
+        stamp=stamp,
+        fft_size=fft_size,
+        psf_head="veran_otf",
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
+    dec = model.psf_decoder
+    assert isinstance(dec, VeranFieldPSFDecoder)
+
+    # 1. Zero Conv2d / ConvTranspose2d modules anywhere inside psf_decoder.
+    conv_mods = [m for m in dec.modules() if isinstance(m, (torch.nn.Conv2d, torch.nn.ConvTranspose2d))]
+    assert conv_mods == []
+
+    # 2. Disjoint and complete Muon + AdamW partitioning.
+    muon_p, decay_p, no_decay_p = partition_exposure_parameters(model)
+    muon_ids = {id(p) for p in muon_p}
+    decay_ids = {id(p) for p in decay_p}
+    no_decay_ids = {id(p) for p in no_decay_p}
+    all_ids = {id(p) for p in model.parameters() if p.requires_grad}
+    assert muon_ids.isdisjoint(decay_ids) and muon_ids.isdisjoint(no_decay_ids) and decay_ids.isdisjoint(no_decay_ids)
+    assert (muon_ids | decay_ids | no_decay_ids) == all_ids
+    for blk in dec.blocks:
+        assert id(blk.cross.k_proj.weight) in muon_ids
+        assert id(blk.cross.v_proj.weight) in muon_ids
+    assert id(dec.fourier_head.weight) in decay_ids
+    assert id(dec.uncert_head.weight) in decay_ids
+    assert id(dec.fourier_head.bias) in no_decay_ids
+    assert id(dec.uncert_head.bias) in no_decay_ids
+    assert id(dec.uncert_norm.weight) in no_decay_ids
+
+    # 3. Step-0 anti-shielding (R_uncert > 0.90 at mid-pupil lags) and even-defocus gradient flow under bf16 autocast.
+    frames = torch.rand((2, 4, 28, 28), device=device)
+    commands = torch.randn((2, 4, cfg.modes), device=device)
+    field_xy = torch.tensor([[[0.0, 0.0], [6.0, -4.0]]], device=device).expand(2, -1, -1)
+    queries = torch.tensor(
+        [[[0.0, 0.0, 1250.0], [6.0, -4.0, 2200.0]]],
+        device=device,
+    ).expand(2, -1, -1)
+
+    # Construct centrosymmetric even defocus target PSF.
+    coords = torch.linspace(-1.0, 1.0, pupil_side, device=device, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    defocus = (1.8 * (xx.square() + yy.square()))[None, None, :, :].expand(2, 4, -1, -1)
+    with torch.no_grad():
+        target_j = integrated_polychromatic_on_axis_psf(
+            defocus, pupil.to(device), SpectralFilter.monochromatic(1250.0).to(device), cfg
+        )
+        target_k = integrated_polychromatic_on_axis_psf(
+            defocus, pupil.to(device), SpectralFilter.monochromatic(2200.0).to(device), cfg
+        )
+        target_stamps = torch.stack((target_j, target_k), dim=1)
+
+    amp_device = device.type if device.type in ("cpu", "cuda") else "cpu"
+    with torch.amp.autocast(amp_device, dtype=torch.bfloat16, enabled=(device.type in ("cpu", "cuda"))):
+        mem = model.encode(frames, commands)
+        m_t, v_t = dec.decode_field_latents(mem, field_xy)
+        d_sigma2 = dec.predict_uncertainty_structure_function(m_t, v_t)
+        r_uncert_step0 = uncertainty_pupil_lag_otf(d_sigma2, 1250.0, ref_nm=cfg.ref_nm)
+        mid_lag = pupil_side // 2
+        assert r_uncert_step0[:, :, pupil_side - 1, pupil_side - 1 + mid_lag].min().item() > 0.90
+
+        pred_psf = dec(mem, queries)
+        shape_l, flux_l = psf_hellinger_flux_losses(pred_psf, target_stamps)
+        loss = shape_l + flux_l
+
+    loss.backward()
+    assert dec.fourier_head.weight.grad is not None and dec.fourier_head.weight.grad.isfinite().all()
+    assert dec.fourier_head.weight.grad.abs().max().item() > 0.0
+    assert dec.uncert_head.weight.grad is not None and dec.uncert_head.weight.grad.isfinite().all()
+    assert dec.uncert_head.weight.grad.abs().max().item() > 0.0
+    for name, p in dec.named_parameters():
+        assert p.grad is not None and p.grad.isfinite().all(), f"Missing/nonfinite grad on psf_decoder.{name}"
+
+    # 4. Bochner non-negativity, flux in (0, 1 + 1e-5], and MTF == 0 past u = D / lambda_m across 900..2500 nm.
+    model.eval()
+    with torch.no_grad():
+        mem_eval = model.encode(frames[:1], commands[:1])
+        for sf in (canonical_j_filter(5), canonical_h_filter(5), canonical_ks_filter(5)):
+            psf_bb = model.query_filter_psf(mem_eval, field_xy[:1], sf)
+            assert torch.isfinite(psf_bb).all()
+            assert (psf_bb >= 0.0).all()
+            fl = psf_bb.sum(dim=(-2, -1))
+            assert (fl > 0.0).all() and (fl <= 1.0 + 1e-5).all()
+
+    # Exact diffraction cutoff check on uncropped stamp == fft_size (64x64 circular pupil -> 128x128 stamp)
+    if device.type == "cpu":
+        p64 = _circular_pupil(64, device=device, dtype=torch.float32)
+        cfg_mtf = ExposureConfig(
+            frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
+            encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=128, fft_size=128,
+            psf_head="veran_otf",
+        )
+        m_mtf = PSFReconstructionTransformer(p64, cfg_mtf).to(device).eval()
+        with torch.no_grad():
+            mem_m = m_mtf.encode(frames[:1], commands[:1])
+            for lam_nm in (900.0, 1250.0, 1650.0, 2500.0):
+                q_m = torch.tensor([[[4.0, -3.0, lam_nm]]], device=device)
+                psf_m = m_mtf.psf_decoder(mem_m, q_m)
+                assert torch.isfinite(psf_m).all() and (psf_m >= 0.0).all()
+                fl_m = float(psf_m.sum().item())
+                assert 0.0 < fl_m <= 1.0 + 1e-5
+                res = compute_stamp_wing_and_mtf_metrics(
+                    psf_m[0, 0],
+                    psf_m[0, 0],
+                    pixel_scale_mas=analytical_pixel_scale_mas(lam_nm, pupil_diameter_px=64, fft_size=128),
+                    pupil_diameter_px=64,
+                    fft_size=128,
+                    patch_grid=16,
+                )
+                assert res["mtf_beyond_cutoff_pred"] < 1e-6
+                assert np.allclose(res["mtf_pred_radial"][~res["geometry"].mtf_passband_mask], 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_veran_decoder_paired_coordinate_deduplication_parity_and_call_count(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paired [B, 2*Q_f, 3] J/K queries run cross-attention strictly for Q_f unique coordinates and match single-row calls."""
+    from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer, VeranFieldPSFDecoder
+
+    torch.manual_seed(55)
+    pupil = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    cfg = ExposureConfig(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=64,
+        psf_head="veran_otf",
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).eval()
+    frames = torch.rand((2, 4, 28, 28), device=device)
+    commands = torch.randn((2, 4, cfg.modes), device=device)
+
+    coords = torch.tensor(
+        [[0.0, 0.0], [3.5, -2.0], [-6.0, 4.5], [9.0, 8.0], [-10.0, -9.5]],
+        device=device,
+    )
+    q_f = coords.shape[0]
+    paired_j = torch.cat((coords, torch.full((q_f, 1), 1250.0, device=device)), dim=-1)
+    paired_k = torch.cat((coords, torch.full((q_f, 1), 2200.0, device=device)), dim=-1)
+    # Interleaved paired ordering [J0, K0, J1, K1, ...] with distinct coordinates for batch item 1.
+    q_b0 = torch.stack((paired_j, paired_k), dim=1).reshape(2 * q_f, 3)
+    q_b1 = q_b0.clone()
+    q_b1[:, :2] = q_b1[:, :2] * 0.5 + 1.0
+    paired_queries = torch.stack((q_b0, q_b1), dim=0)  # [2, 10, 3], 5 unique coords per exposure
+
+    with torch.no_grad():
+        memory = model.encode(frames, commands)
+
+        seen_q_counts: list[int] = []
+        orig_decode = VeranFieldPSFDecoder.decode_field_latents
+
+        def _spy_decode(self, mem, field_xy, **kwargs):
+            seen_q_counts.append(int(field_xy.shape[1]))
+            return orig_decode(self, mem, field_xy, **kwargs)
+
+        monkeypatch.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_decode)
+        psf_paired = model.psf_decoder(memory, paired_queries)
+        monkeypatch.setattr(VeranFieldPSFDecoder, "decode_field_latents", orig_decode)
+
+        # Cross-attention ran strictly for Q_f = 5 unique sky coordinates, NOT 2*Q_f = 10!
+        assert sum(seen_q_counts) == q_f
+
+        # Exact parity with independent single-row [B, 1, 3] evaluations
+        single_rows = [
+            model.psf_decoder(memory, paired_queries[:, q : q + 1, :]) for q in range(2 * q_f)
+        ]
+        psf_single = torch.cat(single_rows, dim=1)
+        torch.testing.assert_close(psf_paired, psf_single, rtol=1e-5, atol=1e-6)
+
+        # Also verify heterogeneous wavelengths across batch items B=2 match single-row calls
+        het_queries = paired_queries.clone()
+        het_queries[1, 0, 2] = 1650.0
+        het_queries[1, 3, 2] = 1950.0
+        psf_het = model.psf_decoder(memory, het_queries)
+        psf_het_single = torch.cat(
+            [model.psf_decoder(memory, het_queries[:, q : q + 1, :]) for q in range(2 * q_f)],
+            dim=1,
+        )
+        torch.testing.assert_close(psf_het, psf_het_single, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+@pytest.mark.parametrize("psf_head", ["veran_otf", "pixel_softmax"])
+def test_query_filter_psf_and_polychromatic_on_axis_consistency(
+    device: torch.device,
+    psf_head: str,
+) -> None:
+    """Both veran_otf and pixel_softmax answer SpectralFilter queries with linearity, permutation symmetry, and consistency."""
+    from ultimate_project.models import ExposureConfig, ExposureMemory, PSFReconstructionTransformer
+
+    torch.manual_seed(61)
+    pupil = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    cfg = ExposureConfig(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=64,
+        psf_head=psf_head,
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).to(device).eval()
+    frames = torch.rand((2, 4, 28, 28), device=device)
+    commands = torch.randn((2, 4, cfg.modes), device=device)
+    field_xy = torch.tensor([[[0.0, 0.0], [5.0, -3.5]]], device=device).expand(2, -1, -1)
+
+    with torch.no_grad():
+        mem = model.encode(frames, commands)
+
+        # 1. Monochromatic SpectralFilter matches drop-in [B, Q, 3] call within atol=1e-6.
+        q_mono = torch.cat((field_xy, torch.full((2, 2, 1), 1250.0, device=device)), dim=-1)
+        psf_dropin = model.psf_decoder(mem, q_mono)
+        psf_filter_mono = model.query_filter_psf(mem, field_xy, SpectralFilter.monochromatic(1250.0))
+        torch.testing.assert_close(psf_filter_mono, psf_dropin, rtol=1e-5, atol=1e-6)
+
+        # 2. Broadband shared [N] and per-star [B, Q, N] spectral linearity at fixed pixel_scale_mas=20.6.
+        wl = torch.tensor([1400.0, 1520.0, 1650.0, 1770.0], dtype=torch.float32)
+        tr_shared = torch.tensor([0.0, 0.4, 1.0, 0.6], dtype=torch.float32)
+        sf_shared = SpectralFilter.from_throughput(wl, tr_shared, pixel_scale_mas=20.6)
+        psf_bb_shared = model.query_filter_psf(mem, field_xy, sf_shared)
+        mono_slices = [
+            model.query_filter_psf(mem, field_xy, SpectralFilter.monochromatic(lam, pixel_scale_mas=20.6))
+            for lam in sf_shared.wavelengths_nm.tolist()
+        ]
+        mono_stack = torch.stack(mono_slices, dim=2)  # [B, Q, M, S, S]
+        w_dev = sf_shared.weights.to(device)
+        expected_shared = (w_dev[None, None, :, None, None] * mono_stack).sum(dim=2)
+        torch.testing.assert_close(psf_bb_shared, expected_shared, rtol=1e-5, atol=1e-6)
+
+        tr_pq = torch.tensor(
+            [
+                [[0.0, 0.9, 0.5, 0.1], [0.0, 0.1, 0.6, 1.0]],
+                [[0.0, 0.3, 1.0, 0.3], [0.0, 0.8, 0.8, 0.2]],
+            ],
+            dtype=torch.float32,
+        )
+        sf_pq = SpectralFilter.from_throughput(wl, tr_pq, pixel_scale_mas=20.6)
+        psf_bb_pq = model.query_filter_psf(mem, field_xy, sf_pq)
+        expected_pq = (sf_pq.weights.to(device)[..., None, None] * mono_stack).sum(dim=2)
+        torch.testing.assert_close(psf_bb_pq, expected_pq, rtol=1e-5, atol=1e-6)
+
+        # 3. Frame-order permutation invariance on polychromatic query_filter_psf.
+        perm = torch.tensor([2, 0, 3, 1], device=device)
+        mem_perm = ExposureMemory(
+            subapertures=mem.subapertures[:, perm],
+            commands=mem.commands[:, perm],
+            patch_ids=mem.patch_ids[:, perm],
+            context=mem.context,
+        )
+        hf = canonical_h_filter(num_wavelengths=3)
+        psf_h_ref = model.query_filter_psf(mem, field_xy, hf)
+        psf_h_perm = model.query_filter_psf(mem_perm, field_xy, hf)
+        torch.testing.assert_close(psf_h_ref, psf_h_perm, rtol=1e-5, atol=1e-6)
+
+    # 4. Polychromatic on_axis_consistency with [B, Q, 2] and [B, Q, 3] queries (detach True/False).
+    model.train()
+    mem_tr = model.encode(frames[:1], commands[:1])
+    hf3 = canonical_h_filter(num_wavelengths=3)
+    outputs = {
+        "psf": model.query_filter_psf(mem_tr, field_xy[:1], hf3),
+        "phase_j_rad": model.decode_phase(mem_tr),
+    }
+    # [B, Q, 2] queries rejected when spectral_filter is None
+    with pytest.raises(ValueError, match="monochromatic queries"):
+        model.on_axis_consistency(outputs, field_xy[:1], spectral_filter=None)
+
+    # [B, Q, 2] and [B, Q, 3] queries produce identical polychromatic consistency loss
+    q3_on = torch.cat((field_xy[:1], torch.full((1, 2, 1), 1250.0, device=device)), dim=-1)
+    loss_det = model.on_axis_consistency(outputs, field_xy[:1], detach_propagated=True, spectral_filter=hf3)
+    loss_det_q3 = model.on_axis_consistency(outputs, q3_on, detach_propagated=True, spectral_filter=hf3)
+    assert torch.isfinite(loss_det) and loss_det.item() >= 0.0
+    torch.testing.assert_close(loss_det, loss_det_q3, atol=1e-7, rtol=0.0)
+    loss_det.backward(retain_graph=True)
+    assert model.phase_decoder.phase_head.weight.grad is None
+
+    model.zero_grad(set_to_none=True)
+    loss_two = model.on_axis_consistency(outputs, field_xy[:1], detach_propagated=False, spectral_filter=hf3)
+    torch.testing.assert_close(loss_two, loss_det, atol=1e-7, rtol=0.0)
+    loss_two.backward()
+    assert model.phase_decoder.phase_head.weight.grad is not None
+    assert model.phase_decoder.phase_head.weight.grad.abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize("device", _available_devices())
+@pytest.mark.parametrize("psf_head", ["veran_otf", "pixel_softmax"])
+def test_both_psf_heads_permutation_dark_subap_and_command_ablation_invariants(
+    device: torch.device,
+    psf_head: str,
+) -> None:
+    """Both veran_otf and pixel_softmax satisfy permutation symmetry, dark-subap invariance, and psf_use_commands=False completeness."""
+    from ultimate_project.models import ExposureConfig, ExposureMemory, PSFReconstructionTransformer
+    from ultimate_project.training.optimizers import partition_exposure_parameters
+    from ultimate_project.training.psfr_losses import supervised_losses
+
+    torch.manual_seed(77)
+    pupil = torch.ones((32, 32), dtype=torch.float32)
+    pupil[:8, :8] = 0.0  # completely dark top-left subaperture
+
+    cfg_asym = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=2,
+        stamp=8,
+        fft_size=64,
+        psf_head=psf_head,
+    )
+    model = PSFReconstructionTransformer(pupil, cfg_asym).to(device).eval()
+
+    frames = torch.rand((2, 4, 28, 28), device=device)
+    commands = torch.randn((2, 4, cfg_asym.modes), device=device)
+    queries = torch.tensor(
+        [[[0.0, 0.0, 1250.0], [7.5, -5.0, 2200.0]]],
+        device=device,
+    ).expand(2, -1, -1)
+
+    # 1. Dark-subaperture bitwise invariance
+    perturbed_frames = frames.clone()
+    perturbed_frames[:, :, :7, :7] += 500.0
+    with torch.no_grad():
+        out_ref = model(frames, commands, queries)
+        out_pert = model(perturbed_frames, commands, queries)
+    torch.testing.assert_close(out_ref["psf"], out_pert["psf"], rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out_ref["phase_j_rad"], out_pert["phase_j_rad"], rtol=0.0, atol=0.0)
+
+    # 2. Frame-order permutation symmetry on [B, Q, 3]
+    with torch.no_grad():
+        mem = model.encode(frames, commands)
+        perm = torch.tensor([3, 1, 0, 2], device=device)
+        mem_perm = ExposureMemory(
+            mem.subapertures[:, perm],
+            mem.commands[:, perm],
+            mem.patch_ids[:, perm],
+            mem.context,
+        )
+        psf_a = model.psf_decoder(mem, queries)
+        psf_b = model.psf_decoder(mem_perm, queries)
+    torch.testing.assert_close(psf_a, psf_b, rtol=1e-5, atol=1e-6)
+
+    # 3. Active DM command conditioning + command_key_ids gradient flow
+    model.train()
+    mem_tr = model.encode(frames, commands)
+    mem_cmd_pert = ExposureMemory(
+        mem_tr.subapertures,
+        mem_tr.commands + 2.5,
+        mem_tr.patch_ids,
+        mem_tr.context,
+    )
+    psf_cmd_a = model.psf_decoder(mem_tr, queries)
+    with torch.no_grad():
+        psf_cmd_b = model.psf_decoder(mem_cmd_pert, queries)
+    assert (psf_cmd_a.detach() - psf_cmd_b).abs().max().item() > 0.0
+    w_loss = torch.linspace(0.5, 1.5, 64, device=device).view(1, 1, 8, 8)
+    (psf_cmd_a * w_loss).sum().backward()
+    assert model.psf_decoder.command_key_ids is not None
+    assert model.psf_decoder.command_key_ids.grad is not None
+    assert model.psf_decoder.command_key_ids.grad.isfinite().all()
+    assert model.psf_decoder.command_key_ids.grad.abs().max().item() > 0.0
+
+    # 4. Asymmetric decoder_dim Muon + AdamW partitioning
+    muon_p, decay_p, no_decay_p = partition_exposure_parameters(model)
+    muon_ids, decay_ids, no_decay_ids = ({id(p) for p in grp} for grp in (muon_p, decay_p, no_decay_p))
+    assert muon_ids.isdisjoint(decay_ids) and muon_ids.isdisjoint(no_decay_ids) and decay_ids.isdisjoint(no_decay_ids)
+    assert (muon_ids | decay_ids | no_decay_ids) == {id(p) for p in model.parameters() if p.requires_grad}
+
+    # 5. psf_use_commands=False omits command_key_ids with zero unused parameters
+    cfg_no_cmd = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=2,
+        stamp=8,
+        fft_size=64,
+        psf_head=psf_head,
+        psf_use_commands=False,
+    )
+    model_nc = PSFReconstructionTransformer(pupil, cfg_no_cmd).to(device).train()
+    assert model_nc.psf_decoder.command_key_ids is None
+    assert "psf_decoder.command_key_ids" not in model_nc.state_dict()
+    with torch.no_grad():
+        mem_nc = model_nc.encode(frames, commands)
+        psf_nc_a = model_nc.psf_decoder(mem_nc, queries)
+        psf_nc_b = model_nc.psf_decoder(
+            ExposureMemory(mem_nc.subapertures, mem_nc.commands + 10.0, mem_nc.patch_ids, mem_nc.context),
+            queries,
+        )
+        torch.testing.assert_close(psf_nc_a, psf_nc_b, rtol=0.0, atol=0.0)
+
+    target_phase = torch.randn((2, 4, 32, 32), device=device) * model_nc.pupil
+    target_stamp = torch.full((2, 2, 8, 8), 0.75 / 64.0, device=device)
+    out_nc = model_nc(frames, commands, queries)
+    sum(supervised_losses(out_nc, target_phase, target_stamp, model_nc.pupil)).backward()
+    for name, p in model_nc.named_parameters():
+        assert p.grad is not None and p.grad.isfinite().all(), f"Unused/nonfinite grad on {name} ({psf_head})"

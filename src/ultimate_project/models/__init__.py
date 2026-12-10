@@ -18,8 +18,10 @@ from ultimate_project.models.densevit import (
 from ultimate_project.models.psfr import (
     ExposureConfig,
     ExposureMemory,
+    FieldPSFDecoder,
     PSFReconstructionTransformer,
     TelemetryAdapter,
+    VeranFieldPSFDecoder,
 )
 from ultimate_project.models.psfr_pretrain import TubeMaskPretrainer
 from ultimate_project.models.unet import DensePhaseUNet
@@ -96,10 +98,12 @@ __all__ = [
     "DensePhaseUNet",
     "ExposureConfig",
     "ExposureMemory",
+    "FieldPSFDecoder",
     "FourierPosEmbed",
     "PSFReconstructionTransformer",
     "TelemetryAdapter",
     "TubeMaskPretrainer",
+    "VeranFieldPSFDecoder",
     "ViT5Block",
     "ViT5decoder",
     "ViT5encoder",
