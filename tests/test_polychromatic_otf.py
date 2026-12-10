@@ -19,7 +19,6 @@ from ultimate_project.optics import (
     analytical_pixel_scale_mas,
     build_compact_hann_psd_templates,
     build_dtft_matrices,
-    build_polar_psd_templates,
     canonical_h_filter,
     canonical_j_filter,
     canonical_ks_filter,
@@ -30,7 +29,6 @@ from ultimate_project.optics import (
     fit_exposure_mean_tilt,
     integrated_on_axis_psf,
     integrated_polychromatic_on_axis_psf,
-    polar_psd_from_logits,
     psd_to_structure_function,
     separable_matrix_dtft,
     uncertainty_pupil_lag_otf,
@@ -469,28 +467,29 @@ def test_radial_airy_dark_ring_scales_linearly_with_wavelength() -> None:
 
 
 @pytest.mark.parametrize("device", _available_devices())
-def test_polar_psd_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: torch.device) -> None:
-    """Polar-PSD templates are DFT-even, yield Bochner PSF >= 0, and enforce MTF == 0 past u = D / lambda."""
+def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: torch.device) -> None:
+    """Compact log-Hann + Cholesky templates are DFT-even, yield Bochner PSF >= 0, and enforce MTF == 0 past u = D / lambda."""
     pupil_side, fft_size, stamp = 64, 128, 32
     pupil = _circular_pupil(pupil_side, device=device, dtype=torch.float32)
 
-    templates, baseline = build_polar_psd_templates(fft_size, num_rings=6, device=device, dtype=torch.float32)
-    assert templates.shape == (30, fft_size, fft_size)
-    assert baseline.shape == (fft_size, fft_size)
-    assert float(baseline[0, 0].item()) == 0.0
-    assert torch.allclose(templates[:, 0, 0], torch.zeros(30, device=device), atol=0.0)
-    assert math.isclose(float(baseline.mean().item()), 1.0, rel_tol=1e-5, abs_tol=1e-5)
+    radial_templates, angular_harmonics = build_compact_hann_psd_templates(
+        fft_size, num_rings=6, device=device, dtype=torch.float32
+    )
+    assert radial_templates.shape == (6, fft_size, fft_size)
+    assert angular_harmonics.shape == (4, fft_size, fft_size)
+    assert torch.allclose(radial_templates[:, 0, 0], torch.zeros(6, device=device), atol=0.0)
+    assert torch.allclose(angular_harmonics[:, 0, 0], torch.zeros(4, device=device), atol=0.0)
 
     # Exact DFT reflection symmetry -> ifft2(Phi).imag == 0
     idx = (-torch.arange(fft_size, device=device)) % fft_size
-    assert torch.allclose(templates, templates[:, idx[:, None], idx[None, :]], atol=1e-7)
-    assert torch.allclose(baseline, baseline[idx[:, None], idx[None, :]], atol=1e-7)
+    assert torch.allclose(radial_templates, radial_templates[:, idx[:, None], idx[None, :]], atol=1e-7)
+    assert torch.allclose(angular_harmonics, angular_harmonics[:, idx[:, None], idx[None, :]], atol=1e-7)
 
     # Step-0 anti-shielding check (logits == 0, softplus_bias == -3.0) -> R_uncert > 0.90 at mid-pupil lags
-    zero_logits = torch.zeros((1, 30), device=device, dtype=torch.float32)
-    psd_zero = polar_psd_from_logits(zero_logits, templates, baseline, softplus_bias=-3.0)
-    assert torch.fft.ifft2(psd_zero).imag.abs().max().item() < 1e-6
-    d_zero = psd_to_structure_function(psd_zero, (pupil_side, pupil_side))
+    zero_logits = torch.zeros((1, 33), device=device, dtype=torch.float32)
+    d_zero = uncertainty_structure_function_from_logits(
+        zero_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+    )
     assert d_zero.shape == (1, 2 * pupil_side - 1, 2 * pupil_side - 1)
     assert (d_zero >= 0.0).all()
     assert float(d_zero[0, pupil_side - 1, pupil_side - 1].item()) == 0.0
@@ -514,11 +513,10 @@ def test_polar_psd_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: torc
     # Bochner PSF >= 0 and MTF == 0 past u = D / lambda_m for arbitrary random logits & phase
     gen = torch.Generator(device="cpu").manual_seed(7)
     phase = (0.4 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device)
-    logits = (3.0 * torch.randn((2, 30), generator=gen, dtype=torch.float32)).to(device)
-    psd = polar_psd_from_logits(logits, templates, baseline, softplus_bias=-3.0)
-    assert (psd >= 0.0).all()
-    assert torch.fft.ifft2(psd).imag.abs().max().item() < 1e-5
-    d_sigma2 = psd_to_structure_function(psd, (pupil_side, pupil_side))
+    logits = (3.0 * torch.randn((2, 33), generator=gen, dtype=torch.float32)).to(device)
+    d_sigma2 = uncertainty_structure_function_from_logits(
+        logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+    )
 
     for lam_nm in (900.0, 1250.0, 1650.0, 2200.0):
         r_coh = coherent_pupil_lag_otf(phase, pupil, lam_nm, ref_nm=1250.0, n_fft=fft_size, frame_chunk=2)
@@ -597,16 +595,18 @@ def test_ieee_fp32_vs_fp64_outer_wing_precision_and_tf32_context() -> None:
 
 
 @pytest.mark.parametrize("device", _available_devices())
-def test_autograd_backward_gradients_phase_and_polar_psd_logits(device: torch.device) -> None:
-    """Both phase_j and Polar-PSD logits receive finite non-zero gradients through OTF + DTFT."""
+def test_autograd_backward_gradients_phase_and_compact_hann_logits(device: torch.device) -> None:
+    """Both phase_j and Cholesky+Compact-Hann logits receive finite non-zero gradients through OTF + DTFT."""
     pupil_side, fft_size, stamp = 32, 64, 16
     pupil = _circular_pupil(pupil_side, device=device, dtype=torch.float32)
-    templates, baseline = build_polar_psd_templates(fft_size, num_rings=6, device=device, dtype=torch.float32)
+    radial_templates, angular_harmonics = build_compact_hann_psd_templates(
+        fft_size, num_rings=6, device=device, dtype=torch.float32
+    )
 
     gen = torch.Generator(device="cpu").manual_seed(2026)
     phase_j = (0.3 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device)
     phase_j.requires_grad_(True)
-    logits = (0.1 * torch.randn((2, 30), generator=gen, dtype=torch.float32)).to(device)
+    logits = (0.1 * torch.randn((2, 33), generator=gen, dtype=torch.float32)).to(device)
     logits.requires_grad_(True)
 
     # Build a distinct target PSF (defocused) so gradients are non-trivial
@@ -626,8 +626,9 @@ def test_autograd_backward_gradients_phase_and_polar_psd_logits(device: torch.de
 
     amp_device = device.type if device.type in ("cpu", "cuda") else "cpu"
     with torch.amp.autocast(amp_device, dtype=torch.bfloat16, enabled=(device.type in ("cpu", "cuda"))):
-        psd = polar_psd_from_logits(logits, templates, baseline, softplus_bias=-3.0)
-        d_sigma2 = psd_to_structure_function(psd, (pupil_side, pupil_side), validate=False)
+        d_sigma2 = uncertainty_structure_function_from_logits(
+            logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
         psf_pred = torch.zeros((2, stamp, stamp), device=device, dtype=torch.float32)
         for m in range(sf.num_wavelengths):
             lam_m = float(sf.wavelengths_nm[m].item())
@@ -1115,8 +1116,10 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
     )
 
     cfg = ExposureConfig()
+    assert cfg.psf_depth == 3
     assert cfg.psf_head == "pixel_softmax"
     assert cfg.coherent_fourier_max_cycles == 32
+    assert cfg.zernike_max_order == 6
     assert cfg.uncert_polar_rings == 6
     assert MODEL_CHOICES == ("vit", "unet")
     assert hasattr(models_pkg, "VeranFieldPSFDecoder")
@@ -1130,6 +1133,10 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
         {"coherent_fourier_max_cycles": -4},
         {"coherent_fourier_max_cycles": True},
         {"coherent_fourier_max_cycles": 4.5},
+        {"zernike_max_order": 0},
+        {"zernike_max_order": -2},
+        {"zernike_max_order": True},
+        {"zernike_max_order": 3.5},
         {"uncert_polar_rings": 0},
         {"uncert_polar_rings": -1},
         {"uncert_polar_rings": True},
@@ -1147,7 +1154,6 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
         heads=2,
         encoder_pairs=1,
         phase_depth=1,
-        psf_depth=1,
         frame_chunk=2,
         stamp=8,
         fft_size=64,
@@ -1155,6 +1161,7 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
     pupil = torch.ones((32, 32), dtype=torch.float32)
     m_default = PSFReconstructionTransformer(pupil, mini_default)
     assert isinstance(m_default.psf_decoder, FieldPSFDecoder)
+    assert len(m_default.psf_decoder.blocks) == 3
     m_veran = PSFReconstructionTransformer(
         pupil,
         ExposureConfig(
@@ -1166,7 +1173,6 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
             heads=2,
             encoder_pairs=1,
             phase_depth=1,
-            psf_depth=1,
             frame_chunk=2,
             stamp=8,
             fft_size=64,
@@ -1174,92 +1180,117 @@ def test_exposure_config_veran_otf_defaults_and_validation() -> None:
         ),
     )
     assert isinstance(m_veran.psf_decoder, VeranFieldPSFDecoder)
+    assert len(m_veran.psf_decoder.blocks) == 3
 
 
 @pytest.mark.parametrize("device", _available_devices())
-def test_psf_cross_attention_centered_dispersion_extreme_contrast_bf16(device: torch.device) -> None:
-    """Two-pass centered float32 dispersion avoids cancellation at [[0.0, -20.0]] contrast under bf16 autocast."""
+def test_psf_cross_attention_fused_sdpa_and_layerscale_depth3(device: torch.device) -> None:
+    """PSFCrossAttention and PSFQueryBlock run 100% fused SDPA with LayerScale(1e-4) and no dispersion path."""
     from ultimate_project.models.psfr import ExposureConfig, PSFCrossAttention, PSFQueryBlock
 
     torch.manual_seed(17)
-    dim, heads = 16, 2
-    head_dim = dim // heads
-    attn = PSFCrossAttention(dim, heads).to(device)
+    dim, kv_dim, heads = 16, 24, 2
+    attn = PSFCrossAttention(dim, heads, kv_dim=kv_dim).to(device)
 
-    # Configure q_norm/k_norm outputs so score_0 - score_1 == +20.0 (exact extreme [[0.0, -20.0]] contrast).
-    with torch.no_grad():
-        attn.q_proj.weight.copy_(torch.eye(dim, device=device))
-        attn.k_proj.weight.copy_(torch.eye(dim, device=device))
-        attn.v_proj.weight.copy_(torch.eye(dim, device=device))
-        # With all-ones inputs (RMS = 1), q_norm(q) @ k_norm(k) / sqrt(d) = sqrt(d) * target_scale^2.
-        # Choosing sqrt(10 / sqrt(d)) gives exact scores [+10, -10] -> contrast [0.0, -20.0].
-        target_scale = math.sqrt(10.0 / math.sqrt(head_dim))
-        attn.q_norm.weight.fill_(target_scale)
-        attn.k_norm.weight.fill_(target_scale)
+    q_in = torch.randn((2, 17, dim), device=device, dtype=torch.float32, requires_grad=True)
+    k_in = torch.randn((2, 10, kv_dim), device=device, dtype=torch.float32, requires_grad=True)
+    v_in = torch.randn((2, 10, kv_dim), device=device, dtype=torch.float32, requires_grad=True)
 
-    q_in = torch.ones((2, 1, dim), device=device, dtype=torch.float32, requires_grad=True)
-
-    k_in = torch.ones((2, 2, dim), device=device, dtype=torch.float32)
-    k_in[:, 1, :] = -1.0   # score_0 = +10, score_1 = -10 -> exact [0.0, -20.0] contrast
-    k_in.requires_grad_(True)
-
-    v_in = torch.randn((2, 2, dim), device=device, dtype=torch.float32) * 3.0
-    v_in.requires_grad_(True)
+    with pytest.raises(TypeError):
+        attn(q_in, k_in, v_in, return_dispersion=True)  # type: ignore[call-arg]
 
     amp_device = device.type if device.type in ("cpu", "cuda") else "cpu"
     with torch.amp.autocast(amp_device, dtype=torch.bfloat16, enabled=(device.type in ("cpu", "cuda"))):
-        mean_out, disp = attn(q_in, k_in, v_in, return_dispersion=True)
-
-    assert disp.dtype == torch.float32
-    assert disp.shape == (2, 1, dim)
-    assert torch.isfinite(disp).all()
-    assert (disp >= 0.0).all()
-    assert disp.max().item() > 0.0
-
-    # Compare against exact float64 centered two-pass variance (both bf16-autocast & pure fp32).
-    with torch.no_grad():
-        _, disp_fp32 = attn(q_in, k_in, v_in, return_dispersion=True)
-        q64 = attn.q_norm(attn._reshape_heads(attn.q_proj(q_in))).double()
-        k64 = attn.k_norm(attn._reshape_heads(attn.k_proj(k_in))).double()
-        v64 = attn._reshape_heads(attn.v_proj(v_in)).double()
-        sc64 = torch.matmul(q64, k64.transpose(-2, -1)) / math.sqrt(head_dim)
-        # Confirm extreme ~20 logit gap!
-        gap = (sc64[..., 0] - sc64[..., 1]).mean().item()
-        assert gap >= 19.5
-        a64 = torch.softmax(sc64, dim=-1)
-        m64 = torch.matmul(a64, v64)
-        var64 = (a64.unsqueeze(-1) * (v64.unsqueeze(2) - m64.unsqueeze(3)).square()).sum(dim=-2)
-        var64_flat = var64.transpose(1, 2).reshape(2, 1, dim)
-        assert torch.allclose(disp_fp32.double(), var64_flat, rtol=1e-4, atol=1e-12)
-        # Under bf16 projection quantization, exp(-20*(1 +/- 0.004)) shifts by <= 10% while staying strictly >= 0.
-        assert torch.allclose(disp.double(), var64_flat, rtol=0.15, atol=1e-10)
-
-    # Backward gradients are finite and non-zero even at extreme contrast.
-    loss = mean_out.float().square().sum() + disp.sum()
-    loss.backward()
+        out = attn(q_in, k_in, v_in)
+    assert out.shape == (2, 17, dim) and torch.isfinite(out).all()
+    out.float().square().sum().backward()
     for t in (q_in, k_in, v_in, attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight):
         assert t.grad is not None and torch.isfinite(t.grad).all()
         assert t.grad.abs().max().item() > 0.0
 
-    # PSFQueryBlock return_dispersion=False vs True mean parity
     cfg = ExposureConfig(
-        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
-        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=64,
+        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=kv_dim, decoder_dim=dim, heads=heads,
+        encoder_pairs=1, phase_depth=1, frame_chunk=2, stamp=8, fft_size=64,
     )
-    blk = PSFQueryBlock(cfg).to(device).eval()
-    q_b = torch.randn((3, 4, 16), device=device)
-    mem_b = torch.randn((3, 10, 16), device=device)
-    pos_b = torch.randn((3, 10, 16), device=device)
-    with torch.no_grad():
-        out_plain = blk(q_b, mem_b, pos_b, return_dispersion=False)
-        out_disp, v_disp = blk(q_b, mem_b, pos_b, return_dispersion=True)
-    torch.testing.assert_close(out_plain, out_disp, rtol=1e-5, atol=1e-6)
-    assert v_disp.shape == (3, 4, 16) and (v_disp >= 0.0).all()
+    assert cfg.psf_depth == 3
+    blk = PSFQueryBlock(cfg).to(device)
+    assert torch.allclose(blk.ls1.gamma.detach(), torch.full((dim,), 1e-4, device=device))
+    assert torch.allclose(blk.ls2.gamma.detach(), torch.full((dim,), 1e-4, device=device))
+    with pytest.raises(TypeError):
+        blk(q_in.detach(), k_in.detach(), torch.zeros_like(k_in), return_dispersion=True)  # type: ignore[call-arg]
+    out_blk = blk(q_in.detach(), k_in.detach(), torch.randn_like(k_in))
+    assert out_blk.shape == (2, 17, dim) and torch.isfinite(out_blk).all()
+
+
+def test_veran_decoder_subaru_256_qr_zernike_and_padded_fourier_basis() -> None:
+    """256x256 Subaru-like annular+spider pupil builds 27 QR-orthonormal Zernikes (<1e-6 polynomial error) & 1.25D padded Fourier branch."""
+    from ultimate_project.models import ExposureConfig, VeranFieldPSFDecoder
+
+    side = 256
+    coords = (torch.arange(side, dtype=torch.float64) + 0.5 - 0.5 * side) / (0.5 * side)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    rr = torch.hypot(yy, xx)
+    # Subaru AO188+IRCS-like geometry: D = 7.92223 m, D_sec = 2.59767 m, 4 spiders at +/-51.75 deg
+    r_inner = 2.59767 / SUBARU_DIAMETER_M
+    pupil = (rr <= 1.0) & (rr >= r_inner)
+    ang = math.radians(51.75)
+    half_spider = (0.224 / SUBARU_DIAMETER_M)
+    for sign in (-1.0, 1.0):
+        # Asymmetric spider offset 1.278 m along x
+        d_line = (yy * math.cos(sign * ang) - (xx - 2.0 * 1.278 / SUBARU_DIAMETER_M * sign * 0.25) * math.sin(sign * ang)).abs()
+        pupil = pupil & (d_line >= half_spider)
+    pupil_f32 = pupil.to(torch.float32)
+
+    cfg = ExposureConfig(dim=24, decoder_dim=16, heads=2, encoder_pairs=1, phase_depth=1, psf_head="veran_otf")
+    dec = VeranFieldPSFDecoder(cfg, pupil_f32)
+
+    assert dec.query_grid == 8
+    assert dec.num_spatial_tokens == 64
+    assert dec.tokens_per_field == 65
+    assert (dec.h_pad, dec.w_pad) == (320, 320)
+    assert (dec.patch_h, dec.patch_w) == (10, 10)
+    assert (dec.coarse_h, dec.coarse_w) == (80, 80)
+    assert dec.zernike_max_order == 6
+    assert dec.num_zernike_modes == 27
+    assert dec._zernike_basis.shape == (27, 256, 256)
+
+    mask = pupil_f32 > 0
+    n_illum = int(mask.sum().item())
+    q_mat = dec._zernike_basis[:, mask].double()  # [27, N_illum]
+
+    # 1. Zero spatial mean over pupil > 0 (atol=1e-6)
+    assert q_mat.mean(dim=1).abs().max().item() < 1e-6
+    # 2. Exact unit orthonormal Gram matrix (Q^T Q) / N_illum == I_27 (atol=1e-5)
+    gram = (q_mat @ q_mat.transpose(0, 1)) / float(n_illum)
+    assert torch.allclose(gram, torch.eye(27, dtype=torch.float64), atol=1e-5)
+
+    # 3. Exact polynomial span (< 1e-6 relative projection error on tilt, defocus, and coma without rim Gibbs ringing)
+    poly_targets = {
+        "tilt": 1.3 * xx - 0.7 * yy,
+        "defocus": 2.0 * (xx.square() + yy.square()) - 1.0,
+        "coma": (3.0 * (xx.square() + yy.square()) - 2.0) * xx,
+    }
+    for name, field_2d in poly_targets.items():
+        v = field_2d[mask]
+        v = v - v.mean()
+        coeffs = (q_mat @ v) / float(n_illum)
+        recon = coeffs @ q_mat
+        rel_err = float((v - recon).norm().item() / v.norm().item())
+        assert rel_err < 1e-6, f"QR-Zernike projection error too high on {name}: {rel_err}"
+
+    # 4. Padded 1.25D closed-loop Fourier branch + Zernike crops cleanly to zero-piston illuminated [256, 256] phase
+    torch.manual_seed(9)
+    spatial_in = torch.randn((1, 2, 1, 64, 16), dtype=torch.float32)
+    phase_out = dec.predict_coherent_phase(spatial_in)
+    assert phase_out.shape == (1, 2, 1, 256, 256)
+    assert phase_out.dtype == torch.float32 and torch.isfinite(phase_out).all()
+    assert phase_out[:, :, :, ~mask].abs().max().item() == 0.0
+    assert phase_out[:, :, :, mask].mean(dim=-1).abs().max().item() < 1e-6
 
 
 @pytest.mark.parametrize("device", _available_devices())
 def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(device: torch.device) -> None:
-    """VeranFieldPSFDecoder is CNN-free, Bochner-positive, diffraction-bandlimited, unshielded at step 0, and cleanly Muon/AdamW partitioned."""
+    """VeranFieldPSFDecoder (psf_depth=3) is CNN-free, Bochner-positive, diffraction-bandlimited, unshielded at step 0, and cleanly Muon/AdamW partitioned."""
     from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer, VeranFieldPSFDecoder
     from ultimate_project.training.optimizers import partition_exposure_parameters
     from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
@@ -1277,7 +1308,7 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
         heads=2,
         encoder_pairs=1,
         phase_depth=1,
-        psf_depth=2,
+        psf_depth=3,
         frame_chunk=2,
         stamp=stamp,
         fft_size=fft_size,
@@ -1286,6 +1317,7 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
     model = PSFReconstructionTransformer(pupil, cfg).to(device).train()
     dec = model.psf_decoder
     assert isinstance(dec, VeranFieldPSFDecoder)
+    assert len(dec.blocks) == 3
 
     # 1. Zero Conv2d / ConvTranspose2d modules anywhere inside psf_decoder.
     conv_mods = [m for m in dec.modules() if isinstance(m, (torch.nn.Conv2d, torch.nn.ConvTranspose2d))]
@@ -1302,11 +1334,19 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
     for blk in dec.blocks:
         assert id(blk.cross.k_proj.weight) in muon_ids
         assert id(blk.cross.v_proj.weight) in muon_ids
-    assert id(dec.fourier_head.weight) in decay_ids
-    assert id(dec.uncert_head.weight) in decay_ids
-    assert id(dec.fourier_head.bias) in no_decay_ids
-    assert id(dec.uncert_head.bias) in no_decay_ids
-    assert id(dec.uncert_norm.weight) in no_decay_ids
+    for p in (dec.zernike_head.weight, dec.patch_head.weight, dec.uncert_head.weight, dec.pupil_query_pos.proj.weight):
+        assert id(p) in decay_ids
+    for p in (
+        dec.zernike_head.bias,
+        dec.patch_head.bias,
+        dec.uncert_head.bias,
+        dec.uncert_mean_norm.weight,
+        dec.uncert_std_norm.weight,
+        dec.spatial_query_token,
+        dec.summary_query_token,
+        dec.pupil_query_pos.pos_gain,
+    ):
+        assert id(p) in no_decay_ids
 
     # 3. Step-0 anti-shielding (R_uncert > 0.90 at mid-pupil lags) and even-defocus gradient flow under bf16 autocast.
     frames = torch.rand((2, 4, 28, 28), device=device)
@@ -1333,8 +1373,10 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
     amp_device = device.type if device.type in ("cpu", "cuda") else "cpu"
     with torch.amp.autocast(amp_device, dtype=torch.bfloat16, enabled=(device.type in ("cpu", "cuda"))):
         mem = model.encode(frames, commands)
-        m_t, v_t = dec.decode_field_latents(mem, field_xy)
-        d_sigma2 = dec.predict_uncertainty_structure_function(m_t, v_t)
+        spatial_t, summary_t = dec.decode_field_latents(mem, field_xy)
+        assert spatial_t.shape == (2, 4, 2, dec.num_spatial_tokens, cfg.effective_decoder_dim)
+        assert summary_t.shape == (2, 4, 2, cfg.effective_decoder_dim)
+        d_sigma2 = dec.predict_uncertainty_structure_function(summary_t, field_xy)
         r_uncert_step0 = uncertainty_pupil_lag_otf(d_sigma2, 1250.0, ref_nm=cfg.ref_nm)
         mid_lag = pupil_side // 2
         assert r_uncert_step0[:, :, pupil_side - 1, pupil_side - 1 + mid_lag].min().item() > 0.90
@@ -1344,18 +1386,26 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
         loss = shape_l + flux_l
 
     loss.backward()
-    assert dec.fourier_head.weight.grad is not None and dec.fourier_head.weight.grad.isfinite().all()
-    assert dec.fourier_head.weight.grad.abs().max().item() > 0.0
-    assert dec.uncert_head.weight.grad is not None and dec.uncert_head.weight.grad.isfinite().all()
-    assert dec.uncert_head.weight.grad.abs().max().item() > 0.0
+    for head_name, head in (("zernike_head", dec.zernike_head), ("patch_head", dec.patch_head), ("uncert_head", dec.uncert_head)):
+        assert head.weight.grad is not None and head.weight.grad.isfinite().all(), f"Bad grad on {head_name}"
+        assert head.weight.grad.abs().max().item() > 0.0, f"Zero grad on {head_name}"
+    for b_idx, blk in enumerate(dec.blocks):
+        assert blk.cross.q_proj.weight.grad is not None and blk.cross.q_proj.weight.grad.abs().max().item() > 0.0, (
+            f"Zero grad on block {b_idx}"
+        )
     for name, p in dec.named_parameters():
         assert p.grad is not None and p.grad.isfinite().all(), f"Missing/nonfinite grad on psf_decoder.{name}"
 
-    # 4. Bochner non-negativity, flux in (0, 1 + 1e-5], and MTF == 0 past u = D / lambda_m across 900..2500 nm.
+    # 4. Bochner non-negativity, flux in (0, 1 + 1e-5] (with pixel_integration False & True), and MTF == 0 past u = D / lambda_m.
     model.eval()
     with torch.no_grad():
         mem_eval = model.encode(frames[:1], commands[:1])
-        for sf in (canonical_j_filter(5), canonical_h_filter(5), canonical_ks_filter(5)):
+        for sf in (
+            canonical_j_filter(5),
+            canonical_h_filter(5),
+            canonical_ks_filter(5),
+            canonical_h_filter(5, pixel_scale_mas=52.77, pixel_integration=True),
+        ):
             psf_bb = model.query_filter_psf(mem_eval, field_xy[:1], sf)
             assert torch.isfinite(psf_bb).all()
             assert (psf_bb >= 0.0).all()
@@ -1389,6 +1439,18 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
                 )
                 assert res["mtf_beyond_cutoff_pred"] < 1e-6
                 assert np.allclose(res["mtf_pred_radial"][~res["geometry"].mtf_passband_mask], 0.0, atol=1e-6)
+
+        # Miniature 8x8 and rectangular 16x24 pupils work cleanly without shape/rank errors
+        for p_shape in ((8, 8), (16, 24)):
+            p_small = torch.ones(p_shape, dtype=torch.float32)
+            cfg_s = ExposureConfig(
+                frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=16, heads=2,
+                encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=48,
+                psf_head="veran_otf",
+            )
+            dec_s = VeranFieldPSFDecoder(cfg_s, p_small)
+            ph_s = dec_s.predict_coherent_phase(torch.randn((1, 2, 1, dec_s.num_spatial_tokens, 16)))
+            assert ph_s.shape == (1, 2, 1, *p_shape) and torch.isfinite(ph_s).all()
 
 
 @pytest.mark.parametrize("device", _available_devices())

@@ -1508,7 +1508,7 @@ def test_attention_schedule_traces_depths_1_3_12_interleaved_and_omega() -> None
         default_cfg.heads,
         default_cfg.phase_depth,
         default_cfg.psf_depth,
-    ) == (12, 144, 6, 3, 1)
+    ) == (12, 144, 6, 3, 3)
     assert {"spatial_depth", "temporal_depth", "pool_grid", "step_ns"}.isdisjoint(
         f.name for f in fields(default_cfg)
     )
@@ -11851,7 +11851,7 @@ def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_
     )
     legacy_ckpt = tmp_path / "sup_legacy.pt"
     legacy_state = torch.load(pix_ckpt, map_location="cpu", weights_only=True)
-    for k in ("psf_head", "coherent_fourier_max_cycles", "uncert_polar_rings"):
+    for k in ("psf_head", "coherent_fourier_max_cycles", "zernike_max_order", "uncert_polar_rings"):
         legacy_state["settings"]["config"].pop(k, None)
     torch.save(legacy_state, legacy_ckpt)
 

@@ -1248,6 +1248,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ckpt_cfg_dict.setdefault("num_registers", 4)
             ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax")
             ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+            ckpt_cfg_dict.setdefault("zernike_max_order", 6)
             ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
             cfg = ExposureConfig(**ckpt_cfg_dict)
             if frame_chunk_override is not None:

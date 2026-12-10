@@ -21,14 +21,16 @@ from ultimate_project.models.densevit import (
 )
 from ultimate_project.optics.polychromatic import (
     SpectralFilter,
+    _ieee_fp32_matmul_context,
     _optical_autocast_disabled,
+    build_compact_hann_psd_templates,
     build_dtft_matrices,
-    build_polar_psd_templates,
+    coherent_pupil_lag_otf,
+    de_tilted_chebyshev_coherent_otf,
     integrated_polychromatic_on_axis_psf,
-    polar_psd_from_logits,
-    psd_to_structure_function,
     separable_matrix_dtft,
     uncertainty_pupil_lag_otf,
+    uncertainty_structure_function_from_logits,
 )
 from ultimate_project.optics.propagation import (
     calibrated_amplitude,
@@ -53,12 +55,13 @@ class ExposureConfig:
     field_radius_arcsec: float = 10.5
 
     encoder_attention: str = "interleaved"
-    psf_depth: int = 1
+    psf_depth: int = 3
     decoder_dim: int | None = None
     psf_use_commands: bool = True
     num_registers: int = 4
     psf_head: str = "pixel_softmax"
     coherent_fourier_max_cycles: int = 32
+    zernike_max_order: int = 6
     uncert_polar_rings: int = 6
 
     @property
@@ -90,6 +93,7 @@ class ExposureConfig:
             "fft_size",
             "num_registers",
             "coherent_fourier_max_cycles",
+            "zernike_max_order",
             "uncert_polar_rings",
         ):
             val = getattr(self, name)
@@ -693,63 +697,13 @@ class PSFCrossAttention(nn.Module):
         query: torch.Tensor,
         key_input: torch.Tensor,
         value_input: torch.Tensor,
-        *,
-        return_dispersion: bool = False,
-        dispersion_chunk: int = 32,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         b, nq, c = query.shape
         q = self.q_norm(self._reshape_heads(self.q_proj(query)))
         k = self.k_norm(self._reshape_heads(self.k_proj(key_input)))
         v = self._reshape_heads(self.v_proj(value_input))
-        if not return_dispersion:
-            out = F.scaled_dot_product_attention(q, k, v)
-            return self.proj(out.transpose(1, 2).reshape(b, nq, c))
-
-        nk = key_input.shape[1]
-        scale = 1.0 / math.sqrt(self.head_dim)
-        # Bound peak 5D difference tensor [bc, H, qc, K, d_h] below ~64 MB (16M float32 elements).
-        max_elems = 16 * 1024 * 1024
-        per_q_elems = max(1, self.num_heads * nk * self.head_dim)
-        q_step = max(1, min(nq, max_elems // per_q_elems))
-        b_step = max(1, min(int(dispersion_chunk), max_elems // (per_q_elems * q_step)))
-
-        mean_chunks: list[torch.Tensor] = []
-        var_chunks: list[torch.Tensor] = []
-        with _optical_autocast_disabled(query.device):
-            for b_start in range(0, b, b_step):
-                b_stop = min(b_start + b_step, b)
-                k_c = k[b_start:b_stop].float()
-                v_c = v[b_start:b_stop].float()
-                k_ct = k_c.transpose(-2, -1)
-                if q_step >= nq:
-                    q_c = q[b_start:b_stop].float()
-                    scores = torch.matmul(q_c, k_ct) * scale
-                    attn = torch.softmax(scores, dim=-1)
-                    mean_h = torch.matmul(attn, v_c)
-                    diff = v_c.unsqueeze(2) - mean_h.unsqueeze(3)
-                    var_h = (attn.unsqueeze(-1) * diff.square()).sum(dim=-2).clamp_min(0.0)
-                    mean_chunks.append(mean_h)
-                    var_chunks.append(var_h)
-                else:
-                    q_means: list[torch.Tensor] = []
-                    q_vars: list[torch.Tensor] = []
-                    for q_start in range(0, nq, q_step):
-                        q_stop = min(q_start + q_step, nq)
-                        q_c = q[b_start:b_stop, :, q_start:q_stop].float()
-                        scores = torch.matmul(q_c, k_ct) * scale
-                        attn = torch.softmax(scores, dim=-1)
-                        mean_h = torch.matmul(attn, v_c)
-                        diff = v_c.unsqueeze(2) - mean_h.unsqueeze(3)
-                        var_h = (attn.unsqueeze(-1) * diff.square()).sum(dim=-2).clamp_min(0.0)
-                        q_means.append(mean_h)
-                        q_vars.append(var_h)
-                    mean_chunks.append(torch.cat(q_means, dim=2))
-                    var_chunks.append(torch.cat(q_vars, dim=2))
-
-            mean_full = torch.cat(mean_chunks, dim=0).transpose(1, 2).reshape(b, nq, c)
-            var_full = torch.cat(var_chunks, dim=0).transpose(1, 2).reshape(b, nq, c)
-
-        return self.proj(mean_full.to(query.dtype)), var_full
+        out = F.scaled_dot_product_attention(q, k, v)
+        return self.proj(out.transpose(1, 2).reshape(b, nq, c))
 
 
 class PSFQueryBlock(nn.Module):
@@ -775,18 +729,11 @@ class PSFQueryBlock(nn.Module):
         q: torch.Tensor,
         memory_tokens: torch.Tensor,
         key_pos: torch.Tensor,
-        *,
-        return_dispersion: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         v_in = self.norm_kv(memory_tokens)
         k_in = v_in + key_pos.to(v_in.dtype)
-        if not return_dispersion:
-            q = q + self.ls1(self.cross(self.norm_q(q), k_in, v_in))
-            return q + self.ls2(self.mlp(self.norm2(q)))
-        attn_out, disp = self.cross(self.norm_q(q), k_in, v_in, return_dispersion=True)
-        q = q + self.ls1(attn_out)
-        q = q + self.ls2(self.mlp(self.norm2(q)))
-        return q, disp
+        q = q + self.ls1(self.cross(self.norm_q(q), k_in, v_in))
+        return q + self.ls2(self.mlp(self.norm2(q)))
 
 
 class FieldPSFDecoder(nn.Module):
@@ -914,8 +861,68 @@ class FieldPSFDecoder(nn.Module):
         return out
 
 
+def _build_qr_zernike_basis(
+    pupil: torch.Tensor,
+    max_order: int,
+) -> torch.Tensor:
+    """Build piston-free QR-orthonormal Zernike basis ``[N_zern, H_p, W_p]`` over ``pupil > 0`` in CPU float64."""
+    h_p, w_p = int(pupil.shape[0]), int(pupil.shape[1])
+    mask = pupil.detach().to(device="cpu") > 0.0
+    n_illum = int(mask.sum().item())
+    if n_illum <= 1:
+        return torch.zeros((1, h_p, w_p), dtype=torch.float32)
+
+    y_1d = (torch.arange(h_p, dtype=torch.float64) + 0.5 - 0.5 * float(h_p)) / (0.5 * float(h_p))
+    x_1d = (torch.arange(w_p, dtype=torch.float64) + 0.5 - 0.5 * float(w_p)) / (0.5 * float(w_p))
+    yy, xx = torch.meshgrid(y_1d, x_1d, indexing="ij")
+    y_m = yy[mask]
+    x_m = xx[mask]
+    rho = torch.hypot(y_m, x_m)
+    theta = torch.atan2(y_m, x_m)
+
+    max_modes = max(1, n_illum - 2) if n_illum > 2 else 1
+    z_cols: list[torch.Tensor] = []
+    for n in range(1, max_order + 1):
+        for m in range(-n, n + 1, 2):
+            if len(z_cols) >= max_modes:
+                break
+            abs_m = abs(m)
+            rad = torch.zeros_like(rho)
+            for k in range((n - abs_m) // 2 + 1):
+                coeff = (
+                    ((-1) ** k)
+                    * math.factorial(n - k)
+                    / (
+                        math.factorial(k)
+                        * math.factorial((n + abs_m) // 2 - k)
+                        * math.factorial((n - abs_m) // 2 - k)
+                    )
+                )
+                power = n - 2 * k
+                rad = rad + float(coeff) * (rho.pow(power) if power > 0 else torch.ones_like(rho))
+            if m > 0:
+                col = rad * torch.cos(float(abs_m) * theta)
+            elif m < 0:
+                col = rad * torch.sin(float(abs_m) * theta)
+            else:
+                col = rad
+            z_cols.append(col)
+        if len(z_cols) >= max_modes:
+            break
+
+    n_zern = len(z_cols)
+    piston = torch.ones((n_illum, 1), dtype=torch.float64)
+    design = torch.cat((piston, torch.stack(z_cols, dim=1)), dim=1)  # [N_illum, 1 + N_zern]
+    q_mat, _ = torch.linalg.qr(design, mode="reduced")
+    q_modes = q_mat[:, 1:] * math.sqrt(float(n_illum))  # [N_illum, N_zern]
+
+    basis = torch.zeros((n_zern, h_p, w_p), dtype=torch.float64)
+    basis[:, mask] = q_modes.transpose(0, 1)
+    return basis.to(dtype=torch.float32)
+
+
 class VeranFieldPSFDecoder(nn.Module):
-    """100% CNN-free short-exposure Bayesian OTF + IEEE FP32 Separable Matrix DTFT PSF decoder."""
+    """100% CNN-free multi-token pupil-grid Bayesian OTF + IEEE FP32 Separable Matrix DTFT PSF decoder."""
 
     def __init__(
         self,
@@ -945,8 +952,37 @@ class VeranFieldPSFDecoder(nn.Module):
         self.register_buffer("_pupil_mask_count", pupil_mask.sum().clamp_min(1.0), persistent=False)
         self.register_buffer("_pupil_energy", cal_pupil.square().sum(), persistent=False)
 
+        # Adaptive multi-token pupil-grid geometry (8x8 = 64 tokens + 1 summary on 256x256 Subaru).
+        g_q = min(8, max(2, min(h_p, w_p) // 8))
+        pad_y = max(2, h_p // 8)
+        pad_x = max(2, w_p // 8)
+        h_pad = h_p + 2 * pad_y
+        w_pad = w_p + 2 * pad_x
+        k_max = min(cfg.coherent_fourier_max_cycles, max(1, min(h_p, w_p) // 2 - 1))
+        k_box_y = int(math.ceil(float(k_max) * float(h_pad) / float(h_p)))
+        k_box_x = int(math.ceil(float(k_max) * float(w_pad) / float(w_p)))
+        p_h = min(int(math.ceil(float(h_pad) / float(g_q))), max(2, int(math.ceil(2.0 * float(k_box_y) / float(g_q)))))
+        p_w = min(int(math.ceil(float(w_pad) / float(g_q))), max(2, int(math.ceil(2.0 * float(k_box_x) / float(g_q)))))
+
+        self.query_grid = int(g_q)
+        self.num_spatial_tokens = int(g_q * g_q)
+        self.tokens_per_field = int(g_q * g_q + 1)
+        self.pad_y = int(pad_y)
+        self.pad_x = int(pad_x)
+        self.h_pad = int(h_pad)
+        self.w_pad = int(w_pad)
+        self.patch_h = int(p_h)
+        self.patch_w = int(p_w)
+        self.coarse_h = int(g_q * p_h)
+        self.coarse_w = int(g_q * p_w)
+        self.coherent_max_cycles = int(k_max)
+
         dec_dim = cfg.effective_decoder_dim
-        self.embed = nn.Sequential(nn.Linear(2, dec_dim), nn.GELU(), nn.Linear(dec_dim, dec_dim))
+        self.field_embed = nn.Sequential(nn.Linear(2, dec_dim), nn.GELU(), nn.Linear(dec_dim, dec_dim))
+        self.pupil_query_pos = FourierPosEmbed((g_q, g_q), dec_dim)
+        self.spatial_query_token = nn.Parameter(torch.empty(1, 1, 1, dec_dim))
+        self.summary_query_token = nn.Parameter(torch.empty(1, 1, 1, dec_dim))
+
         self.spot_pos_embed = FourierPosEmbed((cfg.patch_grid, cfg.patch_grid), cfg.dim)
         self.spot_type = nn.Parameter(torch.empty(1, 1, 1, cfg.dim))
         self.command_key_ids = (
@@ -958,44 +994,66 @@ class VeranFieldPSFDecoder(nn.Module):
         self.blocks = nn.ModuleList(PSFQueryBlock(cfg) for _ in range(cfg.psf_depth))
         self.norm = nn.RMSNorm(dec_dim)
 
-        # Coherent Fourier speckle branch: unique non-DC complex modes in 0 < |kappa| <= K_max.
-        k_max = min(cfg.coherent_fourier_max_cycles, max(1, min(h_p, w_p) // 2 - 1))
-        self.coherent_max_cycles = int(k_max)
-        ky = torch.fft.fftfreq(h_p, dtype=torch.float64) * float(h_p)
-        kx = torch.fft.rfftfreq(w_p, dtype=torch.float64) * float(w_p)
-        ky_g, kx_g = torch.meshgrid(ky, kx, indexing="ij")
-        kr = torch.hypot(ky_g, kx_g)
-        mode_mask = (((kx_g > 0.0) | ((kx_g == 0.0) & (ky_g > 0.0))) & (kr <= float(k_max)))
-        rows, cols = mode_mask.nonzero(as_tuple=True)
-        if rows.numel() == 0:
-            raise ValueError(f"Pupil shape {self.pupil_shape} has no non-DC Fourier modes inside K_max={k_max}")
-        zero_x_idx = (cols == 0).nonzero(as_tuple=False).flatten()
-        conj_rows = (-rows[zero_x_idx]) % h_p
+        # 1. Gibbs-free low-order QR-orthonormal Zernike coherent branch (27 modes at n_max=6 on Subaru).
+        n_max = min(cfg.zernike_max_order, max(1, min(h_p, w_p) // 8))
+        self.zernike_max_order = int(n_max)
+        zernike_basis = _build_qr_zernike_basis(cal_pupil, n_max)
+        self.num_zernike_modes = int(zernike_basis.shape[0])
+        self.register_buffer("_zernike_basis", zernike_basis, persistent=False)
+        self.zernike_head = nn.Linear(dec_dim, self.num_zernike_modes)
 
-        raw_w = kr[rows, cols].pow(-11.0 / 6.0)
-        rms_norm = math.sqrt((4.0 / float(h_p * w_p)) * float(raw_w.square().sum().item()))
-        mode_scale = (raw_w / rms_norm).to(torch.float32)
+        # 2. 1.25 D padded closed-loop-preconditioned local-patch Fourier speckle branch.
+        self.patch_head = nn.Linear(dec_dim, p_h * p_w)
+        ky_int = torch.fft.fftfreq(self.coarse_h, dtype=torch.float64) * float(self.coarse_h)
+        kx_int = torch.fft.rfftfreq(self.coarse_w, dtype=torch.float64) * float(self.coarse_w)
+        ky_g, kx_g = torch.meshgrid(ky_int, kx_int, indexing="ij")
+        ky_phys = ky_g * (float(h_p) / float(h_pad))
+        kx_phys = kx_g * (float(w_p) / float(w_pad))
+        kr_phys = torch.hypot(ky_phys, kx_phys)
 
-        self.num_fourier_modes = int(rows.numel())
-        self.register_buffer("_fourier_rows", rows.to(torch.long), persistent=False)
-        self.register_buffer("_fourier_cols", cols.to(torch.long), persistent=False)
+        active = (
+            ((kx_g > 0.0) | ((kx_g == 0.0) & (ky_g > 0.0)))
+            & (kr_phys <= float(k_max))
+            & (ky_g.abs() < 0.5 * float(h_pad))
+            & (kx_g < 0.5 * float(w_pad))
+        )
+        src_rows, src_cols = active.nonzero(as_tuple=True)
+        if src_rows.numel() == 0:
+            raise ValueError(f"Pupil shape {self.pupil_shape} has no active Fourier modes inside K_max={k_max}")
+
+        ky_sel = torch.round(ky_int[src_rows]).to(torch.long)
+        kx_sel = torch.round(kx_int[src_cols]).to(torch.long)
+        dst_rows = ky_sel % h_pad
+        dst_cols = kx_sel
+        zero_x_idx = (dst_cols == 0).nonzero(as_tuple=False).flatten()
+        dst_conj_rows = (-dst_rows[zero_x_idx]) % h_pad
+
+        raw_env = (1.0 + (kr_phys[src_rows, src_cols] / 12.0).square()).pow(-11.0 / 12.0)
+        rms_norm = math.sqrt((2.0 / float(h_pad * w_pad)) * float(raw_env.square().sum().item()))
+        mode_scale = (raw_env / rms_norm).to(torch.float32)
+
+        self.num_fourier_modes = int(src_rows.numel())
+        self.register_buffer("_fourier_src_rows", src_rows.to(torch.long), persistent=False)
+        self.register_buffer("_fourier_src_cols", src_cols.to(torch.long), persistent=False)
+        self.register_buffer("_fourier_dst_rows", dst_rows.to(torch.long), persistent=False)
+        self.register_buffer("_fourier_dst_cols", dst_cols.to(torch.long), persistent=False)
         self.register_buffer("_fourier_zero_x_idx", zero_x_idx.to(torch.long), persistent=False)
-        self.register_buffer("_fourier_conj_rows", conj_rows.to(torch.long), persistent=False)
+        self.register_buffer("_fourier_dst_conj_rows", dst_conj_rows.to(torch.long), persistent=False)
         self.register_buffer("_fourier_scale", mode_scale, persistent=False)
-        self.fourier_head = nn.Linear(dec_dim, 2 * self.num_fourier_modes)
 
-        # Overlapping Polar-Fourier uncertainty PSD branch.
-        polar_templates, polar_baseline = build_polar_psd_templates(
+        # 3. Dual-RMSNorm + 3-param Cholesky tip-tilt jitter + 6 variance-normalized compact log-Hann rings.
+        hann_radial, hann_harmonics = build_compact_hann_psd_templates(
             self.n_fft_otf,
             num_rings=cfg.uncert_polar_rings,
             dtype=torch.float32,
         )
-        self.register_buffer("polar_templates", polar_templates, persistent=False)
-        self.register_buffer("polar_baseline", polar_baseline, persistent=False)
-        self.uncert_norm = nn.RMSNorm(3 * dec_dim)
-        self.uncert_head = nn.Linear(3 * dec_dim, 5 * cfg.uncert_polar_rings)
+        self.register_buffer("hann_radial_templates", hann_radial, persistent=False)
+        self.register_buffer("hann_angular_harmonics", hann_harmonics, persistent=False)
+        self.uncert_mean_norm = nn.RMSNorm(dec_dim)
+        self.uncert_std_norm = nn.RMSNorm(dec_dim)
+        self.uncert_head = nn.Linear(2 * dec_dim + 5, 3 + 5 * cfg.uncert_polar_rings)
 
-        # Cached native gamma == 1.0 Separable Matrix DTFT tables.
+        # Cached native gamma == 1.0, pixel_integration == False Separable Matrix DTFT tables.
         cos_y, sin_y = build_dtft_matrices(2 * h_p - 1, cfg.stamp, cfg.fft_size, gamma=1.0, dtype=torch.float32)
         if h_p == w_p:
             cos_x, sin_x = cos_y, sin_y
@@ -1007,15 +1065,19 @@ class VeranFieldPSFDecoder(nn.Module):
         self.register_buffer("_dtft_sin_x", sin_x, persistent=False)
 
         self.apply(ViT5encoder._init_weights)
+        nn.init.ones_(self.pupil_query_pos.pos_gain)
         nn.init.ones_(self.spot_pos_embed.pos_gain)
+        nn.init.trunc_normal_(self.spatial_query_token, std=0.02)
+        nn.init.trunc_normal_(self.summary_query_token, std=0.02)
         nn.init.trunc_normal_(self.spot_type, std=0.02)
         if self.command_key_ids is not None:
             nn.init.trunc_normal_(self.command_key_ids, std=0.02)
         if self.context_type is not None:
             nn.init.trunc_normal_(self.context_type, std=0.02)
-        # Non-zero init breaks centrosymmetric phi == 0 even-mode saddle point at step 0.
-        nn.init.trunc_normal_(self.fourier_head.weight, std=0.02)
-        nn.init.zeros_(self.fourier_head.bias)
+        nn.init.trunc_normal_(self.zernike_head.weight, std=0.02)
+        nn.init.zeros_(self.zernike_head.bias)
+        nn.init.trunc_normal_(self.patch_head.weight, std=0.02)
+        nn.init.zeros_(self.patch_head.bias)
         nn.init.trunc_normal_(self.uncert_head.weight, std=0.02)
         nn.init.zeros_(self.uncert_head.bias)
 
@@ -1037,7 +1099,6 @@ class VeranFieldPSFDecoder(nn.Module):
                 cmd_pos = self.command_key_ids.to(dtype).expand(batch, time_steps, -1, -1)
                 pos_parts.append(cmd_pos)
             else:
-                # Partial command schedule: broadcast available command tokens across all frames.
                 flat_cmd = memory.commands.flatten(1, 2).unsqueeze(1).expand(batch, time_steps, -1, -1)
                 mem_parts.append(flat_cmd)
                 cmd_pos = (
@@ -1062,6 +1123,16 @@ class VeranFieldPSFDecoder(nn.Module):
         pos_cat = torch.cat(pos_parts, dim=2).flatten(0, 1)  # [B*T, K_len, dim]
         return mem_cat, pos_cat
 
+    def _build_field_query_tokens(self, field_xy: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        """Build ``[B, Q_f, G_q^2 + 1, dec_dim]`` query tokens (spatial pupil patches + 1 summary token)."""
+        norm_xy = (field_xy / self.cfg.field_radius_arcsec).to(dtype)
+        field_emb = self.field_embed(norm_xy)  # [B, Q_f, dec_dim]
+        q_dtype = field_emb.dtype
+        pupil_pos = self.pupil_query_pos.get_pos(device=field_xy.device, dtype=q_dtype)[0]  # [G_q^2, dec_dim]
+        spatial_q = field_emb.unsqueeze(2) + pupil_pos[None, None, :, :] + self.spatial_query_token.to(q_dtype)
+        summary_q = field_emb.unsqueeze(2) + self.summary_query_token.to(q_dtype)
+        return torch.cat((spatial_q, summary_q), dim=2)
+
     def decode_field_latents(
         self,
         memory: ExposureMemory,
@@ -1069,126 +1140,126 @@ class VeranFieldPSFDecoder(nn.Module):
         *,
         _cached_mem: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run per-frame cross-attention on ``field_xy [B, Q_f, 2]`` -> ``(m_t, v_t) [B, T, Q_f, dec_dim]``."""
+        """Run fused per-frame cross-attention on ``field_xy [B, Q_f, 2]`` -> ``(spatial_t, summary_t)``."""
         batch, time_steps = memory.subapertures.shape[:2]
         q_f = field_xy.shape[1]
-        norm_xy = (field_xy / self.cfg.field_radius_arcsec).to(memory.subapertures.dtype)
-        q_base = self.embed(norm_xy)  # [B, Q_f, dec_dim]
-        q = q_base.unsqueeze(1).expand(batch, time_steps, q_f, -1).reshape(batch * time_steps, q_f, -1)
+        q_base = self._build_field_query_tokens(field_xy, memory.subapertures.dtype)
+        tpf = self.tokens_per_field
+        q = (
+            q_base.unsqueeze(1)
+            .expand(batch, time_steps, q_f, tpf, -1)
+            .reshape(batch * time_steps, q_f * tpf, -1)
+        )
 
         mem_tokens, key_pos = (
             self._build_per_frame_memory_and_key_pos(memory) if _cached_mem is None else _cached_mem
         )
-        for block in self.blocks[:-1]:
-            q = block(q, mem_tokens, key_pos, return_dispersion=False)
-        q_final, disp = self.blocks[-1](q, mem_tokens, key_pos, return_dispersion=True)
-        m_t = self.norm(q_final).reshape(batch, time_steps, q_f, -1)
-        v_t = disp.reshape(batch, time_steps, q_f, -1)
-        return m_t, v_t
+        for block in self.blocks:
+            q = block(q, mem_tokens, key_pos)
+        q_out = self.norm(q).reshape(batch, time_steps, q_f, tpf, -1)
+        spatial_t = q_out[:, :, :, : self.num_spatial_tokens, :]
+        summary_t = q_out[:, :, :, self.num_spatial_tokens, :]
+        return spatial_t, summary_t
 
-    def predict_coherent_phase(self, m_t: torch.Tensor) -> torch.Tensor:
-        """Map ``m_t [..., dec_dim]`` -> zero-piston illuminated pupil phase ``[..., H_p, W_p]`` in float32."""
+    def predict_coherent_phase(self, spatial_t: torch.Tensor) -> torch.Tensor:
+        """Map ``spatial_t [..., G_q^2, dec_dim]`` -> zero-piston illuminated pupil phase ``[..., H_p, W_p]`` in float32."""
         h_p, w_p = self.pupil_shape
-        lead_shape = m_t.shape[:-1]
-        with _optical_autocast_disabled(m_t.device):
-            m_fp = m_t.to(dtype=self.fourier_head.weight.dtype)
-            coeffs = self.fourier_head(m_fp).float()
-            n_modes = self.num_fourier_modes
-            scale = self._fourier_scale.float()
-            re = coeffs[..., :n_modes] * scale
-            im = coeffs[..., n_modes:] * scale
-            c_vals = torch.complex(re, im)
+        lead_shape = spatial_t.shape[:-2]
+        with _optical_autocast_disabled(spatial_t.device):
+            # 1. Gibbs-free QR-orthonormal Zernike low-order phase
+            pooled = spatial_t.mean(dim=-2).to(dtype=self.zernike_head.weight.dtype)
+            z_coeffs = self.zernike_head(pooled).float() * (1.0 / math.sqrt(float(self.num_zernike_modes)))
+            z_basis_flat = self._zernike_basis.float().reshape(self.num_zernike_modes, h_p * w_p)
+            with _ieee_fp32_matmul_context():
+                phase_zern = torch.matmul(z_coeffs, z_basis_flat).reshape(*lead_shape, h_p, w_p)
 
-            spec = torch.zeros((*lead_shape, h_p, w_p // 2 + 1), device=m_t.device, dtype=torch.complex64)
-            spec[..., self._fourier_rows, self._fourier_cols] = c_vals
+            # 2. 1.25 D padded closed-loop-preconditioned local-patch Fourier speckle phase
+            patches = self.patch_head(spatial_t.to(dtype=self.patch_head.weight.dtype)).float()
+            g_q = self.query_grid
+            n_lead = len(lead_shape)
+            coarse = (
+                patches.reshape(*lead_shape, g_q, g_q, self.patch_h, self.patch_w)
+                .permute(*range(n_lead), n_lead, n_lead + 2, n_lead + 1, n_lead + 3)
+                .reshape(*lead_shape, self.coarse_h, self.coarse_w)
+            )
+            spec_coarse = torch.fft.rfft2(coarse, norm="ortho")
+            selected = spec_coarse[..., self._fourier_src_rows, self._fourier_src_cols] * self._fourier_scale.float()
+
+            spec_pad = torch.zeros(
+                (*lead_shape, self.h_pad, self.w_pad // 2 + 1),
+                device=spatial_t.device,
+                dtype=torch.complex64,
+            )
+            spec_pad[..., self._fourier_dst_rows, self._fourier_dst_cols] = selected
             if self._fourier_zero_x_idx.numel() > 0:
-                spec[..., self._fourier_conj_rows, 0] = c_vals[..., self._fourier_zero_x_idx].conj()
-            phase = torch.fft.irfft2(spec, s=(h_p, w_p), norm="ortho")
+                spec_pad[..., self._fourier_dst_conj_rows, 0] = selected[..., self._fourier_zero_x_idx].conj()
+            phase_pad = torch.fft.irfft2(spec_pad, s=(self.h_pad, self.w_pad), norm="ortho")
+            phase_fourier = phase_pad[..., self.pad_y : self.pad_y + h_p, self.pad_x : self.pad_x + w_p]
 
+            phase = phase_zern + phase_fourier
             mask = self._pupil_mask.float()
             piston = (phase * mask).sum(dim=(-2, -1), keepdim=True) / self._pupil_mask_count.float()
             return (phase - piston) * mask
 
     def predict_uncertainty_structure_function(
         self,
-        m_t: torch.Tensor,
-        v_t: torch.Tensor,
+        summary_t: torch.Tensor,
+        field_xy: torch.Tensor,
     ) -> torch.Tensor:
-        """Map per-frame ``(m_t, v_t) [B, T, Q_f, dec_dim]`` -> ``D_sigma2 [B, Q_f, 2*H_p - 1, 2*W_p - 1]``."""
-        with _optical_autocast_disabled(m_t.device):
-            m_f32 = m_t.float()
-            v_f32 = v_t.float()
-            m_mean = m_f32.mean(dim=1)
-            m_var = (m_f32 - m_mean.unsqueeze(1)).square().mean(dim=1)
-            m_std = (m_var + 1e-8).sqrt()
-            v_mean = v_f32.mean(dim=1)
-            stats = torch.cat((m_mean, m_std, v_mean), dim=-1)
-            normed = self.uncert_norm(stats.to(dtype=self.uncert_norm.weight.dtype))
-            logits = self.uncert_head(normed.to(dtype=self.uncert_head.weight.dtype)).float()
-            psd = polar_psd_from_logits(logits, self.polar_templates, self.polar_baseline, softplus_bias=-3.0)
-            return psd_to_structure_function(psd, self.pupil_shape, validate=False)
+        """Map summary tokens ``[B, T, Q_f, dec_dim]`` + ``field_xy [B, Q_f, 2]`` -> ``D_sigma2 [B, Q_f, 2*H_p - 1, 2*W_p - 1]``."""
+        with _optical_autocast_disabled(summary_t.device):
+            u_f32 = summary_t.float()
+            u_mean = u_f32.mean(dim=1)
+            u_std = ((u_f32 - u_mean.unsqueeze(1)).square().mean(dim=1) + 1e-5).sqrt()
+            norm_mean = self.uncert_mean_norm(u_mean.to(dtype=self.uncert_mean_norm.weight.dtype)).float()
+            norm_std = self.uncert_std_norm(u_std.to(dtype=self.uncert_std_norm.weight.dtype)).float()
 
-    def _coherent_otfs_for_wavelength_requests(
+            r_max = float(self.cfg.field_radius_arcsec)
+            nx = field_xy[..., 0].float() / r_max
+            ny = field_xy[..., 1].float() / r_max
+            r_sq = nx.square() + ny.square()
+            r_safe = (r_sq + 1e-12).sqrt()
+            nr = r_sq / r_safe
+            cos2a_scaled = (nx.square() - ny.square()) / r_safe
+            sin2a_scaled = (2.0 * nx * ny) / r_safe
+            field_inv = torch.stack((nr, nx, ny, cos2a_scaled, sin2a_scaled), dim=-1)
+
+            feats = torch.cat((norm_mean, norm_std, field_inv), dim=-1)
+            logits = self.uncert_head(feats.to(dtype=self.uncert_head.weight.dtype)).float()
+            return uncertainty_structure_function_from_logits(
+                logits,
+                self.pupil_shape,
+                self.hann_radial_templates,
+                self.hann_angular_harmonics,
+                softplus_bias=-3.0,
+            )
+
+    def _project_otf_to_psf(
         self,
-        m_t: torch.Tensor,
-        requests: list[tuple[float, torch.Tensor | None]],
-    ) -> list[torch.Tensor]:
-        """Compute ``R_coh`` for each ``(wavelength_nm, u_indices_or_None)`` while bounding peak FFT VRAM."""
-        h_p, w_p = self.pupil_shape
-        n_pad = self.n_fft_otf
-        c_y, c_x = n_pad // 2, n_pad // 2
-        row_slice = slice(c_y - (h_p - 1), c_y + h_p)
-        col_slice = slice(c_x - (w_p - 1), c_x + w_p)
-
-        b_size, t_frames, q_c, _ = m_t.shape
-        m_bqt = m_t.transpose(1, 2)  # [B, Q_c, T, dec_dim]
-        ref_nm = float(self.cfg.ref_nm)
-        frame_chunk = self.cfg.frame_chunk
-
-        results: list[torch.Tensor] = []
-        with _optical_autocast_disabled(m_t.device):
-            pupil_fp = self.pupil.float()
-            norm_denom = float(t_frames) * self._pupil_energy.float()
-
-            # Group wavelengths in slices of <= 4 so accumulated [B, Q_sub, n_pad, n_pad] stays bounded.
-            wl_group_size = 4
-            for g_start in range(0, len(requests), wl_group_size):
-                group = requests[g_start : g_start + wl_group_size]
-                power_sums = [
-                    m_t.new_zeros(
-                        (b_size, q_c if u_idx is None else int(u_idx.numel()), n_pad, n_pad),
-                        dtype=torch.float32,
-                    )
-                    for _, u_idx in group
-                ]
-                for t_chunk in m_bqt.split(frame_chunk, dim=2):
-                    phase_chunk = self.predict_coherent_phase(t_chunk)  # [B, Q_c, tc, H_p, W_p]
-                    for idx_in_g, (lam_nm, u_idx) in enumerate(group):
-                        ph_sub = phase_chunk if u_idx is None else phase_chunk[:, u_idx]
-                        angle = ph_sub * (ref_nm / lam_nm)
-                        field = pupil_fp * torch.complex(angle.cos(), angle.sin())
-                        focal = torch.fft.fft2(field, s=(n_pad, n_pad))
-                        power = focal.real.square() + focal.imag.square()
-                        power_sums[idx_in_g] = power_sums[idx_in_g] + power.sum(dim=-3)
-                for power_sum in power_sums:
-                    power_mean = power_sum / norm_denom
-                    r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean), dim=(-2, -1))
-                    results.append(r_full[..., row_slice, col_slice])
-        return results
-
-    def _project_otf_to_psf(self, r_total: torch.Tensor, gamma: float) -> torch.Tensor:
-        if math.isclose(gamma, 1.0, rel_tol=0.0, abs_tol=1e-12):
+        r_total: torch.Tensor,
+        gamma: float,
+        *,
+        pixel_integration: bool = False,
+    ) -> torch.Tensor:
+        if math.isclose(gamma, 1.0, rel_tol=0.0, abs_tol=1e-12) and not pixel_integration:
             return separable_matrix_dtft(
                 r_total,
                 self.cfg.stamp,
                 self.cfg.fft_size,
                 gamma=1.0,
+                pixel_integration=False,
                 cos_y=self._dtft_cos_y,
                 sin_y=self._dtft_sin_y,
                 cos_x=self._dtft_cos_x,
                 sin_x=self._dtft_sin_x,
             )
-        return separable_matrix_dtft(r_total, self.cfg.stamp, self.cfg.fft_size, gamma=gamma)
+        return separable_matrix_dtft(
+            r_total,
+            self.cfg.stamp,
+            self.cfg.fft_size,
+            gamma=gamma,
+            pixel_integration=pixel_integration,
+        )
 
     def query_filter_psf(
         self,
@@ -1223,22 +1294,40 @@ class VeranFieldPSFDecoder(nn.Module):
         )
         wl_cpu = sf._wavelengths_nm_f64
         m_count = sf.num_wavelengths
-        wl_requests = [(float(wl_cpu[m].item()), None) for m in range(m_count)]
+        px_integ = sf.pixel_integration
 
         cached_mem = self._build_per_frame_memory_and_key_pos(memory)
         out_chunks: list[torch.Tensor] = []
         for q_start in range(0, q_size, self.field_chunk):
             q_stop = min(q_start + self.field_chunk, q_size)
-            m_t, v_t = self.decode_field_latents(memory, field_xy[:, q_start:q_stop], _cached_mem=cached_mem)
-            d_sigma2 = self.predict_uncertainty_structure_function(m_t, v_t)
-            r_coh_list = self._coherent_otfs_for_wavelength_requests(m_t, wl_requests)
+            xy_chunk = field_xy[:, q_start:q_stop]
+            spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+            d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
+
+            # Hoist coherent phase decoding ONCE outside the wavelength loop.
+            phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))  # [B, Q_c, T, H_p, W_p]
+            r_coh_all = de_tilted_chebyshev_coherent_otf(
+                phase_bqt,
+                self.pupil,
+                wl_cpu,
+                ref_nm=self.cfg.ref_nm,
+                n_fft=self.n_fft_otf,
+                frame_chunk=self.cfg.frame_chunk,
+                validate_pupil=False,
+                return_tilt=False,
+            )  # [B, Q_c, M, L_y, L_x]
+            assert torch.is_tensor(r_coh_all)
 
             chunk_psf = field_xy.new_zeros((b_size, q_stop - q_start, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
             for m in range(m_count):
                 lam_m = float(wl_cpu[m].item())
                 gamma_m = float(gammas[m].item())
                 r_unc_m = uncertainty_pupil_lag_otf(d_sigma2, lam_m, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                psf_m = self._project_otf_to_psf(r_coh_list[m] * r_unc_m, gamma_m)
+                psf_m = self._project_otf_to_psf(
+                    r_coh_all[:, :, m] * r_unc_m,
+                    gamma_m,
+                    pixel_integration=px_integ,
+                )
                 if sf.is_per_query:
                     chunk_psf = chunk_psf + sf.weights[:, q_start:q_stop, m, None, None] * psf_m
                 else:
@@ -1278,10 +1367,11 @@ class VeranFieldPSFDecoder(nn.Module):
             out_slots: list[torch.Tensor | None] = [None] * q_total
             for u_start in range(0, q_unique, self.field_chunk):
                 u_stop = min(u_start + self.field_chunk, q_unique)
-                m_t, v_t = self.decode_field_latents(memory, unique_xy[:, u_start:u_stop], _cached_mem=cached_mem)
-                d_sigma2 = self.predict_uncertainty_structure_function(m_t, v_t)
+                xy_chunk = unique_xy[:, u_start:u_stop]
+                spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+                d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
+                phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))  # [B, Q_c, T, H_p, W_p]
 
-                # Group slots in this field chunk by exact wavelength.
                 lam_groups: dict[float, list[tuple[int, int]]] = {}
                 for q_idx in range(q_total):
                     u_idx = inv_cpu[q_idx]
@@ -1289,43 +1379,42 @@ class VeranFieldPSFDecoder(nn.Module):
                         lam_val = float(lam_cpu[0, q_idx].item())
                         lam_groups.setdefault(lam_val, []).append((u_idx - u_start, q_idx))
 
-                ordered_lams = list(lam_groups.keys())
-                requests: list[tuple[float, torch.Tensor | None]] = []
-                unique_u_maps: list[dict[int, int]] = []
-                u_tensors: list[torch.Tensor | None] = []
                 chunk_len = u_stop - u_start
-
-                for lam_val in ordered_lams:
-                    pairs = lam_groups[lam_val]
+                for lam_val, pairs in lam_groups.items():
                     uniq_local_u = list(dict.fromkeys(local_u for local_u, _ in pairs))
                     if len(uniq_local_u) == chunk_len and uniq_local_u == list(range(chunk_len)):
-                        u_tensor = None
+                        ph_sub = phase_bqt
+                        d_sub = d_sigma2
                         u_map = {u: u for u in range(chunk_len)}
                     else:
                         u_tensor = torch.tensor(uniq_local_u, device=queries.device, dtype=torch.long)
+                        ph_sub = phase_bqt[:, u_tensor]
+                        d_sub = d_sigma2[:, u_tensor]
                         u_map = {u: pos for pos, u in enumerate(uniq_local_u)}
-                    requests.append((lam_val, u_tensor))
-                    unique_u_maps.append(u_map)
-                    u_tensors.append(u_tensor)
-
-                r_coh_list = self._coherent_otfs_for_wavelength_requests(m_t, requests)
-                for idx_l, lam_val in enumerate(ordered_lams):
-                    u_tensor = u_tensors[idx_l]
-                    d_sub = d_sigma2 if u_tensor is None else d_sigma2[:, u_tensor]
+                    r_coh = coherent_pupil_lag_otf(
+                        ph_sub,
+                        self.pupil,
+                        lam_val,
+                        ref_nm=self.cfg.ref_nm,
+                        n_fft=self.n_fft_otf,
+                        frame_chunk=self.cfg.frame_chunk,
+                        validate_pupil=False,
+                    )
                     r_unc = uncertainty_pupil_lag_otf(d_sub, lam_val, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                    psf_sub = self._project_otf_to_psf(r_coh_list[idx_l] * r_unc, 1.0)  # [B, U_sub, S, S]
-                    u_map = unique_u_maps[idx_l]
-                    for local_u, q_idx in lam_groups[lam_val]:
+                    psf_sub = self._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False)
+                    for local_u, q_idx in pairs:
                         out_slots[q_idx] = psf_sub[:, u_map[local_u]]
 
             return torch.stack([slot for slot in out_slots if slot is not None], dim=1)
 
-        # Heterogeneous wavelengths across batch items: reuse deduplicated (m_t, d_sigma2) per batch item.
+        # Heterogeneous wavelengths across batch items: reuse deduplicated (phase_bqt, d_sigma2) per batch item.
         out_per_b: list[list[torch.Tensor | None]] = [[None] * q_total for _ in range(b_size)]
         for u_start in range(0, q_unique, self.field_chunk):
             u_stop = min(u_start + self.field_chunk, q_unique)
-            m_t, v_t = self.decode_field_latents(memory, unique_xy[:, u_start:u_stop], _cached_mem=cached_mem)
-            d_sigma2 = self.predict_uncertainty_structure_function(m_t, v_t)
+            xy_chunk = unique_xy[:, u_start:u_stop]
+            spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+            d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
+            phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))
 
             for b_idx in range(b_size):
                 lam_groups_b: dict[float, list[tuple[int, int]]] = {}
@@ -1335,26 +1424,23 @@ class VeranFieldPSFDecoder(nn.Module):
                         lam_val = float(lam_cpu[b_idx, q_idx].item())
                         lam_groups_b.setdefault(lam_val, []).append((u_idx - u_start, q_idx))
 
-                ordered_lams = list(lam_groups_b.keys())
-                requests_b: list[tuple[float, torch.Tensor | None]] = []
-                unique_u_maps_b: list[dict[int, int]] = []
-                u_tensors_b: list[torch.Tensor] = []
-                for lam_val in ordered_lams:
-                    pairs = lam_groups_b[lam_val]
+                for lam_val, pairs in lam_groups_b.items():
                     uniq_local_u = list(dict.fromkeys(local_u for local_u, _ in pairs))
                     u_tensor = torch.tensor(uniq_local_u, device=queries.device, dtype=torch.long)
-                    requests_b.append((lam_val, u_tensor))
-                    unique_u_maps_b.append({u: pos for pos, u in enumerate(uniq_local_u)})
-                    u_tensors_b.append(u_tensor)
-
-                r_coh_b = self._coherent_otfs_for_wavelength_requests(m_t[b_idx : b_idx + 1], requests_b)
-                for idx_l, lam_val in enumerate(ordered_lams):
-                    u_tensor = u_tensors_b[idx_l]
+                    u_map = {u: pos for pos, u in enumerate(uniq_local_u)}
+                    r_coh = coherent_pupil_lag_otf(
+                        phase_bqt[b_idx : b_idx + 1, u_tensor],
+                        self.pupil,
+                        lam_val,
+                        ref_nm=self.cfg.ref_nm,
+                        n_fft=self.n_fft_otf,
+                        frame_chunk=self.cfg.frame_chunk,
+                        validate_pupil=False,
+                    )
                     d_sub = d_sigma2[b_idx : b_idx + 1, u_tensor]
                     r_unc = uncertainty_pupil_lag_otf(d_sub, lam_val, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                    psf_sub = self._project_otf_to_psf(r_coh_b[idx_l] * r_unc, 1.0)[0]  # [U_sub, S, S]
-                    u_map = unique_u_maps_b[idx_l]
-                    for local_u, q_idx in lam_groups_b[lam_val]:
+                    psf_sub = self._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False)[0]
+                    for local_u, q_idx in pairs:
                         out_per_b[b_idx][q_idx] = psf_sub[u_map[local_u]]
 
         return torch.stack(

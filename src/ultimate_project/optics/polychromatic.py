@@ -994,132 +994,6 @@ def de_tilted_chebyshev_coherent_otf(
         return r_out if is_multi_wl else r_out[..., 0, :, :]
 
 
-def build_polar_psd_templates(
-    n_fft: int,
-    num_rings: int = 6,
-    *,
-    device: str | torch.device | None = None,
-    dtype: torch.dtype = torch.float32,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Construct ``5 * R`` DFT-even Polar-Fourier PSD templates and a mean-normalized ``|kappa|^(-11/3)`` baseline.
-
-    Parameters
-    ----------
-    n_fft:
-        Square FFT grid size ``N`` (``N >= 2``).
-    num_rings:
-        Number of log-spaced Gaussian radial rings across ``0 < |kappa| <= N / 2`` (default ``6``).
-    device:
-        Target torch device.
-    dtype:
-        Target floating-point dtype (``float32`` or ``float64``; ``float32`` on MPS).
-
-    Returns
-    -------
-    templates:
-        ``[5 * num_rings, n_fft, n_fft]`` even-symmetric templates (``DC == 0``).
-    baseline:
-        ``[n_fft, n_fft]`` nonnegative mean-normalized ``|kappa|^(-11/3)`` baseline (``DC == 0``,
-        ``baseline.mean() == 1.0``).
-    """
-    n = _validate_positive_int(n_fft, "n_fft")
-    if n < 2:
-        raise ValueError(f"n_fft must be >= 2, got {n}")
-    rings = _validate_positive_int(num_rings, "num_rings")
-    target_device = torch.device("cpu") if device is None else torch.device(device)
-    if target_device.type == "mps" and dtype == torch.float64:
-        raise ValueError("MPS devices do not support float64 tensors")
-    if dtype not in (torch.float32, torch.float64):
-        raise ValueError(f"Expected float32 or float64 dtype, got {dtype}")
-
-    # Build in float64 on CPU for exact trigonometric symmetry and MPS compatibility.
-    freqs = torch.fft.fftfreq(n, dtype=torch.float64) * float(n)
-    ky, kx = torch.meshgrid(freqs, freqs, indexing="ij")
-    kr = torch.hypot(ky, kx)
-    active = (kr > 0.0) & (kr <= 0.5 * float(n))
-    phi = torch.atan2(ky, kx)
-
-    harmonics = torch.stack(
-        [
-            torch.ones_like(phi),
-            torch.cos(2.0 * phi),
-            torch.sin(2.0 * phi),
-            torch.cos(4.0 * phi),
-            torch.sin(4.0 * phi),
-        ],
-        dim=0,
-    )  # [5, N, N]
-
-    max_log_k = math.log(max(0.5 * float(n), 1.0))
-    if rings == 1:
-        centers = torch.tensor([0.5 * max_log_k], dtype=torch.float64)
-        sigma = max(0.5 * max_log_k, 0.5)
-    else:
-        centers = torch.linspace(0.0, max_log_k, rings, dtype=torch.float64)
-        sigma = max(max_log_k / float(rings - 1), 0.25)
-
-    log_k = torch.where(active, torch.log(kr.clamp_min(1.0)), torch.zeros_like(kr))
-    mask_f = active.to(torch.float64)
-
-    template_list: list[torch.Tensor] = []
-    for r in range(rings):
-        radial = torch.exp(-0.5 * ((log_k - centers[r]) / sigma).square()) * mask_f
-        template_list.append(radial[None, :, :] * harmonics)
-    templates = torch.cat(template_list, dim=0)  # [5 * R, N, N]
-
-    baseline = torch.zeros_like(kr)
-    baseline[active] = kr[active].pow(-11.0 / 3.0)
-
-    # Exact DFT reflection symmetrization: idx = (-arange(N)) % N guarantees ifft2(Phi).imag == 0.
-    idx = (-torch.arange(n, dtype=torch.long)) % n
-    templates = 0.5 * (templates + templates[:, idx[:, None], idx[None, :]])
-    baseline = 0.5 * (baseline + baseline[idx[:, None], idx[None, :]])
-
-    templates[:, 0, 0] = 0.0
-    baseline[0, 0] = 0.0
-    baseline = baseline / baseline.mean()
-
-    return (
-        templates.to(device=target_device, dtype=dtype),
-        baseline.to(device=target_device, dtype=dtype),
-    )
-
-
-def polar_psd_from_logits(
-    logits: torch.Tensor,
-    templates: torch.Tensor,
-    baseline: torch.Tensor,
-    *,
-    softplus_bias: float = -3.0,
-) -> torch.Tensor:
-    """Map Polar-Fourier logits ``[..., K]`` onto nonnegative DFT-even PSD ``Phi[..., N, N]``."""
-    if logits.ndim < 1:
-        raise ValueError("logits must have at least 1 dimension [..., K]")
-    if templates.ndim != 3 or baseline.ndim != 2 or templates.shape[-2:] != baseline.shape:
-        raise ValueError("templates [K, N, N] and baseline [N, N] shapes must agree")
-    if logits.shape[-1] != templates.shape[0]:
-        raise ValueError(
-            f"logits last dimension ({logits.shape[-1]}) must match templates ({templates.shape[0]})"
-        )
-    if _contains_bool(softplus_bias) or not math.isfinite(float(softplus_bias)):
-        raise ValueError(f"softplus_bias must be finite, got {softplus_bias!r}")
-
-    batch_shape = logits.shape[:-1]
-    k_modes, n_y, n_x = templates.shape
-    with _optical_autocast_disabled(logits.device):
-        real_dtype = (
-            torch.float64
-            if (logits.dtype == torch.float64 and logits.device.type != "mps")
-            else torch.float32
-        )
-        logits_fp = logits.to(dtype=real_dtype).reshape(-1, k_modes)
-        templates_fp = templates.to(device=logits.device, dtype=real_dtype).reshape(k_modes, n_y * n_x)
-        baseline_fp = baseline.to(device=logits.device, dtype=real_dtype)
-        with _ieee_fp32_matmul_context():
-            field = (logits_fp @ templates_fp).reshape(*batch_shape, n_y, n_x)
-        return baseline_fp * F.softplus(field + float(softplus_bias))
-
-
 def cholesky_tip_tilt_structure_function(
     cholesky_logits: torch.Tensor,
     pupil_shape: tuple[int, int],
@@ -1736,7 +1610,6 @@ __all__ = [
     "analytical_pixel_scale_mas",
     "build_compact_hann_psd_templates",
     "build_dtft_matrices",
-    "build_polar_psd_templates",
     "canonical_h_filter",
     "canonical_j_filter",
     "canonical_ks_filter",
@@ -1746,7 +1619,6 @@ __all__ = [
     "de_tilted_chebyshev_coherent_otf",
     "fit_exposure_mean_tilt",
     "integrated_polychromatic_on_axis_psf",
-    "polar_psd_from_logits",
     "psd_to_structure_function",
     "separable_matrix_dtft",
     "uncertainty_pupil_lag_otf",

@@ -109,6 +109,7 @@ def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "frame_chunk",
         "psf_head",
         "coherent_fourier_max_cycles",
+        "zernike_max_order",
         "uncert_polar_rings",
     ):
         config.pop(key, None)
@@ -1633,6 +1634,7 @@ def run_psfr_pretrain_eval(
     cfg_dict.setdefault("num_registers", 4)
     cfg_dict.setdefault("psf_head", "pixel_softmax")
     cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_dict.setdefault("zernike_max_order", 6)
     cfg_dict.setdefault("uncert_polar_rings", 6)
     if raw_frame_chunk is not None:
         cfg_dict["frame_chunk"] = int(raw_frame_chunk)
@@ -1979,6 +1981,7 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
     cfg_copy.setdefault("num_registers", 4)
     cfg_copy.setdefault("psf_head", "pixel_softmax")
     cfg_copy.setdefault("coherent_fourier_max_cycles", 32)
+    cfg_copy.setdefault("zernike_max_order", 6)
     cfg_copy.setdefault("uncert_polar_rings", 6)
     cfg_copy.pop("frame_chunk", None)
     comparable["config"] = cfg_copy
@@ -2562,6 +2565,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_curr_cfg.setdefault("psf_head", "pixel_softmax")
                     cmp_saved_cfg.setdefault("coherent_fourier_max_cycles", 32)
                     cmp_curr_cfg.setdefault("coherent_fourier_max_cycles", 32)
+                    cmp_saved_cfg.setdefault("zernike_max_order", 6)
+                    cmp_curr_cfg.setdefault("zernike_max_order", 6)
                     cmp_saved_cfg.setdefault("uncert_polar_rings", 6)
                     cmp_curr_cfg.setdefault("uncert_polar_rings", 6)
                     cmp_saved_cfg.pop("frame_chunk", None)
