@@ -17,4 +17,4 @@
 
 ## 4. End-to-End Integration Verification
 
-- [ ] 4.1 Execute the full `pytest` test suite and `openspec validate accelerate-psfr-eval-throughput --strict` to confirm zero regressions across single-frame and closed-loop polychromatic evaluation pipelines.
+- [x] 4.1 Execute the full `pytest` test suite and `openspec validate accelerate-psfr-eval-throughput --strict` to confirm zero regressions across single-frame and closed-loop polychromatic evaluation pipelines.

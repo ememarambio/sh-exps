@@ -1316,7 +1316,7 @@ def de_tilted_chebyshev_coherent_otf(
             )
         elif wavelengths_nm.ndim == 1 and wavelengths_nm.shape[0] >= 1:
             is_multi_wl = True
-            wl_f64 = wavelengths_nm.detach().to(device="cpu", dtype=torch.float64)
+            wl_f64 = wavelengths_nm.detach().to(device="cpu").to(dtype=torch.float64)
             if not torch.isfinite(wl_f64).all() or (wl_f64 <= 0.0).any():
                 raise ValueError("wavelengths_nm must be finite and positive")
         else:
@@ -1849,7 +1849,8 @@ def build_dtft_matrices(
                 trig_dtype = torch.float64
             m = torch.arange(s_len, device=compute_device, dtype=trig_dtype) - float(s_len // 2)
             ell = torch.arange(l_len, device=compute_device, dtype=trig_dtype) - float(l_len // 2)
-            shift_t = shift_px.to(device=compute_device, dtype=trig_dtype)
+            # Move off MPS before widening to float64 (PyTorch MPS raises "Undefined type Double" if combined).
+            shift_t = shift_px.to(device=compute_device).to(dtype=trig_dtype)
             m_shifted = m.view(*([1] * shift_t.ndim), s_len) - shift_t.unsqueeze(-1)  # [..., stamp]
             angle = (2.0 * math.pi * gamma_val / float(n_ref)) * (
                 m_shifted.unsqueeze(-1) * ell.view(*([1] * (shift_t.ndim + 1)), l_len)
@@ -1867,8 +1868,8 @@ def build_dtft_matrices(
                 cos_mat = cos_mat * sinc_mtf
                 sin_mat = sin_mat * sinc_mtf
             return (
-                cos_mat.to(device=target_device, dtype=dtype),
-                sin_mat.to(device=target_device, dtype=dtype),
+                cos_mat.to(dtype=dtype).to(device=target_device),
+                sin_mat.to(dtype=dtype).to(device=target_device),
             )
 
         compute_device = torch.device("cpu") if target_device.type == "mps" else target_device

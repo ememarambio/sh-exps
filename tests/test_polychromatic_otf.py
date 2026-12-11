@@ -2786,7 +2786,7 @@ def test_chebyshev_gt_polychromatic_parity_broadband_and_200plus_filter_curves(
             assert torch.isfinite(gt_cheb).all(), f"{fname}: non-finite Chebyshev stamp"
             assert (gt_cheb >= 0.0).all(), f"{fname}: negative Chebyshev pixels"
 
-            flux = float(gt_cheb.double().sum().item())
+            flux = float(gt_cheb.cpu().double().sum().item())
             assert flux <= 1.0 + 1e-5, f"{fname}: Parseval crop flux {flux} > 1 + 1e-5"
 
             max_abs = float((gt_cheb - gt_exact).abs().max().item())
