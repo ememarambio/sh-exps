@@ -2246,5 +2246,93 @@ def test_psfr_shape_loss_and_veran_parity_cli_flags(capsys: pytest.CaptureFixtur
         assert payload["last_loss"] > 0.0
 
 
+def test_psfr_eval_num_workers_cli_and_dependency_isolation(tmp_path: Path) -> None:
+    """Verify --num-workers on psfr eval, --help output, optional dependency isolation, and untracked path safety."""
+    import json
+
+    repo_root = Path(__file__).resolve().parent.parent
+    protected_paths = [
+        repo_root / name
+        for name in ("dev.py", "slurm", "output", "__marimo__", ".agents", "presentation", "paper_companion")
+        if (repo_root / name).exists()
+    ]
+    mtimes_before = {p: p.stat().st_mtime_ns for p in protected_paths}
+
+    # 1. Argument parsing & negative rejection
+    ns_def = parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation"])
+    assert ns_def.num_workers is None
+    assert parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation", "--num-workers", "0"]).num_workers == 0
+    assert parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation", "--num-workers", "2"]).num_workers == 2
+    with pytest.raises(SystemExit) as exc_neg:
+        parse_args(["psfr", "eval", "val.csv", "--check-gt-propagation", "--num-workers", "-1"])
+    assert exc_neg.value.code == 2
+
+    # 2. --help lists --num-workers
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "eval", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--num-workers" in proc_help.stdout
+
+    # 3. Direct run_psfr_eval validation rejects negative / bool num_workers
+    from types import SimpleNamespace
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+
+    for bad_nw in (-1, True):
+        with pytest.raises(ValueError, match="num-workers"):
+            run_psfr_eval(
+                SimpleNamespace(
+                    manifest=tmp_path / "missing.csv",
+                    checkpoint=None,
+                    check_gt_propagation=True,
+                    output_dir=tmp_path / "out",
+                    num_workers=bad_nw,
+                    device="cpu",
+                )
+            )
+
+    # 4. Isolated subprocess execution without marimo, imageio-ffmpeg, webdataset, poppy, or tensorboard
+    exp_dir = tmp_path / "iso_exp"
+    exp_dir.mkdir()
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[8:24, 8:24] = 1.0
+    np.save(exp_dir / "pupil.npy", pupil)
+    phase = np.zeros((2, 32, 32), dtype=np.float32)
+    np.save(exp_dir / "residual_phase.npy", phase)
+    np.save(exp_dir / "field_ids.npy", np.array([-1], dtype=np.int64))
+    np.save(exp_dir / "field_xy_arcsec.npy", np.array([[0.0, 0.0]], dtype=np.float32))
+    stamp = np.full((1, 8, 8), 2.0 / 64.0, dtype=np.float32)
+    np.save(exp_dir / "psf_j.npy", stamp)
+    np.save(exp_dir / "psf_k.npy", stamp)
+    (exp_dir / "meta.json").write_text(
+        json.dumps({"run_id": "iso_run", "n_frames": 2, "phase_wavelength_nm": 1250.0, "phase_unit": "rad"}),
+        encoding="utf-8",
+    )
+    val_csv = tmp_path / "val.csv"
+    val_csv.write_text(f"exposure_dir\n{exp_dir}\n", encoding="utf-8")
+    out_dir = tmp_path / "iso_out"
+
+    script = (
+        "import sys\n"
+        "for mod in ('marimo', 'imageio', 'imageio_ffmpeg', 'webdataset', 'poppy', 'tensorboard'):\n"
+        "    sys.modules[mod] = None\n"
+        "from ultimate_project.cli import main\n"
+        f"rc = main(['psfr', 'eval', {str(val_csv)!r}, '--check-gt-propagation', '--num-workers', '0', "
+        f"'--patch-grid', '4', '--output-dir', {str(out_dir)!r}, '--device', 'cpu'])\n"
+        "assert rc == 0\n"
+    )
+    proc_iso = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert "[psfr eval] window 1/1 (100.0%)" in proc_iso.stdout
+    assert (out_dir / "summary.json").is_file()
+    assert (out_dir / "metrics.npz").is_file()
+
+    # 5. Untracked/gitignored repo-root paths remain unmodified
+    for p, prev_mtime in mtimes_before.items():
+        assert p.stat().st_mtime_ns == prev_mtime
+
+
+
 
 

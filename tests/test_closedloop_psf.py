@@ -13385,6 +13385,310 @@ def test_evaluate_psf_stamp_batch_device_float64_parity_and_physics(device: str)
     assert not any(k[0] == tmp_id for k in _DEVICE_GEOM_CACHE)
 
 
+def _assert_nested_eval_parity(a: object, b: object, *, atol: float = 1e-12, path: str = "") -> None:
+    import numpy as np
+
+    if isinstance(a, dict) and isinstance(b, dict):
+        assert a.keys() == b.keys(), f"Key mismatch at {path}: {a.keys()} vs {b.keys()}"
+        for k in a:
+            if k in ("output_dir",):
+                continue
+            _assert_nested_eval_parity(a[k], b[k], atol=atol, path=f"{path}.{k}")
+    elif isinstance(a, list) and isinstance(b, list):
+        assert len(a) == len(b), f"Length mismatch at {path}"
+        for idx, (va, vb) in enumerate(zip(a, b, strict=True)):
+            _assert_nested_eval_parity(va, vb, atol=atol, path=f"{path}[{idx}]")
+    elif isinstance(a, (float, np.floating)) and isinstance(b, (float, np.floating)):
+        assert float(a) == pytest.approx(float(b), rel=0.0, abs=atol), f"Float mismatch at {path}: {a} vs {b}"
+    else:
+        assert a == b, f"Value mismatch at {path}: {a!r} vs {b!r}"
+
+
+def test_psfr_eval_num_workers_parity_progress_logging_and_ddp_error_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify psfr eval --num-workers 0 vs 2 parity across pixel_softmax/veran_otf/GT, rank-0 ETA logs, and DDP error safety."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import ultimate_project.evaluation.psfr_eval as psfr_eval_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    obs_root = tmp_path / "obs_eval_nw"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    for obs_i in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / f"obs_{obs_i:06d}",
+            pupil_f64,
+            run_id=f"nw_eval_run_{obs_i}",
+            campaign="reference_profile" if obs_i < 2 else "intermediate_profile",
+            profile_ids=["good"] if obs_i < 2 else ["good", "moderate"],
+            observation_index=obs_i,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[8.5, 14.0],
+            interpolation_alpha=(0.4 if obs_i == 2 else None),
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=5200 + obs_i,
+            include_long_exposures=False,
+        )
+
+    idx_dir = tmp_path / "idx_nw"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    val_csv = idx_dir / "val.csv"
+    train_csv = idx_dir / "train.csv"
+
+    def _compare_eval_dirs(d0: Path, d2: Path) -> None:
+        s0 = json.loads((d0 / "summary.json").read_text(encoding="utf-8"))
+        s2 = json.loads((d2 / "summary.json").read_text(encoding="utf-8"))
+        _assert_nested_eval_parity(s0, s2, atol=1e-12)
+        with np.load(d0 / "metrics.npz", allow_pickle=False) as m0, np.load(d2 / "metrics.npz", allow_pickle=False) as m2:
+            assert set(m0.files) == set(m2.files)
+            for k in m0.files:
+                a0, a2 = m0[k], m2[k]
+                if np.issubdtype(a0.dtype, np.floating):
+                    np.testing.assert_allclose(a0, a2, rtol=0.0, atol=1e-12, err_msg=f"metrics.npz mismatch on {k}")
+                else:
+                    np.testing.assert_array_equal(a0, a2, err_msg=f"metrics.npz mismatch on {k}")
+
+    # 1. Standalone --check-gt-propagation: num_workers=0 vs 2 parity + rank-0 stdout progress logging
+    capsys.readouterr()
+    gt_w0 = tmp_path / "gt_w0"
+    gt_w2 = tmp_path / "gt_w2"
+    run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=None,
+            output_dir=gt_w0,
+            check_gt_propagation=True,
+            num_workers=0,
+            patch_grid=32,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    out_w0 = capsys.readouterr().out
+    progress_lines = [ln for ln in out_w0.splitlines() if ln.startswith("[psfr eval] window ")]
+    assert len(progress_lines) >= 2
+    assert "[psfr eval] window 1/2 (50.0%) | elapsed " in progress_lines[0]
+    assert " | ETA " in progress_lines[0]
+    assert "[psfr eval] window 2/2 (100.0%) | elapsed " in progress_lines[-1]
+
+    run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=None,
+            output_dir=gt_w2,
+            check_gt_propagation=True,
+            num_workers=2,
+            patch_grid=32,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    _ = capsys.readouterr()
+    _compare_eval_dirs(gt_w0, gt_w2)
+
+    # 2. Verify non-zero DDP rank emits ZERO progress lines to stdout
+    with monkeypatch.context() as mp:
+        mp.setattr(psfr_eval_mod, "setup_distributed", lambda _dev: (False, 1, 1, 2, torch.device("cpu")))
+        capsys.readouterr()
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=None,
+                output_dir=tmp_path / "gt_rank1",
+                check_gt_propagation=True,
+                num_workers=0,
+                patch_grid=32,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        out_rank1 = capsys.readouterr().out
+        assert "[psfr eval] window " not in out_rank1
+
+    # 3. Model-backed num_workers=0 vs 2 parity across BOTH pixel_softmax and veran_otf checkpoints
+    if hasattr(torch.optim, "Muon"):
+        for head_name in ("pixel_softmax", "veran_otf"):
+            ckpt = tmp_path / f"ckpt_{head_name}.pt"
+            run_psfr_train(
+                SimpleNamespace(
+                    manifest=train_csv,
+                    val_manifest=None,
+                    checkpoint=ckpt,
+                    no_probes=True,
+                    psf_head=head_name,
+                    dim=16,
+                    decoder_dim=16,
+                    heads=2,
+                    encoder_pairs=1,
+                    phase_depth=1,
+                    psf_depth=1,
+                    frame_chunk=2,
+                    grad_accum=1,
+                    max_steps=1,
+                    device="cpu",
+                    seed=23,
+                )
+            )
+            ev0 = tmp_path / f"eval_{head_name}_w0"
+            ev2 = tmp_path / f"eval_{head_name}_w2"
+            for nw, out_d in ((0, ev0), (2, ev2)):
+                run_psfr_eval(
+                    SimpleNamespace(
+                        manifest=val_csv,
+                        checkpoint=ckpt,
+                        output_dir=out_d,
+                        check_gt_propagation=True,
+                        save_predictions=False,
+                        num_workers=nw,
+                        query_chunk=8,
+                        frame_chunk=2,
+                        device="cpu",
+                    )
+                )
+            _ = capsys.readouterr()
+            _compare_eval_dirs(ev0, ev2)
+
+    # 4. DDP collective shard-error propagation (simulated 2-rank all_gather_object):
+    #    Rank 0 succeeds while rank 1 reports a shard ValueError -> rank 0 raises ValueError BEFORE results gather!
+    gather_calls: list[object] = []
+
+    class _FakeDist:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_initialized() -> bool:
+            return True
+
+        @staticmethod
+        def barrier() -> None:
+            return None
+
+        @staticmethod
+        def all_gather_object(out_list: list[object], local_obj: object) -> None:
+            gather_calls.append(local_obj)
+            assert len(gather_calls) == 1, "Must abort on shard error gather before gathering local_results"
+            out_list[0] = local_obj
+            out_list[1] = "ValueError: Simulated corrupted shard on rank 1"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(psfr_eval_mod, "setup_distributed", lambda _dev: (True, 0, 0, 2, torch.device("cpu")))
+        mp.setattr(psfr_eval_mod, "cleanup_distributed", lambda _flag: None)
+        mp.setattr(psfr_eval_mod, "dist", _FakeDist)
+        with pytest.raises(ValueError, match="Simulated corrupted shard on rank 1"):
+            run_psfr_eval(
+                SimpleNamespace(
+                    manifest=val_csv,
+                    checkpoint=None,
+                    output_dir=tmp_path / "ddp_err_sim",
+                    check_gt_propagation=True,
+                    num_workers=0,
+                    patch_grid=32,
+                    frame_chunk=2,
+                    device="cpu",
+                )
+            )
+    assert gather_calls == [None]
+
+
+def _ddp_eval_corrupt_rank1_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    manifest_str: str,
+    out_dir_str: str,
+    err_out_str: str,
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    try:
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=Path(manifest_str),
+                checkpoint=None,
+                output_dir=Path(out_dir_str),
+                check_gt_propagation=True,
+                num_workers=0,
+                patch_grid=4,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        Path(err_out_str).write_text("NO_ERROR", encoding="utf-8")
+    except ValueError as exc:
+        Path(err_out_str).write_text(f"ValueError: {exc}", encoding="utf-8")
+
+
+def test_psfr_eval_two_rank_gloo_ddp_corrupt_shard_error_propagation(tmp_path: Path) -> None:
+    """Verify 2-rank gloo DDP propagates a rank-1 shard ValueError cleanly across all ranks without hanging."""
+    import json
+    import numpy as np
+    import torch.multiprocessing as mp
+
+    port = _require_loopback_tcp_port()
+
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[8:24, 8:24] = 1.0
+    exp0 = tmp_path / "ddp_exp0"
+    exp1 = tmp_path / "ddp_exp1_bad"
+    for d, bad_wl in ((exp0, 1250.0), (exp1, 999.0)):
+        d.mkdir()
+        np.save(d / "pupil.npy", pupil)
+        np.save(d / "residual_phase.npy", np.zeros((2, 32, 32), dtype=np.float32))
+        np.save(d / "field_ids.npy", np.array([-1], dtype=np.int64))
+        np.save(d / "field_xy_arcsec.npy", np.array([[0.0, 0.0]], dtype=np.float32))
+        st = np.full((1, 8, 8), 2.0 / 64.0, dtype=np.float32)
+        np.save(d / "psf_j.npy", st)
+        np.save(d / "psf_k.npy", st)
+        (d / "meta.json").write_text(
+            json.dumps({"run_id": d.name, "n_frames": 2, "phase_wavelength_nm": bad_wl, "phase_unit": "rad"}),
+            encoding="utf-8",
+        )
+    man = tmp_path / "ddp_corrupt.csv"
+    man.write_text(f"exposure_dir\n{exp0}\n{exp1}\n", encoding="utf-8")
+
+    err0 = tmp_path / "err_r0.txt"
+    err1 = tmp_path / "err_r1.txt"
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_ddp_eval_corrupt_rank1_worker,
+            args=(r, 2, port, str(man), str(tmp_path / "ddp_out"), str(err0 if r == 0 else err1)),
+        )
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert not p.is_alive(), "DDP worker hung on collective barrier after rank-1 shard error!"
+        assert p.exitcode == 0
+
+    assert "1250 nm" in err0.read_text(encoding="utf-8")
+    assert "1250 nm" in err1.read_text(encoding="utf-8")
+
+
+
 
 
 

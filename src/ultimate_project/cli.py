@@ -850,6 +850,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help=f"Primary aperture diameter in metres for pixel-scale fallback (default: {SUBARU_DIAMETER_M}).",
     )
     psfr_eval.add_argument(
+        "--num-workers",
+        type=int,
+        default=None,
+        help="DataLoader worker processes (default: 2 on CUDA with pin_memory=True, 0 on CPU/MPS).",
+    )
+    psfr_eval.add_argument(
         "--device",
         default="auto",
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
@@ -1643,6 +1649,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--patch-grid must be positive")
         if not math.isfinite(args.diameter_m) or args.diameter_m <= 0.0:
             parser.error("--diameter-m must be positive")
+        if args.num_workers is not None and args.num_workers < 0:
+            parser.error("--num-workers must be nonnegative")
     elif args.command == "psfr" and args.psfr_command == "probes":
         if not args.demo and args.exposure_dir is None and args.manifest is None:
             parser.error("psfr probes with --checkpoint requires --exposure-dir or --manifest")

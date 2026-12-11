@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Mapping, Sequence
 import weakref
 
@@ -20,8 +21,10 @@ import torch.distributed as dist
 
 from ultimate_project.data.specula import (
     ExposureLike,
+    SpeculaEvalDataset,
     accumulate_mean_psf_baseline_shard,
     batch_tensor,
+    build_specula_dataloader,
     coerce_exposure_ref,
     exposure_bands_nm,
     exposure_campaign,
@@ -34,6 +37,7 @@ from ultimate_project.data.specula import (
     exposure_residual_phase,
     exposure_run_id,
     read_supervised_exposures,
+    resolve_specula_num_workers,
     streaming_mean_psf_baseline,
 )
 from ultimate_project.models import (
@@ -1294,6 +1298,22 @@ def _load_eval_stamps_and_phase(
     return phase, field_ids, field_xy, true_stamps, on_axis_rows, n_frames
 
 
+def _format_eval_duration(seconds: float) -> str:
+    """Format elapsed/ETA seconds concisely as ``XhYYmZZs``, ``YmZZs``, or ``Z.Zs``."""
+    secs = max(0.0, float(seconds))
+    if secs >= 3600.0:
+        hours = int(secs // 3600.0)
+        rem = secs - 3600.0 * hours
+        mins = int(rem // 60.0)
+        rem_s = int(rem - 60.0 * mins)
+        return f"{hours}h{mins:02d}m{rem_s:02d}s"
+    if secs >= 60.0:
+        mins = int(secs // 60.0)
+        rem_s = int(secs - 60.0 * mins)
+        return f"{mins}m{rem_s:02d}s"
+    return f"{secs:.1f}s"
+
+
 def _sdpa_backend_context(device: torch.device) -> AbstractContextManager[Any]:
     from ultimate_project.training import psfr_runners
 
@@ -1335,6 +1355,10 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     if isinstance(raw_patch_grid, bool) or int(raw_patch_grid) < 1:
         raise ValueError("patch-grid must be a positive integer")
     patch_grid_arg = int(raw_patch_grid)
+
+    raw_num_workers = getattr(args, "num_workers", None)
+    if raw_num_workers is not None:
+        resolve_specula_num_workers(raw_num_workers, "cpu")
 
     save_predictions = bool(getattr(args, "save_predictions", False))
     manifest_path = Path(args.manifest)
@@ -1654,227 +1678,284 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 )
             ).to(device=metric_device, dtype=torch.float64)
 
+        local_indices = range(rank, len(eval_records), world_size)
+        eval_ds = SpeculaEvalDataset(
+            eval_records,
+            pupil_np,
+            include_model_inputs=(model is not None),
+            telemetry_names=telemetry_names,
+            modes=cfg.modes,
+            cadence_s=cadence_s,
+            command_delay_steps=command_delay_steps,
+            command_mode=command_mode,
+            pupil_diameter_px=int(pupil_np.shape[0]),
+            fft_size=cfg.fft_size,
+            diameter_m=diameter_m,
+            indices=local_indices,
+        )
+        eval_loader = build_specula_dataloader(
+            eval_ds,
+            num_workers=raw_num_workers,
+            device=device,
+        )
+        total_local = len(eval_ds)
+        total_global = len(eval_records)
+        log_every = max(1, min(25, total_local // 20))
+        non_blocking_dev = device.type == "cuda"
+        non_blocking_metric = metric_device.type == "cuda"
+
         local_results: list[dict[str, Any]] = []
-        with torch.inference_mode():
-            for exp_idx in range(rank, len(eval_records), world_size):
-                exp_dir = eval_records[exp_idx]
-                phase_gt, field_ids, field_xy, true_stamps, on_axis_rows, _n_frames = _load_eval_stamps_and_phase(
-                    exp_dir,
-                    pupil_np,
-                )
-                on_axis_idx = int(on_axis_rows[0])
-                n_fields = len(field_ids)
-                true_stamps_t = torch.from_numpy(
-                    np.ascontiguousarray(true_stamps, dtype=np.float64)
-                ).to(
-                    device=metric_device,
-                    dtype=torch.float64,
-                    non_blocking=(metric_device.type == "cuda"),
-                )
-                true_stamps_flat_t = true_stamps_t.reshape(-1, true_stamps.shape[-2], true_stamps.shape[-1])
-                bands_nm = exposure_bands_nm(exp_dir)
-                j_mas, k_mas = resolve_exposure_pixel_scales_mas(
-                    exp_dir,
-                    bands_nm,
-                    pupil_diameter_px=int(pupil_np.shape[0]),
-                    fft_size=cfg.fft_size,
-                    diameter_m=diameter_m,
-                )
-                scales_pair = np.broadcast_to(
-                    np.array([j_mas, k_mas], dtype=np.float64)[None, :],
-                    (n_fields, 2),
-                ).reshape(-1)
-                exp_ref = coerce_exposure_ref(exp_dir)
-                run_id = exposure_run_id(exp_ref) or exp_ref.name
-                campaign = exposure_campaign(exp_ref) or "unknown"
+        local_eval_err: str | None = None
+        t_eval_start = time.perf_counter()
+        try:
+            with torch.inference_mode():
+                for done_local, batch in enumerate(eval_loader, start=1):
+                    exp_idx = int(batch["exp_idx"])
+                    exp_dir_str = str(eval_records[exp_idx])
+                    safe_name = str(batch["safe_name"])
+                    run_id = str(batch["run_id"])
+                    campaign = str(batch["campaign"])
+                    on_axis_idx = int(batch["on_axis_idx"])
+                    raw_bands = batch["bands_nm"]
+                    bands_nm = (float(raw_bands[0]), float(raw_bands[1]))
+                    j_mas = float(batch["j_mas"])
+                    k_mas = float(batch["k_mas"])
 
-                item: dict[str, Any] = {
-                    "exp_idx": exp_idx,
-                    "exp_dir": str(exp_dir),
-                    "run_id": run_id,
-                    "campaign": campaign,
-                    "field_ids": field_ids,
-                    "field_xy": field_xy,
-                    "bands_nm": bands_nm,
-                }
+                    phase_gt_cpu: torch.Tensor = batch["phase_gt"]
+                    phase_gt = phase_gt_cpu.numpy()
+                    field_ids = batch["field_ids"].numpy()
+                    field_xy = batch["field_xy"].numpy()
+                    n_fields = len(field_ids)
 
-                if model is not None:
-                    frames = exposure_frames(exp_dir, pupil_np, cadence_s).to(device)
-                    readings = exposure_readings(
-                        exp_dir,
-                        telemetry_names,
-                        cfg.modes,
-                        frames.shape[1],
-                        cadence_s=cadence_s,
-                        delay_steps=command_delay_steps,
+                    true_stamps_cpu: torch.Tensor = batch["true_stamps"]
+                    true_stamps_shape = tuple(true_stamps_cpu.shape)
+                    true_stamps_t = true_stamps_cpu.to(
+                        device=metric_device,
+                        dtype=torch.float64,
+                        non_blocking=non_blocking_metric,
                     )
-                    commands = batch_tensor(readings.pop("dm")[0], device)
-                    if command_mode == "zero":
-                        commands = torch.zeros_like(commands)
-                    telemetry = {
-                        name: (batch_tensor(vals, device), batch_tensor(ts, device))
-                        for name, (vals, ts) in readings.items()
+                    true_stamps_flat_t = true_stamps_t.reshape(
+                        -1, true_stamps_shape[-2], true_stamps_shape[-1]
+                    )
+                    scales_pair = np.broadcast_to(
+                        np.array([j_mas, k_mas], dtype=np.float64)[None, :],
+                        (n_fields, 2),
+                    ).reshape(-1)
+
+                    item: dict[str, Any] = {
+                        "exp_idx": exp_idx,
+                        "exp_dir": exp_dir_str,
+                        "run_id": run_id,
+                        "campaign": campaign,
+                        "field_ids": field_ids,
+                        "field_xy": field_xy,
+                        "bands_nm": bands_nm,
                     }
-                    q_arr = np.empty((2 * n_fields, 3), dtype=np.float32)
-                    q_arr[0::2, :2] = field_xy
-                    q_arr[1::2, :2] = field_xy
-                    q_arr[0::2, 2] = float(bands_nm[0])
-                    q_arr[1::2, 2] = float(bands_nm[1])
-                    queries_t = torch.from_numpy(q_arr).unsqueeze(0).to(device)
 
-                    # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
-                    # upcasting decoded phase and PSF stamps immediately to float32 before float64 metric reductions.
-                    with _sdpa_backend_context(device), torch.autocast(
-                        device.type,
-                        dtype=torch.bfloat16,
-                        enabled=use_bf16,
-                    ):
-                        memory = model.encode(frames, commands, telemetry=telemetry)
-                        phase_pred_t = model.decode_phase(memory).float()
-                        psf_chunks = [
-                            model.psf_decoder(memory, q_chunk).float()
-                            for q_chunk in queries_t.split(query_chunk, dim=1)
-                        ]
-                    psf_pred_flat_t = torch.cat(psf_chunks, dim=1)[0].float()
-                    phase_pred_np = phase_pred_t[0].float().cpu().numpy()
-
-                    if save_predictions:
-                        psf_pred_np = (
-                            psf_pred_flat_t.cpu()
-                            .numpy()
-                            .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
-                        )
-                        pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_ref.safe_name}.npz"
-                        _atomic_write_npz(
-                            {
-                                "psf_j": psf_pred_np[:, 0].astype(np.float32),
-                                "psf_k": psf_pred_np[:, 1].astype(np.float32),
-                                "phase_j_rad": phase_pred_np.astype(np.float32),
-                            },
-                            pred_out,
+                    if model is not None:
+                        frames = batch["frames"].to(device=device, non_blocking=non_blocking_dev)
+                        commands = batch["commands"].to(device=device, non_blocking=non_blocking_dev)
+                        telemetry = {
+                            name: (
+                                vals.to(device=device, non_blocking=non_blocking_dev),
+                                ts.to(device=device, non_blocking=non_blocking_dev),
+                            )
+                            for name, (vals, ts) in batch["telemetry"].items()
+                        }
+                        q_arr = np.empty((2 * n_fields, 3), dtype=np.float32)
+                        q_arr[0::2, :2] = field_xy
+                        q_arr[1::2, :2] = field_xy
+                        q_arr[0::2, 2] = float(bands_nm[0])
+                        q_arr[1::2, 2] = float(bands_nm[1])
+                        queries_t = torch.from_numpy(q_arr).unsqueeze(0).to(
+                            device=device, non_blocking=non_blocking_dev
                         )
 
-                    exp_zones = _field_zone_masks(field_ids, field_xy)
-                    item["phase_metrics"] = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
-                    item["model_psf"] = _pack_exposure_psf_metrics(
-                        evaluate_psf_stamp_batch(
-                            psf_pred_flat_t,
-                            true_stamps_flat_t,
-                            pixel_scales_mas=scales_pair,
-                            geometry=geom,
-                            device=metric_device,
-                        ),
-                        n_fields,
-                        exp_zones,
-                    )
-
-                    # Zero-shot on-axis broadband polychromatic evaluation (J, H, Ks + custom --filter-curve).
-                    on_axis_xy_t = (
-                        torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])
-                        .unsqueeze(0)
-                        .to(device=device, dtype=torch.float32)
-                    )
-                    phase_gt_poly_t = torch.from_numpy(phase_gt).unsqueeze(0).to(device=device, dtype=torch.float32)
-                    poly_exp: dict[str, dict[str, Any]] = {}
-                    for filt_name, filt in poly_filters:
-                        filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
+                        # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
+                        # upcasting decoded phase and PSF stamps immediately to float32 before float64 metric reductions.
                         with _sdpa_backend_context(device), torch.autocast(
                             device.type,
                             dtype=torch.bfloat16,
                             enabled=use_bf16,
                         ):
-                            pred_poly_t = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0]
-                        gt_poly_t = integrated_polychromatic_on_axis_psf(
-                            phase_gt_poly_t,
-                            pupil_poly_t,
-                            filt,
-                            cfg,
-                            use_chebyshev=True,
-                        )[0].float()
-                        f_metrics = evaluate_psf_stamp_batch(
-                            pred_poly_t,
-                            gt_poly_t,
-                            pixel_scales_mas=px_mas,
-                            geometry=filt_geom,
-                            device=metric_device,
-                        )
-                        f_metrics.pop("geometry", None)
-                        pred_poly_np = pred_poly_t.cpu().numpy()
-                        gt_poly_np = gt_poly_t.cpu().numpy()
-                        strehl_pred = float(np.max(np.maximum(pred_poly_np, 0.0))) / dl_peak
-                        strehl_true = float(np.max(np.maximum(gt_poly_np, 0.0))) / dl_peak
-                        fwhm_pred, ee50_pred = _compute_stamp_fwhm_and_ee50_mas(pred_poly_np, px_mas)
-                        fwhm_true, ee50_true = _compute_stamp_fwhm_and_ee50_mas(gt_poly_np, px_mas)
-                        f_metrics["strehl"] = strehl_pred
-                        f_metrics["strehl_true"] = strehl_true
-                        f_metrics["strehl_abs_error"] = abs(strehl_pred - strehl_true)
-                        f_metrics["fwhm_mas"] = fwhm_pred
-                        f_metrics["fwhm_true_mas"] = fwhm_true
-                        f_metrics["fwhm_abs_error_mas"] = abs(fwhm_pred - fwhm_true)
-                        f_metrics["ee50_mas"] = ee50_pred
-                        f_metrics["ee50_true_mas"] = ee50_true
-                        f_metrics["ee50_abs_error_mas"] = abs(ee50_pred - ee50_true)
-                        poly_exp[filt_name] = f_metrics
-                    item["polychromatic_on_axis"] = poly_exp
+                            memory = model.encode(frames, commands, telemetry=telemetry)
+                            phase_pred_t = model.decode_phase(memory).float()
+                            psf_chunks = [
+                                model.psf_decoder(memory, q_chunk).float()
+                                for q_chunk in queries_t.split(query_chunk, dim=1)
+                            ]
+                        psf_pred_flat_t = torch.cat(psf_chunks, dim=1)[0].float()
+                        phase_pred_np = phase_pred_t[0].float().cpu().numpy()
 
-                if baseline_stamps is not None:
-                    assert (
-                        baseline_field_ids is not None
-                        and baseline_field_xy is not None
-                        and baseline_stamps_flat_t is not None
-                    )
-                    if (
-                        not np.array_equal(field_ids, baseline_field_ids)
-                        or not np.allclose(field_xy, baseline_field_xy, rtol=0.0, atol=1e-6)
-                        or baseline_stamps.shape != true_stamps.shape
-                    ):
-                        raise ValueError(
-                            f"Field catalog or stamp shape in {exp_dir} disagrees with --train-manifest baseline"
+                        if save_predictions:
+                            psf_pred_np = (
+                                psf_pred_flat_t.cpu()
+                                .numpy()
+                                .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
+                            )
+                            pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{safe_name}.npz"
+                            _atomic_write_npz(
+                                {
+                                    "psf_j": psf_pred_np[:, 0].astype(np.float32),
+                                    "psf_k": psf_pred_np[:, 1].astype(np.float32),
+                                    "phase_j_rad": phase_pred_np.astype(np.float32),
+                                },
+                                pred_out,
+                            )
+
+                        exp_zones = _field_zone_masks(field_ids, field_xy)
+                        item["phase_metrics"] = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
+                        item["model_psf"] = _pack_exposure_psf_metrics(
+                            evaluate_psf_stamp_batch(
+                                psf_pred_flat_t,
+                                true_stamps_flat_t,
+                                pixel_scales_mas=scales_pair,
+                                geometry=geom,
+                                device=metric_device,
+                            ),
+                            n_fields,
+                            exp_zones,
                         )
-                    exp_zones_base = _field_zone_masks(field_ids, field_xy)
-                    item["baseline_psf"] = _pack_exposure_psf_metrics(
-                        evaluate_psf_stamp_batch(
-                            baseline_stamps_flat_t,
-                            true_stamps_flat_t,
-                            pixel_scales_mas=scales_pair,
+
+                        # Zero-shot on-axis broadband polychromatic evaluation (J, H, Ks + custom --filter-curve).
+                        on_axis_xy_t = (
+                            torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])
+                            .unsqueeze(0)
+                            .to(device=device, dtype=torch.float32, non_blocking=non_blocking_dev)
+                        )
+                        phase_gt_poly_t = phase_gt_cpu.unsqueeze(0).to(
+                            device=device, dtype=torch.float32, non_blocking=non_blocking_dev
+                        )
+                        poly_exp: dict[str, dict[str, Any]] = {}
+                        for filt_name, filt in poly_filters:
+                            filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
+                            with _sdpa_backend_context(device), torch.autocast(
+                                device.type,
+                                dtype=torch.bfloat16,
+                                enabled=use_bf16,
+                            ):
+                                pred_poly_t = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0]
+                            gt_poly_t = integrated_polychromatic_on_axis_psf(
+                                phase_gt_poly_t,
+                                pupil_poly_t,
+                                filt,
+                                cfg,
+                                use_chebyshev=True,
+                            )[0].float()
+                            f_metrics = evaluate_psf_stamp_batch(
+                                pred_poly_t,
+                                gt_poly_t,
+                                pixel_scales_mas=px_mas,
+                                geometry=filt_geom,
+                                device=metric_device,
+                            )
+                            f_metrics.pop("geometry", None)
+                            pred_poly_np = pred_poly_t.cpu().numpy()
+                            gt_poly_np = gt_poly_t.cpu().numpy()
+                            strehl_pred = float(np.max(np.maximum(pred_poly_np, 0.0))) / dl_peak
+                            strehl_true = float(np.max(np.maximum(gt_poly_np, 0.0))) / dl_peak
+                            fwhm_pred, ee50_pred = _compute_stamp_fwhm_and_ee50_mas(pred_poly_np, px_mas)
+                            fwhm_true, ee50_true = _compute_stamp_fwhm_and_ee50_mas(gt_poly_np, px_mas)
+                            f_metrics["strehl"] = strehl_pred
+                            f_metrics["strehl_true"] = strehl_true
+                            f_metrics["strehl_abs_error"] = abs(strehl_pred - strehl_true)
+                            f_metrics["fwhm_mas"] = fwhm_pred
+                            f_metrics["fwhm_true_mas"] = fwhm_true
+                            f_metrics["fwhm_abs_error_mas"] = abs(fwhm_pred - fwhm_true)
+                            f_metrics["ee50_mas"] = ee50_pred
+                            f_metrics["ee50_true_mas"] = ee50_true
+                            f_metrics["ee50_abs_error_mas"] = abs(ee50_pred - ee50_true)
+                            poly_exp[filt_name] = f_metrics
+                        item["polychromatic_on_axis"] = poly_exp
+
+                    if baseline_stamps is not None:
+                        assert (
+                            baseline_field_ids is not None
+                            and baseline_field_xy is not None
+                            and baseline_stamps_flat_t is not None
+                        )
+                        if (
+                            not np.array_equal(field_ids, baseline_field_ids)
+                            or not np.allclose(field_xy, baseline_field_xy, rtol=0.0, atol=1e-6)
+                            or baseline_stamps.shape != true_stamps_shape
+                        ):
+                            raise ValueError(
+                                f"Field catalog or stamp shape in {exp_dir_str} disagrees with --train-manifest baseline"
+                            )
+                        exp_zones_base = _field_zone_masks(field_ids, field_xy)
+                        item["baseline_psf"] = _pack_exposure_psf_metrics(
+                            evaluate_psf_stamp_batch(
+                                baseline_stamps_flat_t,
+                                true_stamps_flat_t,
+                                pixel_scales_mas=scales_pair,
+                                geometry=geom,
+                                device=metric_device,
+                            ),
+                            n_fields,
+                            exp_zones_base,
+                        )
+
+                    if check_gt_prop:
+                        prop_dtype = torch.float32 if device.type == "mps" else torch.float64
+                        phase_prop_t = phase_gt_cpu.unsqueeze(0).to(
+                            device=device, dtype=prop_dtype, non_blocking=non_blocking_dev
+                        )
+                        prop_j = integrated_on_axis_psf(
+                            phase_prop_t,
+                            pupil_poly_t,
+                            torch.tensor([bands_nm[0]], device=device, dtype=prop_dtype),
+                            cfg,
+                        )[0]
+                        prop_k = integrated_on_axis_psf(
+                            phase_prop_t,
+                            pupil_poly_t,
+                            torch.tensor([bands_nm[1]], device=device, dtype=prop_dtype),
+                            cfg,
+                        )[0]
+                        prop_pair_t = torch.stack((prop_j, prop_k), dim=0)
+                        true_on_axis_pair_t = true_stamps_t[on_axis_idx]  # [2, S, S] float64 on metric_device
+                        gt_batch = evaluate_psf_stamp_batch(
+                            prop_pair_t,
+                            true_on_axis_pair_t,
+                            pixel_scales_mas=np.array([j_mas, k_mas], dtype=np.float64),
                             geometry=geom,
                             device=metric_device,
-                        ),
-                        n_fields,
-                        exp_zones_base,
-                    )
+                        )
+                        gt_batch.pop("geometry", None)
+                        item["gt_prop"] = gt_batch
 
-                if check_gt_prop:
-                    prop_dtype = torch.float32 if device.type == "mps" else torch.float64
-                    phase_prop_t = torch.from_numpy(phase_gt).unsqueeze(0).to(device=device, dtype=prop_dtype)
-                    pupil_prop_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
-                    prop_j = integrated_on_axis_psf(
-                        phase_prop_t,
-                        pupil_prop_t,
-                        torch.tensor([bands_nm[0]], device=device, dtype=prop_dtype),
-                        cfg,
-                    )[0]
-                    prop_k = integrated_on_axis_psf(
-                        phase_prop_t,
-                        pupil_prop_t,
-                        torch.tensor([bands_nm[1]], device=device, dtype=prop_dtype),
-                        cfg,
-                    )[0]
-                    prop_pair_t = torch.stack((prop_j, prop_k), dim=0)
-                    true_on_axis_pair_t = true_stamps_t[on_axis_idx]  # [2, S, S] float64 on metric_device
-                    gt_batch = evaluate_psf_stamp_batch(
-                        prop_pair_t,
-                        true_on_axis_pair_t,
-                        pixel_scales_mas=np.array([j_mas, k_mas], dtype=np.float64),
-                        geometry=geom,
-                        device=metric_device,
-                    )
-                    gt_batch.pop("geometry", None)
-                    item["gt_prop"] = gt_batch
+                    local_results.append(item)
 
-                local_results.append(item)
+                    if main_process and (
+                        done_local == 1
+                        or done_local % log_every == 0
+                        or done_local == total_local
+                    ):
+                        elapsed_s = time.perf_counter() - t_eval_start
+                        remaining = total_local - done_local
+                        eta_s = (elapsed_s / float(done_local)) * float(remaining) if done_local > 0 else 0.0
+                        pct = 100.0 * float(done_local) / float(total_local)
+                        global_tag = (
+                            f" | global ~{min(done_local * world_size, total_global)}/{total_global}"
+                            if world_size > 1
+                            else ""
+                        )
+                        print(
+                            f"[psfr eval] window {done_local}/{total_local} ({pct:.1f}%){global_tag} | "
+                            f"elapsed {_format_eval_duration(elapsed_s)} | ETA {_format_eval_duration(eta_s)}",
+                            flush=True,
+                        )
+        except Exception as exc:
+            local_eval_err = f"{type(exc).__name__}: {exc}"
+            if not (distributed and dist.is_available() and dist.is_initialized()):
+                raise
 
         if distributed and dist.is_available() and dist.is_initialized():
+            gathered_eval_errs: list[str | None] = [None for _ in range(world_size)]
+            dist.all_gather_object(gathered_eval_errs, local_eval_err)
+            first_eval_err = next((e for e in gathered_eval_errs if e is not None), None)
+            if first_eval_err is not None:
+                raise ValueError(first_eval_err)
             gathered_lists: list[list[dict[str, Any]]] = [[] for _ in range(world_size)]
             dist.all_gather_object(gathered_lists, local_results)
             ordered = sorted(
