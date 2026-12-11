@@ -477,7 +477,9 @@ def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: t
     assert torch.allclose(angular_harmonics, angular_harmonics[:, idx[:, None], idx[None, :]], atol=1e-7)
 
     # Step-0 anti-shielding check (logits == 0, softplus_bias == -3.0) -> R_uncert > 0.90 at mid-pupil lags
-    zero_logits = torch.zeros((1, 33), device=device, dtype=torch.float32)
+    n_logits = uncertainty_logit_dim(6)
+    assert n_logits == 29
+    zero_logits = torch.zeros((1, n_logits), device=device, dtype=torch.float32)
     d_zero = uncertainty_structure_function_from_logits(
         zero_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
     )
@@ -488,6 +490,15 @@ def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: t
     assert float(r_uncert_zero[0, pupil_side - 1, pupil_side - 1].item()) == 1.0
     mid_lag = pupil_side // 2
     assert float(r_uncert_zero[0, pupil_side - 1, pupil_side - 1 + mid_lag].item()) > 0.90
+
+    # Legacy 33-logit input at R=6 is strictly rejected now that Transition Bridge B is removed
+    with pytest.raises(ValueError, match="canonical shape"):
+        uncertainty_structure_function_from_logits(
+            torch.zeros((1, 33), device=device, dtype=torch.float32),
+            (pupil_side, pupil_side),
+            radial_templates,
+            angular_harmonics,
+        )
 
     # Underflow guard at extreme D_sigma2
     huge_d = torch.full((1, 5, 5), 1e6, device=device, dtype=torch.float32)
@@ -504,7 +515,7 @@ def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: t
     # Bochner PSF >= 0 and MTF == 0 past u = D / lambda_m for arbitrary random logits & phase
     gen = torch.Generator(device="cpu").manual_seed(7)
     phase = (0.4 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device)
-    logits = (3.0 * torch.randn((2, 33), generator=gen, dtype=torch.float32)).to(device)
+    logits = (3.0 * torch.randn((2, n_logits), generator=gen, dtype=torch.float32)).to(device)
     d_sigma2 = uncertainty_structure_function_from_logits(
         logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
     )
@@ -599,7 +610,7 @@ def test_autograd_backward_gradients_phase_and_compact_hann_logits(device: torch
     gen = torch.Generator(device="cpu").manual_seed(2026)
     phase_j = (0.3 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device)
     phase_j.requires_grad_(True)
-    logits = (0.1 * torch.randn((2, 33), generator=gen, dtype=torch.float32)).to(device)
+    logits = (0.1 * torch.randn((2, uncertainty_logit_dim(6)), generator=gen, dtype=torch.float32)).to(device)
     logits.requires_grad_(True)
 
     # Build a distinct target PSF (defocused) so gradients are non-trivial
@@ -1006,27 +1017,42 @@ def test_cholesky_tip_tilt_and_compact_hann_psd_primitives(device: torch.device)
     radial_x = d_tt[0, c, c:]
     assert (radial_x[1:] > radial_x[:-1]).all()
 
-    # 4. compact_hann_psd_from_logits shape parity ([..., 5*R] vs [..., R, 5]) and exact zero-angular identity
+    # 4. compact_hann_psd_from_logits canonical 26-logit contract (5*(R-1)+1) and exact zero-angular identity
     gen = torch.Generator(device="cpu").manual_seed(404)
-    ring_logits_flat = (1.5 * torch.randn((2, 5 * num_rings), generator=gen, dtype=torch.float32)).to(device)
-    ring_logits_r5 = ring_logits_flat.reshape(2, num_rings, 5)
+    canon_ring_dim = uncertainty_logit_dim(num_rings) - 3
+    ring_logits_flat = (1.5 * torch.randn((2, canon_ring_dim), generator=gen, dtype=torch.float32)).to(device)
     psd_flat = compact_hann_psd_from_logits(ring_logits_flat, radial_templates, angular_harmonics, softplus_bias=-3.0)
-    psd_r5 = compact_hann_psd_from_logits(ring_logits_r5, radial_templates, angular_harmonics, softplus_bias=-3.0)
-    assert torch.allclose(psd_flat, psd_r5, atol=1e-7)
     assert (psd_flat >= 0.0).all()
     assert torch.fft.ifft2(psd_flat).imag.abs().max().item() < 1e-5
 
-    iso_logits = torch.zeros((1, num_rings, 5), device=device, dtype=torch.float32)
-    iso_logits[0, :, 0] = torch.linspace(-1.0, 2.0, num_rings, device=device)
+    # Legacy 5*R (30) ring logits and [..., R, 5] are strictly rejected for R >= 2
+    with pytest.raises(ValueError, match="canonical shape"):
+        compact_hann_psd_from_logits(
+            torch.zeros((2, 5 * num_rings), device=device, dtype=torch.float32),
+            radial_templates,
+            angular_harmonics,
+        )
+    with pytest.raises(ValueError, match="canonical shape"):
+        compact_hann_psd_from_logits(
+            torch.zeros((2, num_rings, 5), device=device, dtype=torch.float32),
+            radial_templates,
+            angular_harmonics,
+        )
+
+    iso_logits = torch.zeros((1, canon_ring_dim), device=device, dtype=torch.float32)
+    amps_in = torch.linspace(-1.0, 2.0, num_rings, device=device)
+    for r in range(num_rings - 1):
+        iso_logits[0, 5 * r] = amps_in[r]
+    iso_logits[0, -1] = amps_in[-1]
     psd_iso = compact_hann_psd_from_logits(iso_logits, radial_templates, angular_harmonics, softplus_bias=-3.0)
-    expected_amps = torch.nn.functional.softplus(iso_logits[0, :, 0] - 3.0) / float(num_rings)
+    expected_amps = torch.nn.functional.softplus(amps_in - 3.0) / float(num_rings)
     expected_iso = (expected_amps[:, None, None] * radial_templates).sum(dim=0, keepdim=True)
     assert torch.allclose(psd_iso, expected_iso, atol=1e-6)
 
     # 5. Step-0 anti-shielding: R_uncert > 0.90 at zero logits with softplus_bias=-3.0 (invariant across R=1, 6, 12)
     for r_test in (1, 6, 12):
         rt, ah = build_compact_hann_psd_templates(n_fft, num_rings=r_test, device=device, dtype=torch.float32)
-        z0 = torch.zeros((1, 3 + 5 * r_test), device=device, dtype=torch.float32)
+        z0 = torch.zeros((1, uncertainty_logit_dim(r_test)), device=device, dtype=torch.float32)
         d0 = uncertainty_structure_function_from_logits(z0, (pupil_side, pupil_side), rt, ah, softplus_bias=-3.0)
         assert float(d0[0, c, c].item()) == 0.0
         r_unc0 = uncertainty_pupil_lag_otf(d0, 1250.0, ref_nm=1250.0)
@@ -1037,7 +1063,7 @@ def test_cholesky_tip_tilt_and_compact_hann_psd_primitives(device: torch.device)
 
     # 6. Strict Bochner PSF non-negativity (>= 0.0) and flux <= 1.0 + 1e-5 for extreme random logits across 900..2500 nm
     phase = (0.5 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device)
-    full_logits = (3.0 * torch.randn((2, 3 + 5 * num_rings), generator=gen, dtype=torch.float32)).to(device)
+    full_logits = (3.0 * torch.randn((2, uncertainty_logit_dim(num_rings)), generator=gen, dtype=torch.float32)).to(device)
     d_sigma2 = uncertainty_structure_function_from_logits(
         full_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
     )
@@ -1051,8 +1077,8 @@ def test_cholesky_tip_tilt_and_compact_hann_psd_primitives(device: torch.device)
         fl = psf.sum(dim=(-2, -1))
         assert (fl > 0.0).all() and (fl <= 1.0 + 1e-5).all()
 
-    # 7. Finite non-zero gradients across ALL 3 + 5*R logits under bfloat16 autocast (anisotropic target)
-    logits_grad = (0.2 * torch.randn((2, 3 + 5 * num_rings), generator=gen, dtype=torch.float32)).to(device)
+    # 7. Finite non-zero gradients across ALL canonical 29 logits under bfloat16 autocast (anisotropic target)
+    logits_grad = (0.2 * torch.randn((2, uncertainty_logit_dim(num_rings)), generator=gen, dtype=torch.float32)).to(device)
     logits_grad.requires_grad_(True)
     # Construct anisotropic astigmatic + tilted target so every Cholesky & angular harmonic mode has non-zero grad
     coords = torch.linspace(-1.0, 1.0, pupil_side, device=device, dtype=torch.float32)
@@ -2178,3 +2204,491 @@ def test_group6_checkpointed_otf_cpu_chebyshev_streaming_brillouin_guard_and_iso
     (psf29 * aniso_w[None, :, :]).sum().backward()
     assert logits29.grad is not None and torch.isfinite(logits29.grad).all()
     assert (logits29.grad.abs().max(dim=0).values > 0.0).all()
+
+
+def test_group7_1_otf_frame_chunk_kv_hoisting_checkpointing_fp32_stream_and_box_downsample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 7.1: otf_frame_chunk decoupling, hoisted K/V, two-level checkpointing, zero rms_norm warnings, no_grad consistency, and FieldPSFDecoder box-area downsampling."""
+    import warnings
+
+    from ultimate_project.models import (
+        ExposureConfig,
+        FieldPSFDecoder,
+        PSFReconstructionTransformer,
+        VeranFieldPSFDecoder,
+    )
+    import ultimate_project.models.psfr as psfr_mod
+
+    # 1. ExposureConfig.otf_frame_chunk defaults to 4 and validates strict positive non-bool int
+    assert ExposureConfig().otf_frame_chunk == 4
+    assert not hasattr(SpectralFilter.monochromatic(1250.0), "is_per_query")
+    for bad_chunk in (0, -2, True, False, 2.5, "4"):
+        with pytest.raises(ValueError):
+            ExposureConfig(otf_frame_chunk=bad_chunk)  # type: ignore[arg-type]
+
+    torch.manual_seed(701)
+    pupil = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=3,
+        frame_chunk=100,
+        otf_frame_chunk=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="veran_otf",
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).train()
+    dec = model.psf_decoder
+    assert isinstance(dec, VeranFieldPSFDecoder)
+    dec.field_chunk = 2  # force multiple field_chunks to test K/V hoisting
+
+    frames = torch.rand((1, 4, 28, 28), dtype=torch.float32)
+    cmds = torch.randn((1, 4, cfg.modes), dtype=torch.float32)
+    # 5 distinct in-domain coordinates -> 3 field_chunks of sizes (2, 2, 1)
+    field_xy = torch.tensor([[[0.0, 0.0], [3.0, -2.0], [-4.0, 1.5], [2.5, 4.0], [-3.0, -3.5]]], dtype=torch.float32)
+    queries = torch.cat((field_xy, torch.full((1, 5, 1), 1250.0)), dim=-1)
+
+    # 2. Verify VeranFieldPSFDecoder uses cfg.otf_frame_chunk (2), NEVER cfg.frame_chunk (100), and hoists K/V once per block
+    seen_chunks: list[int] = []
+    orig_coh = psfr_mod.coherent_pupil_lag_otf
+    orig_cheb = psfr_mod.de_tilted_chebyshev_coherent_otf
+
+    def _spy_coh(*args, **kwargs):
+        seen_chunks.append(int(kwargs["frame_chunk"]))
+        return orig_coh(*args, **kwargs)
+
+    def _spy_cheb(*args, **kwargs):
+        seen_chunks.append(int(kwargs["frame_chunk"]))
+        return orig_cheb(*args, **kwargs)
+
+    kv_calls = [0]
+    orig_project_kv = psfr_mod.PSFQueryBlock.project_kv
+
+    def _spy_project_kv(self_blk, mem_tokens, key_pos):
+        kv_calls[0] += 1
+        return orig_project_kv(self_blk, mem_tokens, key_pos)
+
+    monkeypatch.setattr(psfr_mod, "coherent_pupil_lag_otf", _spy_coh)
+    monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", _spy_cheb)
+    monkeypatch.setattr(psfr_mod.PSFQueryBlock, "project_kv", _spy_project_kv)
+
+    with torch.no_grad():
+        mem = model.encode(frames, cmds)
+        psf_hoisted = dec(mem, queries)
+        assert kv_calls[0] == len(dec.blocks)  # exactly 3 (once per block across 3 field_chunks!)
+        assert seen_chunks and all(c == 2 for c in seen_chunks)
+
+        kv_calls[0] = 0
+        seen_chunks.clear()
+        psf_filt = dec.query_filter_psf(mem, field_xy, canonical_h_filter(5))
+        assert kv_calls[0] == len(dec.blocks)  # hoisted once across 3 field_chunks!
+        assert seen_chunks and all(c == 2 for c in seen_chunks)
+        assert psf_filt.shape == (1, 5, 16, 16)
+
+    monkeypatch.setattr(psfr_mod, "coherent_pupil_lag_otf", orig_coh)
+    monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", orig_cheb)
+    monkeypatch.setattr(psfr_mod.PSFQueryBlock, "project_kv", orig_project_kv)
+
+    # Bitwise 0.0 forward diff between hoisted K/V and direct unhoisted block.forward
+    with torch.no_grad():
+        q_base = dec._build_field_query_tokens(field_xy[:, :2], mem.subapertures.dtype)
+        q_in = q_base.float().unsqueeze(1).expand(1, 4, 2, dec.tokens_per_field, -1).reshape(4, 2 * dec.tokens_per_field, -1)
+        mem_tok, k_pos = dec._build_per_frame_memory_and_key_pos(mem)
+        q_unhoisted = q_in.clone()
+        q_hoisted = q_in.clone()
+        for blk in dec.blocks:
+            q_unhoisted = blk(q_unhoisted, mem_tok, k_pos)
+            k_h, v_h = blk.project_kv(mem_tok, k_pos)
+            q_hoisted = blk.forward_with_kv(q_hoisted, k_h, v_h)
+        assert torch.equal(q_unhoisted, q_hoisted)
+
+    # 3. Two-level checkpointing autograd memory bounds + zero rms_norm warnings under bf16 autocast
+    mem_tr = model.encode(frames, cmds)
+    saved_info: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    def _pack(t: torch.Tensor) -> torch.Tensor:
+        saved_info.append((tuple(t.shape), t.dtype))
+        return t
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                psf_tr = dec(mem_tr, queries)
+                psf_tr.square().sum().backward()
+    rms_warns = [w for w in caught if "rms_norm" in str(w.message) or "Mismatch dtype" in str(w.message)]
+    assert rms_warns == [], f"Unexpected rms_norm dtype warning under bf16 autocast: {rms_warns}"
+    # No [..., chunk, 64, 64] complex focal buffers saved across chunks AND no 4*dec_dim=64 MLP hidden activations saved!
+    bad_focal = [s for s in saved_info if s[1].is_complex and len(s[0]) >= 3 and s[0][-2:] == (64, 64)]
+    bad_mlp = [s for s in saved_info if len(s[0]) == 3 and s[0][-1] == 4 * cfg.effective_decoder_dim]
+    assert bad_focal == [], f"Uncheckpointed complex focal tensors saved: {bad_focal}"
+    assert bad_mlp == [], f"Uncheckpointed PSFQueryBlock MLP activations saved: {bad_mlp}"
+
+    # 4. Detached on_axis_consistency runs target propagation inside torch.no_grad()
+    grad_flags: list[bool] = []
+    orig_prop = psfr_mod.integrated_on_axis_psf
+
+    def _spy_prop(*args, **kwargs):
+        grad_flags.append(torch.is_grad_enabled())
+        return orig_prop(*args, **kwargs)
+
+    monkeypatch.setattr(psfr_mod, "integrated_on_axis_psf", _spy_prop)
+    outputs = model(frames, cmds, queries)
+    _ = model.on_axis_consistency(outputs, queries, detach_propagated=True)
+    _ = model.on_axis_consistency(outputs, queries, detach_propagated=False)
+    monkeypatch.setattr(psfr_mod, "integrated_on_axis_psf", orig_prop)
+    assert grad_flags == [False, True]
+
+    # 5. FieldPSFDecoder.query_filter_psf box-area downsampling conserves flux <= 1.0 + 1e-5 at 52.77 & 100.0 mas/px
+    cfg_px = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="pixel_softmax",
+    )
+    m_px = PSFReconstructionTransformer(pupil, cfg_px).eval()
+    assert isinstance(m_px.psf_decoder, FieldPSFDecoder)
+    # Force a sharp delta-like spike at the center pixel (8, 8) with flux ~ 1.0 to stress-test coarse downsampling
+    with torch.no_grad():
+        m_px.psf_decoder.image.weight.zero_()
+        m_px.psf_decoder.image.bias.fill_(-30.0)
+        m_px.psf_decoder.image.bias[8 * 16 + 8] = 20.0
+        m_px.psf_decoder.flux.weight.zero_()
+        m_px.psf_decoder.flux.bias.fill_(10.0)  # sigmoid(10) ~ 0.99995
+        mem_px = m_px.encode(frames, cmds)
+        for px_mas in (20.57, 52.77, 100.0):
+            sf_coarse = canonical_j_filter(5, pixel_scale_mas=px_mas)
+            assert sf_coarse.pixel_integration is True
+            psf_c = m_px.query_filter_psf(mem_px, field_xy[:, :2], sf_coarse)
+            assert torch.isfinite(psf_c).all() and (psf_c >= 0.0).all()
+            fl = psf_c.sum(dim=(-2, -1))
+            assert (fl > 0.0).all() and (fl <= 1.0 + 1e-5).all()
+            # Peak remains centered at (8, 8) without half-pixel drift!
+            peak_flat = int(psf_c[0, 0].argmax().item())
+            assert divmod(peak_flat, 16) == (8, 8)
+
+
+def test_group7_2_symmetric_fourier_pupil_pooling_log_var_t1_ood_streaming_parity_and_cube(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 7.2: 24.05M params, 90-deg Fourier symmetry, pupil-overlap Zernike pooling, log-var + T=1 stability, OOD clamping, O(P) query_filter_psf, parity hook, and FoV cube streaming."""
+    import warnings
+
+    from ultimate_project.models import (
+        ExposureConfig,
+        ExposureMemory,
+        PSFReconstructionTransformer,
+        VeranFieldPSFDecoder,
+    )
+    import ultimate_project.models.psfr as psfr_mod
+
+    # 1. Production Subaru 256x256 parameter count (< 24,048,000), 90-deg Fourier symmetry & pupil-overlap Zernike pooling
+    c256 = (torch.arange(256, dtype=torch.float64) + 0.5 - 128.0) / 128.0
+    yy, xx = torch.meshgrid(c256, c256, indexing="ij")
+    rr = torch.hypot(yy, xx)
+    subaru = ((rr <= 1.0) & (rr >= (2.59767 / SUBARU_DIAMETER_M))).to(torch.float32)
+
+    cfg_prod = ExposureConfig(
+        dim=256, decoder_dim=192, heads=8, psf_depth=3, num_registers=16, psf_head="veran_otf"
+    )
+    m_prod = PSFReconstructionTransformer(subaru, cfg_prod)
+    n_prod = sum(p.numel() for p in m_prod.parameters())
+    assert n_prod == 24047406 and n_prod < 24048000
+    dec_prod = m_prod.psf_decoder
+    assert isinstance(dec_prod, VeranFieldPSFDecoder)
+    assert dec_prod.uncert_head.in_features == 2 * 192 + 6
+    assert dec_prod.uncert_head.out_features == 29
+
+    # Strict coarse-grid Nyquist exclusion -> exact 90-deg symmetry of selected Fourier mode set (kx_g < 40 & |ky_g| < 40)
+    ky_int = torch.fft.fftfreq(dec_prod.coarse_h, dtype=torch.float64) * float(dec_prod.coarse_h)
+    kx_int = torch.fft.rfftfreq(dec_prod.coarse_w, dtype=torch.float64) * float(dec_prod.coarse_w)
+    sel_ky = [int(round(float(ky_int[r].item()))) for r in dec_prod._fourier_src_rows.tolist()]
+    sel_kx = [int(round(float(kx_int[c].item()))) for c in dec_prod._fourier_src_cols.tolist()]
+    assert max(abs(k) for k in sel_ky) < dec_prod.coarse_h // 2
+    assert max(sel_kx) < dec_prod.coarse_w // 2
+    # Full Hermitian mode set is invariant under 90-degree rotation (ky, kx) -> (kx, -ky)
+    full_modes: set[tuple[int, int]] = set()
+    for ky_v, kx_v in zip(sel_ky, sel_kx):
+        full_modes.add((ky_v, kx_v))
+        full_modes.add((-ky_v, -kx_v))
+    rot90_modes = {(kx_v, -ky_v) for (ky_v, kx_v) in full_modes}
+    assert full_modes == rot90_modes
+
+    # Pupil-overlap Zernike pooling: empty corner patches have weight 0.0 -> perturbing them leaves z_coeffs identical!
+    pool_w = dec_prod._spatial_pool_weights.reshape(dec_prod.query_grid, dec_prod.query_grid)
+    assert math.isclose(float(pool_w.sum().item()), 1.0, abs_tol=1e-6)
+    zero_corners = (pool_w == 0.0).reshape(-1)
+    assert int(zero_corners.sum().item()) >= 4
+    with torch.no_grad():
+        sp_a = torch.randn((1, 1, 1, dec_prod.num_spatial_tokens, 192))
+        sp_b = sp_a.clone()
+        sp_b[..., zero_corners, :] += 50.0
+        _, z_a, _ = dec_prod.predict_coherent_phase(sp_a, return_modes=True)
+        _, z_b, _ = dec_prod.predict_coherent_phase(sp_b, return_modes=True)
+        assert torch.allclose(z_a, z_b, atol=1e-6)
+
+    # 2. Scale-preserving log-variance seeing sensitivity, T=1 stability, and OOD radial clamping + UserWarning
+    torch.manual_seed(702)
+    pupil32 = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    cfg32 = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=2,
+        frame_chunk=4,
+        otf_frame_chunk=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="veran_otf",
+    )
+    m32 = PSFReconstructionTransformer(pupil32, cfg32).train()
+    dec32 = m32.psf_decoder
+    assert isinstance(dec32, VeranFieldPSFDecoder)
+    xy_in = torch.tensor([[[0.0, 0.0], [4.0, -3.0]]], dtype=torch.float32)
+
+    # Scaling temporal jitter variance 1x -> 4x strictly changes D_sigma2 (RMSNorm alone would erase this!)
+    u_base = torch.randn((1, 1, 2, 16))
+    u_jit = torch.randn((1, 8, 2, 16))
+    u_jit = u_jit - u_jit.mean(dim=1, keepdim=True)
+    with torch.no_grad():
+        d_1x = dec32.predict_uncertainty_structure_function(u_base + 0.1 * u_jit, xy_in)
+        d_4x = dec32.predict_uncertainty_structure_function(u_base + 0.4 * u_jit, xy_in)
+        d_16x = dec32.predict_uncertainty_structure_function(u_base + 1.6 * u_jit, xy_in)
+    assert (d_4x - d_1x).abs().max().item() > 1e-4
+    assert (d_16x - d_4x).abs().max().item() > 1e-4
+
+    # T = 1 stability: zero temporal-dispersion channels cleanly AND keep uncert_std_norm.weight.grad == 0 (not None)
+    m32.zero_grad(set_to_none=True)
+    u_t1 = u_base.clone().requires_grad_(True)
+    d_t1 = dec32.predict_uncertainty_structure_function(u_t1, xy_in)
+    assert torch.isfinite(d_t1).all() and (d_t1 >= 0.0).all()
+    d_t1.sum().backward()
+    assert dec32.uncert_std_norm.weight.grad is not None
+    assert torch.equal(dec32.uncert_std_norm.weight.grad, torch.zeros_like(dec32.uncert_std_norm.weight))
+
+    # Square-FoV L_inf radial ray clamping & UserWarning:
+    # (a) in-domain square corners [[9.0, 8.0], [-10.5, 10.5]] emit ZERO UserWarnings
+    dec32.eval()
+    xy_corners = torch.tensor([[[9.0, 8.0], [-10.5, 10.5]]], dtype=torch.float32)
+    with torch.no_grad():
+        with warnings.catch_warnings(record=True) as corner_warns:
+            warnings.simplefilter("always")
+            _ = dec32._build_field_query_tokens(xy_corners, torch.float32)
+            _ = dec32.predict_uncertainty_structure_function(u_base + 0.2 * u_jit, xy_corners)
+        assert [w for w in corner_warns if issubclass(w.category, UserWarning)] == []
+
+        # (b) out-of-domain [[27.0, 0.0], [21.0, -14.0]] emits UserWarning and matches radially clamped [[10.5, 0.0], [10.5, -7.0]]
+        xy_boundary = torch.tensor([[[10.5, 0.0], [10.5, -7.0]]], dtype=torch.float32)
+        xy_ood = torch.tensor([[[27.0, 0.0], [21.0, -14.0]]], dtype=torch.float32)
+        d_bound = dec32.predict_uncertainty_structure_function(u_base + 0.2 * u_jit, xy_boundary)
+        with pytest.warns(UserWarning, match="out-of-domain"):
+            d_ood = dec32.predict_uncertainty_structure_function(u_base + 0.2 * u_jit, xy_ood)
+        assert torch.allclose(d_ood, d_bound, atol=1e-6)
+
+    # 3. O(P) streamed VeranFieldPSFDecoder.query_filter_psf with 300-row filter + Ciddor DAR + inline parity hook
+    frames = torch.rand((1, 4, 28, 28), dtype=torch.float32)
+    cmds = torch.randn((1, 4, cfg32.modes), dtype=torch.float32)
+    with torch.no_grad():
+        mem = m32.encode(frames, cmds)
+
+        wl_300 = torch.linspace(1490.0, 1780.0, 300, dtype=torch.float32)
+        tr_300 = torch.exp(-0.5 * ((wl_300 - 1635.0) / 80.0).square())
+        sf_300 = SpectralFilter.from_throughput(
+            wl_300, tr_300, pixel_scale_mas=20.57, zenith_angle_deg=48.84, parallactic_angle_deg=25.0
+        )
+        seen_return_nodes: list[tuple[bool, int]] = []
+        orig_cheb = psfr_mod.de_tilted_chebyshev_coherent_otf
+
+        def _spy_cheb(*args, **kwargs):
+            res = orig_cheb(*args, **kwargs)
+            if kwargs.get("return_nodes"):
+                seen_return_nodes.append((True, int(res[0].shape[-3])))
+            return res
+
+        monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", _spy_cheb)
+        psf_300 = m32.query_filter_psf(mem, xy_in, sf_300)
+        monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", orig_cheb)
+        assert seen_return_nodes == [(True, 6)]  # O(P=6) nodes for M=300!
+        assert psf_300.shape == (1, 2, 16, 16)
+        assert torch.isfinite(psf_300).all() and (psf_300 >= 0.0).all()
+        assert (psf_300.sum(dim=(-2, -1)) <= 1.0 + 1e-5).all()
+
+        # Verify DAR + Chebyshev streaming parity against explicit monochromatic slices at fixed scale & DAR
+        sf_h7 = canonical_h_filter(7, pixel_scale_mas=20.57, zenith_angle_deg=48.84, parallactic_angle_deg=25.0)
+        psf_h7 = m32.query_filter_psf(mem, xy_in, sf_h7)
+        dar_y, dar_x = sf_h7.dar_shifts_px(pupil_diameter_px=32, fft_size=64, dtype=torch.float64)
+        gammas_h7 = sf_h7.zoom_factors(pupil_diameter_px=32, fft_size=64, dtype=torch.float64)
+        sp_t, sm_t = dec32.decode_field_latents(mem, xy_in)
+        d_s2 = dec32.predict_uncertainty_structure_function(sm_t, xy_in)
+        ph_bqt = dec32.predict_coherent_phase(sp_t.transpose(1, 2))
+        psf_h7_exact = torch.zeros_like(psf_h7)
+        for m_i in range(sf_h7.num_wavelengths):
+            lam_i = float(sf_h7.wavelengths_nm[m_i].item())
+            r_c = coherent_pupil_lag_otf(ph_bqt, dec32.pupil, lam_i, ref_nm=cfg32.ref_nm, n_fft=64, frame_chunk=2)
+            r_u = uncertainty_pupil_lag_otf(d_s2, lam_i, ref_nm=cfg32.ref_nm)
+            psf_i = separable_matrix_dtft(
+                r_c * r_u,
+                16,
+                64,
+                gamma=float(gammas_h7[m_i].item()),
+                shift_y_px=float(dar_y[m_i].item()),
+                shift_x_px=float(dar_x[m_i].item()),
+                pixel_integration=True,
+            )
+            psf_h7_exact = psf_h7_exact + sf_h7.weights[m_i] * psf_i
+        assert torch.allclose(psf_h7, psf_h7_exact, atol=1e-5)
+
+    # 4. Inline parity hook (return_veran_parity_aux=True): zero extra decode_field_latents passes + gradients flow
+    m32.train()
+    q_jk = torch.tensor([[[0.0, 0.0, 1250.0], [0.0, 0.0, 2200.0], [4.0, -3.0, 1250.0]]], dtype=torch.float32)
+    decode_calls = [0]
+    orig_decode = VeranFieldPSFDecoder.decode_field_latents
+
+    def _spy_dec(self_d, *args, **kwargs):
+        decode_calls[0] += 1
+        return orig_decode(self_d, *args, **kwargs)
+
+    monkeypatch.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_dec)
+    out_plain = m32(frames, cmds, q_jk)
+    calls_plain = decode_calls[0]
+    decode_calls[0] = 0
+    out_aux = m32(frames, cmds, q_jk, return_veran_parity_aux=True)
+    calls_aux = decode_calls[0]
+    monkeypatch.setattr(VeranFieldPSFDecoder, "decode_field_latents", orig_decode)
+
+    assert calls_aux == calls_plain  # zero extra forward passes!
+    assert torch.allclose(out_aux["psf"], out_plain["psf"], atol=1e-7)
+    aux = out_aux["veran_parity_aux"]
+    assert aux is not None
+    assert aux["on_axis_phase"].shape == (1, 4, 32, 32)
+    assert aux["on_axis_batch_idx"].tolist() == [0]
+    assert aux["unique_xy"].shape == (1, 2, 2)
+    assert aux["z_coeffs"].shape == (1, 2, 4, dec32.num_zernike_modes)
+    assert aux["fourier_modes"].dtype == torch.float32
+    assert aux["fourier_modes"].shape == (1, 2, 4, 2 * dec32.num_fourier_modes)
+    # Parseval check: ||fourier_modes||_2^2 matches mean-square padded Fourier phase variance (rad^2)
+    with torch.no_grad():
+        mem_p = m32.encode(frames, cmds)
+        sp_p, _ = dec32.decode_field_latents(mem_p, aux["unique_xy"])
+        _, _, sel_p = dec32.predict_coherent_phase(sp_p.transpose(1, 2), return_modes=True)
+        spec_pad_p = torch.zeros(
+            (*sel_p.shape[:-1], dec32.h_pad, dec32.w_pad // 2 + 1), dtype=torch.complex64
+        )
+        spec_pad_p[..., dec32._fourier_dst_rows, dec32._fourier_dst_cols] = sel_p
+        if dec32._fourier_zero_x_idx.numel() > 0:
+            spec_pad_p[..., dec32._fourier_dst_conj_rows, 0] = sel_p[..., dec32._fourier_zero_x_idx].conj()
+        ph_pad_p = torch.fft.irfft2(spec_pad_p, s=(dec32.h_pad, dec32.w_pad), norm="ortho")
+        pad_var = ph_pad_p.square().mean(dim=(-2, -1))
+        mode_var = aux["fourier_modes"].detach().square().sum(dim=-1)
+        assert torch.allclose(mode_var, pad_var, rtol=1e-5, atol=1e-6)
+    m32.zero_grad(set_to_none=True)
+    (
+        aux["on_axis_phase"].square().mean()
+        + aux["z_coeffs"].square().mean()
+        + aux["fourier_modes"].square().mean()
+    ).backward()
+    assert dec32.zernike_head.weight.grad is not None and dec32.zernike_head.weight.grad.abs().max().item() > 0.0
+    assert dec32.patch_head.weight.grad is not None and dec32.patch_head.weight.grad.abs().max().item() > 0.0
+
+    # 5. accumulate_long_exposure_psf_cube: O(1) lazy streaming with per-window (weight, zenith, PA) + Kahan parity
+    m32.eval()
+    sf_base = canonical_h_filter(5, pixel_scale_mas=20.57)
+    raw_windows = [
+        {"frames": torch.rand((1, 4, 28, 28)), "commands": torch.randn((1, 4, cfg32.modes)), "weight": 0.5, "zenith_angle_deg": 20.0, "parallactic_angle_deg": 10.0},
+        {"frames": torch.rand((1, 4, 28, 28)), "commands": torch.randn((1, 4, cfg32.modes)), "weight": 1.5, "zenith_angle_deg": 45.0, "parallactic_angle_deg": 35.0},
+        {"frames": torch.rand((1, 4, 28, 28)), "commands": torch.randn((1, 4, cfg32.modes)), "weight": 2.0, "zenith_angle_deg": 55.0, "parallactic_angle_deg": 60.0},
+    ]
+
+    with torch.no_grad():
+        # Reference explicit float64 weighted average
+        ref_sum = torch.zeros((1, 2, 16, 16), dtype=torch.float64)
+        w_sum = 0.0
+        mem_windows: list[dict[str, object]] = []
+        for win in raw_windows:
+            mem_w = m32.encode(win["frames"], win["commands"])
+            sf_w = canonical_h_filter(
+                5,
+                pixel_scale_mas=20.57,
+                zenith_angle_deg=float(win["zenith_angle_deg"]),
+                parallactic_angle_deg=float(win["parallactic_angle_deg"]),
+            )
+            psf_w = m32.query_filter_psf(mem_w, xy_in, sf_w)
+            ref_sum = ref_sum + float(win["weight"]) * psf_w.double()
+            w_sum += float(win["weight"])
+            mem_windows.append(
+                {
+                    "memory": mem_w,
+                    "weight": win["weight"],
+                    "zenith_angle_deg": win["zenith_angle_deg"],
+                    "parallactic_angle_deg": win["parallactic_angle_deg"],
+                }
+            )
+        expected_cube = (ref_sum / w_sum).float()
+
+        # Streamed via one-shot generators (proves O(1) lazy consumption!)
+        cube_model = m32.accumulate_long_exposure_psf_cube((w for w in raw_windows), xy_in, sf_base)
+        cube_dec = dec32.accumulate_long_exposure_psf_cube((w for w in mem_windows), xy_in, sf_base)
+        assert cube_model.dtype == torch.float32 and cube_dec.dtype == torch.float32
+        assert torch.allclose(cube_model, expected_cube, atol=1e-6)
+        assert torch.allclose(cube_dec, expected_cube, atol=1e-6)
+
+        # Verify Kahan float32 accumulator path matches float64 within atol=1e-6
+        kahan_acc = psfr_mod._WeightedPSFCubeAccumulator(torch.device("cpu"))
+        kahan_acc.use_kahan = True
+        for win, mwin in zip(raw_windows, mem_windows):
+            sf_w = canonical_h_filter(
+                5,
+                pixel_scale_mas=20.57,
+                zenith_angle_deg=float(win["zenith_angle_deg"]),
+                parallactic_angle_deg=float(win["parallactic_angle_deg"]),
+            )
+            kahan_acc.add(dec32.query_filter_psf(mwin["memory"], xy_in, sf_w), float(win["weight"]))
+        assert torch.allclose(kahan_acc.finalize(), expected_cube, atol=1e-6)
+
+        # Also works cleanly on pixel_softmax PSFReconstructionTransformer AND FieldPSFDecoder directly
+        cfg_px = ExposureConfig(
+            frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=24, decoder_dim=16, heads=2,
+            encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=16, fft_size=64, psf_head="pixel_softmax",
+        )
+        m_px = PSFReconstructionTransformer(pupil32, cfg_px).eval()
+        cube_px = m_px.accumulate_long_exposure_psf_cube((w for w in raw_windows), xy_in, sf_base)
+        px_mem_windows = [
+            {
+                "memory": m_px.encode(w["frames"], w["commands"]),
+                "weight": w["weight"],
+                "zenith_angle_deg": w["zenith_angle_deg"],
+                "parallactic_angle_deg": w["parallactic_angle_deg"],
+            }
+            for w in raw_windows
+        ]
+        cube_px_dec = m_px.psf_decoder.accumulate_long_exposure_psf_cube(
+            (w for w in px_mem_windows), xy_in, sf_base, pupil_diameter_px=32
+        )
+        assert cube_px.shape == (1, 2, 16, 16) and torch.isfinite(cube_px).all() and (cube_px >= 0.0).all()
+        assert (cube_px.sum(dim=(-2, -1)) <= 1.0 + 1e-5).all()
+        assert torch.allclose(cube_px, cube_px_dec, atol=1e-6)

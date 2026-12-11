@@ -774,11 +774,6 @@ class SpectralFilter:
         return int(self._wavelengths_nm.shape[0])
 
     @property
-    def is_per_query(self) -> bool:
-        # Transition bridge for untouched psfr.py during Group 6; removed in Group 7.
-        return False
-
-    @property
     def effective_wavelength_nm(self) -> float:
         return self._effective_wavelength_nm
 
@@ -1595,10 +1590,9 @@ def compact_hann_psd_from_logits(
 ) -> torch.Tensor:
     """Map compact log-Hann ring logits onto nonnegative DFT-even PSD ``Phi[..., N, N]``.
 
-    Canonical shape is ``[..., 5]`` when ``R == 1`` and ``[..., 5 * (R - 1) + 1]`` when ``R >= 2``
-    (outermost ring ``r = R - 1`` isotropic-only with 1 radial amplitude logit and no angular
-    harmonics). Temporarily accepts legacy ``[..., 5 * R]`` / ``[..., R, 5]`` as a Group 6 -> 7
-    transition bridge.
+    Expects canonical shape ``[..., 5]`` when ``R == 1`` and ``[..., 5 * (R - 1) + 1]`` when
+    ``R >= 2`` (outermost ring ``r = R - 1`` isotropic-only with 1 radial amplitude logit and no
+    angular harmonics).
 
     Uses per-ring amplitude ``amp_r = softplus(a_{r,0} + softplus_bias) / R`` (keeping total step-0
     integrated variance invariant to ``R`` so ``R_uncert > 0.90`` at zero logits) and strictly
@@ -1616,26 +1610,14 @@ def compact_hann_psd_from_logits(
         )
     bias_val = _validate_finite_float(softplus_bias, "softplus_bias")
     canon_dim = _hann_ring_logit_dim(r_rings)
-    legacy_dim = 5 * r_rings
 
-    iso_outer = False
-    if r_rings >= 2 and ring_logits.ndim >= 1 and ring_logits.shape[-1] == canon_dim:
-        iso_outer = True
-        batch_shape = ring_logits.shape[:-1]
-        flat_in = ring_logits.reshape(-1, canon_dim)
-        inner_r5 = flat_in[:, : 5 * (r_rings - 1)].reshape(-1, r_rings - 1, 5)
-        outer_amp_logit = flat_in[:, -1]
-    elif ring_logits.ndim >= 1 and ring_logits.shape[-1] == legacy_dim:
-        batch_shape = ring_logits.shape[:-1]
-        logits_r5 = ring_logits.reshape(-1, r_rings, 5)
-    elif ring_logits.ndim >= 2 and ring_logits.shape[-2] == r_rings and ring_logits.shape[-1] == 5:
-        batch_shape = ring_logits.shape[:-2]
-        logits_r5 = ring_logits.reshape(-1, r_rings, 5)
-    else:
+    if ring_logits.ndim < 1 or ring_logits.shape[-1] != canon_dim:
         raise ValueError(
-            f"Expected ring_logits with canonical shape [..., {canon_dim}] "
-            f"(or legacy [..., {legacy_dim}] / [..., {r_rings}, 5]), got {tuple(ring_logits.shape)}"
+            f"Expected ring_logits with canonical shape [..., {canon_dim}] for {r_rings} Hann rings, "
+            f"got {tuple(ring_logits.shape)}"
         )
+    batch_shape = ring_logits.shape[:-1]
+    flat_in = ring_logits.reshape(-1, canon_dim)
 
     with _optical_autocast_disabled(ring_logits.device):
         real_dtype = (
@@ -1649,28 +1631,25 @@ def compact_hann_psd_from_logits(
         inv_r = 1.0 / float(r_rings)
         inv_ln2 = 1.0 / math.log(2.0)
 
-        if iso_outer:
-            inner_fp = inner_r5.to(dtype=real_dtype)
-            outer_fp = outer_amp_logit.to(dtype=real_dtype)
-            s_total = int(inner_fp.shape[0])
-            psd_flat = inner_fp.new_zeros((s_total, n_y * n_x))
-            for r in range(r_rings - 1):
-                amp_r = (F.softplus(inner_fp[:, r, 0] + bias_val) * inv_r)[:, None]
-                ang_field_r = _ieee_fp32_matmul(inner_fp[:, r, 1:], harm_flat)
-                ang_mod_r = F.softplus(ang_field_r) * inv_ln2
-                psd_flat = psd_flat + (amp_r * radial_flat[r : r + 1, :]) * ang_mod_r
-            amp_outer = (F.softplus(outer_fp + bias_val) * inv_r)[:, None]
-            psd_flat = psd_flat + amp_outer * radial_flat[r_rings - 1 : r_rings, :]
+        if r_rings == 1:
+            logits_fp = flat_in.to(dtype=real_dtype)
+            amp_0 = (F.softplus(logits_fp[:, 0] + bias_val) * inv_r)[:, None]
+            ang_field_0 = _ieee_fp32_matmul(logits_fp[:, 1:], harm_flat)
+            ang_mod_0 = F.softplus(ang_field_0) * inv_ln2
+            psd_flat = (amp_0 * radial_flat[0:1, :]) * ang_mod_0
             return psd_flat.reshape(*batch_shape, n_y, n_x)
 
-        logits_fp = logits_r5.to(dtype=real_dtype)
-        s_total = int(logits_fp.shape[0])
-        psd_flat = logits_fp.new_zeros((s_total, n_y * n_x))
-        for r in range(r_rings):
-            amp_r = (F.softplus(logits_fp[:, r, 0] + bias_val) * inv_r)[:, None]  # [S, 1]
-            ang_field_r = _ieee_fp32_matmul(logits_fp[:, r, 1:], harm_flat)  # [S, N*N]
+        inner_fp = flat_in[:, : 5 * (r_rings - 1)].reshape(-1, r_rings - 1, 5).to(dtype=real_dtype)
+        outer_fp = flat_in[:, -1].to(dtype=real_dtype)
+        s_total = int(inner_fp.shape[0])
+        psd_flat = inner_fp.new_zeros((s_total, n_y * n_x))
+        for r in range(r_rings - 1):
+            amp_r = (F.softplus(inner_fp[:, r, 0] + bias_val) * inv_r)[:, None]
+            ang_field_r = _ieee_fp32_matmul(inner_fp[:, r, 1:], harm_flat)
             ang_mod_r = F.softplus(ang_field_r) * inv_ln2
             psd_flat = psd_flat + (amp_r * radial_flat[r : r + 1, :]) * ang_mod_r
+        amp_outer = (F.softplus(outer_fp + bias_val) * inv_r)[:, None]
+        psd_flat = psd_flat + amp_outer * radial_flat[r_rings - 1 : r_rings, :]
         return psd_flat.reshape(*batch_shape, n_y, n_x)
 
 
@@ -1689,11 +1668,10 @@ def uncertainty_structure_function_from_logits(
         )
     r_rings = int(radial_templates.shape[0])
     canon_dim = uncertainty_logit_dim(r_rings)
-    legacy_dim = 3 + 5 * r_rings
-    if logits.ndim < 1 or logits.shape[-1] not in (canon_dim, legacy_dim):
+    if logits.ndim < 1 or logits.shape[-1] != canon_dim:
         raise ValueError(
-            f"Expected logits with shape [..., {canon_dim}] (or legacy [..., {legacy_dim}]) "
-            f"for {r_rings} Hann rings, got {tuple(logits.shape)}"
+            f"Expected logits with canonical shape [..., {canon_dim}] for {r_rings} Hann rings, "
+            f"got {tuple(logits.shape)}"
         )
     d_tt = cholesky_tip_tilt_structure_function(logits[..., :3], pupil_shape, softplus_bias=softplus_bias)
     psd_hann = compact_hann_psd_from_logits(

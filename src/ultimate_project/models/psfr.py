@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
+import warnings
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from ultimate_project.models.densevit import (
     FourierPosEmbed,
@@ -21,14 +23,16 @@ from ultimate_project.models.densevit import (
 )
 from ultimate_project.optics.polychromatic import (
     SpectralFilter,
-    _ieee_fp32_matmul_context,
+    _ieee_fp32_matmul,
     _optical_autocast_disabled,
     build_compact_hann_psd_templates,
     build_dtft_matrices,
     coherent_pupil_lag_otf,
     de_tilted_chebyshev_coherent_otf,
     integrated_polychromatic_on_axis_psf,
+    interpolate_chebyshev_otf_slice,
     separable_matrix_dtft,
+    uncertainty_logit_dim,
     uncertainty_pupil_lag_otf,
     uncertainty_structure_function_from_logits,
 )
@@ -63,6 +67,7 @@ class ExposureConfig:
     coherent_fourier_max_cycles: int = 32
     zernike_max_order: int = 6
     uncert_polar_rings: int = 6
+    otf_frame_chunk: int = 4
 
     @property
     def effective_decoder_dim(self) -> int:
@@ -95,6 +100,7 @@ class ExposureConfig:
             "coherent_fourier_max_cycles",
             "zernike_max_order",
             "uncert_polar_rings",
+            "otf_frame_chunk",
         ):
             val = getattr(self, name)
             if type(val) is not int or val <= 0:
@@ -673,6 +679,93 @@ def psf_spatial_softmax(pixel_logits: torch.Tensor) -> torch.Tensor:
     return (shifted - log_normalizer).exp()
 
 
+def _apply_rms_norm(norm: nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    """Apply RMSNorm matching weight dtype to input dtype under autocast to avoid unfused fallback warnings."""
+    if norm.weight is not None and x.dtype != norm.weight.dtype:
+        return F.rms_norm(x, norm.normalized_shape, norm.weight.to(x.dtype), norm.eps)
+    return norm(x)
+
+
+def _filter_with_window_dar(
+    spectral_filter: SpectralFilter,
+    zenith_angle_deg: float | None,
+    parallactic_angle_deg: float | None,
+) -> SpectralFilter:
+    """Return ``spectral_filter`` or a lightweight copy with per-window DAR angles validated."""
+    if zenith_angle_deg is None and parallactic_angle_deg is None:
+        return spectral_filter
+    z_val = spectral_filter.zenith_angle_deg if zenith_angle_deg is None else zenith_angle_deg
+    pa_val = spectral_filter.parallactic_angle_deg if parallactic_angle_deg is None else parallactic_angle_deg
+    if isinstance(z_val, bool) or not math.isfinite(float(z_val)) or float(z_val) < 0.0 or float(z_val) >= 85.0:
+        raise ValueError(f"zenith_angle_deg must satisfy 0.0 <= zenith_angle_deg < 85.0, got {z_val!r}")
+    if isinstance(pa_val, bool) or not math.isfinite(float(pa_val)):
+        raise ValueError(f"parallactic_angle_deg must be finite, got {pa_val!r}")
+    return SpectralFilter._from_processed(
+        wavelengths_nm=spectral_filter.wavelengths_nm,
+        throughput=spectral_filter.throughput,
+        weights=spectral_filter.weights,
+        wavelengths_nm_f64=spectral_filter._wavelengths_nm_f64,
+        effective_wavelength_nm=spectral_filter.effective_wavelength_nm,
+        pixel_scale_mas=spectral_filter.pixel_scale_mas,
+        diameter_m=spectral_filter.diameter_m,
+        pixel_integration=spectral_filter.pixel_integration,
+        rel_trim_tol=spectral_filter.rel_trim_tol,
+        reference_spectrum=spectral_filter.reference_spectrum,
+        zenith_angle_deg=float(z_val),
+        parallactic_angle_deg=float(pa_val),
+        name=spectral_filter.name,
+    )
+
+
+def _validate_window_weight(weight: Any) -> float:
+    if isinstance(weight, bool):
+        raise ValueError(f"Window weight must be a finite nonnegative float, got boolean {weight!r}")
+    try:
+        val = float(weight)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Window weight must be a finite nonnegative float, got {weight!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"Window weight must be finite and nonnegative, got {weight!r}")
+    return val
+
+
+class _WeightedPSFCubeAccumulator:
+    """O(1)-window precision accumulator (float64 on cpu/cuda, Kahan float32 on mps)."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.use_kahan = device.type == "mps"
+        self.acc: torch.Tensor | None = None
+        self.comp: torch.Tensor | None = None
+        self.total_weight: float = 0.0
+
+    def add(self, psf: torch.Tensor, weight: float) -> None:
+        if weight == 0.0:
+            return
+        if self.use_kahan:
+            term = psf.float() * float(weight)
+            if self.acc is None:
+                self.acc = term.clone()
+                self.comp = torch.zeros_like(term)
+            else:
+                assert self.comp is not None
+                y = term - self.comp
+                t = self.acc + y
+                self.comp = (t - self.acc) - y
+                self.acc = t
+        else:
+            term = psf.to(dtype=torch.float64) * float(weight)
+            if self.acc is None:
+                self.acc = term
+            else:
+                self.acc = self.acc + term
+        self.total_weight += float(weight)
+
+    def finalize(self) -> torch.Tensor:
+        if self.acc is None or self.total_weight <= 0.0:
+            raise ValueError("windows must contain at least one exposure window with strictly positive weight")
+        return (self.acc / self.total_weight).to(dtype=torch.float32)
+
+
 class PSFCrossAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int, *, kv_dim: int | None = None) -> None:
         super().__init__()
@@ -692,18 +785,36 @@ class PSFCrossAttention(nn.Module):
         b, n, c = t.shape
         return t.reshape(b, n, self.num_heads, self.head_dim).transpose(1, 2)
 
+    def project_kv(
+        self,
+        key_input: torch.Tensor,
+        value_input: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        k = _apply_rms_norm(self.k_norm, self._reshape_heads(self.k_proj(key_input)))
+        v = self._reshape_heads(self.v_proj(value_input))
+        return k, v
+
+    def forward_with_kv(
+        self,
+        query: torch.Tensor,
+        k_heads: torch.Tensor,
+        v_heads: torch.Tensor,
+    ) -> torch.Tensor:
+        b, nq, c = query.shape
+        q = _apply_rms_norm(self.q_norm, self._reshape_heads(self.q_proj(query)))
+        if q.dtype != k_heads.dtype:
+            q = q.to(k_heads.dtype)
+        out = F.scaled_dot_product_attention(q, k_heads, v_heads)
+        return self.proj(out.transpose(1, 2).reshape(b, nq, c))
+
     def forward(
         self,
         query: torch.Tensor,
         key_input: torch.Tensor,
         value_input: torch.Tensor,
     ) -> torch.Tensor:
-        b, nq, c = query.shape
-        q = self.q_norm(self._reshape_heads(self.q_proj(query)))
-        k = self.k_norm(self._reshape_heads(self.k_proj(key_input)))
-        v = self._reshape_heads(self.v_proj(value_input))
-        out = F.scaled_dot_product_attention(q, k, v)
-        return self.proj(out.transpose(1, 2).reshape(b, nq, c))
+        k_heads, v_heads = self.project_kv(key_input, value_input)
+        return self.forward_with_kv(query, k_heads, v_heads)
 
 
 class PSFQueryBlock(nn.Module):
@@ -724,16 +835,32 @@ class PSFQueryBlock(nn.Module):
         self.mlp = MLP(dec_dim, mlp_ratio=mlp_ratio)
         self.ls2 = LayerScale(dec_dim, init_value=layerscale_init)
 
+    def project_kv(
+        self,
+        memory_tokens: torch.Tensor,
+        key_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        v_in = _apply_rms_norm(self.norm_kv, memory_tokens)
+        k_in = v_in + key_pos.to(v_in.dtype)
+        return self.cross.project_kv(k_in, v_in)
+
+    def forward_with_kv(
+        self,
+        q: torch.Tensor,
+        k_heads: torch.Tensor,
+        v_heads: torch.Tensor,
+    ) -> torch.Tensor:
+        q = q + self.ls1(self.cross.forward_with_kv(_apply_rms_norm(self.norm_q, q), k_heads, v_heads))
+        return q + self.ls2(self.mlp(_apply_rms_norm(self.norm2, q)))
+
     def forward(
         self,
         q: torch.Tensor,
         memory_tokens: torch.Tensor,
         key_pos: torch.Tensor,
     ) -> torch.Tensor:
-        v_in = self.norm_kv(memory_tokens)
-        k_in = v_in + key_pos.to(v_in.dtype)
-        q = q + self.ls1(self.cross(self.norm_q(q), k_in, v_in))
-        return q + self.ls2(self.mlp(self.norm2(q)))
+        k_heads, v_heads = self.project_kv(memory_tokens, key_pos)
+        return self.forward_with_kv(q, k_heads, v_heads)
 
 
 class FieldPSFDecoder(nn.Module):
@@ -808,7 +935,7 @@ class FieldPSFDecoder(nn.Module):
         *,
         pupil_diameter_px: int = 256,
     ) -> torch.Tensor:
-        """Evaluate a polychromatic filter query ``(field_xy [B, Q, 2], spectral_filter)`` under pixel_softmax."""
+        """Evaluate a 1D polychromatic filter query ``(field_xy [B, Q, 2], spectral_filter)`` under pixel_softmax."""
         if not isinstance(spectral_filter, SpectralFilter):
             raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
         if field_xy.ndim != 3 or field_xy.shape[0] != memory.subapertures.shape[0] or field_xy.shape[-1] != 2:
@@ -816,10 +943,6 @@ class FieldPSFDecoder(nn.Module):
         if not field_xy.isfinite().all():
             raise ValueError("Query coordinates must be finite")
         b_size, q_size, _ = field_xy.shape
-        if spectral_filter.is_per_query and spectral_filter.weights.shape[:2] != (b_size, q_size):
-            raise ValueError(
-                f"Per-star filter shape {tuple(spectral_filter.weights.shape[:2])} must match field_xy {(b_size, q_size)}"
-            )
         if q_size == 0:
             return memory.subapertures.new_empty((b_size, 0, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
 
@@ -832,9 +955,11 @@ class FieldPSFDecoder(nn.Module):
             dtype=torch.float64,
         )
         wl_cpu = sf._wavelengths_nm_f64
+        px_integ = sf.pixel_integration
         out = field_xy.new_zeros((b_size, q_size, stamp, stamp), dtype=torch.float32)
-        center = float(stamp // 2)
-        base_idx = torch.arange(stamp, device=field_xy.device, dtype=torch.float32) - center
+        center_idx = float(stamp // 2)
+        base_idx = torch.arange(stamp, device=field_xy.device, dtype=torch.float32) - center_idx
+        nat_edges = torch.arange(stamp, device=field_xy.device, dtype=torch.float32)
 
         for m in range(sf.num_wavelengths):
             lam_m = float(wl_cpu[m].item())
@@ -842,23 +967,69 @@ class FieldPSFDecoder(nn.Module):
             lam_col = field_xy.new_full((b_size, q_size, 1), lam_m)
             psf_m = self.forward(memory, torch.cat((field_xy, lam_col), dim=-1)).float()
             if not math.isclose(gamma_m, 1.0, rel_tol=0.0, abs_tol=1e-12) and stamp > 1:
-                p_nat = center + gamma_m * base_idx
-                norm = 2.0 * p_nat / float(stamp - 1) - 1.0
-                gy, gx = torch.meshgrid(norm, norm, indexing="ij")
-                grid = torch.stack((gx, gy), dim=-1).unsqueeze(0).expand(b_size * q_size, -1, -1, -1)
-                psf_m = F.grid_sample(
-                    psf_m.reshape(b_size * q_size, 1, stamp, stamp),
-                    grid,
-                    mode="bilinear",
-                    padding_mode="zeros",
-                    align_corners=True,
-                ).reshape(b_size, q_size, stamp, stamp)
-                psf_m = (psf_m * (gamma_m * gamma_m)).clamp_min(0.0)
-            if sf.is_per_query:
-                out = out + sf.weights[:, :, m, None, None] * psf_m
-            else:
-                out = out + sf.weights[m] * psf_m
+                if px_integ and gamma_m > 1.0:
+                    # Exact separable 2D box-area integration centered on native peak pixel [stamp//2, stamp//2 + 1].
+                    box_center = center_idx + 0.5
+                    lo = box_center + gamma_m * (base_idx - 0.5)
+                    hi = box_center + gamma_m * (base_idx + 0.5)
+                    w_1d = (
+                        torch.minimum(hi[:, None], nat_edges[None, :] + 1.0)
+                        - torch.maximum(lo[:, None], nat_edges[None, :])
+                    ).clamp_min(0.0)
+                    with _optical_autocast_disabled(field_xy.device):
+                        psf_m = _ieee_fp32_matmul(
+                            _ieee_fp32_matmul(w_1d, psf_m), w_1d.transpose(-2, -1)
+                        ).clamp_min(0.0)
+                else:
+                    p_nat = center_idx + gamma_m * base_idx
+                    norm = 2.0 * p_nat / float(stamp - 1) - 1.0
+                    gy, gx = torch.meshgrid(norm, norm, indexing="ij")
+                    grid = torch.stack((gx, gy), dim=-1).unsqueeze(0).expand(b_size * q_size, -1, -1, -1)
+                    psf_m = F.grid_sample(
+                        psf_m.reshape(b_size * q_size, 1, stamp, stamp),
+                        grid,
+                        mode="bilinear",
+                        padding_mode="zeros",
+                        align_corners=True,
+                    ).reshape(b_size, q_size, stamp, stamp)
+                    psf_m = (psf_m * (gamma_m * gamma_m)).clamp_min(0.0)
+            out = out + sf.weights[m] * psf_m
         return out
+
+    def accumulate_long_exposure_psf_cube(
+        self,
+        windows: Iterable[ExposureMemory | Mapping[str, Any]],
+        field_xy: torch.Tensor,
+        spectral_filter: SpectralFilter,
+        *,
+        pupil_diameter_px: int = 256,
+    ) -> torch.Tensor:
+        """Stream consecutive ``ExposureMemory`` windows in ``O(1)`` window memory into a weighted FoV PSF cube."""
+        if not isinstance(spectral_filter, SpectralFilter):
+            raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
+        acc = _WeightedPSFCubeAccumulator(field_xy.device)
+        for item in windows:
+            if isinstance(item, ExposureMemory):
+                mem = item
+                weight = 1.0
+                sf_w = spectral_filter
+            elif isinstance(item, Mapping):
+                mem = item.get("memory")
+                if not isinstance(mem, ExposureMemory):
+                    raise TypeError("Each window dict for FieldPSFDecoder must contain an ExposureMemory under 'memory'")
+                weight = _validate_window_weight(item.get("weight", 1.0))
+                sf_w = _filter_with_window_dar(
+                    spectral_filter,
+                    item.get("zenith_angle_deg"),
+                    item.get("parallactic_angle_deg"),
+                )
+            else:
+                raise TypeError(f"Expected ExposureMemory or window dict, got {type(item).__name__}")
+            if weight == 0.0:
+                continue
+            psf_w = self.query_filter_psf(mem, field_xy, sf_w, pupil_diameter_px=pupil_diameter_px)
+            acc.add(psf_w, weight)
+        return acc.finalize()
 
 
 def _build_qr_zernike_basis(
@@ -1000,6 +1171,15 @@ class VeranFieldPSFDecoder(nn.Module):
         zernike_basis = _build_qr_zernike_basis(cal_pupil, n_max)
         self.num_zernike_modes = int(zernike_basis.shape[0])
         self.register_buffer("_zernike_basis", zernike_basis, persistent=False)
+        padded_mask = torch.zeros((h_pad, w_pad), dtype=torch.float32)
+        padded_mask[pad_y : pad_y + h_p, pad_x : pad_x + w_p] = pupil_mask
+        patch_illum = F.adaptive_avg_pool2d(padded_mask[None, None], (g_q, g_q)).reshape(g_q * g_q, 1)
+        illum_total = float(patch_illum.sum().item())
+        if illum_total > 0.0:
+            spatial_pool_weights = patch_illum / illum_total
+        else:
+            spatial_pool_weights = torch.full((g_q * g_q, 1), 1.0 / float(g_q * g_q), dtype=torch.float32)
+        self.register_buffer("_spatial_pool_weights", spatial_pool_weights, persistent=False)
         self.zernike_head = nn.Linear(dec_dim, self.num_zernike_modes)
 
         # 2. 1.25 D padded closed-loop-preconditioned local-patch Fourier speckle branch.
@@ -1014,8 +1194,8 @@ class VeranFieldPSFDecoder(nn.Module):
         active = (
             ((kx_g > 0.0) | ((kx_g == 0.0) & (ky_g > 0.0)))
             & (kr_phys <= float(k_max))
-            & (ky_g.abs() < 0.5 * float(h_pad))
-            & (kx_g < 0.5 * float(w_pad))
+            & (ky_g.abs() < 0.5 * float(self.coarse_h))
+            & (kx_g < 0.5 * float(self.coarse_w))
         )
         src_rows, src_cols = active.nonzero(as_tuple=True)
         if src_rows.numel() == 0:
@@ -1051,7 +1231,7 @@ class VeranFieldPSFDecoder(nn.Module):
         self.register_buffer("hann_angular_harmonics", hann_harmonics, persistent=False)
         self.uncert_mean_norm = nn.RMSNorm(dec_dim)
         self.uncert_std_norm = nn.RMSNorm(dec_dim)
-        self.uncert_head = nn.Linear(2 * dec_dim + 5, 3 + 5 * cfg.uncert_polar_rings)
+        self.uncert_head = nn.Linear(2 * dec_dim + 6, uncertainty_logit_dim(cfg.uncert_polar_rings))
 
         # Cached native gamma == 1.0, pixel_integration == False Separable Matrix DTFT tables.
         cos_y, sin_y = build_dtft_matrices(2 * h_p - 1, cfg.stamp, cfg.fft_size, gamma=1.0, dtype=torch.float32)
@@ -1123,9 +1303,23 @@ class VeranFieldPSFDecoder(nn.Module):
         pos_cat = torch.cat(pos_parts, dim=2).flatten(0, 1)  # [B*T, K_len, dim]
         return mem_cat, pos_cat
 
+    def _normalize_and_clamp_field_xy(self, field_xy: torch.Tensor) -> torch.Tensor:
+        """Normalize ``field_xy`` by ``field_radius_arcsec``, warning and radially clamping OOD coordinates."""
+        norm_xy = field_xy.float() / float(self.cfg.field_radius_arcsec)
+        box_norm = norm_xy.abs().amax(dim=-1, keepdim=True)
+        if bool((box_norm.detach() > 1.0 + 1e-6).any().item()):
+            warnings.warn(
+                f"VeranFieldPSFDecoder received out-of-domain field coordinates beyond "
+                f"±{self.cfg.field_radius_arcsec} arcsec; radially clamping onto the [-1, +1]^2 field boundary.",
+                UserWarning,
+                stacklevel=3,
+            )
+            norm_xy = norm_xy / box_norm.clamp_min(1.0)
+        return norm_xy
+
     def _build_field_query_tokens(self, field_xy: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         """Build ``[B, Q_f, G_q^2 + 1, dec_dim]`` query tokens (spatial pupil patches + 1 summary token)."""
-        norm_xy = (field_xy / self.cfg.field_radius_arcsec).to(dtype)
+        norm_xy = self._normalize_and_clamp_field_xy(field_xy).to(dtype)
         field_emb = self.field_embed(norm_xy)  # [B, Q_f, dec_dim]
         q_dtype = field_emb.dtype
         pupil_pos = self.pupil_query_pos.get_pos(device=field_xy.device, dtype=q_dtype)[0]  # [G_q^2, dec_dim]
@@ -1133,45 +1327,81 @@ class VeranFieldPSFDecoder(nn.Module):
         summary_q = field_emb.unsqueeze(2) + self.summary_query_token.to(q_dtype)
         return torch.cat((spatial_q, summary_q), dim=2)
 
+    def _project_block_kv(
+        self,
+        memory: ExposureMemory,
+        *,
+        _cached_mem: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        mem_tokens, key_pos = (
+            self._build_per_frame_memory_and_key_pos(memory) if _cached_mem is None else _cached_mem
+        )
+        return [block.project_kv(mem_tokens, key_pos) for block in self.blocks]
+
     def decode_field_latents(
         self,
         memory: ExposureMemory,
         field_xy: torch.Tensor,
         *,
         _cached_mem: tuple[torch.Tensor, torch.Tensor] | None = None,
+        _cached_block_kv: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run fused per-frame cross-attention on ``field_xy [B, Q_f, 2]`` -> ``(spatial_t, summary_t)``."""
+        """Run checkpointed fused per-frame cross-attention on ``field_xy [B, Q_f, 2]`` -> ``(spatial_t, summary_t)``."""
         batch, time_steps = memory.subapertures.shape[:2]
         q_f = field_xy.shape[1]
         q_base = self._build_field_query_tokens(field_xy, memory.subapertures.dtype)
         tpf = self.tokens_per_field
+        # Explicitly keep query residual stream in FP32 so LayerScale(1e-4) temporal variance survives bf16 autocast.
         q = (
-            q_base.unsqueeze(1)
+            q_base.float()
+            .unsqueeze(1)
             .expand(batch, time_steps, q_f, tpf, -1)
             .reshape(batch * time_steps, q_f * tpf, -1)
         )
 
-        mem_tokens, key_pos = (
-            self._build_per_frame_memory_and_key_pos(memory) if _cached_mem is None else _cached_mem
+        block_kv = (
+            self._project_block_kv(memory, _cached_mem=_cached_mem)
+            if _cached_block_kv is None
+            else _cached_block_kv
         )
-        for block in self.blocks:
-            q = block(q, mem_tokens, key_pos)
-        q_out = self.norm(q).reshape(batch, time_steps, q_f, tpf, -1)
+        for block, (k_heads, v_heads) in zip(self.blocks, block_kv, strict=True):
+            use_ckpt = torch.is_grad_enabled() and (
+                q.requires_grad
+                or k_heads.requires_grad
+                or v_heads.requires_grad
+                or any(p.requires_grad for p in block.parameters())
+            )
+            if use_ckpt:
+                q = torch.utils.checkpoint.checkpoint(
+                    block.forward_with_kv,
+                    q,
+                    k_heads,
+                    v_heads,
+                    use_reentrant=False,
+                )
+            else:
+                q = block.forward_with_kv(q, k_heads, v_heads)
+        q_out = _apply_rms_norm(self.norm, q).reshape(batch, time_steps, q_f, tpf, -1)
         spatial_t = q_out[:, :, :, : self.num_spatial_tokens, :]
         summary_t = q_out[:, :, :, self.num_spatial_tokens, :]
         return spatial_t, summary_t
 
-    def predict_coherent_phase(self, spatial_t: torch.Tensor) -> torch.Tensor:
+    def predict_coherent_phase(
+        self,
+        spatial_t: torch.Tensor,
+        *,
+        return_modes: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Map ``spatial_t [..., G_q^2, dec_dim]`` -> zero-piston illuminated pupil phase ``[..., H_p, W_p]`` in float32."""
         h_p, w_p = self.pupil_shape
         lead_shape = spatial_t.shape[:-2]
         with _optical_autocast_disabled(spatial_t.device):
-            # 1. Gibbs-free QR-orthonormal Zernike low-order phase
-            pooled = spatial_t.mean(dim=-2).to(dtype=self.zernike_head.weight.dtype)
+            # 1. Pupil-overlap-weighted Gibbs-free QR-orthonormal Zernike low-order phase
+            pool_w = self._spatial_pool_weights.to(device=spatial_t.device, dtype=torch.float32)
+            pooled = (spatial_t.float() * pool_w).sum(dim=-2).to(dtype=self.zernike_head.weight.dtype)
             z_coeffs = self.zernike_head(pooled).float() * (1.0 / math.sqrt(float(self.num_zernike_modes)))
             z_basis_flat = self._zernike_basis.float().reshape(self.num_zernike_modes, h_p * w_p)
-            with _ieee_fp32_matmul_context():
-                phase_zern = torch.matmul(z_coeffs, z_basis_flat).reshape(*lead_shape, h_p, w_p)
+            phase_zern = _ieee_fp32_matmul(z_coeffs, z_basis_flat).reshape(*lead_shape, h_p, w_p)
 
             # 2. 1.25 D padded closed-loop-preconditioned local-patch Fourier speckle phase
             patches = self.patch_head(spatial_t.to(dtype=self.patch_head.weight.dtype)).float()
@@ -1199,7 +1429,10 @@ class VeranFieldPSFDecoder(nn.Module):
             phase = phase_zern + phase_fourier
             mask = self._pupil_mask.float()
             piston = (phase * mask).sum(dim=(-2, -1), keepdim=True) / self._pupil_mask_count.float()
-            return (phase - piston) * mask
+            phase_out = (phase - piston) * mask
+            if return_modes:
+                return phase_out, z_coeffs, selected
+            return phase_out
 
     def predict_uncertainty_structure_function(
         self,
@@ -1210,21 +1443,40 @@ class VeranFieldPSFDecoder(nn.Module):
         with _optical_autocast_disabled(summary_t.device):
             u_f32 = summary_t.float()
             u_mean = u_f32.mean(dim=1)
-            u_std = ((u_f32 - u_mean.unsqueeze(1)).square().mean(dim=1) + 1e-5).sqrt()
-            norm_mean = self.uncert_mean_norm(u_mean.to(dtype=self.uncert_mean_norm.weight.dtype)).float()
-            norm_std = self.uncert_std_norm(u_std.to(dtype=self.uncert_std_norm.weight.dtype)).float()
+            norm_mean = _apply_rms_norm(
+                self.uncert_mean_norm,
+                u_mean.to(dtype=self.uncert_mean_norm.weight.dtype),
+            ).float()
+            if u_f32.shape[1] > 1:
+                u_var = (u_f32 - u_mean.unsqueeze(1)).square().mean(dim=1)
+                u_std = (u_var + 1e-5).sqrt()
+                norm_std = _apply_rms_norm(
+                    self.uncert_std_norm,
+                    u_std.to(dtype=self.uncert_std_norm.weight.dtype),
+                ).float()
+                log_std_mag = 0.5 * torch.log1p(u_var.mean(dim=-1, keepdim=True) * 1e5)
+            else:
+                norm_std = (
+                    _apply_rms_norm(
+                        self.uncert_std_norm,
+                        torch.zeros_like(u_mean, dtype=self.uncert_std_norm.weight.dtype),
+                    ).float()
+                    * 0.0
+                )
+                log_std_mag = u_mean.new_zeros((*u_mean.shape[:-1], 1))
 
-            r_max = float(self.cfg.field_radius_arcsec)
-            nx = field_xy[..., 0].float() / r_max
-            ny = field_xy[..., 1].float() / r_max
+            norm_xy = self._normalize_and_clamp_field_xy(field_xy)
+            nx = norm_xy[..., 0]
+            ny = norm_xy[..., 1]
             r_sq = nx.square() + ny.square()
             r_safe = (r_sq + 1e-12).sqrt()
             nr = r_sq / r_safe
-            cos2a_scaled = (nx.square() - ny.square()) / r_safe
-            sin2a_scaled = (2.0 * nx * ny) / r_safe
-            field_inv = torch.stack((nr, nx, ny, cos2a_scaled, sin2a_scaled), dim=-1)
+            denom = 1.0 + r_sq
+            cos2a_bounded = (nx.square() - ny.square()) / denom
+            sin2a_bounded = (2.0 * nx * ny) / denom
+            field_inv = torch.stack((nr, nx, ny, cos2a_bounded, sin2a_bounded), dim=-1)
 
-            feats = torch.cat((norm_mean, norm_std, field_inv), dim=-1)
+            feats = torch.cat((norm_mean, norm_std, log_std_mag, field_inv), dim=-1)
             logits = self.uncert_head(feats.to(dtype=self.uncert_head.weight.dtype)).float()
             return uncertainty_structure_function_from_logits(
                 logits,
@@ -1269,7 +1521,7 @@ class VeranFieldPSFDecoder(nn.Module):
         *,
         pupil_diameter_px: int | None = None,
     ) -> torch.Tensor:
-        """Synthesize polychromatic ``[B, Q, stamp, stamp]`` PSFs for ``field_xy [B, Q, 2]`` and ``spectral_filter``."""
+        """Synthesize 1D polychromatic ``[B, Q, stamp, stamp]`` PSFs in ``O(P)`` memory with tilt + DAR + Brillouin DTFT."""
         if not isinstance(spectral_filter, SpectralFilter):
             raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
         if field_xy.ndim != 3 or field_xy.shape[0] != memory.subapertures.shape[0] or field_xy.shape[-1] != 2:
@@ -1277,10 +1529,6 @@ class VeranFieldPSFDecoder(nn.Module):
         if not field_xy.isfinite().all():
             raise ValueError("Query coordinates must be finite")
         b_size, q_size, _ = field_xy.shape
-        if spectral_filter.is_per_query and spectral_filter.weights.shape[:2] != (b_size, q_size):
-            raise ValueError(
-                f"Per-star filter shape {tuple(spectral_filter.weights.shape[:2])} must match field_xy {(b_size, q_size)}"
-            )
         if q_size == 0:
             return memory.subapertures.new_empty((b_size, 0, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
 
@@ -1292,56 +1540,142 @@ class VeranFieldPSFDecoder(nn.Module):
             device="cpu",
             dtype=torch.float64,
         )
+        dar_y_cpu, dar_x_cpu = sf.dar_shifts_px(
+            pupil_diameter_px=pup_px,
+            fft_size=self.cfg.fft_size,
+            device="cpu",
+            dtype=torch.float64,
+        )
         wl_cpu = sf._wavelengths_nm_f64
         m_count = sf.num_wavelengths
         px_integ = sf.pixel_integration
+        fast_native_mono = (
+            m_count == 1
+            and sf.zenith_angle_deg == 0.0
+            and math.isclose(float(gammas[0].item()), 1.0, rel_tol=0.0, abs_tol=1e-12)
+            and not px_integ
+        )
 
-        cached_mem = self._build_per_frame_memory_and_key_pos(memory)
+        cached_block_kv = self._project_block_kv(memory)
         out_chunks: list[torch.Tensor] = []
         for q_start in range(0, q_size, self.field_chunk):
             q_stop = min(q_start + self.field_chunk, q_size)
             xy_chunk = field_xy[:, q_start:q_stop]
-            spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+            spatial_t, summary_t = self.decode_field_latents(
+                memory, xy_chunk, _cached_block_kv=cached_block_kv
+            )
             d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
 
             # Hoist coherent phase decoding ONCE outside the wavelength loop.
             phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))  # [B, Q_c, T, H_p, W_p]
-            r_coh_all = de_tilted_chebyshev_coherent_otf(
+            assert torch.is_tensor(phase_bqt)
+
+            if fast_native_mono:
+                lam_0 = float(wl_cpu[0].item())
+                r_coh = coherent_pupil_lag_otf(
+                    phase_bqt,
+                    self.pupil,
+                    lam_0,
+                    ref_nm=self.cfg.ref_nm,
+                    n_fft=self.n_fft_otf,
+                    frame_chunk=self.cfg.otf_frame_chunk,
+                    validate_pupil=False,
+                )
+                r_unc = uncertainty_pupil_lag_otf(d_sigma2, lam_0, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
+                out_chunks.append(self._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False))
+                continue
+
+            r_nodes, interp_mat, g_bar_y, g_bar_x = de_tilted_chebyshev_coherent_otf(
                 phase_bqt,
                 self.pupil,
                 wl_cpu,
                 ref_nm=self.cfg.ref_nm,
                 n_fft=self.n_fft_otf,
-                frame_chunk=self.cfg.frame_chunk,
+                frame_chunk=self.cfg.otf_frame_chunk,
                 validate_pupil=False,
-                return_tilt=False,
-            )  # [B, Q_c, M, L_y, L_x]
-            assert torch.is_tensor(r_coh_all)
+                return_nodes=True,
+            )  # O(P) coherent OTF storage [B, Q_c, P, L_y, L_x]
 
             chunk_psf = field_xy.new_zeros((b_size, q_stop - q_start, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
             for m in range(m_count):
                 lam_m = float(wl_cpu[m].item())
                 gamma_m = float(gammas[m].item())
+                s_m = float(self.cfg.ref_nm) / lam_m
+                tilt_scale = (s_m * float(self.cfg.fft_size)) / (2.0 * math.pi * gamma_m)
+                shift_y_m = g_bar_y * tilt_scale + float(dar_y_cpu[m].item())
+                shift_x_m = g_bar_x * tilt_scale + float(dar_x_cpu[m].item())
+                r_tilde_m = interpolate_chebyshev_otf_slice(r_nodes, interp_mat[m])
                 r_unc_m = uncertainty_pupil_lag_otf(d_sigma2, lam_m, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                psf_m = self._project_otf_to_psf(
-                    r_coh_all[:, :, m] * r_unc_m,
-                    gamma_m,
+                psf_m = separable_matrix_dtft(
+                    r_tilde_m * r_unc_m,
+                    self.cfg.stamp,
+                    self.cfg.fft_size,
+                    gamma=gamma_m,
+                    shift_y_px=shift_y_m,
+                    shift_x_px=shift_x_m,
                     pixel_integration=px_integ,
                 )
-                if sf.is_per_query:
-                    chunk_psf = chunk_psf + sf.weights[:, q_start:q_stop, m, None, None] * psf_m
-                else:
-                    chunk_psf = chunk_psf + sf.weights[m] * psf_m
+                chunk_psf = chunk_psf + sf.weights[m] * psf_m
             out_chunks.append(chunk_psf)
         return torch.cat(out_chunks, dim=1)
 
-    def forward(self, memory: ExposureMemory, queries: torch.Tensor) -> torch.Tensor:
+    def accumulate_long_exposure_psf_cube(
+        self,
+        windows: Iterable[ExposureMemory | Mapping[str, Any]],
+        field_xy: torch.Tensor,
+        spectral_filter: SpectralFilter,
+        *,
+        pupil_diameter_px: int | None = None,
+    ) -> torch.Tensor:
+        """Stream consecutive ``ExposureMemory`` windows in ``O(1)`` window memory into a weighted FoV PSF cube."""
+        if not isinstance(spectral_filter, SpectralFilter):
+            raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
+        acc = _WeightedPSFCubeAccumulator(field_xy.device)
+        for item in windows:
+            if isinstance(item, ExposureMemory):
+                mem = item
+                weight = 1.0
+                sf_w = spectral_filter
+            elif isinstance(item, Mapping):
+                mem = item.get("memory")
+                if not isinstance(mem, ExposureMemory):
+                    raise TypeError("Each window dict for VeranFieldPSFDecoder must contain an ExposureMemory under 'memory'")
+                weight = _validate_window_weight(item.get("weight", 1.0))
+                sf_w = _filter_with_window_dar(
+                    spectral_filter,
+                    item.get("zenith_angle_deg"),
+                    item.get("parallactic_angle_deg"),
+                )
+            else:
+                raise TypeError(f"Expected ExposureMemory or window dict, got {type(item).__name__}")
+            if weight == 0.0:
+                continue
+            psf_w = self.query_filter_psf(mem, field_xy, sf_w, pupil_diameter_px=pupil_diameter_px)
+            acc.add(psf_w, weight)
+        return acc.finalize()
+
+    def forward(
+        self,
+        memory: ExposureMemory,
+        queries: torch.Tensor,
+        *,
+        return_parity_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
         """Drop-in ``[B, Q, 3]`` ``(x_arcsec, y_arcsec, wavelength_nm)`` decoding with ``(x, y)`` deduplication."""
         if queries.ndim != 3 or queries.shape[0] != memory.subapertures.shape[0] or queries.shape[-1] != 3:
             raise ValueError("Expected science queries [B,Q,3] in arcsec, arcsec, nm")
         b_size, q_total, _ = queries.shape
         if q_total == 0:
-            return memory.subapertures.new_empty((b_size, 0, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
+            empty_psf = memory.subapertures.new_empty((b_size, 0, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
+            if return_parity_aux:
+                return empty_psf, {
+                    "on_axis_phase": None,
+                    "on_axis_batch_idx": None,
+                    "unique_xy": queries[..., :2],
+                    "z_coeffs": None,
+                    "fourier_modes": None,
+                }
+            return empty_psf
         if not queries.isfinite().all() or (queries[..., 2] <= 0.0).any():
             raise ValueError("Query coordinates must be finite and wavelengths positive")
 
@@ -1361,16 +1695,64 @@ class VeranFieldPSFDecoder(nn.Module):
         lam_cpu = lam_all.detach().to(device="cpu", dtype=torch.float64)
         lam_shared_across_b = True if b_size == 1 else bool((lam_cpu == lam_cpu[:1]).all().item())
 
-        cached_mem = self._build_per_frame_memory_and_key_pos(memory)
+        cached_block_kv = self._project_block_kv(memory)
+        z_chunks: list[torch.Tensor] = []
+        f_chunks: list[torch.Tensor] = []
+        on_axis_phases: list[torch.Tensor] = []
+        on_axis_batches: list[int] = []
+        seen_on_axis_b: set[int] = set()
+
+        fourier_parseval_scale = math.sqrt(2.0 / float(self.h_pad * self.w_pad))
+
+        def _capture_parity_aux(
+            xy_c: torch.Tensor,
+            phase_c: torch.Tensor,
+            z_c: torch.Tensor,
+            f_c: torch.Tensor,
+        ) -> None:
+            z_chunks.append(z_c)
+            f_real = torch.view_as_real(f_c * fourier_parseval_scale).flatten(-2).to(dtype=torch.float32)
+            f_chunks.append(f_real)
+            is_on = (xy_c.detach().abs() <= 1e-6).all(dim=-1)  # [B, Q_c]
+            b_idx_t, u_idx_t = is_on.nonzero(as_tuple=True)
+            for b_i, u_i in zip(b_idx_t.tolist(), u_idx_t.tolist()):
+                if b_i not in seen_on_axis_b:
+                    seen_on_axis_b.add(b_i)
+                    on_axis_batches.append(b_i)
+                    on_axis_phases.append(phase_c[b_i, u_i])
+
+        def _build_parity_dict() -> dict[str, torch.Tensor | None]:
+            if on_axis_phases:
+                oa_phase: torch.Tensor | None = torch.stack(on_axis_phases, dim=0)
+                oa_batch: torch.Tensor | None = torch.tensor(
+                    on_axis_batches, device=queries.device, dtype=torch.long
+                )
+            else:
+                oa_phase = None
+                oa_batch = None
+            return {
+                "on_axis_phase": oa_phase,
+                "on_axis_batch_idx": oa_batch,
+                "unique_xy": unique_xy,
+                "z_coeffs": torch.cat(z_chunks, dim=1) if z_chunks else None,
+                "fourier_modes": torch.cat(f_chunks, dim=1) if f_chunks else None,
+            }
 
         if lam_shared_across_b:
             out_slots: list[torch.Tensor | None] = [None] * q_total
             for u_start in range(0, q_unique, self.field_chunk):
                 u_stop = min(u_start + self.field_chunk, q_unique)
                 xy_chunk = unique_xy[:, u_start:u_stop]
-                spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+                spatial_t, summary_t = self.decode_field_latents(
+                    memory, xy_chunk, _cached_block_kv=cached_block_kv
+                )
                 d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
-                phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))  # [B, Q_c, T, H_p, W_p]
+                if return_parity_aux:
+                    phase_bqt, z_c, f_c = self.predict_coherent_phase(spatial_t.transpose(1, 2), return_modes=True)
+                    _capture_parity_aux(xy_chunk, phase_bqt, z_c, f_c)
+                else:
+                    phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))
+                    assert torch.is_tensor(phase_bqt)
 
                 lam_groups: dict[float, list[tuple[int, int]]] = {}
                 for q_idx in range(q_total):
@@ -1397,7 +1779,7 @@ class VeranFieldPSFDecoder(nn.Module):
                         lam_val,
                         ref_nm=self.cfg.ref_nm,
                         n_fft=self.n_fft_otf,
-                        frame_chunk=self.cfg.frame_chunk,
+                        frame_chunk=self.cfg.otf_frame_chunk,
                         validate_pupil=False,
                     )
                     r_unc = uncertainty_pupil_lag_otf(d_sub, lam_val, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
@@ -1405,16 +1787,26 @@ class VeranFieldPSFDecoder(nn.Module):
                     for local_u, q_idx in pairs:
                         out_slots[q_idx] = psf_sub[:, u_map[local_u]]
 
-            return torch.stack([slot for slot in out_slots if slot is not None], dim=1)
+            psf_out = torch.stack([slot for slot in out_slots if slot is not None], dim=1)
+            if return_parity_aux:
+                return psf_out, _build_parity_dict()
+            return psf_out
 
         # Heterogeneous wavelengths across batch items: reuse deduplicated (phase_bqt, d_sigma2) per batch item.
         out_per_b: list[list[torch.Tensor | None]] = [[None] * q_total for _ in range(b_size)]
         for u_start in range(0, q_unique, self.field_chunk):
             u_stop = min(u_start + self.field_chunk, q_unique)
             xy_chunk = unique_xy[:, u_start:u_stop]
-            spatial_t, summary_t = self.decode_field_latents(memory, xy_chunk, _cached_mem=cached_mem)
+            spatial_t, summary_t = self.decode_field_latents(
+                memory, xy_chunk, _cached_block_kv=cached_block_kv
+            )
             d_sigma2 = self.predict_uncertainty_structure_function(summary_t, xy_chunk)
-            phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))
+            if return_parity_aux:
+                phase_bqt, z_c, f_c = self.predict_coherent_phase(spatial_t.transpose(1, 2), return_modes=True)
+                _capture_parity_aux(xy_chunk, phase_bqt, z_c, f_c)
+            else:
+                phase_bqt = self.predict_coherent_phase(spatial_t.transpose(1, 2))
+                assert torch.is_tensor(phase_bqt)
 
             for b_idx in range(b_size):
                 lam_groups_b: dict[float, list[tuple[int, int]]] = {}
@@ -1434,7 +1826,7 @@ class VeranFieldPSFDecoder(nn.Module):
                         lam_val,
                         ref_nm=self.cfg.ref_nm,
                         n_fft=self.n_fft_otf,
-                        frame_chunk=self.cfg.frame_chunk,
+                        frame_chunk=self.cfg.otf_frame_chunk,
                         validate_pupil=False,
                     )
                     d_sub = d_sigma2[b_idx : b_idx + 1, u_tensor]
@@ -1443,10 +1835,13 @@ class VeranFieldPSFDecoder(nn.Module):
                     for local_u, q_idx in pairs:
                         out_per_b[b_idx][q_idx] = psf_sub[u_map[local_u]]
 
-        return torch.stack(
+        psf_out = torch.stack(
             [torch.stack([slot for slot in row if slot is not None], dim=0) for row in out_per_b],
             dim=0,
         )
+        if return_parity_aux:
+            return psf_out, _build_parity_dict()
+        return psf_out
 
 
 class PSFReconstructionTransformer(nn.Module):
@@ -1518,6 +1913,61 @@ class PSFReconstructionTransformer(nn.Module):
             pupil_diameter_px=max(self.pupil.shape),
         )
 
+    def accumulate_long_exposure_psf_cube(
+        self,
+        windows: Iterable[ExposureMemory | Mapping[str, Any]],
+        field_xy: torch.Tensor,
+        spectral_filter: SpectralFilter,
+    ) -> torch.Tensor:
+        """Stream consecutive short-exposure windows in ``O(1)`` memory into a weighted FoV PSF cube."""
+        if not isinstance(spectral_filter, SpectralFilter):
+            raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
+        acc = _WeightedPSFCubeAccumulator(field_xy.device)
+        for item in windows:
+            if isinstance(item, ExposureMemory):
+                mem = item
+                weight = 1.0
+                sf_w = spectral_filter
+            elif isinstance(item, Mapping):
+                weight = _validate_window_weight(item.get("weight", 1.0))
+                sf_w = _filter_with_window_dar(
+                    spectral_filter,
+                    item.get("zenith_angle_deg"),
+                    item.get("parallactic_angle_deg"),
+                )
+                if weight == 0.0:
+                    continue
+                if "memory" in item and item["memory"] is not None:
+                    mem = item["memory"]
+                    if not isinstance(mem, ExposureMemory):
+                        raise TypeError(f"Expected ExposureMemory under 'memory', got {type(mem).__name__}")
+                else:
+                    if "frames" not in item or "commands" not in item:
+                        raise ValueError("Window dict must provide either 'memory' or ('frames', 'commands')")
+                    telemetry = item.get("telemetry")
+                    if telemetry is None and "context" in item and item["context"] is not None:
+                        ctx_val = item["context"]
+                        if isinstance(ctx_val, Mapping):
+                            telemetry = ctx_val
+                        else:
+                            ctx_times = item.get("context_times")
+                            if ctx_times is None:
+                                raise ValueError("Provide 'context_times' alongside raw 'context' tensor")
+                            adapter_names = list(self.encoder.telemetry_adapters.keys())
+                            if len(adapter_names) != 1:
+                                raise ValueError(
+                                    "Pass 'telemetry' dict mapping source names to (values, times) when using multiple or zero adapters"
+                                )
+                            telemetry = {adapter_names[0]: (ctx_val, ctx_times)}
+                    mem = self.encode(item["frames"], item["commands"], telemetry=telemetry)
+            else:
+                raise TypeError(f"Expected ExposureMemory or window dict, got {type(item).__name__}")
+            if weight == 0.0:
+                continue
+            psf_w = self.query_filter_psf(mem, field_xy, sf_w)
+            acc.add(psf_w, weight)
+        return acc.finalize()
+
     def forward(
         self,
         frames: torch.Tensor,
@@ -1525,12 +1975,23 @@ class PSFReconstructionTransformer(nn.Module):
         queries: torch.Tensor,
         *,
         telemetry: Mapping[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
-    ) -> dict[str, torch.Tensor]:
+        return_veran_parity_aux: bool = False,
+    ) -> dict[str, Any]:
         memory = self.encode(frames, dm_commands, telemetry=telemetry)
-        return {
+        if return_veran_parity_aux and isinstance(self.psf_decoder, VeranFieldPSFDecoder):
+            psf, parity_aux = self.psf_decoder(memory, queries, return_parity_aux=True)
+            return {
+                "psf": psf,
+                "phase_j_rad": self.decode_phase(memory),
+                "veran_parity_aux": parity_aux,
+            }
+        out: dict[str, Any] = {
             "psf": self.psf_decoder(memory, queries),
             "phase_j_rad": self.decode_phase(memory),
         }
+        if return_veran_parity_aux:
+            out["veran_parity_aux"] = None
+        return out
 
     def on_axis_consistency(
         self,
@@ -1557,22 +2018,21 @@ class PSFReconstructionTransformer(nn.Module):
         batch, field = (queries[..., :2].abs() <= atol).all(dim=-1).nonzero(as_tuple=True)
         if batch.numel() == 0:
             raise ValueError("Include an on-axis query when requesting consistency loss")
-        if spectral_filter is None:
-            propagated = integrated_on_axis_psf(
-                outputs["phase_j_rad"][batch], self.pupil, queries[batch, field, 2], self.cfg
+
+        def _propagate_on_axis() -> torch.Tensor:
+            if spectral_filter is None:
+                return integrated_on_axis_psf(
+                    outputs["phase_j_rad"][batch], self.pupil, queries[batch, field, 2], self.cfg
+                )
+            return integrated_polychromatic_on_axis_psf(
+                outputs["phase_j_rad"][batch], self.pupil, spectral_filter, self.cfg
             )
-        else:
-            if spectral_filter.is_per_query:
-                propagated_all = integrated_polychromatic_on_axis_psf(
-                    outputs["phase_j_rad"], self.pupil, spectral_filter, self.cfg
-                )
-                propagated = propagated_all[batch, field]
-            else:
-                propagated = integrated_polychromatic_on_axis_psf(
-                    outputs["phase_j_rad"][batch], self.pupil, spectral_filter, self.cfg
-                )
+
         if detach_propagated:
-            propagated = propagated.detach()
+            with torch.no_grad():
+                propagated = _propagate_on_axis()
+        else:
+            propagated = _propagate_on_axis()
         shape, flux = psf_hellinger_flux_losses(outputs["psf"][batch, field], propagated)
         return shape + flux
 
