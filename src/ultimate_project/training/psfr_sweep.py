@@ -332,11 +332,22 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
+        if k
+        in (
+            "dim",
+            "decoder_dim",
+            "heads",
+            "encoder_pairs",
+            "phase_depth",
+            "psf_depth",
+            "frame_chunk",
+            "otf_frame_chunk",
+            "num_registers",
+        )
         and v is not None
     }
     if objective == "pretrain":
-        for dec_only in ("decoder_dim", "phase_depth", "psf_depth", "psf_head"):
+        for dec_only in ("decoder_dim", "phase_depth", "psf_depth", "psf_head", "otf_frame_chunk"):
             overrides.pop(dec_only, None)
         cfg = ExposureConfig(
             **overrides,

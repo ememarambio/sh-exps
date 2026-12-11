@@ -557,10 +557,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         default="interleaved",
         help="Cross-frame attention schedule (default: interleaved).",
     )
+    psfr_train.set_defaults(_psf_head_explicit=False)
     psfr_train.add_argument(
         "--psf-head",
         choices=("pixel_softmax", "veran_otf"),
         default="pixel_softmax",
+        action=_TrackExplicitAction,
         help="Wide-field PSF decoder head: pixel_softmax (default) or veran_otf (CNN-free Bayesian OTF + Matrix DTFT).",
     )
     psfr_train.add_argument(
@@ -619,9 +621,23 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     psfr_train.add_argument("--flux-weight", type=float, default=1.0, help="PSF crop-flux MSE loss weight (default: 1.0).")
     psfr_train.add_argument(
         "--psf-shape-loss",
+        "--shape-loss",
+        dest="psf_shape_loss",
         choices=PSF_SHAPE_LOSS_CHOICES,
         default="hellinger",
-        help="Unit-flux PSF shape loss objective: hellinger (default) or mse.",
+        help="Unit-flux PSF shape loss objective: hellinger (default), mse, sg_chi2, or poisson_kl.",
+    )
+    psfr_train.add_argument(
+        "--veran-phase-anchor-weight",
+        type=float,
+        default=0.0,
+        help="Optional zero-extra-pass Stage-2 Veran on-axis coherent phase anchor weight (default: 0.0).",
+    )
+    psfr_train.add_argument(
+        "--veran-fov-smooth-weight",
+        type=float,
+        default=0.0,
+        help="Optional zero-extra-pass Stage-2 Veran Parseval FoV smoothness weight (default: 0.0).",
     )
     psfr_train.add_argument(
         "--consistency-weight",
@@ -886,6 +902,14 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Measured optimizer updates after two warmups (default: 8).",
     )
     profile.add_argument(
+        "--psf-shape-loss",
+        "--shape-loss",
+        dest="psf_shape_loss",
+        choices=PSF_SHAPE_LOSS_CHOICES,
+        default="hellinger",
+        help="Unit-flux PSF shape loss objective: hellinger (default), mse, sg_chi2, or poisson_kl.",
+    )
+    profile.add_argument(
         "--consistency",
         action="store_true",
         help="Also include the on-axis optical consistency loss.",
@@ -1002,9 +1026,11 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         sp.add_argument("--flux-weight", type=float, default=1.0, help="Supervised PSF flux weight (default: 1.0).")
         sp.add_argument(
             "--psf-shape-loss",
+            "--shape-loss",
+            dest="psf_shape_loss",
             choices=PSF_SHAPE_LOSS_CHOICES,
             default="hellinger",
-            help="Unit-flux PSF shape loss objective (default: hellinger).",
+            help="Unit-flux PSF shape loss objective: hellinger (default), mse, sg_chi2, or poisson_kl.",
         )
         sp.add_argument("--consistency-weight", type=float, default=0.0, help="Optical consistency weight (default: 0.0).")
         sp.add_argument("--val-queries", type=str, default="64", help="Validation field count or 'all' (default: 64).")
@@ -1526,6 +1552,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         weights = (args.phase_weight, args.shape_weight, args.flux_weight, args.consistency_weight)
         if any(not math.isfinite(w) or w < 0.0 for w in weights) or sum(weights) <= 0.0:
             parser.error("Loss weights must be finite, nonnegative, and not all zero")
+        for opt_name, opt_val in (
+            ("--veran-phase-anchor-weight", args.veran_phase_anchor_weight),
+            ("--veran-fov-smooth-weight", args.veran_fov_smooth_weight),
+        ):
+            if not math.isfinite(opt_val) or opt_val < 0.0:
+                parser.error(f"{opt_name} must be finite and nonnegative")
         val_q_token = str(args.val_queries).strip().lower()
         if val_q_token != "all":
             try:

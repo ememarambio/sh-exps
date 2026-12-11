@@ -2134,4 +2134,117 @@ def test_cli_psf_head_filter_curve_profile_and_slurm_ablation(
         assert p.stat().st_mtime_ns == prev_mtime
 
 
+def test_psfr_shape_loss_and_veran_parity_cli_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify --shape-loss/--psf-shape-loss Bregman choices and Veran parity regularizer CLI flags."""
+    import json
+
+    # 1. Both --shape-loss and --psf-shape-loss work across train, profile, lr-range, sobol-sweep
+    for loss_name in ("hellinger", "mse", "sg_chi2", "poisson_kl"):
+        for flag in ("--shape-loss", "--psf-shape-loss"):
+            ns_tr = parse_args(["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", flag, loss_name])
+            assert ns_tr.psf_shape_loss == loss_name
+            assert ns_tr._psf_head_explicit is False
+
+            ns_pr = parse_args(["psfr", "profile", "--cpu-smoke", flag, loss_name])
+            assert ns_pr.psf_shape_loss == loss_name
+
+            ns_lr = parse_args(["psfr", "lr-range", "train.csv", "--objective", "supervised", flag, loss_name])
+            assert ns_lr.psf_shape_loss == loss_name
+
+            ns_sb = parse_args(
+                [
+                    "psfr",
+                    "sobol-sweep",
+                    "train.csv",
+                    "--val-manifest",
+                    "val.csv",
+                    "--objective",
+                    "supervised",
+                    flag,
+                    loss_name,
+                ]
+            )
+            assert ns_sb.psf_shape_loss == loss_name
+
+    # Invalid shape loss rejected
+    for argv in (
+        ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--shape-loss", "l1"],
+        ["psfr", "profile", "--cpu-smoke", "--psf-shape-loss", "l1"],
+    ):
+        with pytest.raises(SystemExit) as exc_bad_loss:
+            parse_args(argv)
+        assert exc_bad_loss.value.code == 2
+
+    # 2. --psf-head explicit tracking and Veran parity weights on psfr train
+    ns_exp_pix = parse_args(["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--psf-head", "pixel_softmax"])
+    assert ns_exp_pix.psf_head == "pixel_softmax"
+    assert ns_exp_pix._psf_head_explicit is True
+
+    ns_exp_veran = parse_args(
+        [
+            "psfr",
+            "train",
+            "train.csv",
+            "--checkpoint",
+            "ckpt.pt",
+            "--psf-head",
+            "veran_otf",
+            "--veran-phase-anchor-weight",
+            "0.05",
+            "--veran-fov-smooth-weight",
+            "0.02",
+        ]
+    )
+    assert ns_exp_veran.psf_head == "veran_otf"
+    assert ns_exp_veran._psf_head_explicit is True
+    assert ns_exp_veran.veran_phase_anchor_weight == pytest.approx(0.05)
+    assert ns_exp_veran.veran_fov_smooth_weight == pytest.approx(0.02)
+
+    ns_def = parse_args(["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt"])
+    assert ns_def.veran_phase_anchor_weight == 0.0
+    assert ns_def.veran_fov_smooth_weight == 0.0
+
+    for bad_parity_argv in (
+        ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--veran-phase-anchor-weight", "-0.01"],
+        ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--veran-fov-smooth-weight", "-0.1"],
+        ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--veran-phase-anchor-weight", "nan"],
+        ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--veran-fov-smooth-weight", "inf"],
+    ):
+        with pytest.raises(SystemExit) as exc_bad_p:
+            parse_args(bad_parity_argv)
+        assert exc_bad_p.value.code == 2
+
+    # 3. Live psfr profile --cpu-smoke exercises both Bregman shape losses end-to-end
+    for loss_name in ("sg_chi2", "poisson_kl"):
+        rc = main(
+            [
+                "psfr",
+                "profile",
+                "--cpu-smoke",
+                "--psf-head",
+                "veran_otf",
+                "--shape-loss",
+                loss_name,
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--steps",
+                "1",
+            ]
+        )
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["psf_shape_loss"] == loss_name
+        assert payload["otf_frame_chunk"] == 4
+        assert payload["last_loss"] > 0.0
+
+
+
 

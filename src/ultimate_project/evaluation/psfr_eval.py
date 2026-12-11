@@ -149,14 +149,25 @@ def build_stamp_grid_geometry(
     patch_grid: int = 32,
     core_radius_lam_d: float = 2.44,
     num_mtf_bins: int = 16,
+    scale_lam_d_per_px: float | None = None,
+    mtf_cutoff_u_norm: float = 1.0,
 ) -> StampGridGeometry:
     """Precompute exact focal-plane radial and MTF binning geometry on an ``[S, S]`` stamp."""
     if stamp < 2 or pupil_diameter_px < 1 or fft_size < 1 or patch_grid < 1 or num_mtf_bins < 1:
         raise ValueError("stamp >= 2 and positive optical dimensions are required")
     if not math.isfinite(core_radius_lam_d) or core_radius_lam_d <= 0.0:
         raise ValueError("core_radius_lam_d must be finite and positive")
+    if scale_lam_d_per_px is not None:
+        if isinstance(scale_lam_d_per_px, bool) or not math.isfinite(float(scale_lam_d_per_px)) or float(scale_lam_d_per_px) <= 0.0:
+            raise ValueError("scale_lam_d_per_px must be finite and positive when provided")
+    if isinstance(mtf_cutoff_u_norm, bool) or not math.isfinite(float(mtf_cutoff_u_norm)) or float(mtf_cutoff_u_norm) <= 0.0:
+        raise ValueError("mtf_cutoff_u_norm must be finite and positive")
 
-    scale_lam_d = float(pupil_diameter_px) / float(fft_size)
+    scale_lam_d = (
+        float(pupil_diameter_px) / float(fft_size)
+        if scale_lam_d_per_px is None
+        else float(scale_lam_d_per_px)
+    )
     nyquist_lam_d = 0.5 * float(patch_grid)
     center = float(stamp // 2)
     xs_px = np.arange(stamp, dtype=np.float64) - center
@@ -197,24 +208,29 @@ def build_stamp_grid_geometry(
     ky = np.fft.fftshift(np.fft.fftfreq(stamp)) * float(stamp)
     kx = np.fft.fftshift(np.fft.fftfreq(stamp)) * float(stamp)
     kr = np.hypot(kx[None, :], ky[:, None])
-    u_norm = kr * float(fft_size) / float(stamp * pupil_diameter_px)
+    u_norm = (
+        kr * float(fft_size) / float(stamp * pupil_diameter_px)
+        if scale_lam_d_per_px is None
+        else kr / (float(stamp) * scale_lam_d)
+    )
     u_flat = u_norm.reshape(-1)
 
-    cutoff = 1.0 + 1e-12
-    pass_edges = np.linspace(0.0, 1.0, num_mtf_bins + 1, dtype=np.float64)
+    u_cut = float(mtf_cutoff_u_norm)
+    cutoff = u_cut + 1e-12
+    pass_edges = np.linspace(0.0, u_cut, num_mtf_bins + 1, dtype=np.float64)
     pass_knots = [float(pass_edges[i]) for i in range(num_mtf_bins)] + [cutoff]
     raw_mtf_bins: list[tuple[float, float, float, float, bool]] = [
         (float(pass_edges[i]), float(pass_edges[i + 1]), pass_knots[i], pass_knots[i + 1], True)
         for i in range(num_mtf_bins)
     ]
     u_max = float(u_norm.max())
-    du = 1.0 / float(num_mtf_bins)
+    du = u_cut / float(num_mtf_bins)
     if u_max > cutoff:
-        n_extra = int(math.ceil((u_max - 1.0) / du))
+        n_extra = int(math.ceil((u_max - u_cut) / du))
         prev_knot = cutoff
         for j in range(n_extra):
-            lo_nom = 1.0 + j * du
-            hi_nom = 1.0 + (j + 1) * du
+            lo_nom = u_cut + j * du
+            hi_nom = u_cut + (j + 1) * du
             next_knot = max(hi_nom, u_max + 1e-9) if j == n_extra - 1 else hi_nom
             if next_knot > prev_knot:
                 raw_mtf_bins.append((lo_nom, hi_nom, prev_knot, next_knot, False))
@@ -1250,6 +1266,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
             ckpt_cfg_dict.setdefault("zernike_max_order", 6)
             ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
+            ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
             cfg = ExposureConfig(**ckpt_cfg_dict)
             if frame_chunk_override is not None:
                 cfg = replace(cfg, frame_chunk=frame_chunk_override)
@@ -1304,6 +1321,45 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=diameter_m)),
             *custom_filters,
         ]
+        poly_filter_meta: dict[str, tuple[StampGridGeometry, float, float]] = {}
+        if model is not None:
+            pupil_px = int(pupil_np.shape[0])
+            pupil_t_zero = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
+            zero_phase_t = torch.zeros((1, 1, *pupil_np.shape), device=device, dtype=torch.float32)
+            with torch.inference_mode():
+                for filt_name, filt in poly_filters:
+                    px_mas = float(
+                        filt.resolve_pixel_scale_mas(
+                            pupil_diameter_px=pupil_px,
+                            fft_size=cfg.fft_size,
+                        )
+                    )
+                    ref_px_mas = float(
+                        analytical_pixel_scale_mas(
+                            filt.effective_wavelength_nm,
+                            pupil_diameter_px=pupil_px,
+                            fft_size=cfg.fft_size,
+                            diameter_m=filt.diameter_m,
+                        )
+                    )
+                    gamma_eff = px_mas / ref_px_mas
+                    lam_min = float(filt.wavelengths_nm[0].item())
+                    filt_geom = build_stamp_grid_geometry(
+                        cfg.stamp,
+                        pupil_diameter_px=pupil_px,
+                        fft_size=cfg.fft_size,
+                        patch_grid=cfg.patch_grid,
+                        scale_lam_d_per_px=gamma_eff * float(pupil_px) / float(cfg.fft_size),
+                        mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / lam_min,
+                    )
+                    dl_psf = (
+                        integrated_polychromatic_on_axis_psf(zero_phase_t, pupil_t_zero, filt, cfg)[0]
+                        .float()
+                        .cpu()
+                        .numpy()
+                    )
+                    dl_peak = max(float(np.max(dl_psf)), 1e-12)
+                    poly_filter_meta[filt_name] = (filt_geom, dl_peak, px_mas)
 
         if main_process and save_predictions and model is not None:
             (output_dir / "predictions").mkdir(parents=True, exist_ok=True)
@@ -1426,6 +1482,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
                     poly_exp: dict[str, dict[str, Any]] = {}
                     for filt_name, filt in poly_filters:
+                        filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
                         with _sdpa_backend_context(device), torch.autocast(
                             device.type,
                             dtype=torch.bfloat16,
@@ -1438,17 +1495,26 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             .cpu()
                             .numpy()
                         )
-                        px_mas = filt.resolve_pixel_scale_mas(
-                            pupil_diameter_px=int(pupil_np.shape[0]),
-                            fft_size=cfg.fft_size,
-                        )
                         f_metrics = evaluate_psf_stamp_batch(
                             pred_poly_np,
                             gt_poly_np,
                             pixel_scales_mas=px_mas,
-                            geometry=geom,
+                            geometry=filt_geom,
                         )
                         f_metrics.pop("geometry", None)
+                        strehl_pred = float(np.max(np.maximum(pred_poly_np, 0.0))) / dl_peak
+                        strehl_true = float(np.max(np.maximum(gt_poly_np, 0.0))) / dl_peak
+                        fwhm_pred, ee50_pred = _compute_stamp_fwhm_and_ee50_mas(pred_poly_np, px_mas)
+                        fwhm_true, ee50_true = _compute_stamp_fwhm_and_ee50_mas(gt_poly_np, px_mas)
+                        f_metrics["strehl"] = strehl_pred
+                        f_metrics["strehl_true"] = strehl_true
+                        f_metrics["strehl_abs_error"] = abs(strehl_pred - strehl_true)
+                        f_metrics["fwhm_mas"] = fwhm_pred
+                        f_metrics["fwhm_true_mas"] = fwhm_true
+                        f_metrics["fwhm_abs_error_mas"] = abs(fwhm_pred - fwhm_true)
+                        f_metrics["ee50_mas"] = ee50_pred
+                        f_metrics["ee50_true_mas"] = ee50_true
+                        f_metrics["ee50_abs_error_mas"] = abs(ee50_pred - ee50_true)
                         poly_exp[filt_name] = f_metrics
                     item["polychromatic_on_axis"] = poly_exp
 
@@ -1837,11 +1903,39 @@ def load_filter_curve(
             px_scale = None
             if "pixel_scale_mas" in keys:
                 px_scale = float(np.asarray(data["pixel_scale_mas"]).item())
+            px_integration: bool | None = None
+            if "pixel_integration" in keys:
+                px_integration = bool(np.asarray(data["pixel_integration"]).item())
+            ref_spectrum = (
+                str(np.asarray(data["reference_spectrum"]).item())
+                if "reference_spectrum" in keys
+                else "raw"
+            )
+            zenith_deg = (
+                float(np.asarray(data["zenith_angle_deg"]).item())
+                if "zenith_angle_deg" in keys
+                else 0.0
+            )
+            pa_deg = (
+                float(np.asarray(data["parallactic_angle_deg"]).item())
+                if "parallactic_angle_deg" in keys
+                else 0.0
+            )
+            rel_trim = (
+                float(np.asarray(data["rel_trim_tol"]).item())
+                if "rel_trim_tol" in keys
+                else 1e-3
+            )
             name = str(np.asarray(data["name"]).item()) if "name" in keys else curve_path.stem
         return SpectralFilter.from_throughput(
             wl,
             tr,
             pixel_scale_mas=px_scale,
+            pixel_integration=px_integration,
+            reference_spectrum=ref_spectrum,
+            zenith_angle_deg=zenith_deg,
+            parallactic_angle_deg=pa_deg,
+            rel_trim_tol=rel_trim,
             diameter_m=diameter_m,
             name=name,
         )
@@ -1895,6 +1989,96 @@ def load_filter_curve(
     raise ValueError(f"Unsupported filter curve format {suffix!r} for {curve_path}; expected .csv or .npz")
 
 
+def _compute_stamp_fwhm_and_ee50_mas(
+    stamp: np.ndarray,
+    pixel_scale_mas: float,
+) -> tuple[float, float]:
+    """Compute physical PSF FWHM and 50%-flux radius in milliarcseconds on a 2D stamp."""
+    arr = np.maximum(np.asarray(stamp, dtype=np.float64), 0.0)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        raise ValueError(f"Expected 2D PSF stamp with side >= 2, got shape {arr.shape}")
+    total = float(arr.sum())
+    peak = float(arr.max())
+    if total <= 1e-12 or peak <= 1e-12:
+        return 0.0, 0.0
+
+    h, w = arr.shape
+    yy, xx = np.indices((h, w), dtype=np.float64)
+
+    # 1. Sub-pixel radial shell half-maximum interpolation around the peak pixel.
+    peak_idx = int(np.argmax(arr))
+    py_max, px_max = divmod(peak_idx, w)
+    r_peak = np.hypot(yy - float(py_max), xx - float(px_max)).reshape(-1)
+    arr_flat = arr.reshape(-1)
+    shell_idx = np.rint(r_peak * 2.0).astype(np.int64)
+    counts = np.bincount(shell_idx)
+    valid_shells = counts > 0
+    r_shell = np.bincount(shell_idx, weights=r_peak)[valid_shells] / counts[valid_shells]
+    v_shell = np.bincount(shell_idx, weights=arr_flat)[valid_shells] / counts[valid_shells]
+    half_peak = 0.5 * peak
+    below = np.flatnonzero(v_shell <= half_peak)
+    if below.size == 0:
+        r_half = float(r_shell[-1])
+    else:
+        i = int(below[0])
+        if i == 0:
+            r_half = float(r_shell[0])
+        else:
+            v0, v1 = float(v_shell[i - 1]), float(v_shell[i])
+            r0, r1 = float(r_shell[i - 1]), float(r_shell[i])
+            if v0 > v1:
+                t = (v0 - half_peak) / (v0 - v1)
+                r_half = r0 + t * (r1 - r0)
+            else:
+                r_half = r1
+    fwhm_mas = float(2.0 * r_half * float(pixel_scale_mas))
+
+    # 2. Unit-normalized cumulative radial flux interpolation around centroid (50% flux radius).
+    p = arr / total
+    cy = float((p * yy).sum())
+    cx = float((p * xx).sum())
+    r_cent = np.hypot(yy - cy, xx - cx).reshape(-1)
+    p_flat = p.reshape(-1)
+    order = np.argsort(r_cent, kind="mergesort")
+    r_sorted = r_cent[order]
+    cdf = np.cumsum(p_flat[order])
+    idx = int(np.searchsorted(cdf, 0.5, side="left"))
+    if idx >= cdf.size:
+        r_ee50 = float(r_sorted[-1])
+    elif idx == 0:
+        c0 = float(cdf[0])
+        r0 = float(r_sorted[0])
+        if r0 > 1e-12 and c0 > 0.0:
+            r_ee50 = r0 * (0.5 / c0)
+        else:
+            # Central pixel itself holds >= 50% flux (undersampled detector): area-equivalent sub-pixel radius.
+            r_ee50 = math.sqrt(0.5 / (math.pi * max(c0, 0.5)))
+    else:
+        c0, c1 = float(cdf[idx - 1]), float(cdf[idx])
+        r0, r1 = float(r_sorted[idx - 1]), float(r_sorted[idx])
+        if c1 > c0:
+            t = (0.5 - c0) / (c1 - c0)
+            r_ee50 = r0 + t * (r1 - r0)
+        else:
+            r_ee50 = r1
+    ee50_mas = float(r_ee50 * float(pixel_scale_mas))
+    return fwhm_mas, ee50_mas
+
+
+def _pad_and_stack_1d(arrays: list[np.ndarray]) -> np.ndarray:
+    """Stack 1D float64 curves, NaN-padding on the right only if curve lengths differ."""
+    if not arrays:
+        return np.zeros((0, 0), dtype=np.float64)
+    lengths = [int(a.shape[0]) for a in arrays]
+    if len(set(lengths)) == 1:
+        return np.stack(arrays, axis=0)
+    max_len = max(lengths)
+    out = np.full((len(arrays), max_len), np.nan, dtype=np.float64)
+    for i, arr in enumerate(arrays):
+        out[i, : arr.shape[0]] = arr
+    return out
+
+
 def _summarize_polychromatic_on_axis(
     ordered: list[dict[str, Any]],
     poly_filters: list[tuple[str, SpectralFilter]],
@@ -1923,6 +2107,15 @@ def _summarize_polychromatic_on_axis(
         "wing_ellipticity_error",
         "wing_r2_rel_error",
         "mtf_rel_error",
+        "strehl",
+        "strehl_true",
+        "strehl_abs_error",
+        "fwhm_mas",
+        "fwhm_true_mas",
+        "fwhm_abs_error_mas",
+        "ee50_mas",
+        "ee50_true_mas",
+        "ee50_abs_error_mas",
     )
     all_scalar_keys = mean_keys + ("flux_sq_error", "mtf_beyond_cutoff_pred", "mtf_beyond_cutoff_true")
 
@@ -2018,14 +2211,17 @@ def _summarize_polychromatic_on_axis(
         "flux_abs_error",
         "centroid_error_mas",
         "wing_ellipticity_error",
+        "strehl",
+        "fwhm_mas",
+        "ee50_mas",
     )
     arrays: dict[str, np.ndarray] = {
         "polychromatic_filter_names": np.asarray(filt_names),
         "polychromatic_effective_wavelength_nm": np.asarray(eff_wl_list, dtype=np.float64),
         "polychromatic_pixel_scale_mas": np.asarray(px_scale_list, dtype=np.float64),
-        "polychromatic_radial_dex_by_filter": np.stack(rad_dex_by_filt, axis=0),
-        "polychromatic_mtf_pred_radial_by_filter": np.stack(mtf_pred_by_filt, axis=0),
-        "polychromatic_mtf_true_radial_by_filter": np.stack(mtf_true_by_filt, axis=0),
+        "polychromatic_radial_dex_by_filter": _pad_and_stack_1d(rad_dex_by_filt),
+        "polychromatic_mtf_pred_radial_by_filter": _pad_and_stack_1d(mtf_pred_by_filt),
+        "polychromatic_mtf_true_radial_by_filter": _pad_and_stack_1d(mtf_true_by_filt),
     }
     for k in npz_keys:
         arrays[f"polychromatic_{k}"] = stacked[k].astype(np.float32)

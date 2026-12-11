@@ -1399,3 +1399,78 @@ def test_paper_companion_contract_contrast_and_naming(tmp_path: Path) -> None:
         assert "Phase Decoder Q→S (2D-RoPE Local Footprint)" in dom_html
         assert "Bias-Floor Convergence" in dom_html
         assert "Companion Matched-Filter SNR vs Integration T" in dom_html
+
+
+def test_extract_psf_query_sliced_attention_veran_otf_zero_redundant_forward(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """extract_psf_query_sliced_attention must synthesize VeranFieldPSFDecoder PSF with 0 extra forward() calls."""
+    import torch
+    from ultimate_project.models.psfr import ExposureConfig, PSFReconstructionTransformer, VeranFieldPSFDecoder
+    from ultimate_project.visualization.psfr_probes import extract_psf_query_sliced_attention
+
+    torch.manual_seed(42)
+    pupil = torch.zeros(32, 32, dtype=torch.float32)
+    yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, 32),
+        torch.linspace(-1.0, 1.0, 32),
+        indexing="ij",
+    )
+    pupil[(yy.square() + xx.square()) <= 0.85**2] = 1.0
+
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        dim=16,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        modes=12,
+        stamp=16,
+        fft_size=64,
+        frame_chunk=2,
+        otf_frame_chunk=2,
+        psf_head="veran_otf",
+        zernike_max_order=4,
+        coherent_fourier_max_cycles=4,
+        uncert_polar_rings=4,
+    )
+    model = PSFReconstructionTransformer(pupil, cfg).eval()
+    assert isinstance(model.psf_decoder, VeranFieldPSFDecoder)
+
+    frames = torch.randn(1, 4, 28, 28)
+    commands = torch.randn(1, 4, 12)
+    queries = torch.tensor(
+        [[[0.0, 0.0, 1250.0], [3.5, -2.0, 2200.0], [-4.0, 1.5, 1650.0]]],
+        dtype=torch.float32,
+    )
+
+    with torch.no_grad():
+        memory = model.encode(frames, commands)
+        psf_ref = model.psf_decoder(memory, queries)
+
+        forward_calls = 0
+        orig_forward = model.psf_decoder.forward
+
+        def _spy_forward(*args: object, **kwargs: object) -> object:
+            nonlocal forward_calls
+            forward_calls += 1
+            return orig_forward(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(model.psf_decoder, "forward", _spy_forward)
+        probe_out = extract_psf_query_sliced_attention(
+            model.psf_decoder,
+            memory,
+            queries,
+        )
+
+    assert forward_calls == 0, f"Expected 0 redundant psf_decoder.forward calls, got {forward_calls}"
+    weights = probe_out["weights"]
+    psf_probe = probe_out["psf"]
+    assert weights.shape[:4] == (1, frames.shape[1], cfg.heads, queries.shape[1])
+    assert torch.allclose(weights.sum(dim=-1), torch.ones_like(weights.sum(dim=-1)), atol=1e-5)
+    assert psf_probe.shape == psf_ref.shape
+    assert torch.allclose(psf_probe, psf_ref, rtol=1e-5, atol=1e-6)
+

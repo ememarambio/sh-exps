@@ -12155,6 +12155,577 @@ def test_psfr_eval_polychromatic_veran_otf_two_rank_gloo_ddp_parity(tmp_path: Pa
     assert not (tb_2r_root / "rank_1").exists()
 
 
+def test_bregman_shape_losses_unbiased_mean_and_flux_isolation() -> None:
+    """sg_chi2 & poisson_kl recover unbiased E[I_w] across 6 decades with exact flux_logit isolation."""
+    from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
+
+    # 1. Construct a stochastic 2-state PSF ensemble with high halo variance around a common core.
+    #    Under Hellinger, E[sqrt(q)] < sqrt(E[q]) shrinks the optimal predicted halo downward,
+    #    whereas both sg_chi2 and poisson_kl have exact stationary point p* = E[q]!
+    s = 16
+    yy, xx = torch.meshgrid(torch.arange(s, dtype=torch.float64) - 8.0, torch.arange(s, dtype=torch.float64) - 8.0, indexing="ij")
+    r2 = yy.square() + xx.square()
+    core = torch.exp(-r2 / 2.0)
+    halo_a = 1e-2 * torch.exp(-((yy - 4.0).square() + (xx + 3.0).square()) / 4.0)
+    halo_b = 1e-2 * torch.exp(-((yy + 4.0).square() + (xx - 3.0).square()) / 4.0)
+    # Include a 6-decade floor pixel (~1e-6 relative to peak)
+    q_a = core + halo_a + 1e-6
+    q_b = core + halo_b + 1e-6
+    q_a = q_a / q_a.sum()
+    q_b = q_b / q_b.sum()
+    q_ens = torch.stack([q_a, q_b], dim=0).unsqueeze(1).float()  # [2, 1, 16, 16]
+    q_mean = q_ens.mean(dim=0, keepdim=True)  # [1, 1, 16, 16]
+
+    # Stationary-point gradient check at pred == E[q]
+    for loss_name in ("sg_chi2", "poisson_kl"):
+        p_star = q_mean.expand_as(q_ens).clone().detach().requires_grad_(True)
+        shape_l, _ = psf_hellinger_flux_losses(p_star, q_ens, shape_loss=loss_name)
+        shape_l.backward()
+        assert p_star.grad is not None and torch.isfinite(p_star.grad).all()
+        # Mean gradient across the 2 stochastic targets vanishes identically at p* = E[q]!
+        assert float(p_star.grad.sum(dim=0).abs().max().item()) < 1e-6
+
+    # Contrast with Hellinger: nonzero gradient at p* = E[q] because E[sqrt(q)] < sqrt(E[q])
+    p_hell = q_mean.expand_as(q_ens).clone().detach().requires_grad_(True)
+    hell_l, _ = psf_hellinger_flux_losses(p_hell, q_ens, shape_loss="hellinger")
+    hell_l.backward()
+    assert p_hell.grad is not None
+    assert float(p_hell.grad.sum(dim=0).abs().max().item()) > 1e-4
+
+    # 2. Direct optimization recovery of E[q] on stochastic halo pixels
+    halo_mask = (halo_a + halo_b) > 2e-3
+    recovered: dict[str, torch.Tensor] = {}
+    for loss_name in ("sg_chi2", "poisson_kl", "hellinger"):
+        logits = torch.log(q_mean[0, 0].clamp_min(1e-7)).clone().detach().requires_grad_(True)
+        opt = torch.optim.Adam([logits], lr=0.05)
+        for _ in range(300):
+            opt.zero_grad()
+            pred = torch.softmax(logits.reshape(-1), dim=0).reshape(1, 1, s, s).expand_as(q_ens)
+            l_shape, _ = psf_hellinger_flux_losses(pred, q_ens, shape_loss=loss_name)
+            l_shape.backward()
+            opt.step()
+        with torch.no_grad():
+            recovered[loss_name] = torch.softmax(logits.reshape(-1), dim=0).reshape(s, s)
+
+    target_halo_sum = float(q_mean[0, 0][halo_mask].sum().item())
+    sg_halo_sum = float(recovered["sg_chi2"][halo_mask].sum().item())
+    pk_halo_sum = float(recovered["poisson_kl"][halo_mask].sum().item())
+    he_halo_sum = float(recovered["hellinger"][halo_mask].sum().item())
+    assert abs(sg_halo_sum - target_halo_sum) / target_halo_sum < 1e-3
+    assert abs(pk_halo_sum - target_halo_sum) / target_halo_sum < 1e-3
+    # Hellinger systematically underestimates high-variance halo flux!
+    assert he_halo_sum < target_halo_sum * 0.92
+
+    # 3. Finite non-zero gradients across 6 orders of magnitude and exact radial flux_logit isolation
+    target_6dec = q_mean.clone()
+    assert float((target_6dec.max() / target_6dec.min()).item()) > 1e4
+    pert = (0.3 * (yy / 8.0) - 0.15 * (xx / 8.0) + 0.1).float().unsqueeze(0).unsqueeze(0)
+    for loss_name in ("sg_chi2", "poisson_kl"):
+        shape_logits = (torch.log(target_6dec.clamp_min(1e-7)) + pert).detach().requires_grad_(True)
+        flux_logit = torch.tensor(0.3, dtype=torch.float32, requires_grad=True)
+        pred_shape_unit = torch.softmax(shape_logits.reshape(1, 1, -1), dim=-1).reshape_as(target_6dec)
+        pred_scaled = pred_shape_unit * torch.sigmoid(flux_logit)
+        l_shape, l_flux = psf_hellinger_flux_losses(pred_scaled, target_6dec, shape_loss=loss_name)
+        g_shape_logits, g_flux_from_shape = torch.autograd.grad(
+            l_shape, (shape_logits, flux_logit), retain_graph=True
+        )
+        assert torch.isfinite(g_shape_logits).all()
+        assert float(g_shape_logits.abs().min().item()) > 0.0
+        assert abs(float(g_flux_from_shape.item())) < 1e-7
+        (g_flux_from_flux,) = torch.autograd.grad(l_flux, (flux_logit,))
+        assert abs(float(g_flux_from_flux.item())) > 1e-4
+
+
+def test_veran_parity_regularizers_zero_extra_pass_and_ckpt_inheritance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify parity degeneracy breaking, 0 extra decode_field_latents calls, and CLI checkpoint inheritance."""
+    import json
+    from ultimate_project.cli import parse_args
+    from ultimate_project.models.psfr import VeranFieldPSFDecoder
+    from ultimate_project.training import run_psfr_train
+    from ultimate_project.training.psfr_losses import veran_parity_regularizers
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for veran parity regularizer training test")
+
+    # 1. Direct mathematical check: phase anchor breaks +phi_even vs -phi_even centrosymmetric degeneracy
+    #    and fov_smooth penalizes FoV sign flips between adjacent field points.
+    pupil_small = torch.zeros(32, 32, dtype=torch.float32)
+    yy, xx = torch.meshgrid(torch.linspace(-1.0, 1.0, 32), torch.linspace(-1.0, 1.0, 32), indexing="ij")
+    r2 = yy.square() + xx.square()
+    pupil_small[r2 <= 0.85**2] = 1.0
+    # Defocus (2*r^2 - 1), demeaned on illuminated pupil, is centrosymmetric even:
+    # +phi_even and -phi_even produce identical on-axis PSF!
+    phi_raw = (2.0 * r2 - 1.0) * pupil_small
+    illum_mask = pupil_small > 0
+    phi_raw = torch.where(illum_mask, phi_raw - phi_raw[illum_mask].mean(), torch.zeros_like(phi_raw))
+    phi_even = phi_raw.unsqueeze(0).unsqueeze(0).expand(1, 4, 32, 32).clone()
+    aux_pos = {
+        "on_axis_phase": phi_even,
+        "on_axis_batch_idx": torch.tensor([0], dtype=torch.long),
+        "unique_xy": torch.tensor([[[0.0, 0.0], [1.0, 0.0]]], dtype=torch.float32),
+        "z_coeffs": torch.ones((1, 2, 4, 6), dtype=torch.float32),
+        "fourier_modes": torch.ones((1, 2, 4, 8), dtype=torch.float32),
+    }
+    aux_neg_anchor = {**aux_pos, "on_axis_phase": -phi_even}
+    z_flip = torch.ones((1, 2, 4, 6), dtype=torch.float32)
+    z_flip[:, 1] = -1.0
+    f_flip = torch.ones((1, 2, 4, 8), dtype=torch.float32)
+    f_flip[:, 1] = -1.0
+    aux_fov_flip = {**aux_pos, "z_coeffs": z_flip, "fourier_modes": f_flip}
+
+    l_anc_pos, l_fov_same = veran_parity_regularizers(aux_pos, phi_even, pupil_small, phase_rms=1.0)
+    l_anc_neg, _ = veran_parity_regularizers(aux_neg_anchor, phi_even, pupil_small, phase_rms=1.0)
+    _, l_fov_flip = veran_parity_regularizers(aux_fov_flip, phi_even, pupil_small, phase_rms=1.0)
+    assert float(l_anc_pos.item()) < 1e-10
+    assert float(l_anc_neg.item()) > 0.1
+    assert float(l_fov_same.item()) < 1e-10
+    assert float(l_fov_flip.item()) > 1.0
+
+    # 2. End-to-end psfr train with parity regularizers: 0 extra decode_field_latents calls!
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vp_tr_{i}", pupil, seed=4100 + i, run_id=f"vp_tr_{i}", with_probe=False
+        )
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"vp_va_{i}", pupil, seed=4200 + i, run_id=f"vp_va_{i}", with_probe=False
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir", "vp_tr_0", "vp_tr_1"]) + "\n", encoding="utf-8")
+    val_csv.write_text("\n".join(["exposure_dir", "vp_va_0", "vp_va_1"]) + "\n", encoding="utf-8")
+
+    decode_calls = 0
+    forward_calls = 0
+    orig_decode = VeranFieldPSFDecoder.decode_field_latents
+    orig_fwd = VeranFieldPSFDecoder.forward
+
+    def _spy_decode(self: VeranFieldPSFDecoder, *args: object, **kwargs: object) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_fwd(self: VeranFieldPSFDecoder, *args: object, **kwargs: object) -> object:
+        nonlocal forward_calls
+        forward_calls += 1
+        return orig_fwd(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_decode)
+    monkeypatch.setattr(VeranFieldPSFDecoder, "forward", _spy_fwd)
+
+    # First run baseline with parity weights == 0 to capture baseline checkpointed decode_field_latents count.
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(tmp_path / "veran_no_parity.pt"),
+                "--no-probes",
+                "--psf-head",
+                "veran_otf",
+                "--shape-loss",
+                "sg_chi2",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "2",
+                "--save-every-steps",
+                "2",
+                "--device",
+                "cpu",
+                "--seed",
+                "19",
+            ]
+        )
+    )
+    baseline_decode_calls = decode_calls
+    baseline_forward_calls = forward_calls
+    decode_calls = 0
+    forward_calls = 0
+
+    ckpt_path = tmp_path / "veran_parity.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(ckpt_path),
+                "--no-probes",
+                "--psf-head",
+                "veran_otf",
+                "--shape-loss",
+                "sg_chi2",
+                "--veran-phase-anchor-weight",
+                "0.1",
+                "--veran-fov-smooth-weight",
+                "0.05",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "2",
+                "--save-every-steps",
+                "2",
+                "--device",
+                "cpu",
+                "--seed",
+                "19",
+            ]
+        )
+    )
+    # Zero extra decode_field_latents or VeranFieldPSFDecoder.forward passes when parity regularizers are active!
+    assert forward_calls == baseline_forward_calls == 2
+    assert decode_calls == baseline_decode_calls, (
+        f"Expected 0 extra decode_field_latents calls ({baseline_decode_calls}), got {decode_calls}"
+    )
+
+    saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    assert saved["settings"]["config"]["psf_head"] == "veran_otf"
+    assert saved["settings"]["veran_phase_anchor_weight"] == pytest.approx(0.1)
+    assert saved["settings"]["veran_fov_smooth_weight"] == pytest.approx(0.05)
+    assert saved["settings"]["psf_shape_loss"] == "sg_chi2"
+
+    hist_lines = [
+        json.loads(line)
+        for line in (tmp_path / "veran_parity.history.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(hist_lines) == 2
+    assert math.isfinite(hist_lines[0]["train_losses"]["veran_phase_anchor"])
+    assert math.isfinite(hist_lines[0]["train_losses"]["veran_fov_smooth"])
+
+    # 3. --resume and --branch-from via parse_args OMITTING --psf-head cleanly inherit psf_head="veran_otf"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(ckpt_path),
+                "--resume",
+                "--no-probes",
+                "--shape-loss",
+                "sg_chi2",
+                "--veran-phase-anchor-weight",
+                "0.1",
+                "--veran-fov-smooth-weight",
+                "0.05",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "2",
+                "--device",
+                "cpu",
+                "--seed",
+                "19",
+            ]
+        )
+    )
+
+    branch_ckpt = tmp_path / "veran_branch_inherit.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--branch-from",
+                str(ckpt_path),
+                "--checkpoint",
+                str(branch_ckpt),
+                "--no-probes",
+                "--shape-loss",
+                "poisson_kl",
+                "--veran-phase-anchor-weight",
+                "0.0",
+                "--veran-fov-smooth-weight",
+                "0.0",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "3",
+                "--device",
+                "cpu",
+                "--seed",
+                "19",
+            ]
+        )
+    )
+    saved_branch = torch.load(branch_ckpt, map_location="cpu", weights_only=True)
+    assert saved_branch["settings"]["config"]["psf_head"] == "veran_otf"
+    assert saved_branch["settings"]["psf_shape_loss"] == "poisson_kl"
+
+    # Explicit conflicting --psf-head pixel_softmax on --branch-from STILL raises ValueError
+    with pytest.raises(ValueError, match="differ"):
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(train_csv),
+                    "--branch-from",
+                    str(ckpt_path),
+                    "--checkpoint",
+                    str(tmp_path / "veran_branch_conflict.pt"),
+                    "--no-probes",
+                    "--psf-head",
+                    "pixel_softmax",
+                    "--dim",
+                    "16",
+                    "--decoder-dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--frame-chunk",
+                    "2",
+                    "--grad-accum",
+                    "1",
+                    "--max-steps",
+                    "3",
+                    "--device",
+                    "cpu",
+                    "--seed",
+                    "19",
+                ]
+            )
+        )
+
+
+def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path) -> None:
+    """Verify per-filter StampGridGeometry (52.77 mas/px & blue-edge MTF cutoff), pixel_integration, and Strehl/FWHM/EE50."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        load_filter_curve,
+        run_psfr_eval,
+    )
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for per-filter psfr eval test")
+
+    # 1. load_filter_curve honors pixel_integration auto-default (True when pixel_scale_mas given) & explicit override
+    ircs_auto_npz = tmp_path / "ircs_j_52mas.npz"
+    np.savez(
+        ircs_auto_npz,
+        wavelengths_nm=np.array([1170.0, 1250.0, 1330.0], dtype=np.float64),
+        throughput=np.array([0.5, 1.0, 0.5], dtype=np.float64),
+        pixel_scale_mas=np.array(52.77, dtype=np.float64),
+        reference_spectrum=np.array("photon_flat_flam"),
+        zenith_angle_deg=np.array(30.0, dtype=np.float64),
+        parallactic_angle_deg=np.array(15.0, dtype=np.float64),
+        rel_trim_tol=np.array(1e-3, dtype=np.float64),
+        name=np.array("IRCS_J52"),
+    )
+    f_auto = load_filter_curve(ircs_auto_npz)
+    assert f_auto.pixel_scale_mas == pytest.approx(52.77)
+    assert f_auto.pixel_integration is True
+    assert f_auto.reference_spectrum == "photon_flat_flam"
+    assert f_auto.zenith_angle_deg == pytest.approx(30.0)
+    assert f_auto.parallactic_angle_deg == pytest.approx(15.0)
+
+    ircs_off_npz = tmp_path / "ircs_j_52mas_nosinc.npz"
+    np.savez(
+        ircs_off_npz,
+        wavelengths_nm=np.array([1170.0, 1250.0, 1330.0], dtype=np.float64),
+        throughput=np.array([0.5, 1.0, 0.5], dtype=np.float64),
+        pixel_scale_mas=np.array(52.77, dtype=np.float64),
+        pixel_integration=np.array(False),
+        name=np.array("IRCS_J52_NOSINC"),
+    )
+    f_off = load_filter_curve(ircs_off_npz)
+    assert f_off.pixel_scale_mas == pytest.approx(52.77)
+    assert f_off.pixel_integration is False
+
+    # 2. Per-filter StampGridGeometry shifts radial scale by gamma_eff and MTF cutoff to lam_eff / lam_min
+    px_nat = analytical_pixel_scale_mas(f_auto.effective_wavelength_nm, pupil_diameter_px=256, fft_size=512)
+    gamma_eff = 52.77 / px_nat
+    g_coarse = build_stamp_grid_geometry(
+        128,
+        pupil_diameter_px=256,
+        fft_size=512,
+        patch_grid=32,
+        scale_lam_d_per_px=gamma_eff * 256.0 / 512.0,
+        mtf_cutoff_u_norm=f_auto.effective_wavelength_nm / 1170.0,
+    )
+    assert g_coarse.scale_lam_d_per_px == pytest.approx(gamma_eff * 0.5)
+    assert g_coarse.r_lam_d.max() > 100.0
+    assert not g_coarse.beyond_cutoff_mask.any()
+
+    g_broad = build_stamp_grid_geometry(
+        128,
+        pupil_diameter_px=256,
+        fft_size=512,
+        patch_grid=32,
+        mtf_cutoff_u_norm=1250.0 / 1170.0,
+    )
+    blue_band_mask = (g_broad.u_norm > 1.0 + 1e-6) & (g_broad.u_norm <= (1250.0 / 1170.0) - 1e-6)
+    assert blue_band_mask.any()
+    assert not g_broad.beyond_cutoff_mask[blue_band_mask].any()
+
+    # 3. End-to-end psfr eval with mixed native J/H/Ks + 52.77 mas/px IRCS custom filter
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"pf_tr_{i}", pupil, seed=4300 + i, run_id=f"pf_tr_{i}", with_probe=False
+        )
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"pf_va_{i}", pupil, seed=4400 + i, run_id=f"pf_va_{i}", with_probe=False
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir", "pf_tr_0", "pf_tr_1"]) + "\n", encoding="utf-8")
+    val_csv.write_text("\n".join(["exposure_dir", "pf_va_0", "pf_va_1"]) + "\n", encoding="utf-8")
+
+    ckpt = tmp_path / "veran_pf.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="veran_otf",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=31,
+        )
+    )
+
+    eval_dir = tmp_path / "eval_pf"
+    summary = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=eval_dir,
+            train_manifest=None,
+            baseline_cache=None,
+            tb_logdir=None,
+            filter_curve=[ircs_auto_npz, ircs_off_npz],
+            check_gt_propagation=False,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    poly = summary["polychromatic_on_axis"]
+    assert poly["filters"] == ["J", "H", "Ks", "IRCS_J52", "IRCS_J52_NOSINC"]
+    for fname in poly["filters"]:
+        fsec = poly["by_filter"][fname]
+        for mk in (
+            "strehl",
+            "strehl_true",
+            "strehl_abs_error",
+            "fwhm_mas",
+            "fwhm_true_mas",
+            "fwhm_abs_error_mas",
+            "ee50_mas",
+            "ee50_true_mas",
+            "ee50_abs_error_mas",
+        ):
+            assert math.isfinite(fsec[mk]), f"Non-finite {mk} for {fname}"
+        assert fsec["strehl"] > 0.0
+        assert fsec["strehl_true"] > 0.0
+        assert fsec["fwhm_mas"] > 0.0
+        assert fsec["ee50_mas"] > 0.0
+    assert poly["by_filter"]["IRCS_J52"]["pixel_scale_mas"] == pytest.approx(52.77)
+
+    # Check summary.json (strict allow_nan=False) & metrics.npz
+    on_disk = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+    assert on_disk["polychromatic_on_axis"]["overall"]["strehl"] > 0.0
+    with np.load(eval_dir / "metrics.npz", allow_pickle=False) as mz:
+        for k in ("polychromatic_strehl", "polychromatic_fwhm_mas", "polychromatic_ee50_mas"):
+            assert k in mz.files
+            assert mz[k].shape == (2, 5)
+            assert np.isfinite(mz[k]).all()
+            assert (mz[k] > 0.0).all()
+        assert mz["polychromatic_radial_dex_by_filter"].shape[0] == 5
+        assert mz["polychromatic_mtf_pred_radial_by_filter"].shape[0] == 5
+
+
+
 
 
 

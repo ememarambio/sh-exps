@@ -64,6 +64,7 @@ from ultimate_project.training.optimizers import (
 from ultimate_project.training.psfr_losses import (
     PSF_SHAPE_LOSS_CHOICES,
     supervised_losses,
+    veran_parity_regularizers,
 )
 from ultimate_project.training.psfr_telemetry import (
     LAYERSCALE_LOG_INTERVAL,
@@ -107,6 +108,7 @@ def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "decoder_dim",
         "psf_use_commands",
         "frame_chunk",
+        "otf_frame_chunk",
         "psf_head",
         "coherent_fourier_max_cycles",
         "zernike_max_order",
@@ -513,6 +515,11 @@ def run_psfr_pretrain(args: Any) -> dict[str, Any]:
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
+    if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
+        raise ValueError(
+            f"Unsupported psf-shape-loss {psf_shape_loss!r}; expected one of {PSF_SHAPE_LOSS_CHOICES}"
+        )
     raw_num_workers = getattr(args, "num_workers", None)
     if raw_num_workers is not None:
         resolve_specula_num_workers(raw_num_workers, "cpu")
@@ -1605,6 +1612,11 @@ def run_psfr_pretrain_eval(
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
+    if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
+        raise ValueError(
+            f"Unsupported psf-shape-loss {psf_shape_loss!r}; expected one of {PSF_SHAPE_LOSS_CHOICES}"
+        )
     raw_val_wpo = getattr(args, "val_windows_per_obs", None)
     if raw_val_wpo is not None and (isinstance(raw_val_wpo, bool) or int(raw_val_wpo) < 1):
         raise ValueError("val-windows-per-obs must be a positive integer")
@@ -1636,6 +1648,7 @@ def run_psfr_pretrain_eval(
     cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
     cfg_dict.setdefault("zernike_max_order", 6)
     cfg_dict.setdefault("uncert_polar_rings", 6)
+    cfg_dict.setdefault("otf_frame_chunk", 4)
     if raw_frame_chunk is not None:
         cfg_dict["frame_chunk"] = int(raw_frame_chunk)
     cfg = ExposureConfig(**cfg_dict)
@@ -1983,13 +1996,17 @@ def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
     cfg_copy.setdefault("coherent_fourier_max_cycles", 32)
     cfg_copy.setdefault("zernike_max_order", 6)
     cfg_copy.setdefault("uncert_polar_rings", 6)
+    cfg_copy.setdefault("otf_frame_chunk", 4)
     cfg_copy.pop("frame_chunk", None)
+    cfg_copy.pop("otf_frame_chunk", None)
     comparable["config"] = cfg_copy
     for key in (
         "pretrained_encoder",
         "branched_from",
         "freeze_encoder_epochs",
         "consistency_weight",
+        "veran_phase_anchor_weight",
+        "veran_fov_smooth_weight",
         "phase_weight",
         "shape_weight",
         "flux_weight",
@@ -2130,11 +2147,21 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     shape_weight = float(getattr(args, "shape_weight", 1.0))
     flux_weight = float(getattr(args, "flux_weight", 1.0))
     consistency_weight = float(getattr(args, "consistency_weight", 0.0))
+    raw_veran_anchor = getattr(args, "veran_phase_anchor_weight", 0.0)
+    raw_veran_fov = getattr(args, "veran_fov_smooth_weight", 0.0)
+    if isinstance(raw_veran_anchor, bool):
+        raise ValueError("veran-phase-anchor-weight must be finite and nonnegative")
+    if isinstance(raw_veran_fov, bool):
+        raise ValueError("veran-fov-smooth-weight must be finite and nonnegative")
+    veran_phase_anchor_weight = float(raw_veran_anchor)
+    veran_fov_smooth_weight = float(raw_veran_fov)
     for w_name, w_val in (
         ("phase-weight", phase_weight),
         ("shape-weight", shape_weight),
         ("flux-weight", flux_weight),
         ("consistency-weight", consistency_weight),
+        ("veran-phase-anchor-weight", veran_phase_anchor_weight),
+        ("veran-fov-smooth-weight", veran_fov_smooth_weight),
     ):
         if not math.isfinite(w_val) or w_val < 0.0:
             raise ValueError(f"{w_name} must be finite and nonnegative")
@@ -2170,6 +2197,11 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
+    if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
+        raise ValueError(
+            f"Unsupported psf-shape-loss {psf_shape_loss!r}; expected one of {PSF_SHAPE_LOSS_CHOICES}"
+        )
     raw_num_workers = getattr(args, "num_workers", None)
     if raw_num_workers is not None:
         resolve_specula_num_workers(raw_num_workers, "cpu")
@@ -2283,7 +2315,21 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
+        if k
+        in (
+            "dim",
+            "decoder_dim",
+            "heads",
+            "encoder_pairs",
+            "phase_depth",
+            "psf_depth",
+            "frame_chunk",
+            "otf_frame_chunk",
+            "num_registers",
+            "coherent_fourier_max_cycles",
+            "zernike_max_order",
+            "uncert_polar_rings",
+        )
         and v is not None
     }
     if raw_frame_chunk is not None:
@@ -2292,7 +2338,23 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
         saved_fc = dict(saved_resume_or_branch["settings"].get("config", {})).get("frame_chunk")
         if saved_fc is not None:
             overrides["frame_chunk"] = int(saved_fc)
-    psf_head = _resolve_psf_head(args)
+
+    if hasattr(args, "_psf_head_explicit"):
+        psf_head_explicit = bool(getattr(args, "_psf_head_explicit"))
+    else:
+        psf_head_explicit = hasattr(args, "psf_head") and getattr(args, "psf_head") is not None
+
+    if saved_resume_or_branch is not None:
+        saved_cfg = dict(saved_resume_or_branch["settings"].get("config", {}))
+        if not psf_head_explicit:
+            psf_head = str(saved_cfg.get("psf_head", "pixel_softmax"))
+        else:
+            psf_head = _resolve_psf_head(args)
+        for veran_key in ("zernike_max_order", "coherent_fourier_max_cycles", "uncert_polar_rings", "otf_frame_chunk"):
+            if veran_key not in overrides and saved_cfg.get(veran_key) is not None:
+                overrides[veran_key] = int(saved_cfg[veran_key])
+    else:
+        psf_head = _resolve_psf_head(args)
     cfg = ExposureConfig(
         **overrides,
         encoder_attention=getattr(args, "encoder_attention", "interleaved"),
@@ -2437,6 +2499,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 shape_weight=shape_weight,
                 flux_weight=flux_weight,
                 consistency_weight=consistency_weight,
+                veran_phase_anchor_weight=veran_phase_anchor_weight,
+                veran_fov_smooth_weight=veran_fov_smooth_weight,
                 encoder_lr_scale=encoder_lr_scale,
                 freeze_encoder_epochs=freeze_encoder_epochs,
                 val_queries=str(val_queries),
@@ -2556,6 +2620,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
                     cmp_saved = dict(saved_settings)
                     cmp_saved.setdefault("val_windows_per_obs", None)
+                    cmp_saved.setdefault("veran_phase_anchor_weight", 0.0)
+                    cmp_saved.setdefault("veran_fov_smooth_weight", 0.0)
                     cmp_curr = dict(settings)
                     cmp_saved_cfg = dict(cmp_saved.get("config", {}))
                     cmp_curr_cfg = dict(cmp_curr.get("config", {}))
@@ -2569,8 +2635,12 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_curr_cfg.setdefault("zernike_max_order", 6)
                     cmp_saved_cfg.setdefault("uncert_polar_rings", 6)
                     cmp_curr_cfg.setdefault("uncert_polar_rings", 6)
+                    cmp_saved_cfg.setdefault("otf_frame_chunk", 4)
+                    cmp_curr_cfg.setdefault("otf_frame_chunk", 4)
                     cmp_saved_cfg.pop("frame_chunk", None)
                     cmp_curr_cfg.pop("frame_chunk", None)
+                    cmp_saved_cfg.pop("otf_frame_chunk", None)
+                    cmp_curr_cfg.pop("otf_frame_chunk", None)
                     cmp_saved["config"] = cmp_saved_cfg
                     cmp_curr["config"] = cmp_curr_cfg
                     saved_rms = float(cmp_saved.pop("phase_rms", phase_rms))
@@ -2782,7 +2852,14 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                 )
 
             last_state: dict[str, Any] = _make_state(start_epoch, start_window_cursor)
+            veran_parity_active = (
+                cfg.psf_head == "veran_otf"
+                and phase_weight > 0.0
+                and (veran_phase_anchor_weight > 0.0 or veran_fov_smooth_weight > 0.0)
+            )
             train_keys = ["phase", "shape", "flux", "consistency"]
+            if veran_parity_active:
+                train_keys.extend(["veran_phase_anchor", "veran_fov_smooth"])
 
             for epoch in range(start_epoch, effective_epochs):
                 forward_model.train()
@@ -2888,7 +2965,16 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                     dtype=torch.bfloat16,
                                     enabled=use_bf16,
                                 ):
-                                    outputs = forward_model(frames, commands, queries, telemetry=telemetry)
+                                    if veran_parity_active:
+                                        outputs = forward_model(
+                                            frames,
+                                            commands,
+                                            queries,
+                                            telemetry=telemetry,
+                                            return_veran_parity_aux=True,
+                                        )
+                                    else:
+                                        outputs = forward_model(frames, commands, queries, telemetry=telemetry)
                                 loss_phase, loss_shape, loss_flux = supervised_losses(
                                     outputs,
                                     target_phase,
@@ -2902,6 +2988,27 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                     + shape_weight * loss_shape
                                     + flux_weight * loss_flux
                                 )
+                                if veran_parity_active:
+                                    loss_anchor, loss_fov_smooth = veran_parity_regularizers(
+                                        outputs.get("veran_parity_aux"),
+                                        target_phase,
+                                        base_model.pupil,
+                                        phase_rms=phase_rms,
+                                    )
+                                    if veran_phase_anchor_weight > 0.0:
+                                        micro_loss = micro_loss + veran_phase_anchor_weight * loss_anchor
+                                        anc_f = float(loss_anchor.item())
+                                        totals["veran_phase_anchor"] += anc_f
+                                        counts["veran_phase_anchor"] += 1
+                                        window_totals["veran_phase_anchor"] += anc_f
+                                        window_counts["veran_phase_anchor"] += 1
+                                    if veran_fov_smooth_weight > 0.0:
+                                        micro_loss = micro_loss + veran_fov_smooth_weight * loss_fov_smooth
+                                        fov_f = float(loss_fov_smooth.item())
+                                        totals["veran_fov_smooth"] += fov_f
+                                        counts["veran_fov_smooth"] += 1
+                                        window_totals["veran_fov_smooth"] += fov_f
+                                        window_counts["veran_fov_smooth"] += 1
                                 if consistency_weight > 0.0:
                                     loss_cons = base_model.on_axis_consistency(
                                         outputs, queries, detach_propagated=True
@@ -3241,6 +3348,11 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     raw_frame_chunk = getattr(args, "frame_chunk", None)
     if raw_frame_chunk is not None and (isinstance(raw_frame_chunk, bool) or int(raw_frame_chunk) < 1):
         raise ValueError("frame-chunk must be a positive integer")
+    psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
+    if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
+        raise ValueError(
+            f"Unsupported psf-shape-loss {psf_shape_loss!r}; expected one of {PSF_SHAPE_LOSS_CHOICES}"
+        )
 
     if args.mps_bf16:
         check_mps_bf16()
@@ -3312,7 +3424,16 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
             backend = _sdpa_backend_context(device)
         with backend, torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
             output = model(frames, commands, queries)
-        loss = sum(supervised_losses(output, phase, stamp, model.pupil, phase_rms=1.0))
+        loss = sum(
+            supervised_losses(
+                output,
+                phase,
+                stamp,
+                model.pupil,
+                phase_rms=1.0,
+                shape_loss=psf_shape_loss,  # type: ignore[arg-type]
+            )
+        )
         if args.consistency:
             loss = loss + 0.1 * model.on_axis_consistency(output, queries)
         loss.backward()
@@ -3343,10 +3464,12 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
         phase_depth=cfg.phase_depth,
         psf_depth=cfg.psf_depth,
         psf_head=cfg.psf_head,
+        psf_shape_loss=psf_shape_loss,
         psf_use_commands=cfg.psf_use_commands,
         frames=t,
         queries=32,
         frame_chunk=cfg.frame_chunk,
+        otf_frame_chunk=cfg.otf_frame_chunk,
         consistency=args.consistency,
         steps=len(seconds),
         optimizer="Muon + AdamW",
