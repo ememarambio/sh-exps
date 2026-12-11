@@ -13147,6 +13147,245 @@ def test_specula_eval_dataset_single_fd_tar_parity_and_num_workers(
         _ = ds_bad_delay[0]
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_evaluate_psf_stamp_batch_device_float64_parity_and_physics(device: str) -> None:
+    """Verify device-native torch.float64 stamp reductions match NumPy float64 (rtol=1e-12, atol=1e-12) and physics."""
+    import gc
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import (
+        RADIAL_SIGNIFICANCE_FACTOR,
+        RADIAL_ZONES,
+        _DEVICE_GEOM_CACHE,
+        _adaptive_gaussian_centroids_batch,
+        _inscribed_wing_r2_max,
+        _quadrupole_moments_batch,
+        _resolve_stamp_metric_device,
+        build_stamp_grid_geometry,
+        compute_stamp_wing_and_mtf_metrics,
+        evaluate_psf_stamp_batch,
+    )
+
+    def _numpy_reference(
+        pred_np: np.ndarray,
+        targ_np: np.ndarray,
+        scales_mas: np.ndarray,
+        geom: object,
+        *,
+        eps: float = 1e-12,
+        mtf_eps: float = 1e-6,
+    ) -> dict[str, np.ndarray]:
+        p_c = np.maximum(np.asarray(pred_np, dtype=np.float64), 0.0)
+        q_c = np.asarray(targ_np, dtype=np.float64)
+        f_p = p_c.sum(axis=(-2, -1))
+        f_q = q_c.sum(axis=(-2, -1))
+        p = np.where(f_p[:, None, None] > eps, p_c / np.maximum(f_p[:, None, None], eps), 0.0)
+        q = np.where(f_q[:, None, None] > eps, q_c / np.maximum(f_q[:, None, None], eps), 0.0)
+
+        px_c = np.where(f_p > eps, (p * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)  # type: ignore[attr-defined]
+        py_c = np.where(f_p > eps, (p * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)  # type: ignore[attr-defined]
+        qx_c = np.where(f_q > eps, (q * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)  # type: ignore[attr-defined]
+        qy_c = np.where(f_q > eps, (q * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)  # type: ignore[attr-defined]
+
+        s = geom.stamp  # type: ignore[attr-defined]
+        i_p = p_c.reshape(-1, s * s) @ geom.radial_proj  # type: ignore[attr-defined]
+        i_q = q_c.reshape(-1, s * s) @ geom.radial_proj  # type: ignore[attr-defined]
+        dex_bins = np.abs(np.log10((i_p + eps) / (i_q + eps)))
+
+        out: dict[str, np.ndarray] = {
+            "flux_pred": f_p,
+            "flux_true": f_q,
+            "flux_abs_error": np.abs(f_p - f_q),
+            "flux_sq_error": (f_p - f_q) ** 2,
+            "centroid_error_mas": np.hypot(px_c - qx_c, py_c - qy_c) * scales_mas,
+            "radial_pred": i_p,
+            "radial_true": i_q,
+            "radial_dex": dex_bins,
+        }
+        sig_floor = RADIAL_SIGNIFICANCE_FACTOR * eps
+        for zone in RADIAL_ZONES:
+            z_mask = np.array([z == zone for z in geom.radial_zones], dtype=bool)  # type: ignore[attr-defined]
+            z_dex = dex_bins[:, z_mask]
+            z_true = i_q[:, z_mask]
+            active = z_true > sig_floor
+            cnt = active.sum(axis=-1)
+            out[f"radial_dex_{zone}"] = np.where(
+                cnt > 0,
+                (z_dex * active).sum(axis=-1) / np.maximum(cnt, 1),
+                z_dex.mean(axis=-1),
+            )
+
+        h_d = 0.5 * (np.sqrt(p + eps) - np.sqrt(q + eps)) ** 2
+        h_c = h_d[:, geom.mask_core].sum(axis=-1)  # type: ignore[attr-defined]
+        h_a = h_d[:, geom.mask_ao].sum(axis=-1)  # type: ignore[attr-defined]
+        h_w = h_d[:, geom.mask_wings].sum(axis=-1)  # type: ignore[attr-defined]
+        h_t = h_c + h_a + h_w
+        out.update(
+            {
+                "hellinger_sq_core": h_c,
+                "hellinger_sq_ao_control": h_a,
+                "hellinger_sq_super_nyquist_wings": h_w,
+                "hellinger_sq": h_t,
+                "hellinger_core": np.sqrt(h_c),
+                "hellinger_ao_control": np.sqrt(h_a),
+                "hellinger_super_nyquist_wings": np.sqrt(h_w),
+                "hellinger": np.sqrt(h_t),
+            }
+        )
+
+        qpx, qpy = _adaptive_gaussian_centroids_batch(p, f_p, px_c, py_c, geom, eps=eps)  # type: ignore[arg-type]
+        qqx, qqy = _adaptive_gaussian_centroids_batch(q, f_q, qx_c, qy_c, geom, eps=eps)  # type: ignore[arg-type]
+        r2p = _inscribed_wing_r2_max(qpx, qpy, geom)  # type: ignore[arg-type]
+        r2q = _inscribed_wing_r2_max(qqx, qqy, geom)  # type: ignore[arg-type]
+        r2s = np.where(f_p > eps, np.minimum(r2p, r2q), r2q)
+        qm_p = _quadrupole_moments_batch(p, qpx, qpy, geom, r2_max=r2s, eps=eps)  # type: ignore[arg-type]
+        qm_q = _quadrupole_moments_batch(q, qqx, qqy, geom, r2_max=r2s, eps=eps)  # type: ignore[arg-type]
+        for pref in ("core", "wing"):
+            out[f"{pref}_e1_pred"] = qm_p[f"{pref}_e1"]
+            out[f"{pref}_e2_pred"] = qm_p[f"{pref}_e2"]
+            out[f"{pref}_r2_pred"] = qm_p[f"{pref}_r2"]
+            out[f"{pref}_e1_true"] = qm_q[f"{pref}_e1"]
+            out[f"{pref}_e2_true"] = qm_q[f"{pref}_e2"]
+            out[f"{pref}_r2_true"] = qm_q[f"{pref}_r2"]
+            out[f"{pref}_ellipticity_error"] = np.hypot(
+                qm_p[f"{pref}_e1"] - qm_q[f"{pref}_e1"],
+                qm_p[f"{pref}_e2"] - qm_q[f"{pref}_e2"],
+            )
+            out[f"{pref}_r2_rel_error"] = np.abs(qm_p[f"{pref}_r2"] - qm_q[f"{pref}_r2"]) / (
+                qm_q[f"{pref}_r2"] + mtf_eps
+            )
+
+        mp2 = np.abs(np.fft.fftshift(np.fft.fft2(p, axes=(-2, -1)), axes=(-2, -1)))
+        mq2 = np.abs(np.fft.fftshift(np.fft.fft2(q, axes=(-2, -1)), axes=(-2, -1)))
+        mpr = mp2.reshape(-1, s * s) @ geom.mtf_proj  # type: ignore[attr-defined]
+        mqr = mq2.reshape(-1, s * s) @ geom.mtf_proj  # type: ignore[attr-defined]
+        rel = np.abs(mpr - mqr) / (mqr + mtf_eps)
+        out["mtf_pred_radial"] = mpr
+        out["mtf_true_radial"] = mqr
+        out["mtf_rel_error_curve"] = rel
+        out["mtf_rel_error"] = rel[:, geom.mtf_passband_mask].mean(axis=-1)  # type: ignore[attr-defined]
+        out["mtf_beyond_cutoff_pred"] = mp2[:, geom.beyond_cutoff_mask].max(axis=-1)  # type: ignore[attr-defined]
+        out["mtf_beyond_cutoff_true"] = mq2[:, geom.beyond_cutoff_mask].max(axis=-1)  # type: ignore[attr-defined]
+        return out
+
+    # Explicit MPS -> CPU float64 device routing contract
+    assert _resolve_stamp_metric_device(np.zeros((1, 4, 4)), np.zeros((1, 4, 4)), "mps") == torch.device("cpu")
+
+    geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+
+    # Construct 4 physically realistic Subaru 128x128 stamps (0.5 * lambda / D sampling):
+    # 0: exact diffraction-limited band-limited Airy PSF (J-band, uncropped 64px pupil / 128 FFT -> exact 0 MTF > D/lam)
+    # 1: linear tip/tilt shifted Airy PSF (+3.5 px in +x)
+    # 2: +25% (log10(1.25) dex) super-Nyquist outer wing perturbation (r > 16 lam/D)
+    # 3: anisotropic +x stretched outer halo (e1 > 0)
+    yy_p, xx_p = np.ogrid[-32:32, -32:32]
+    pupil_t = torch.from_numpy(((xx_p * xx_p + yy_p * yy_p) <= 31.5**2).astype(np.float32))
+    cfg_subaru = ExposureConfig(stamp=128, fft_size=128, patch_grid=32, frame_chunk=1)
+
+    phase_zero = torch.zeros((1, 1, 64, 64), dtype=torch.float64)
+    airy_j = integrated_on_axis_psf(phase_zero, pupil_t, torch.tensor([1250.0], dtype=torch.float64), cfg_subaru)[0].numpy()
+
+    # Exact linear ramp producing +3.5 px focal shift along +x in 128-FFT
+    x_idx_p = torch.arange(64, dtype=torch.float64)[None, :]
+    phase_tilt = (2.0 * math.pi * 3.5 * x_idx_p / 128.0).expand(1, 1, 64, 64)
+    airy_shift = integrated_on_axis_psf(
+        phase_tilt, pupil_t, torch.tensor([1250.0], dtype=torch.float64), cfg_subaru
+    )[0].numpy()
+
+    r_ld = geom.r_lam_d
+    base_halo = (
+        0.55 * np.exp(-0.5 * (r_ld / 1.2) ** 2)
+        + 0.04 * np.exp(-0.5 * (r_ld / 7.5) ** 2)
+        + 1.5e-3 * np.exp(-0.5 * (r_ld / 22.0) ** 2)
+    )
+    base_halo = base_halo / base_halo.sum() * 0.92
+    wing_boost = base_halo.copy()
+    wing_boost[geom.mask_wings] *= 1.25
+
+    xs_ld = geom.xs_px[None, :] * geom.scale_lam_d_per_px
+    ys_ld = geom.ys_px[:, None] * geom.scale_lam_d_per_px
+    theta = np.arctan2(ys_ld, xs_ld)
+    aniso_wing = base_halo.copy()
+    aniso_wing[geom.mask_wings] *= 1.0 + 0.35 * np.cos(2.0 * theta[geom.mask_wings])
+
+    targ_np = np.stack([airy_j, airy_j, base_halo, base_halo], axis=0).astype(np.float64)
+    pred_np = np.stack([airy_j, airy_shift, wing_boost, aniso_wing], axis=0).astype(np.float32)
+    scales = np.array([16.27262, 16.27262, 28.63981, 28.63981], dtype=np.float64)
+
+    ref = _numpy_reference(pred_np, targ_np, scales, geom)
+
+    pred_t = torch.from_numpy(pred_np).to(device=device)
+    targ_t = torch.from_numpy(targ_np)
+    if device == "cuda":
+        targ_t = targ_t.to(device="cuda", dtype=torch.float64)
+
+    # Run inside an active bfloat16 autocast context (when supported) to prove autocast is disabled internally
+    ac_enabled = device == "mps" or (device == "cuda" and torch.cuda.is_bf16_supported())
+    with torch.autocast(device, dtype=torch.bfloat16, enabled=ac_enabled):
+        got = evaluate_psf_stamp_batch(
+            pred_t,
+            targ_t,
+            pixel_scales_mas=scales,
+            geometry=geom,
+            chunk_size=2,
+            device=device,
+        )
+
+    for k, expected_arr in ref.items():
+        actual_arr = got[k]
+        assert isinstance(actual_arr, np.ndarray), f"Expected ndarray for {k}"
+        assert actual_arr.dtype == np.float64, f"Expected float64 for {k}, got {actual_arr.dtype}"
+        if k == "mtf_rel_error_curve":
+            # Passband bins match to 1e-12; beyond-cutoff zero-signal bins divide ~1e-16 FFT ULP diff by mtf_eps=1e-6.
+            np.testing.assert_allclose(
+                actual_arr[:, geom.mtf_passband_mask],
+                expected_arr[:, geom.mtf_passband_mask],
+                rtol=1e-12,
+                atol=1e-12,
+                err_msg="Mismatch on mtf_rel_error_curve passband",
+            )
+            np.testing.assert_allclose(
+                actual_arr, expected_arr, rtol=1e-12, atol=1e-10, err_msg=f"Mismatch on {k}"
+            )
+        else:
+            np.testing.assert_allclose(actual_arr, expected_arr, rtol=1e-12, atol=1e-12, err_msg=f"Mismatch on {k}")
+
+    # Physical invariants:
+    # 0: diffraction-limited Airy Parseval flux <= 1 and zero MTF beyond u = D / lambda
+    assert got["flux_true"][0] <= 1.0 + 1e-12
+    assert got["mtf_beyond_cutoff_true"][0] < 1e-6
+    assert got["mtf_beyond_cutoff_pred"][0] < 1e-6
+    # 1: +3.5 px signed linear tip/tilt shift
+    assert got["centroid_error_mas"][1] == pytest.approx(3.5 * 16.27262, rel=2e-2)
+    # 2: +25% super-Nyquist wing perturbation -> log10(1.25) dex with 0 core/AO error
+    assert got["radial_dex_super_nyquist_wings"][2] == pytest.approx(math.log10(1.25), abs=1e-4)
+    assert got["radial_dex_core"][2] == pytest.approx(0.0, abs=1e-7)
+    assert got["radial_dex_ao_control"][2] == pytest.approx(0.0, abs=1e-7)
+    # 3: +x anisotropic outer halo stretching -> positive wing e1 and positive wing Hellinger
+    assert got["wing_e1_pred"][3] > 0.05
+    assert got["hellinger_super_nyquist_wings"][3] > 0.0
+
+    # Single-stamp wrapper parity (returns Python float scalars + float64 1D curves)
+    single = compute_stamp_wing_and_mtf_metrics(
+        pred_t[2], targ_t[2], pixel_scale_mas=28.63981, device=device
+    )
+    assert isinstance(single["radial_dex_super_nyquist_wings"], float)
+    assert isinstance(single["radial_dex"], np.ndarray) and single["radial_dex"].dtype == np.float64
+    assert single["radial_dex_super_nyquist_wings"] == pytest.approx(
+        float(ref["radial_dex_super_nyquist_wings"][2]), rel=1e-12, abs=1e-12
+    )
+
+    # Weakref geometry cache eviction check
+    tmp_geom = build_stamp_grid_geometry(32, pupil_diameter_px=64, fft_size=128, patch_grid=8)
+    tmp_id = id(tmp_geom)
+    tmp_stamp = np.ones((1, 32, 32), dtype=np.float64) / (32 * 32)
+    evaluate_psf_stamp_batch(tmp_stamp, tmp_stamp, pixel_scales_mas=16.0, geometry=tmp_geom, device=device)
+    assert any(k[0] == tmp_id for k in _DEVICE_GEOM_CACHE)
+    del tmp_geom
+    gc.collect()
+    assert not any(k[0] == tmp_id for k in _DEVICE_GEOM_CACHE)
+
+
+
 
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import AbstractContextManager
 import csv
 from dataclasses import dataclass, replace
@@ -9,7 +10,9 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping, Sequence
+import weakref
 
 import numpy as np
 import torch
@@ -484,6 +487,239 @@ def _quadrupole_moments_batch(
     return out
 
 
+@dataclass(frozen=True)
+class _DeviceStampGeometry:
+    """Cached IEEE float64/bool device-resident projection tensors derived from :class:`StampGridGeometry`."""
+
+    xs_px: torch.Tensor
+    ys_px: torch.Tensor
+    radial_proj: torch.Tensor
+    mtf_proj: torch.Tensor
+    mask_core: torch.Tensor
+    mask_ao: torch.Tensor
+    mask_wings: torch.Tensor
+    mtf_passband_mask: torch.Tensor
+    beyond_cutoff_mask: torch.Tensor
+    zone_col_masks: dict[str, torch.Tensor]
+    has_mtf_passband: bool
+    has_beyond_cutoff: bool
+    has_zone_cols: dict[str, bool]
+
+
+_DEVICE_GEOM_CACHE_MAX_ENTRIES: int = 32
+_DEVICE_GEOM_CACHE_LOCK = threading.Lock()
+_DEVICE_GEOM_CACHE: OrderedDict[tuple[int, torch.device], tuple[weakref.ref[StampGridGeometry], _DeviceStampGeometry]] = OrderedDict()
+
+
+def _resolve_stamp_metric_device(
+    pred_stamps: torch.Tensor | np.ndarray,
+    target_stamps: torch.Tensor | np.ndarray,
+    device: torch.device | str | None,
+) -> torch.device:
+    """Resolve IEEE float64 reduction device (CUDA if requested/present, else CPU; MPS always falls back to CPU)."""
+    if device is not None:
+        req_dev = torch.device(device)
+    elif torch.is_tensor(pred_stamps) and pred_stamps.device.type == "cuda":
+        req_dev = pred_stamps.device
+    elif torch.is_tensor(target_stamps) and target_stamps.device.type == "cuda":
+        req_dev = target_stamps.device
+    else:
+        req_dev = torch.device("cpu")
+    if req_dev.type == "mps":
+        return torch.device("cpu")
+    return req_dev
+
+
+def _get_device_stamp_geometry(
+    geom: StampGridGeometry,
+    compute_device: torch.device,
+) -> _DeviceStampGeometry:
+    """Fetch or upload float64/bool :class:`StampGridGeometry` tensors onto ``compute_device`` (bounded weakref cache)."""
+    cache_key = (id(geom), compute_device)
+    with _DEVICE_GEOM_CACHE_LOCK:
+        cached = _DEVICE_GEOM_CACHE.get(cache_key)
+        if cached is not None:
+            ref_obj, dev_geom = cached
+            if ref_obj() is geom:
+                _DEVICE_GEOM_CACHE.move_to_end(cache_key)
+                return dev_geom
+            _DEVICE_GEOM_CACHE.pop(cache_key, None)
+
+    zone_col_np = {
+        zone: np.array([z == zone for z in geom.radial_zones], dtype=bool)
+        for zone in RADIAL_ZONES
+    }
+    dev_geom = _DeviceStampGeometry(
+        xs_px=torch.from_numpy(np.ascontiguousarray(geom.xs_px, dtype=np.float64)).to(
+            device=compute_device, dtype=torch.float64
+        ),
+        ys_px=torch.from_numpy(np.ascontiguousarray(geom.ys_px, dtype=np.float64)).to(
+            device=compute_device, dtype=torch.float64
+        ),
+        radial_proj=torch.from_numpy(np.ascontiguousarray(geom.radial_proj, dtype=np.float64)).to(
+            device=compute_device, dtype=torch.float64
+        ),
+        mtf_proj=torch.from_numpy(np.ascontiguousarray(geom.mtf_proj, dtype=np.float64)).to(
+            device=compute_device, dtype=torch.float64
+        ),
+        mask_core=torch.from_numpy(np.ascontiguousarray(geom.mask_core, dtype=bool)).to(
+            device=compute_device, dtype=torch.bool
+        ),
+        mask_ao=torch.from_numpy(np.ascontiguousarray(geom.mask_ao, dtype=bool)).to(
+            device=compute_device, dtype=torch.bool
+        ),
+        mask_wings=torch.from_numpy(np.ascontiguousarray(geom.mask_wings, dtype=bool)).to(
+            device=compute_device, dtype=torch.bool
+        ),
+        mtf_passband_mask=torch.from_numpy(np.ascontiguousarray(geom.mtf_passband_mask, dtype=bool)).to(
+            device=compute_device, dtype=torch.bool
+        ),
+        beyond_cutoff_mask=torch.from_numpy(np.ascontiguousarray(geom.beyond_cutoff_mask, dtype=bool)).to(
+            device=compute_device, dtype=torch.bool
+        ),
+        zone_col_masks={
+            zone: torch.from_numpy(mask_np).to(device=compute_device, dtype=torch.bool)
+            for zone, mask_np in zone_col_np.items()
+        },
+        has_mtf_passband=bool(geom.mtf_passband_mask.any()),
+        has_beyond_cutoff=bool(geom.beyond_cutoff_mask.any()),
+        has_zone_cols={zone: bool(mask_np.any()) for zone, mask_np in zone_col_np.items()},
+    )
+
+    def _evict_dead(dead_ref: weakref.ref[StampGridGeometry]) -> None:
+        with _DEVICE_GEOM_CACHE_LOCK:
+            cur = _DEVICE_GEOM_CACHE.get(cache_key)
+            if cur is not None and cur[0] is dead_ref:
+                _DEVICE_GEOM_CACHE.pop(cache_key, None)
+
+    geom_ref = weakref.ref(geom, _evict_dead)
+    with _DEVICE_GEOM_CACHE_LOCK:
+        _DEVICE_GEOM_CACHE[cache_key] = (geom_ref, dev_geom)
+        _DEVICE_GEOM_CACHE.move_to_end(cache_key)
+        while len(_DEVICE_GEOM_CACHE) > _DEVICE_GEOM_CACHE_MAX_ENTRIES:
+            _DEVICE_GEOM_CACHE.popitem(last=False)
+    return dev_geom
+
+
+def _inscribed_wing_r2_max_torch(
+    cx_px: torch.Tensor,
+    cy_px: torch.Tensor,
+    geom: StampGridGeometry,
+) -> torch.Tensor:
+    """Device-native float64 squared border-safe inscribed outer-wing radius (in (lam/D)^2)."""
+    center = float(geom.stamp // 2)
+    margin_px = (
+        torch.minimum(
+            torch.minimum(center + cx_px, (geom.stamp - 1 - center) - cx_px),
+            torch.minimum(center + cy_px, (geom.stamp - 1 - center) - cy_px),
+        )
+        + 1.0
+    )
+    return (torch.clamp(margin_px, min=0.0) * geom.scale_lam_d_per_px).square() * (1.0 - 1e-12)
+
+
+def _adaptive_gaussian_centroids_batch_torch(
+    shapes: torch.Tensor,
+    flux: torch.Tensor,
+    cx0_px: torch.Tensor,
+    cy0_px: torch.Tensor,
+    geom: StampGridGeometry,
+    dev_geom: _DeviceStampGeometry,
+    *,
+    eps: float = 1e-12,
+    max_iters: int = 64,
+    tol_px: float = 1e-13,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Device-native float64 iterative core-Gaussian-weighted centroid refinement."""
+    cx = cx0_px.clone()
+    cy = cy0_px.clone()
+    active = flux > eps
+    if not bool(active.any().item()):
+        return cx, cy
+    sig2_px = (geom.core_radius_lam_d / geom.scale_lam_d_per_px) ** 2
+    xs = dev_geom.xs_px[None, None, :]
+    ys = dev_geom.ys_px[None, :, None]
+    for _ in range(max_iters):
+        dx = xs - cx[:, None, None]
+        dy = ys - cy[:, None, None]
+        w = torch.exp(-0.5 * (dx * dx + dy * dy) / sig2_px) * shapes
+        w_sum = w.sum(dim=(-2, -1))
+        valid = active & (w_sum > eps)
+        if not bool(valid.any().item()):
+            break
+        denom = torch.clamp(w_sum, min=eps)
+        next_cx = torch.where(valid, (w * xs).sum(dim=(-2, -1)) / denom, cx)
+        next_cy = torch.where(valid, (w * ys).sum(dim=(-2, -1)) / denom, cy)
+        delta = float(torch.maximum((next_cx - cx).abs(), (next_cy - cy).abs()).max().item())
+        cx, cy = next_cx, next_cy
+        if delta < tol_px:
+            break
+    return cx, cy
+
+
+def _quadrupole_moments_batch_torch(
+    shapes: torch.Tensor,
+    cx_px: torch.Tensor,
+    cy_px: torch.Tensor,
+    geom: StampGridGeometry,
+    dev_geom: _DeviceStampGeometry,
+    *,
+    r2_max: torch.Tensor | None = None,
+    eps: float = 1e-12,
+) -> dict[str, torch.Tensor]:
+    """Device-native float64 core-Gaussian and inscribed circular outer-wing quadrupole moments."""
+    dx = (dev_geom.xs_px[None, None, :] - cx_px[:, None, None]) * geom.scale_lam_d_per_px
+    dy = (dev_geom.ys_px[None, :, None] - cy_px[:, None, None]) * geom.scale_lam_d_per_px
+    dx2 = dx * dx
+    dy2 = dy * dy
+    dxy = dx * dy
+    r2 = dx2 + dy2
+
+    core_r2_thresh = geom.core_radius_lam_d ** 2
+    r2_bound = _inscribed_wing_r2_max_torch(cx_px, cy_px, geom) if r2_max is None else r2_max
+    w_core = torch.exp(-0.5 * r2 / core_r2_thresh)
+    r2_bound_3d = r2_bound[:, None, None]
+    w_wing = torch.where(
+        r2_bound_3d > core_r2_thresh,
+        (r2 > core_r2_thresh) & (r2 < r2_bound_3d),
+        r2 > core_r2_thresh,
+    ).to(dtype=torch.float64)
+
+    out: dict[str, torch.Tensor] = {}
+    for prefix, weight in (("core", w_core), ("wing", w_wing)):
+        ws = weight * shapes
+        norm = ws.sum(dim=(-2, -1)) + eps
+        q_xx = (ws * dx2).sum(dim=(-2, -1)) / norm
+        q_yy = (ws * dy2).sum(dim=(-2, -1)) / norm
+        q_xy = (ws * dxy).sum(dim=(-2, -1)) / norm
+        size_r2 = q_xx + q_yy
+        e1 = (q_xx - q_yy) / (size_r2 + eps)
+        e2 = (2.0 * q_xy) / (size_r2 + eps)
+        out[f"{prefix}_e1"] = e1
+        out[f"{prefix}_e2"] = e2
+        out[f"{prefix}_r2"] = size_r2
+    return out
+
+
+def _chunk_to_device_float64(
+    src: torch.Tensor | np.ndarray,
+    sl: slice,
+    compute_device: torch.device,
+) -> torch.Tensor:
+    non_blocking = compute_device.type == "cuda"
+    if torch.is_tensor(src):
+        chunk = src[sl]
+        if chunk.device.type == "mps":
+            # MPS lacks float64; move to CPU first before widening to IEEE float64.
+            return chunk.to(device=compute_device).to(dtype=torch.float64)
+        return chunk.to(device=compute_device, dtype=torch.float64, non_blocking=non_blocking)
+    return torch.from_numpy(np.ascontiguousarray(src[sl], dtype=np.float64)).to(
+        device=compute_device,
+        dtype=torch.float64,
+        non_blocking=non_blocking,
+    )
+
+
 def evaluate_psf_stamp_batch(
     pred_stamps: torch.Tensor | np.ndarray,
     target_stamps: torch.Tensor | np.ndarray,
@@ -499,26 +735,28 @@ def evaluate_psf_stamp_batch(
     mtf_eps: float = 1e-6,
     num_mtf_bins: int = 16,
     chunk_size: int = 256,
+    device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate 3-regime radial dex, 2D zone Hellinger, core/wing ellipticity, and radial MTF in float64."""
-    pred_arr = pred_stamps.detach().cpu().numpy() if torch.is_tensor(pred_stamps) else np.asarray(pred_stamps)
-    targ_arr = target_stamps.detach().cpu().numpy() if torch.is_tensor(target_stamps) else np.asarray(target_stamps)
+    """Evaluate 3-regime radial dex, 2D zone Hellinger, core/wing ellipticity, and radial MTF in IEEE float64."""
+    pred_src: torch.Tensor | np.ndarray = pred_stamps.detach() if torch.is_tensor(pred_stamps) else np.asarray(pred_stamps)
+    targ_src: torch.Tensor | np.ndarray = target_stamps.detach() if torch.is_tensor(target_stamps) else np.asarray(target_stamps)
 
     squeeze_single = False
-    if pred_arr.ndim == 2 and targ_arr.ndim == 2:
-        pred_arr = pred_arr[None, :, :]
-        targ_arr = targ_arr[None, :, :]
+    if pred_src.ndim == 2 and targ_src.ndim == 2:
+        pred_src = pred_src.unsqueeze(0) if torch.is_tensor(pred_src) else pred_src[None, :, :]
+        targ_src = targ_src.unsqueeze(0) if torch.is_tensor(targ_src) else targ_src[None, :, :]
         squeeze_single = True
 
     if (
-        pred_arr.ndim != 3
-        or pred_arr.shape != targ_arr.shape
-        or pred_arr.shape[1] != pred_arr.shape[2]
-        or pred_arr.shape[1] < 2
+        pred_src.ndim != 3
+        or tuple(pred_src.shape) != tuple(targ_src.shape)
+        or pred_src.shape[1] != pred_src.shape[2]
+        or pred_src.shape[1] < 2
     ):
         raise ValueError("Expected matching [M, S, S] square predicted and target PSF stamps (S >= 2)")
 
-    m_total, stamp_side, _ = pred_arr.shape
+    m_total = int(pred_src.shape[0])
+    stamp_side = int(pred_src.shape[1])
     geom = (
         geometry
         if geometry is not None
@@ -538,12 +776,11 @@ def evaluate_psf_stamp_batch(
     if not np.isfinite(scales_mas).all() or (scales_mas <= 0.0).any():
         raise ValueError("pixel_scales_mas must be finite and positive")
 
+    compute_device = _resolve_stamp_metric_device(pred_stamps, target_stamps, device)
+    dev_geom = _get_device_stamp_geometry(geom, compute_device)
+
     n_rad = geom.radial_proj.shape[1]
     n_mtf = geom.mtf_proj.shape[1]
-    zone_col_masks = {
-        zone: np.array([z == zone for z in geom.radial_zones], dtype=bool)
-        for zone in RADIAL_ZONES
-    }
     sig_floor = RADIAL_SIGNIFICANCE_FACTOR * eps
 
     scalar_keys = (
@@ -583,127 +820,165 @@ def evaluate_psf_stamp_batch(
         "mtf_beyond_cutoff_pred",
         "mtf_beyond_cutoff_true",
     )
-    scalars = {k: np.empty(m_total, dtype=np.float64) for k in scalar_keys}
-    radial_pred = np.empty((m_total, n_rad), dtype=np.float64)
-    radial_true = np.empty((m_total, n_rad), dtype=np.float64)
-    radial_dex = np.empty((m_total, n_rad), dtype=np.float64)
-    mtf_pred_rad = np.empty((m_total, n_mtf), dtype=np.float64)
-    mtf_true_rad = np.empty((m_total, n_mtf), dtype=np.float64)
-    mtf_rel_curve = np.empty((m_total, n_mtf), dtype=np.float64)
 
     step = max(1, int(chunk_size))
-    for start in range(0, m_total, step):
-        stop = min(start + step, m_total)
-        sl = slice(start, stop)
-        pred_c = np.asarray(pred_arr[sl], dtype=np.float64)
-        targ_c = np.asarray(targ_arr[sl], dtype=np.float64)
-        if not np.isfinite(pred_c).all():
-            raise ValueError("Predicted PSF stamps contain nonfinite values")
-        if not np.isfinite(targ_c).all() or (targ_c < 0.0).any():
-            raise ValueError("Target PSF stamps must be finite and nonnegative")
-        pred_c = np.maximum(pred_c, 0.0)
+    with torch.no_grad(), torch.amp.autocast(compute_device.type, enabled=False):
+        scales_mas_t = torch.from_numpy(scales_mas).to(device=compute_device, dtype=torch.float64)
+        scalars_t = {
+            k: torch.empty(m_total, device=compute_device, dtype=torch.float64)
+            for k in scalar_keys
+        }
+        radial_pred_t = torch.empty((m_total, n_rad), device=compute_device, dtype=torch.float64)
+        radial_true_t = torch.empty((m_total, n_rad), device=compute_device, dtype=torch.float64)
+        radial_dex_t = torch.empty((m_total, n_rad), device=compute_device, dtype=torch.float64)
+        mtf_pred_rad_t = torch.empty((m_total, n_mtf), device=compute_device, dtype=torch.float64)
+        mtf_true_rad_t = torch.empty((m_total, n_mtf), device=compute_device, dtype=torch.float64)
+        mtf_rel_curve_t = torch.empty((m_total, n_mtf), device=compute_device, dtype=torch.float64)
 
-        f_pred = pred_c.sum(axis=(-2, -1))
-        f_true = targ_c.sum(axis=(-2, -1))
-        if (f_true > 1.0 + flux_atol).any():
-            raise ValueError("Target PSF stamp sum exceeds 1.0 + flux_atol; normalize by n_frames first")
+        xs_3d = dev_geom.xs_px[None, None, :]
+        ys_3d = dev_geom.ys_px[None, :, None]
 
-        scalars["flux_pred"][sl] = f_pred
-        scalars["flux_true"][sl] = f_true
-        scalars["flux_abs_error"][sl] = np.abs(f_pred - f_true)
-        scalars["flux_sq_error"][sl] = (f_pred - f_true) ** 2
+        for start in range(0, m_total, step):
+            stop = min(start + step, m_total)
+            sl = slice(start, stop)
+            pred_c = _chunk_to_device_float64(pred_src, sl, compute_device)
+            targ_c = _chunk_to_device_float64(targ_src, sl, compute_device)
 
-        p = np.where(f_pred[:, None, None] > eps, pred_c / np.maximum(f_pred[:, None, None], eps), 0.0)
-        q = np.where(f_true[:, None, None] > eps, targ_c / np.maximum(f_true[:, None, None], eps), 0.0)
+            f_true = targ_c.sum(dim=(-2, -1))
+            bad_pred, bad_targ, bad_flux = torch.stack(
+                (
+                    ~torch.isfinite(pred_c).all(),
+                    (~torch.isfinite(targ_c).all()) | (targ_c < 0.0).any(),
+                    (f_true > 1.0 + flux_atol).any(),
+                )
+            ).tolist()
+            if bad_pred:
+                raise ValueError("Predicted PSF stamps contain nonfinite values")
+            if bad_targ:
+                raise ValueError("Target PSF stamps must be finite and nonnegative")
+            if bad_flux:
+                raise ValueError("Target PSF stamp sum exceeds 1.0 + flux_atol; normalize by n_frames first")
 
-        px_c = np.where(f_pred > eps, (p * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)
-        py_c = np.where(f_pred > eps, (p * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)
-        qx_c = np.where(f_true > eps, (q * geom.xs_px[None, None, :]).sum(axis=(-2, -1)), 0.0)
-        qy_c = np.where(f_true > eps, (q * geom.ys_px[None, :, None]).sum(axis=(-2, -1)), 0.0)
-        scalars["centroid_error_mas"][sl] = np.hypot(px_c - qx_c, py_c - qy_c) * scales_mas[sl]
+            pred_c = torch.clamp(pred_c, min=0.0)
+            f_pred = pred_c.sum(dim=(-2, -1))
 
-        # 1. 1D radial profile & dex error on physical step-mean intensities.
-        i_pred_rad = pred_c.reshape(-1, stamp_side * stamp_side) @ geom.radial_proj
-        i_true_rad = targ_c.reshape(-1, stamp_side * stamp_side) @ geom.radial_proj
-        dex_bins = np.abs(np.log10((i_pred_rad + eps) / (i_true_rad + eps)))
-        radial_pred[sl] = i_pred_rad
-        radial_true[sl] = i_true_rad
-        radial_dex[sl] = dex_bins
+            f_diff = f_pred - f_true
+            scalars_t["flux_pred"][sl] = f_pred
+            scalars_t["flux_true"][sl] = f_true
+            scalars_t["flux_abs_error"][sl] = f_diff.abs()
+            scalars_t["flux_sq_error"][sl] = f_diff * f_diff
 
-        for zone in RADIAL_ZONES:
-            z_mask = zone_col_masks[zone]
-            key = f"radial_dex_{zone}"
-            if not z_mask.any():
-                scalars[key][sl] = 0.0
-                continue
-            z_dex = dex_bins[:, z_mask]
-            z_true = i_true_rad[:, z_mask]
-            active = z_true > sig_floor
-            active_cnt = active.sum(axis=-1)
-            fallback_mean = z_dex.mean(axis=-1)
-            masked_mean = (z_dex * active).sum(axis=-1) / np.maximum(active_cnt, 1)
-            scalars[key][sl] = np.where(active_cnt > 0, masked_mean, fallback_mean)
+            f_pred_3d = f_pred[:, None, None]
+            f_true_3d = f_true[:, None, None]
+            p = torch.where(f_pred_3d > eps, pred_c / torch.clamp(f_pred_3d, min=eps), 0.0)
+            q = torch.where(f_true_3d > eps, targ_c / torch.clamp(f_true_3d, min=eps), 0.0)
 
-        # 2. 2D zone-partitioned Hellinger & core/wing quadrupole ellipticity.
-        h_density = 0.5 * (np.sqrt(p + eps) - np.sqrt(q + eps)) ** 2
-        h_sq_core = h_density[:, geom.mask_core].sum(axis=-1)
-        h_sq_ao = h_density[:, geom.mask_ao].sum(axis=-1)
-        h_sq_wings = h_density[:, geom.mask_wings].sum(axis=-1)
-        h_sq_tot = h_sq_core + h_sq_ao + h_sq_wings
+            px_c = torch.where(f_pred > eps, (p * xs_3d).sum(dim=(-2, -1)), 0.0)
+            py_c = torch.where(f_pred > eps, (p * ys_3d).sum(dim=(-2, -1)), 0.0)
+            qx_c = torch.where(f_true > eps, (q * xs_3d).sum(dim=(-2, -1)), 0.0)
+            qy_c = torch.where(f_true > eps, (q * ys_3d).sum(dim=(-2, -1)), 0.0)
+            scalars_t["centroid_error_mas"][sl] = torch.hypot(px_c - qx_c, py_c - qy_c) * scales_mas_t[sl]
 
-        scalars["hellinger_sq_core"][sl] = h_sq_core
-        scalars["hellinger_sq_ao_control"][sl] = h_sq_ao
-        scalars["hellinger_sq_super_nyquist_wings"][sl] = h_sq_wings
-        scalars["hellinger_sq"][sl] = h_sq_tot
-        scalars["hellinger_core"][sl] = np.sqrt(h_sq_core)
-        scalars["hellinger_ao_control"][sl] = np.sqrt(h_sq_ao)
-        scalars["hellinger_super_nyquist_wings"][sl] = np.sqrt(h_sq_wings)
-        scalars["hellinger"][sl] = np.sqrt(h_sq_tot)
+            # 1. 1D radial profile & dex error on physical step-mean intensities.
+            i_pred_rad = pred_c.reshape(-1, stamp_side * stamp_side) @ dev_geom.radial_proj
+            i_true_rad = targ_c.reshape(-1, stamp_side * stamp_side) @ dev_geom.radial_proj
+            dex_bins = torch.abs(torch.log10((i_pred_rad + eps) / (i_true_rad + eps)))
+            radial_pred_t[sl] = i_pred_rad
+            radial_true_t[sl] = i_true_rad
+            radial_dex_t[sl] = dex_bins
 
-        qm_px_c, qm_py_c = _adaptive_gaussian_centroids_batch(p, f_pred, px_c, py_c, geom, eps=eps)
-        qm_qx_c, qm_qy_c = _adaptive_gaussian_centroids_batch(q, f_true, qx_c, qy_c, geom, eps=eps)
-        r2_max_pred = _inscribed_wing_r2_max(qm_px_c, qm_py_c, geom)
-        r2_max_true = _inscribed_wing_r2_max(qm_qx_c, qm_qy_c, geom)
-        shared_r2_max = np.where(f_pred > eps, np.minimum(r2_max_pred, r2_max_true), r2_max_true)
+            for zone in RADIAL_ZONES:
+                key = f"radial_dex_{zone}"
+                if not dev_geom.has_zone_cols[zone]:
+                    scalars_t[key][sl] = 0.0
+                    continue
+                z_mask = dev_geom.zone_col_masks[zone]
+                z_dex = dex_bins[:, z_mask]
+                z_true = i_true_rad[:, z_mask]
+                active = z_true > sig_floor
+                active_cnt = active.sum(dim=-1)
+                fallback_mean = z_dex.mean(dim=-1)
+                masked_mean = (z_dex * active.to(dtype=torch.float64)).sum(dim=-1) / torch.clamp(
+                    active_cnt, min=1
+                ).to(dtype=torch.float64)
+                scalars_t[key][sl] = torch.where(active_cnt > 0, masked_mean, fallback_mean)
 
-        qm_pred = _quadrupole_moments_batch(p, qm_px_c, qm_py_c, geom, r2_max=shared_r2_max, eps=eps)
-        qm_true = _quadrupole_moments_batch(q, qm_qx_c, qm_qy_c, geom, r2_max=shared_r2_max, eps=eps)
-        for prefix in ("core", "wing"):
-            scalars[f"{prefix}_e1_pred"][sl] = qm_pred[f"{prefix}_e1"]
-            scalars[f"{prefix}_e2_pred"][sl] = qm_pred[f"{prefix}_e2"]
-            scalars[f"{prefix}_r2_pred"][sl] = qm_pred[f"{prefix}_r2"]
-            scalars[f"{prefix}_e1_true"][sl] = qm_true[f"{prefix}_e1"]
-            scalars[f"{prefix}_e2_true"][sl] = qm_true[f"{prefix}_e2"]
-            scalars[f"{prefix}_r2_true"][sl] = qm_true[f"{prefix}_r2"]
-            scalars[f"{prefix}_ellipticity_error"][sl] = np.hypot(
-                qm_pred[f"{prefix}_e1"] - qm_true[f"{prefix}_e1"],
-                qm_pred[f"{prefix}_e2"] - qm_true[f"{prefix}_e2"],
+            # 2. 2D zone-partitioned Hellinger & core/wing quadrupole ellipticity.
+            h_density = 0.5 * (torch.sqrt(p + eps) - torch.sqrt(q + eps)).square()
+            h_sq_core = h_density[:, dev_geom.mask_core].sum(dim=-1)
+            h_sq_ao = h_density[:, dev_geom.mask_ao].sum(dim=-1)
+            h_sq_wings = h_density[:, dev_geom.mask_wings].sum(dim=-1)
+            h_sq_tot = h_sq_core + h_sq_ao + h_sq_wings
+
+            scalars_t["hellinger_sq_core"][sl] = h_sq_core
+            scalars_t["hellinger_sq_ao_control"][sl] = h_sq_ao
+            scalars_t["hellinger_sq_super_nyquist_wings"][sl] = h_sq_wings
+            scalars_t["hellinger_sq"][sl] = h_sq_tot
+            scalars_t["hellinger_core"][sl] = torch.sqrt(h_sq_core)
+            scalars_t["hellinger_ao_control"][sl] = torch.sqrt(h_sq_ao)
+            scalars_t["hellinger_super_nyquist_wings"][sl] = torch.sqrt(h_sq_wings)
+            scalars_t["hellinger"][sl] = torch.sqrt(h_sq_tot)
+
+            qm_px_c, qm_py_c = _adaptive_gaussian_centroids_batch_torch(
+                p, f_pred, px_c, py_c, geom, dev_geom, eps=eps
             )
-            scalars[f"{prefix}_r2_rel_error"][sl] = np.abs(
-                qm_pred[f"{prefix}_r2"] - qm_true[f"{prefix}_r2"]
-            ) / (qm_true[f"{prefix}_r2"] + mtf_eps)
+            qm_qx_c, qm_qy_c = _adaptive_gaussian_centroids_batch_torch(
+                q, f_true, qx_c, qy_c, geom, dev_geom, eps=eps
+            )
+            r2_max_pred = _inscribed_wing_r2_max_torch(qm_px_c, qm_py_c, geom)
+            r2_max_true = _inscribed_wing_r2_max_torch(qm_qx_c, qm_qy_c, geom)
+            shared_r2_max = torch.where(f_pred > eps, torch.minimum(r2_max_pred, r2_max_true), r2_max_true)
 
-        # 3. Radial MTF relative error across u in (0, D / lambda] and diffraction cutoff audit.
-        mtf_p2d = np.abs(np.fft.fftshift(np.fft.fft2(p, axes=(-2, -1)), axes=(-2, -1)))
-        mtf_q2d = np.abs(np.fft.fftshift(np.fft.fft2(q, axes=(-2, -1)), axes=(-2, -1)))
-        mtf_p_rad = mtf_p2d.reshape(-1, stamp_side * stamp_side) @ geom.mtf_proj
-        mtf_q_rad = mtf_q2d.reshape(-1, stamp_side * stamp_side) @ geom.mtf_proj
-        rel_curve = np.abs(mtf_p_rad - mtf_q_rad) / (mtf_q_rad + mtf_eps)
+            qm_pred = _quadrupole_moments_batch_torch(
+                p, qm_px_c, qm_py_c, geom, dev_geom, r2_max=shared_r2_max, eps=eps
+            )
+            qm_true = _quadrupole_moments_batch_torch(
+                q, qm_qx_c, qm_qy_c, geom, dev_geom, r2_max=shared_r2_max, eps=eps
+            )
+            for prefix in ("core", "wing"):
+                scalars_t[f"{prefix}_e1_pred"][sl] = qm_pred[f"{prefix}_e1"]
+                scalars_t[f"{prefix}_e2_pred"][sl] = qm_pred[f"{prefix}_e2"]
+                scalars_t[f"{prefix}_r2_pred"][sl] = qm_pred[f"{prefix}_r2"]
+                scalars_t[f"{prefix}_e1_true"][sl] = qm_true[f"{prefix}_e1"]
+                scalars_t[f"{prefix}_e2_true"][sl] = qm_true[f"{prefix}_e2"]
+                scalars_t[f"{prefix}_r2_true"][sl] = qm_true[f"{prefix}_r2"]
+                scalars_t[f"{prefix}_ellipticity_error"][sl] = torch.hypot(
+                    qm_pred[f"{prefix}_e1"] - qm_true[f"{prefix}_e1"],
+                    qm_pred[f"{prefix}_e2"] - qm_true[f"{prefix}_e2"],
+                )
+                scalars_t[f"{prefix}_r2_rel_error"][sl] = torch.abs(
+                    qm_pred[f"{prefix}_r2"] - qm_true[f"{prefix}_r2"]
+                ) / (qm_true[f"{prefix}_r2"] + mtf_eps)
 
-        mtf_pred_rad[sl] = mtf_p_rad
-        mtf_true_rad[sl] = mtf_q_rad
-        mtf_rel_curve[sl] = rel_curve
-        if geom.mtf_passband_mask.any():
-            scalars["mtf_rel_error"][sl] = rel_curve[:, geom.mtf_passband_mask].mean(axis=-1)
-        else:
-            scalars["mtf_rel_error"][sl] = 0.0
+            # 3. Radial MTF relative error across u in (0, D / lambda] and diffraction cutoff audit.
+            mtf_p2d = torch.fft.fftshift(torch.fft.fft2(p, dim=(-2, -1)), dim=(-2, -1)).abs()
+            mtf_q2d = torch.fft.fftshift(torch.fft.fft2(q, dim=(-2, -1)), dim=(-2, -1)).abs()
+            mtf_p_rad = mtf_p2d.reshape(-1, stamp_side * stamp_side) @ dev_geom.mtf_proj
+            mtf_q_rad = mtf_q2d.reshape(-1, stamp_side * stamp_side) @ dev_geom.mtf_proj
+            rel_curve = torch.abs(mtf_p_rad - mtf_q_rad) / (mtf_q_rad + mtf_eps)
 
-        if geom.beyond_cutoff_mask.any():
-            scalars["mtf_beyond_cutoff_pred"][sl] = mtf_p2d[:, geom.beyond_cutoff_mask].max(axis=-1)
-            scalars["mtf_beyond_cutoff_true"][sl] = mtf_q2d[:, geom.beyond_cutoff_mask].max(axis=-1)
-        else:
-            scalars["mtf_beyond_cutoff_pred"][sl] = 0.0
-            scalars["mtf_beyond_cutoff_true"][sl] = 0.0
+            mtf_pred_rad_t[sl] = mtf_p_rad
+            mtf_true_rad_t[sl] = mtf_q_rad
+            mtf_rel_curve_t[sl] = rel_curve
+            if dev_geom.has_mtf_passband:
+                scalars_t["mtf_rel_error"][sl] = rel_curve[:, dev_geom.mtf_passband_mask].mean(dim=-1)
+            else:
+                scalars_t["mtf_rel_error"][sl] = 0.0
+
+            if dev_geom.has_beyond_cutoff:
+                scalars_t["mtf_beyond_cutoff_pred"][sl] = mtf_p2d[:, dev_geom.beyond_cutoff_mask].amax(dim=-1)
+                scalars_t["mtf_beyond_cutoff_true"][sl] = mtf_q2d[:, dev_geom.beyond_cutoff_mask].amax(dim=-1)
+            else:
+                scalars_t["mtf_beyond_cutoff_pred"][sl] = 0.0
+                scalars_t["mtf_beyond_cutoff_true"][sl] = 0.0
+
+        radial_pred = radial_pred_t.cpu().numpy()
+        radial_true = radial_true_t.cpu().numpy()
+        radial_dex = radial_dex_t.cpu().numpy()
+        mtf_pred_rad = mtf_pred_rad_t.cpu().numpy()
+        mtf_true_rad = mtf_true_rad_t.cpu().numpy()
+        mtf_rel_curve = mtf_rel_curve_t.cpu().numpy()
+        scalars = {k: v.cpu().numpy() for k, v in scalars_t.items()}
 
     result: dict[str, Any] = {
         "geometry": geom,
@@ -732,6 +1007,7 @@ def compute_stamp_wing_and_mtf_metrics(
     eps: float = 1e-12,
     mtf_eps: float = 1e-6,
     num_mtf_bins: int = 16,
+    device: torch.device | str | None = None,
 ) -> dict[str, Any]:
     """Single-stamp convenience wrapper around :func:`evaluate_psf_stamp_batch`."""
     return evaluate_psf_stamp_batch(
@@ -746,6 +1022,7 @@ def compute_stamp_wing_and_mtf_metrics(
         eps=eps,
         mtf_eps=mtf_eps,
         num_mtf_bins=num_mtf_bins,
+        device=device,
     )
 
 
@@ -1366,6 +1643,17 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         if distributed:
             dist.barrier()
 
+        metric_device = device if device.type == "cuda" else torch.device("cpu")
+        pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
+        baseline_stamps_flat_t: torch.Tensor | None = None
+        if baseline_stamps is not None:
+            baseline_stamps_flat_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    baseline_stamps.reshape(-1, baseline_stamps.shape[-2], baseline_stamps.shape[-1]),
+                    dtype=np.float64,
+                )
+            ).to(device=metric_device, dtype=torch.float64)
+
         local_results: list[dict[str, Any]] = []
         with torch.inference_mode():
             for exp_idx in range(rank, len(eval_records), world_size):
@@ -1376,6 +1664,14 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 )
                 on_axis_idx = int(on_axis_rows[0])
                 n_fields = len(field_ids)
+                true_stamps_t = torch.from_numpy(
+                    np.ascontiguousarray(true_stamps, dtype=np.float64)
+                ).to(
+                    device=metric_device,
+                    dtype=torch.float64,
+                    non_blocking=(metric_device.type == "cuda"),
+                )
+                true_stamps_flat_t = true_stamps_t.reshape(-1, true_stamps.shape[-2], true_stamps.shape[-1])
                 bands_nm = exposure_bands_nm(exp_dir)
                 j_mas, k_mas = resolve_exposure_pixel_scales_mas(
                     exp_dir,
@@ -1439,16 +1735,15 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             model.psf_decoder(memory, q_chunk).float()
                             for q_chunk in queries_t.split(query_chunk, dim=1)
                         ]
-                    psf_pred_np = (
-                        torch.cat(psf_chunks, dim=1)[0]
-                        .float()
-                        .cpu()
-                        .numpy()
-                        .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
-                    )
+                    psf_pred_flat_t = torch.cat(psf_chunks, dim=1)[0].float()
                     phase_pred_np = phase_pred_t[0].float().cpu().numpy()
 
                     if save_predictions:
+                        psf_pred_np = (
+                            psf_pred_flat_t.cpu()
+                            .numpy()
+                            .reshape(n_fields, 2, cfg.stamp, cfg.stamp)
+                        )
                         pred_out = output_dir / "predictions" / f"{exp_idx:04d}_{exp_ref.safe_name}.npz"
                         _atomic_write_npz(
                             {
@@ -1463,10 +1758,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     item["phase_metrics"] = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
                     item["model_psf"] = _pack_exposure_psf_metrics(
                         evaluate_psf_stamp_batch(
-                            psf_pred_np.reshape(-1, cfg.stamp, cfg.stamp),
-                            true_stamps.reshape(-1, cfg.stamp, cfg.stamp),
+                            psf_pred_flat_t,
+                            true_stamps_flat_t,
                             pixel_scales_mas=scales_pair,
                             geometry=geom,
+                            device=metric_device,
                         ),
                         n_fields,
                         exp_zones,
@@ -1479,7 +1775,6 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         .to(device=device, dtype=torch.float32)
                     )
                     phase_gt_poly_t = torch.from_numpy(phase_gt).unsqueeze(0).to(device=device, dtype=torch.float32)
-                    pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
                     poly_exp: dict[str, dict[str, Any]] = {}
                     for filt_name, filt in poly_filters:
                         filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
@@ -1488,20 +1783,24 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             dtype=torch.bfloat16,
                             enabled=use_bf16,
                         ):
-                            pred_poly_np = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0].cpu().numpy()
-                        gt_poly_np = (
-                            integrated_polychromatic_on_axis_psf(phase_gt_poly_t, pupil_poly_t, filt, cfg)[0]
-                            .float()
-                            .cpu()
-                            .numpy()
-                        )
+                            pred_poly_t = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0]
+                        gt_poly_t = integrated_polychromatic_on_axis_psf(
+                            phase_gt_poly_t,
+                            pupil_poly_t,
+                            filt,
+                            cfg,
+                            use_chebyshev=True,
+                        )[0].float()
                         f_metrics = evaluate_psf_stamp_batch(
-                            pred_poly_np,
-                            gt_poly_np,
+                            pred_poly_t,
+                            gt_poly_t,
                             pixel_scales_mas=px_mas,
                             geometry=filt_geom,
+                            device=metric_device,
                         )
                         f_metrics.pop("geometry", None)
+                        pred_poly_np = pred_poly_t.cpu().numpy()
+                        gt_poly_np = gt_poly_t.cpu().numpy()
                         strehl_pred = float(np.max(np.maximum(pred_poly_np, 0.0))) / dl_peak
                         strehl_true = float(np.max(np.maximum(gt_poly_np, 0.0))) / dl_peak
                         fwhm_pred, ee50_pred = _compute_stamp_fwhm_and_ee50_mas(pred_poly_np, px_mas)
@@ -1519,7 +1818,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     item["polychromatic_on_axis"] = poly_exp
 
                 if baseline_stamps is not None:
-                    assert baseline_field_ids is not None and baseline_field_xy is not None
+                    assert (
+                        baseline_field_ids is not None
+                        and baseline_field_xy is not None
+                        and baseline_stamps_flat_t is not None
+                    )
                     if (
                         not np.array_equal(field_ids, baseline_field_ids)
                         or not np.allclose(field_xy, baseline_field_xy, rtol=0.0, atol=1e-6)
@@ -1531,10 +1834,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     exp_zones_base = _field_zone_masks(field_ids, field_xy)
                     item["baseline_psf"] = _pack_exposure_psf_metrics(
                         evaluate_psf_stamp_batch(
-                            baseline_stamps.reshape(-1, cfg.stamp, cfg.stamp),
-                            true_stamps.reshape(-1, cfg.stamp, cfg.stamp),
+                            baseline_stamps_flat_t,
+                            true_stamps_flat_t,
                             pixel_scales_mas=scales_pair,
                             geometry=geom,
+                            device=metric_device,
                         ),
                         n_fields,
                         exp_zones_base,
@@ -1549,20 +1853,21 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         pupil_prop_t,
                         torch.tensor([bands_nm[0]], device=device, dtype=prop_dtype),
                         cfg,
-                    )[0].cpu().numpy()
+                    )[0]
                     prop_k = integrated_on_axis_psf(
                         phase_prop_t,
                         pupil_prop_t,
                         torch.tensor([bands_nm[1]], device=device, dtype=prop_dtype),
                         cfg,
-                    )[0].cpu().numpy()
-                    prop_pair = np.stack((prop_j, prop_k), axis=0)
-                    true_on_axis_pair = true_stamps[on_axis_idx]  # [2, S, S]
+                    )[0]
+                    prop_pair_t = torch.stack((prop_j, prop_k), dim=0)
+                    true_on_axis_pair_t = true_stamps_t[on_axis_idx]  # [2, S, S] float64 on metric_device
                     gt_batch = evaluate_psf_stamp_batch(
-                        prop_pair,
-                        true_on_axis_pair,
+                        prop_pair_t,
+                        true_on_axis_pair_t,
                         pixel_scales_mas=np.array([j_mas, k_mas], dtype=np.float64),
                         geometry=geom,
+                        device=metric_device,
                     )
                     gt_batch.pop("geometry", None)
                     item["gt_prop"] = gt_batch

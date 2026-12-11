@@ -2692,3 +2692,123 @@ def test_group7_2_symmetric_fourier_pupil_pooling_log_var_t1_ood_streaming_parit
         assert cube_px.shape == (1, 2, 16, 16) and torch.isfinite(cube_px).all() and (cube_px >= 0.0).all()
         assert (cube_px.sum(dim=(-2, -1)) <= 1.0 + 1e-5).all()
         assert torch.allclose(cube_px, cube_px_dec, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_chebyshev_gt_polychromatic_parity_broadband_and_200plus_filter_curves(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O(P) Chebyshev integrated_polychromatic_on_axis_psf matches exact M-slice across J/H/Ks and 200+ curves."""
+    from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
+
+    cfg = _OpticalCfg(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=2)
+    pupil = _circular_pupil(256, device=device, dtype=torch.float32)
+    illum = pupil > 0
+
+    # Construct [1, T=4, 256, 256] 1250 nm rad turbulent speckles (> 0.6 rad RMS) plus tip/tilt
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    t_steps = 4
+    coords = torch.linspace(-1.0, 1.0, 256, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    phase_frames = []
+    for t_i in range(t_steps):
+        ph = torch.zeros((256, 256), dtype=torch.float32)
+        for kx, ky in ((1, 0), (0, 1), (2, 1), (-1, 2), (3, -2), (4, 3), (-5, 2)):
+            amp = float(torch.randn((), generator=gen).item()) * 0.45
+            ang = float(torch.rand((), generator=gen).item()) * 2.0 * math.pi
+            ph = ph + amp * torch.cos(math.pi * (kx * xx + ky * yy) + ang)
+        ph = ph + (0.9 + 0.15 * t_i) * xx - (0.6 - 0.1 * t_i) * yy
+        phase_frames.append(ph)
+    phase_gt = torch.stack(phase_frames, dim=0).unsqueeze(0).to(device=device)
+    phase_gt = phase_gt * illum.to(dtype=torch.float32)
+
+    # Confirm > 0.6 rad turbulent RMS over illuminated pupil
+    illum_vals = phase_gt[0][:, illum]
+    rms_rad = float((illum_vals - illum_vals.mean(dim=-1, keepdim=True)).square().mean().sqrt().item())
+    assert rms_rad > 0.6
+
+    # Per-frame arbitrary piston offsets for piston invariance audit
+    piston_offsets = torch.tensor([3.7, -8.25, 11.4, -2.1], device=device, dtype=torch.float32)[:, None, None]
+    phase_piston = (phase_gt + piston_offsets) * illum.to(dtype=torch.float32)
+
+    # Build 11-slice canonical J/H/Ks + 200+-slice broadband (241) and narrowband (211) custom filter curves
+    wl_broad = np.linspace(1170.0, 1330.0, 241, dtype=np.float64)
+    tr_broad = np.exp(-0.5 * ((wl_broad - 1250.0) / 45.0) ** 2)
+    filt_broad_241 = SpectralFilter.from_throughput(
+        wl_broad, tr_broad, diameter_m=SUBARU_DIAMETER_M, name="BroadJ_241"
+    )
+
+    wl_narrow = np.linspace(1620.0, 1668.0, 211, dtype=np.float64)
+    tr_narrow = np.exp(-0.5 * ((wl_narrow - 1644.0) / 8.0) ** 2)
+    filt_narrow_211 = SpectralFilter.from_throughput(
+        wl_narrow,
+        tr_narrow,
+        pixel_scale_mas=52.77,
+        diameter_m=SUBARU_DIAMETER_M,
+        name="FeII_211_52mas",
+    )
+
+    filters = [
+        ("J", canonical_j_filter(num_wavelengths=11, diameter_m=SUBARU_DIAMETER_M)),
+        ("H", canonical_h_filter(num_wavelengths=11, diameter_m=SUBARU_DIAMETER_M)),
+        ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=SUBARU_DIAMETER_M)),
+        ("BroadJ_241", filt_broad_241),
+        ("FeII_211_52mas", filt_narrow_211),
+    ]
+
+    orig_coh = poly_mod.coherent_pupil_lag_otf
+    with torch.no_grad():
+        for fname, filt in filters:
+            called_nodes: list[int] = []
+
+            def _spy_coh(*c_args: object, **c_kwargs: object) -> object:
+                wl_arg = c_args[2] if len(c_args) >= 3 else c_kwargs["wavelength_nm"]
+                n_wl = int(wl_arg.numel()) if torch.is_tensor(wl_arg) else 1
+                called_nodes.append(n_wl)
+                return orig_coh(*c_args, **c_kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(poly_mod, "coherent_pupil_lag_otf", _spy_coh)
+            gt_cheb_b = integrated_polychromatic_on_axis_psf(phase_gt, pupil, filt, cfg, use_chebyshev=True)
+            monkeypatch.setattr(poly_mod, "coherent_pupil_lag_otf", orig_coh)
+
+            # Strictly O(P) < M Chebyshev coherent OTF nodes
+            assert len(called_nodes) == 1 and called_nodes[0] < filt.num_wavelengths
+
+            gt_exact_b = integrated_polychromatic_on_axis_psf(phase_gt, pupil, filt, cfg, use_chebyshev=False)
+            gt_cheb_piston_b = integrated_polychromatic_on_axis_psf(
+                phase_piston, pupil, filt, cfg, use_chebyshev=True
+            )
+            gt_cheb = gt_cheb_b[0]
+            gt_exact = gt_exact_b[0]
+            gt_cheb_piston = gt_cheb_piston_b[0]
+
+            assert torch.isfinite(gt_cheb).all(), f"{fname}: non-finite Chebyshev stamp"
+            assert (gt_cheb >= 0.0).all(), f"{fname}: negative Chebyshev pixels"
+
+            flux = float(gt_cheb.double().sum().item())
+            assert flux <= 1.0 + 1e-5, f"{fname}: Parseval crop flux {flux} > 1 + 1e-5"
+
+            max_abs = float((gt_cheb - gt_exact).abs().max().item())
+            assert max_abs <= 1e-5, f"{fname}: Chebyshev vs exact max_abs={max_abs} > 1e-5"
+
+            h_sq, _ = psf_hellinger_flux_losses(gt_cheb_b, gt_exact_b)
+            assert float(h_sq.item()) < 1e-6, f"{fname}: Chebyshev vs exact H^2={float(h_sq.item())} >= 1e-6"
+
+            piston_diff = float((gt_cheb - gt_cheb_piston).abs().max().item())
+            assert piston_diff <= 1e-6, f"{fname}: piston invariance diff={piston_diff} > 1e-6"
+
+            # Verify IEEE float64 Hellinger distance sqrt(H^2) < 1e-6 on non-MPS devices for canonical J/H/Ks
+            if device.type != "mps" and filt.num_wavelengths <= 11:
+                gt_c64 = integrated_polychromatic_on_axis_psf(
+                    phase_gt.double(), pupil.double(), filt, cfg, use_chebyshev=True
+                )[0]
+                gt_e64 = integrated_polychromatic_on_axis_psf(
+                    phase_gt.double(), pupil.double(), filt, cfg, use_chebyshev=False
+                )[0]
+                p64 = gt_c64 / gt_c64.sum()
+                q64 = gt_e64 / gt_e64.sum()
+                hell64 = float(torch.sqrt(0.5 * (p64.sqrt() - q64.sqrt()).square().sum()).item())
+                assert hell64 < 1e-6, f"{fname}: float64 Chebyshev Hellinger={hell64} >= 1e-6"
+
+
