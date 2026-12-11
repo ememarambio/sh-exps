@@ -12725,6 +12725,429 @@ def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path
         assert mz["polychromatic_mtf_pred_radial_by_filter"].shape[0] == 5
 
 
+def test_read_tar_npy_direct_readinto_parity_aligned_unaligned_and_short_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _read_tar_npy full-array readinto fast-path, caller-owned fh reuse, memmap retention, and short-read errors."""
+    import io
+    import numpy as np
+    from ultimate_project.data.specula import (
+        TarArraySlice,
+        _read_dir_npy,
+        _read_tar_blob_bytes,
+        _read_tar_npy,
+    )
+
+    arr_f64 = np.linspace(-7.25, 11.5, 42, dtype="<f8").reshape(6, 7)
+    arr_f32 = np.linspace(0.1, 3.9, 20, dtype="<f4").reshape(4, 5)
+    arr_0d = np.array(42.5, dtype="<f8")
+    arr_empty = np.empty((0, 4), dtype="<f4")
+
+    # Save unpacked .npy references for bitwise parity checks
+    ref_f64_path = tmp_path / "ref_f64.npy"
+    ref_f32_path = tmp_path / "ref_f32.npy"
+    np.save(ref_f64_path, arr_f64)
+    np.save(ref_f32_path, arr_f32)
+
+    # Pack aligned (offset=0, offset=16) and unaligned (offset=3, offset=5) arrays + a raw blob into one binary container
+    blob_payload = b'{"run_id": "unit_blob", "n_frames": 3}'
+    raw = bytearray()
+    off_aligned_f64 = 0
+    raw.extend(arr_f64.tobytes())
+    raw.extend(b"XYZ")  # shift by 3 bytes -> unaligned for float64 (8B) and float32 (4B)
+    off_unaligned_f64 = len(raw)
+    assert off_unaligned_f64 % 8 != 0
+    raw.extend(arr_f64.tobytes())
+    raw.extend(b"QQ")  # keep unaligned for float32 (4B)
+    off_unaligned_f32 = len(raw)
+    assert off_unaligned_f32 % 4 != 0
+    raw.extend(arr_f32.tobytes())
+    pad = (8 - (len(raw) % 8)) % 8
+    raw.extend(b"\x00" * pad)
+    off_aligned_0d = len(raw)
+    raw.extend(arr_0d.tobytes())
+    off_blob = len(raw)
+    raw.extend(blob_payload)
+
+    bin_path = tmp_path / "container.tar"
+    bin_path.write_bytes(bytes(raw))
+
+    sl_al_f64 = TarArraySlice(offset=off_aligned_f64, size=arr_f64.nbytes, dtype_str="<f8", shape=arr_f64.shape)
+    sl_un_f64 = TarArraySlice(offset=off_unaligned_f64, size=arr_f64.nbytes, dtype_str="<f8", shape=arr_f64.shape)
+    sl_un_f32 = TarArraySlice(offset=off_unaligned_f32, size=arr_f32.nbytes, dtype_str="<f4", shape=arr_f32.shape)
+    sl_al_0d = TarArraySlice(offset=off_aligned_0d, size=arr_0d.nbytes, dtype_str="<f8", shape=())
+    sl_empty = TarArraySlice(offset=0, size=0, dtype_str="<f4", shape=(0, 4))
+
+    dir_f64 = _read_dir_npy(ref_f64_path)
+    dir_f64_as_f32 = _read_dir_npy(ref_f64_path, out_dtype=np.float32)
+    dir_f32_as_f64 = _read_dir_npy(ref_f32_path, out_dtype=np.float64)
+
+    # 1. indices=None MUST bypass np.memmap for both aligned and unaligned offsets and match unpacked .npy bitwise
+    real_memmap = np.memmap
+
+    def _forbid_memmap(*args: object, **kwargs: object) -> object:
+        raise AssertionError("np.memmap must not be invoked when indices is None")
+
+    monkeypatch.setattr(np, "memmap", _forbid_memmap)
+    for sl in (sl_al_f64, sl_un_f64):
+        got_same = _read_tar_npy(bin_path, sl)
+        got_cast = _read_tar_npy(bin_path, sl, out_dtype=np.float32)
+        assert got_same.dtype == np.float64 and got_same.flags["C_CONTIGUOUS"]
+        assert got_cast.dtype == np.float32 and got_cast.flags["C_CONTIGUOUS"]
+        np.testing.assert_array_equal(got_same, dir_f64)
+        np.testing.assert_array_equal(got_cast, dir_f64_as_f32)
+
+    got_f32_as_f64 = _read_tar_npy(bin_path, sl_un_f32, out_dtype=np.float64)
+    np.testing.assert_array_equal(got_f32_as_f64, dir_f32_as_f64)
+    np.testing.assert_array_equal(_read_tar_npy(bin_path, sl_al_0d), arr_0d)
+    got_empty = _read_tar_npy(bin_path, sl_empty, out_dtype=np.float64)
+    assert got_empty.shape == (0, 4) and got_empty.dtype == np.float64
+    assert arr_empty.shape == got_empty.shape
+
+    # 2. Caller-owned fh is reused without closing across _read_tar_npy and _read_tar_blob_bytes
+    with bin_path.open("rb") as fh:
+        np.testing.assert_array_equal(_read_tar_npy(bin_path, sl_un_f64, fh=fh), dir_f64)
+        assert not fh.closed
+        np.testing.assert_array_equal(_read_tar_npy(bin_path, sl_un_f32, out_dtype=np.float64, fh=fh), dir_f32_as_f64)
+        assert not fh.closed
+        got_blob = _read_tar_blob_bytes(bin_path, off_blob, len(blob_payload), fh=fh)
+        assert got_blob == blob_payload
+        assert not fh.closed
+
+    # 3. Looping readinto handles partial chunk reads seamlessly
+    class _ChunkedReader:
+        def __init__(self, data: bytes, max_chunk: int = 7) -> None:
+            self._buf = io.BytesIO(data)
+            self._max = max_chunk
+
+        def seek(self, pos: int) -> int:
+            return self._buf.seek(pos)
+
+        def readinto(self, mv: memoryview) -> int:
+            chunk = self._buf.read(min(len(mv), self._max))
+            n = len(chunk)
+            mv[:n] = chunk
+            return n
+
+    chunked_fh = _ChunkedReader(bytes(raw), max_chunk=11)
+    np.testing.assert_array_equal(_read_tar_npy(bin_path, sl_un_f64, fh=chunked_fh), dir_f64)  # type: ignore[arg-type]
+    assert _read_tar_blob_bytes(bin_path, off_blob, len(blob_payload), fh=chunked_fh) == blob_payload  # type: ignore[arg-type]
+
+    # 4. Short/truncated reads and mismatched slice sizes raise ValueError
+    trunc_path = tmp_path / "truncated.tar"
+    trunc_path.write_bytes(arr_f64.tobytes()[: arr_f64.nbytes - 5])
+    sl_trunc = TarArraySlice(offset=0, size=arr_f64.nbytes, dtype_str="<f8", shape=arr_f64.shape)
+    with pytest.raises(ValueError, match="Short read"):
+        _read_tar_npy(trunc_path, sl_trunc)
+    with trunc_path.open("rb") as tfh:
+        with pytest.raises(ValueError, match="Short read"):
+            _read_tar_npy(trunc_path, sl_trunc, fh=tfh)
+        assert not tfh.closed
+        with pytest.raises(ValueError, match="Short read"):
+            _read_tar_blob_bytes(trunc_path, 0, arr_f64.nbytes, fh=tfh)
+        assert not tfh.closed
+
+    sl_bad_size = TarArraySlice(offset=0, size=arr_f64.nbytes + 8, dtype_str="<f8", shape=arr_f64.shape)
+    with pytest.raises(ValueError, match="byte size mismatch"):
+        _read_tar_npy(bin_path, sl_bad_size)
+
+    # 5. Sub-indexed reads (indices is not None) retain np.memmap and keep caller-owned fh open
+    memmap_calls = 0
+
+    def _counting_memmap(*args: object, **kwargs: object) -> object:
+        nonlocal memmap_calls
+        memmap_calls += 1
+        return real_memmap(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(np, "memmap", _counting_memmap)
+    with bin_path.open("rb") as fh:
+        sub_al = _read_tar_npy(bin_path, sl_al_f64, indices=[1, 4], out_dtype=np.float32, fh=fh)
+        sub_un = _read_tar_npy(bin_path, sl_un_f64, indices=[1, 4], out_dtype=np.float32, fh=fh)
+        assert not fh.closed
+    assert memmap_calls == 2
+    np.testing.assert_array_equal(sub_al, arr_f64[[1, 4]].astype(np.float32))
+    np.testing.assert_array_equal(sub_un, arr_f64[[1, 4]].astype(np.float32))
+
+
+def test_specula_eval_dataset_single_fd_tar_parity_and_num_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SpeculaEvalDataset <=1 .tar open/window, bitwise unpacked parity, and num_workers=2 zero-/dev/shm parity."""
+    import pickle
+    import numpy as np
+    import ultimate_project.data as data_pkg
+    import ultimate_project.data.specula as specula_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data import SpeculaEvalDataset
+    from ultimate_project.data.specula import (
+        _WorkerNumpyBridgeDataset,
+        build_specula_dataloader,
+        exposure_pupil,
+        read_supervised_exposures,
+    )
+    from ultimate_project.evaluation.psfr_eval import (
+        _load_eval_stamps_and_phase,
+        resolve_exposure_pixel_scales_mas,
+    )
+
+    assert "SpeculaEvalDataset" in data_pkg.__all__
+    assert "SpeculaEvalDataset" in specula_mod.__all__
+    assert SpeculaEvalDataset is specula_mod.SpeculaEvalDataset
+
+    obs_root = tmp_path / "obs_eval_ds"
+    unpacked_root = tmp_path / "unpacked_eval_ds"
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    for obs_i in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / f"obs_{obs_i:06d}",
+            pupil_f64,
+            run_id=f"eval_ds_run_{obs_i}",
+            campaign="reference_profile" if obs_i < 2 else "intermediate_profile",
+            profile_ids=["good"] if obs_i < 2 else ["good", "moderate"],
+            observation_index=obs_i,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.0, 14.0],
+            interpolation_alpha=(0.5 if obs_i == 2 else None),
+            num_windows=2,
+            t_steps=3,
+            modes=12,
+            n_fields=10,
+            seed=4500 + obs_i,
+            unpacked_mirror_root=unpacked_root,
+            include_long_exposures=False,
+        )
+
+    idx_dir = tmp_path / "idx_eval_ds"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+
+    tar_refs = read_supervised_exposures(idx_dir / "train.csv")
+    assert len(tar_refs) >= 2
+    unpacked_dirs = [unpacked_root / ref.sample_key for ref in tar_refs]  # type: ignore[union-attr]
+    pupil_np = calibrated_amplitude(exposure_pupil(tar_refs[0])).numpy()
+
+    # 1. Single-FD .tar open count (<= 1 per window), meta.json read once, time_ticks.npy read once, 0 pupil.npy .tar reads
+    for include_model in (True, False):
+        ds_count = SpeculaEvalDataset(
+            tar_refs,
+            pupil_np,
+            include_model_inputs=include_model,
+            telemetry_names=["probe"],
+            modes=12,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            pupil_diameter_px=256,
+            fft_size=512,
+        )
+        # Warm index cache once before counting per-window opens
+        _ = specula_mod._load_index_npz(tar_refs[0].index_file)  # type: ignore[union-attr]
+
+        tar_paths = {ref.tar_path.resolve() for ref in tar_refs}  # type: ignore[union-attr]
+        orig_path_open = Path.open
+        orig_read_blob = specula_mod._read_tar_blob_bytes
+        orig_read_member = specula_mod._read_member_npy
+
+        tar_opens = 0
+        meta_reads = 0
+        member_reads: list[str] = []
+
+        def _spy_open(self: Path, *args: object, **kwargs: object) -> object:
+            nonlocal tar_opens
+            if self.resolve() in tar_paths:
+                tar_opens += 1
+            return orig_path_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+        def _spy_blob(tar_path: Path, offset: int, size: int, *, fh: object = None) -> bytes:
+            nonlocal meta_reads
+            assert fh is not None, "SpeculaEvalDataset must pass single open fh to _read_tar_blob_bytes"
+            meta_reads += 1
+            return orig_read_blob(tar_path, offset, size, fh=fh)  # type: ignore[arg-type]
+
+        def _spy_member(
+            ref: object,
+            field_name: str,
+            *,
+            indices: object = None,
+            out_dtype: object = None,
+            fh: object = None,
+        ) -> np.ndarray:
+            assert fh is not None, f"SpeculaEvalDataset must pass single open fh when reading {field_name}"
+            member_reads.append(field_name)
+            return orig_read_member(ref, field_name, indices=indices, out_dtype=out_dtype, fh=fh)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "open", _spy_open)
+            mp.setattr(specula_mod, "_read_tar_blob_bytes", _spy_blob)
+            mp.setattr(specula_mod, "_read_member_npy", _spy_member)
+
+            for i in range(len(ds_count)):
+                tar_opens = 0
+                meta_reads = 0
+                member_reads.clear()
+                _ = ds_count[i]
+                assert tar_opens == 1, f"Expected 1 .tar open per window, got {tar_opens}"
+                # meta.json read once (+ 1 probe.npz blob read when include_model_inputs=True)
+                assert meta_reads == (2 if include_model else 1)
+                assert member_reads.count("time_ticks.npy") == (1 if include_model else 0)
+                assert "pupil.npy" not in member_reads
+
+    # 2. Bitwise parity (rtol=0, atol=0) vs unpacked directories across real, zero, and standalone modes
+    for include_model, cmd_mode in ((True, "real"), (True, "zero"), (False, "real")):
+        ds_tar = SpeculaEvalDataset(
+            tar_refs,
+            pupil_np,
+            include_model_inputs=include_model,
+            telemetry_names=["probe"],
+            modes=12,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode=cmd_mode,
+            pupil_diameter_px=256,
+            fft_size=512,
+        )
+        ds_dir = SpeculaEvalDataset(
+            unpacked_dirs,
+            pupil_np,
+            include_model_inputs=include_model,
+            telemetry_names=["probe"],
+            modes=12,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode=cmd_mode,
+            pupil_diameter_px=256,
+            fft_size=512,
+        )
+        for i in range(len(ds_tar)):
+            s_tar = ds_tar[i]
+            s_dir = ds_dir[i]
+
+            assert s_tar["exp_idx"] == i
+            assert s_tar["run_id"] == s_dir["run_id"]
+            assert s_tar["campaign"] == s_dir["campaign"]
+            assert s_tar["on_axis_idx"] == s_dir["on_axis_idx"]
+            assert s_tar["n_frames"] == s_dir["n_frames"]
+            assert s_tar["bands_nm"] == s_dir["bands_nm"]
+            assert s_tar["j_mas"] == s_dir["j_mas"]
+            assert s_tar["k_mas"] == s_dir["k_mas"]
+
+            for tk in ("phase_gt", "field_ids", "field_xy", "true_stamps"):
+                assert torch.is_tensor(s_tar[tk]) and torch.is_tensor(s_dir[tk])
+                assert s_tar[tk].dtype == s_dir[tk].dtype
+                torch.testing.assert_close(s_tar[tk], s_dir[tk], rtol=0.0, atol=0.0)
+            assert s_tar["true_stamps"].dtype == torch.float64
+
+            # Cross-check against existing psfr_eval readers
+            ref_phase, ref_ids, ref_xy, ref_stamps, ref_on_axis, ref_nf = _load_eval_stamps_and_phase(
+                unpacked_dirs[i], pupil_np
+            )
+            ref_j_mas, ref_k_mas = resolve_exposure_pixel_scales_mas(
+                unpacked_dirs[i],
+                s_tar["bands_nm"],
+                pupil_diameter_px=256,
+                fft_size=512,
+            )
+            assert s_tar["on_axis_idx"] == int(ref_on_axis[0])
+            assert s_tar["n_frames"] == ref_nf
+            assert s_tar["j_mas"] == ref_j_mas
+            assert s_tar["k_mas"] == ref_k_mas
+            np.testing.assert_array_equal(s_tar["phase_gt"].numpy(), ref_phase)
+            np.testing.assert_array_equal(s_tar["field_ids"].numpy(), ref_ids)
+            np.testing.assert_array_equal(s_tar["field_xy"].numpy(), ref_xy)
+            np.testing.assert_array_equal(s_tar["true_stamps"].numpy(), ref_stamps)
+
+            if include_model:
+                assert torch.is_tensor(s_tar["frames"]) and s_tar["frames"].dtype == torch.float32
+                assert torch.is_tensor(s_tar["commands"]) and s_tar["commands"].dtype == torch.float32
+                torch.testing.assert_close(s_tar["frames"], s_dir["frames"], rtol=0.0, atol=0.0)
+                torch.testing.assert_close(s_tar["commands"], s_dir["commands"], rtol=0.0, atol=0.0)
+                if cmd_mode == "zero":
+                    assert torch.count_nonzero(s_tar["commands"]).item() == 0
+                else:
+                    assert torch.count_nonzero(s_tar["commands"]).item() > 0
+                assert set(s_tar["telemetry"].keys()) == {"probe"}
+                torch.testing.assert_close(
+                    s_tar["telemetry"]["probe"][0], s_dir["telemetry"]["probe"][0], rtol=0.0, atol=0.0
+                )
+                torch.testing.assert_close(
+                    s_tar["telemetry"]["probe"][1], s_dir["telemetry"]["probe"][1], rtol=0.0, atol=0.0
+                )
+            else:
+                assert "frames" not in s_tar
+                assert "commands" not in s_tar
+                assert "telemetry" not in s_tar
+
+    # 3. Per-rank indices slicing preserves global exp_idx, and dataset is spawn-picklable
+    ds_rank1 = SpeculaEvalDataset(
+        tar_refs,
+        pupil_np,
+        include_model_inputs=True,
+        telemetry_names=["probe"],
+        modes=12,
+        indices=range(1, len(tar_refs), 2),
+    )
+    assert len(pickle.dumps(ds_rank1)) > 0
+    assert [ds_rank1[i]["exp_idx"] for i in range(len(ds_rank1))] == list(range(1, len(tar_refs), 2))
+
+    # 4. build_specula_dataloader(..., num_workers=2) parity vs num_workers=0 with zero worker /dev/shm tensors
+    def _assert_no_torch_tensors(obj: object) -> None:
+        assert not torch.is_tensor(obj), "Worker payload must not contain torch.Tensor (avoids /dev/shm shm_open)"
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _assert_no_torch_tensors(v)
+        elif isinstance(obj, (tuple, list)):
+            for v in obj:
+                _assert_no_torch_tensors(v)
+
+    for include_model in (True, False):
+        ds_w = SpeculaEvalDataset(
+            tar_refs,
+            pupil_np,
+            include_model_inputs=include_model,
+            telemetry_names=["probe"],
+            modes=12,
+        )
+        loader_0 = build_specula_dataloader(ds_w, num_workers=0, device="cpu")
+        loader_2 = build_specula_dataloader(ds_w, num_workers=2, device="cpu")
+        assert isinstance(loader_2.dataset, _WorkerNumpyBridgeDataset)
+        _assert_no_torch_tensors(loader_2.dataset[0])
+
+        items_0 = list(loader_0)
+        items_2 = list(loader_2)
+        assert len(items_0) == len(items_2) == len(tar_refs)
+        for a, b in zip(items_0, items_2, strict=True):
+            assert a.keys() == b.keys()
+            for k in a:
+                va, vb = a[k], b[k]
+                assert type(va) is type(vb), f"Type mismatch on key {k}: {type(va)} vs {type(vb)}"
+                if torch.is_tensor(va):
+                    assert va.dtype == vb.dtype
+                    torch.testing.assert_close(va, vb, rtol=0.0, atol=0.0)
+                elif isinstance(va, dict):
+                    assert va.keys() == vb.keys()
+                    for tk in va:
+                        torch.testing.assert_close(va[tk][0], vb[tk][0], rtol=0.0, atol=0.0)
+                        torch.testing.assert_close(va[tk][1], vb[tk][1], rtol=0.0, atol=0.0)
+                else:
+                    assert va == vb
+
+    # 5. Validation guards reject mismatched pupil or command delay steps
+    wrong_pupil = np.zeros_like(pupil_np)
+    wrong_pupil[16:32, 16:32] = 1.0
+    ds_bad_pupil = SpeculaEvalDataset(tar_refs[:1], wrong_pupil, include_model_inputs=False)
+    with pytest.raises(ValueError, match="registered pupil differs"):
+        _ = ds_bad_pupil[0]
+
+    ds_bad_delay = SpeculaEvalDataset(
+        tar_refs[:1], pupil_np, include_model_inputs=True, modes=12, command_delay_steps=2
+    )
+    with pytest.raises(ValueError, match="applied_command_delay_steps"):
+        _ = ds_bad_delay[0]
+
+
+
 
 
 

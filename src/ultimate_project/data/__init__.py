@@ -9,6 +9,7 @@ _EXPORTS: dict[str, str] = {
     "DatasetStats": "ultimate_project.data.stats",
     "ExposureSampleRef": "ultimate_project.data.specula",
     "PhaseRadToMicrons": "ultimate_project.data.transforms",
+    "SpeculaEvalDataset": "ultimate_project.data.specula",
     "SpeculaPretrainDataset": "ultimate_project.data.specula",
     "SpeculaSupervisedDataset": "ultimate_project.data.specula",
     "StandardizeFrame": "ultimate_project.data.transforms",

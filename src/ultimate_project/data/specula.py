@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from collections import Counter
 import concurrent.futures
+from contextlib import AbstractContextManager, nullcontext
 import csv
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -301,15 +302,60 @@ def _ensure_tar_ref_hydrated(ref: ExposureSampleRef) -> tuple[dict[str, TarArray
     return arr_map[target_key], blob_map[target_key]
 
 
-def _read_tar_blob_bytes(tar_path: Path, offset: int, size: int) -> bytes:
+def _read_exact_into(
+    fh: BinaryIO,
+    mv: memoryview,
+    offset: int,
+    size: int,
+    where: object,
+) -> None:
+    if offset < 0 or size < 0:
+        raise ValueError(f"Invalid read range offset={offset} size={size} in {where}")
+    fh.seek(int(offset))
+    bytes_read = 0
+    readinto_fn = getattr(fh, "readinto", None)
+    if readinto_fn is not None:
+        while bytes_read < size:
+            chunk = readinto_fn(mv[bytes_read:])
+            if not chunk:
+                break
+            bytes_read += int(chunk)
+    else:
+        while bytes_read < size:
+            data = fh.read(size - bytes_read)
+            if not data:
+                break
+            n = len(data)
+            mv[bytes_read : bytes_read + n] = data
+            bytes_read += n
+    if bytes_read != size:
+        raise ValueError(
+            f"Short read at offset={offset} size={size} (got {bytes_read} bytes) in {where}"
+        )
+
+
+def _read_tar_blob_bytes(
+    tar_path: Path,
+    offset: int,
+    size: int,
+    *,
+    fh: BinaryIO | None = None,
+) -> bytes:
     if size == 0:
         return b""
-    with tar_path.open("rb") as fh:
-        fh.seek(offset)
-        data = fh.read(size)
-    if len(data) != size:
-        raise ValueError(f"Short read at offset={offset} size={size} in {tar_path}")
-    return data
+    if size < 0 or offset < 0:
+        raise ValueError(f"Invalid read range offset={offset} size={size} in {tar_path}")
+    buf = bytearray(int(size))
+    mv = memoryview(buf)
+    try:
+        if fh is None:
+            with tar_path.open("rb") as owned_fh:
+                _read_exact_into(owned_fh, mv, int(offset), int(size), tar_path)
+        else:
+            _read_exact_into(fh, mv, int(offset), int(size), tar_path)
+    finally:
+        mv.release()
+    return bytes(buf)
 
 
 def _read_tar_npy(
@@ -318,18 +364,42 @@ def _read_tar_npy(
     *,
     indices: Any = None,
     out_dtype: Any = None,
+    fh: BinaryIO | None = None,
 ) -> np.ndarray:
-    """Transiently memory-map ``tar_path`` at ``slice_info.offset``, copy requested slice, and close FD."""
+    """Read an uncompressed ``.npy`` slice from ``tar_path`` (sequential ``readinto`` when full, ``memmap`` when indexed)."""
     item_dtype = np.dtype(slice_info.dtype_str)
     target_dtype = item_dtype if out_dtype is None else np.dtype(out_dtype)
     if slice_info.size == 0 or 0 in slice_info.shape:
         empty = np.empty(slice_info.shape, dtype=target_dtype)
         return empty if indices is None else np.array(empty[indices], dtype=target_dtype, copy=True)
 
+    # Full-array fast path: direct sequential read into a freshly allocated C-contiguous buffer,
+    # bypassing transient mmap creation and 4 KB page-fault overhead for both aligned and unaligned offsets.
+    if indices is None and not item_dtype.hasobject and item_dtype.byteorder in ("=", "<", "|"):
+        buf = np.empty(slice_info.shape, dtype=item_dtype, order="C")
+        if int(slice_info.size) != int(buf.nbytes):
+            raise ValueError(
+                f"TarArraySlice byte size mismatch in {tar_path}: slice_info.size={slice_info.size} "
+                f"!= expected {buf.nbytes} for shape={slice_info.shape} dtype={item_dtype}"
+            )
+        mv = memoryview(buf).cast("B")
+        try:
+            if fh is None:
+                with tar_path.open("rb") as owned_fh:
+                    _read_exact_into(owned_fh, mv, int(slice_info.offset), int(slice_info.size), tar_path)
+            else:
+                _read_exact_into(fh, mv, int(slice_info.offset), int(slice_info.size), tar_path)
+        finally:
+            mv.release()
+        if buf.dtype == target_dtype:
+            return buf
+        return buf.astype(target_dtype, order="C", copy=False)
+
+    fh_ctx: AbstractContextManager[BinaryIO] = nullcontext(fh) if fh is not None else tar_path.open("rb")
     if slice_info.offset % item_dtype.itemsize == 0:
-        with tar_path.open("rb") as fh:
+        with fh_ctx as active_fh:
             mm = np.memmap(
-                fh,
+                active_fh,
                 dtype=item_dtype,
                 mode="r",
                 offset=int(slice_info.offset),
@@ -346,10 +416,10 @@ def _read_tar_npy(
         return out
 
     # Unaligned byte-offset safety path: map raw bytes as uint8, copy only requested slice, then view as item_dtype.
-    with tar_path.open("rb") as fh:
+    with fh_ctx as active_fh:
         u8_shape = (*slice_info.shape, int(item_dtype.itemsize))
         mm_u8 = np.memmap(
-            fh,
+            active_fh,
             dtype=np.uint8,
             mode="r",
             offset=int(slice_info.offset),
@@ -655,6 +725,7 @@ def _read_member_npy(
     *,
     indices: Any = None,
     out_dtype: Any = None,
+    fh: BinaryIO | None = None,
 ) -> np.ndarray:
     if ref.kind == "dir":
         assert ref.exposure_dir is not None
@@ -666,12 +737,14 @@ def _read_member_npy(
     arrs, _blobs = _ensure_tar_ref_hydrated(ref)
     if field_name not in arrs:
         raise FileNotFoundError(f"Missing {field_name} in {ref}")
-    return _read_tar_npy(ref.tar_path, arrs[field_name], indices=indices, out_dtype=out_dtype)
+    return _read_tar_npy(ref.tar_path, arrs[field_name], indices=indices, out_dtype=out_dtype, fh=fh)
 
 
-def exposure_meta(target: ExposureLike | tuple[ExposureLike, float]) -> dict[str, object]:
-    """Load ``meta.json`` from a directory or ``.tar`` window, returning ``{}`` when absent."""
-    ref = coerce_exposure_ref(target)
+def _read_meta_with_fh(
+    ref: ExposureSampleRef,
+    *,
+    fh: BinaryIO | None = None,
+) -> dict[str, object]:
     if ref.kind == "dir":
         assert ref.exposure_dir is not None
         meta_path = ref.exposure_dir / "meta.json"
@@ -687,11 +760,16 @@ def exposure_meta(target: ExposureLike | tuple[ExposureLike, float]) -> dict[str
     if "meta.json" not in blobs:
         return {}
     off, sz = blobs["meta.json"]
-    raw = _read_tar_blob_bytes(ref.tar_path, off, sz)
+    raw = _read_tar_blob_bytes(ref.tar_path, off, sz, fh=fh)
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {ref}#meta.json")
     return data
+
+
+def exposure_meta(target: ExposureLike | tuple[ExposureLike, float]) -> dict[str, object]:
+    """Load ``meta.json`` from a directory or ``.tar`` window, returning ``{}`` when absent."""
+    return _read_meta_with_fh(coerce_exposure_ref(target))
 
 
 def _validate_pupil_array(pupil: np.ndarray | torch.Tensor) -> np.ndarray:
@@ -702,15 +780,22 @@ def _validate_pupil_array(pupil: np.ndarray | torch.Tensor) -> np.ndarray:
     return arr
 
 
-def exposure_pupil(target: ExposureLike | tuple[ExposureLike, float]) -> np.ndarray:
-    """Load and validate ``pupil.npy`` as a contiguous ``float32`` 2D array."""
-    ref = coerce_exposure_ref(target)
+def _read_pupil_with_fh(
+    ref: ExposureSampleRef,
+    *,
+    fh: BinaryIO | None = None,
+) -> np.ndarray:
     if ref.index_file is not None and ref.index_file.is_file():
         idx_data = _load_index_npz(ref.index_file)
         if "pupil" in idx_data["raw"] and _has_member(ref, "pupil.npy"):
             return _validate_pupil_array(idx_data["raw"]["pupil"])
-    raw_pupil = _read_member_npy(ref, "pupil.npy", out_dtype=np.float32)
+    raw_pupil = _read_member_npy(ref, "pupil.npy", out_dtype=np.float32, fh=fh)
     return _validate_pupil_array(raw_pupil)
+
+
+def exposure_pupil(target: ExposureLike | tuple[ExposureLike, float]) -> np.ndarray:
+    """Load and validate ``pupil.npy`` as a contiguous ``float32`` 2D array."""
+    return _read_pupil_with_fh(coerce_exposure_ref(target))
 
 
 def exposure_field_catalog(
@@ -984,7 +1069,12 @@ def validate_command_timestamps(
             )
 
 
-def _load_auxiliary_npz(ref: ExposureSampleRef, name: str) -> tuple[np.ndarray, np.ndarray] | None:
+def _load_auxiliary_npz(
+    ref: ExposureSampleRef,
+    name: str,
+    *,
+    fh: BinaryIO | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
     fname = f"{name}.npz"
     if ref.kind == "dir":
         assert ref.exposure_dir is not None
@@ -999,7 +1089,7 @@ def _load_auxiliary_npz(ref: ExposureSampleRef, name: str) -> tuple[np.ndarray, 
     if fname not in blobs:
         return None
     off, sz = blobs[fname]
-    raw = _read_tar_blob_bytes(ref.tar_path, off, sz)
+    raw = _read_tar_blob_bytes(ref.tar_path, off, sz, fh=fh)
     with np.load(io.BytesIO(raw), allow_pickle=False) as data:
         return np.array(data["values"], copy=True), np.array(data["frame_positions"], copy=True)
 
@@ -1125,29 +1215,36 @@ def batch_tensor(array: np.ndarray, device: torch.device | str) -> torch.Tensor:
     return torch.from_numpy(np.array(array, copy=True, dtype=np.float32)).unsqueeze(0).to(device)
 
 
-def exposure_run_id(directory: ExposureLike | tuple[ExposureLike, float]) -> str | None:
-    """Return the normalized ``run_id`` string for an exposure directory or ``.tar`` window, or ``None``."""
-    ref = coerce_exposure_ref(directory)
+def _resolve_run_id_from_ref_and_meta(
+    ref: ExposureSampleRef,
+    meta: Mapping[str, object] | None = None,
+) -> str | None:
     if ref.run_id is not None:
         if isinstance(ref.run_id, bool) or not str(ref.run_id).strip():
             raise ValueError(f"Invalid run_id={ref.run_id!r} in {ref}")
         return str(ref.run_id).strip()
-    meta = exposure_meta(ref)
-    if "run_id" not in meta or meta["run_id"] is None:
+    meta_map = exposure_meta(ref) if meta is None else meta
+    if "run_id" not in meta_map or meta_map["run_id"] is None:
         return None
-    raw = meta["run_id"]
+    raw = meta_map["run_id"]
     if isinstance(raw, bool) or not str(raw).strip():
         raise ValueError(f"Invalid meta.json run_id={raw!r} in {ref}")
     return str(raw).strip()
 
 
-def exposure_campaign(directory: ExposureLike | tuple[ExposureLike, float]) -> str | None:
-    """Return the SPECULA campaign identifier (e.g. ``reference_profile``, ``intermediate_profile``), or ``None``."""
-    ref = coerce_exposure_ref(directory)
+def exposure_run_id(directory: ExposureLike | tuple[ExposureLike, float]) -> str | None:
+    """Return the normalized ``run_id`` string for an exposure directory or ``.tar`` window, or ``None``."""
+    return _resolve_run_id_from_ref_and_meta(coerce_exposure_ref(directory))
+
+
+def _resolve_campaign_from_ref_and_meta(
+    ref: ExposureSampleRef,
+    meta: Mapping[str, object] | None = None,
+) -> str | None:
     if ref.campaign is not None and str(ref.campaign).strip():
         return str(ref.campaign).strip()
-    meta = exposure_meta(ref)
-    raw_meta_camp = meta.get("campaign")
+    meta_map = exposure_meta(ref) if meta is None else meta
+    raw_meta_camp = meta_map.get("campaign")
     if raw_meta_camp is not None and not isinstance(raw_meta_camp, bool) and str(raw_meta_camp).strip():
         return str(raw_meta_camp).strip()
 
@@ -1166,6 +1263,11 @@ def exposure_campaign(directory: ExposureLike | tuple[ExposureLike, float]) -> s
                         return str(c_val).strip()
                 break
     return None
+
+
+def exposure_campaign(directory: ExposureLike | tuple[ExposureLike, float]) -> str | None:
+    """Return the SPECULA campaign identifier (e.g. ``reference_profile``, ``intermediate_profile``), or ``None``."""
+    return _resolve_campaign_from_ref_and_meta(coerce_exposure_ref(directory))
 
 
 def validate_disjoint_exposure_splits(
@@ -1193,18 +1295,21 @@ def validate_disjoint_exposure_splits(
         )
 
 
-def exposure_bands_nm(directory: ExposureLike | tuple[ExposureLike, float]) -> tuple[float, float]:
-    """Return ``(j_wavelength_nm, k_wavelength_nm)`` for an exposure (default ``(1250.0, 2200.0)``)."""
-    ref = coerce_exposure_ref(directory)
+def _resolve_bands_nm_from_ref_and_meta(
+    ref: ExposureSampleRef,
+    meta: Mapping[str, object] | None = None,
+    *,
+    fh: BinaryIO | None = None,
+) -> tuple[float, float]:
     raw_pair: tuple[object, object] | None = None
     if _has_member(ref, "bands_nm.npy"):
-        arr = _read_member_npy(ref, "bands_nm.npy").reshape(-1)
+        arr = _read_member_npy(ref, "bands_nm.npy", fh=fh).reshape(-1)
         if arr.size != 2:
             raise ValueError(f"Expected 2 wavelengths in bands_nm.npy for {ref}, got shape {arr.shape}")
         raw_pair = (float(arr[0]), float(arr[1]))
     else:
-        meta = exposure_meta(ref)
-        raw_bands = meta.get("bands_nm")
+        meta_map = _read_meta_with_fh(ref, fh=fh) if meta is None else meta
+        raw_bands = meta_map.get("bands_nm")
         if isinstance(raw_bands, Mapping):
             lowered = {str(k).lower(): v for k, v in raw_bands.items()}
             if "j" not in lowered or "k" not in lowered:
@@ -1227,6 +1332,72 @@ def exposure_bands_nm(directory: ExposureLike | tuple[ExposureLike, float]) -> t
     if not (math.isfinite(j_nm) and math.isfinite(k_nm) and j_nm > 0.0 and k_nm > 0.0):
         raise ValueError(f"Wavelengths must be finite and positive in {ref}")
     return (j_nm, k_nm)
+
+
+def _analytical_pixel_scale_mas(
+    wavelength_nm: float,
+    *,
+    pupil_diameter_px: int,
+    fft_size: int,
+    diameter_m: float,
+) -> float:
+    if not (math.isfinite(wavelength_nm) and wavelength_nm > 0.0):
+        raise ValueError("wavelength_nm must be finite and positive")
+    if not (math.isfinite(diameter_m) and diameter_m > 0.0):
+        raise ValueError("diameter_m must be finite and positive")
+    if pupil_diameter_px < 1 or fft_size < 1:
+        raise ValueError("pupil_diameter_px and fft_size must be positive")
+    rad_per_px = (float(pupil_diameter_px) / float(fft_size)) * (wavelength_nm * 1e-9 / float(diameter_m))
+    return float(rad_per_px * (180.0 * 3600.0 * 1000.0 / math.pi))
+
+
+def _resolve_pixel_scales_mas_from_meta(
+    ref: ExposureSampleRef,
+    meta: Mapping[str, object],
+    bands_nm: tuple[float, float],
+    *,
+    pupil_diameter_px: int,
+    fft_size: int,
+    diameter_m: float,
+) -> tuple[float, float]:
+    if meta:
+        raw = meta.get("pixel_scale_mas")
+        if raw is not None:
+            if isinstance(raw, Mapping):
+                lowered = {str(k).lower(): v for k, v in raw.items()}
+                if "j" in lowered and "k" in lowered:
+                    pair = (lowered["j"], lowered["k"])
+                elif "psf_j" in lowered and "psf_k" in lowered:
+                    pair = (lowered["psf_j"], lowered["psf_k"])
+                else:
+                    raise ValueError(f"Expected J and K keys in meta.json pixel_scale_mas in {ref}")
+            elif isinstance(raw, (list, tuple)) and len(raw) == 2:
+                pair = (raw[0], raw[1])
+            else:
+                raise ValueError(f"Unsupported meta.json pixel_scale_mas={raw!r} in {ref}")
+            if any(isinstance(v, bool) or not math.isfinite(float(v)) or float(v) <= 0.0 for v in pair):  # type: ignore[arg-type]
+                raise ValueError(f"Nonpositive or invalid pixel_scale_mas={raw!r} in {ref}")
+            return (float(pair[0]), float(pair[1]))  # type: ignore[arg-type]
+
+    return (
+        _analytical_pixel_scale_mas(
+            bands_nm[0],
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+            diameter_m=diameter_m,
+        ),
+        _analytical_pixel_scale_mas(
+            bands_nm[1],
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+            diameter_m=diameter_m,
+        ),
+    )
+
+
+def exposure_bands_nm(directory: ExposureLike | tuple[ExposureLike, float]) -> tuple[float, float]:
+    """Return ``(j_wavelength_nm, k_wavelength_nm)`` for an exposure (default ``(1250.0, 2200.0)``)."""
+    return _resolve_bands_nm_from_ref_and_meta(coerce_exposure_ref(directory))
 
 
 def _validate_phase_metadata(meta: Mapping[str, object], where: object) -> None:
@@ -3055,6 +3226,239 @@ class SpeculaSupervisedDataset(torch.utils.data.Dataset[dict[str, Any]]):
         }
 
 
+class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
+    """Map-style evaluation dataset opening each indexed ``.tar`` shard at most once per window."""
+
+    def __init__(
+        self,
+        records: Sequence[ExposureLike],
+        pupil: np.ndarray | torch.Tensor,
+        *,
+        include_model_inputs: bool = True,
+        telemetry_names: Sequence[str] = (),
+        modes: int = 702,
+        cadence_s: float = 0.002,
+        command_delay_steps: int = 1,
+        command_mode: str = "real",
+        pupil_diameter_px: int | None = None,
+        fft_size: int = 512,
+        diameter_m: float | None = None,
+        indices: Sequence[int] | None = None,
+        flux_atol: float = 1e-4,
+    ) -> None:
+        from ultimate_project.optics import SUBARU_DIAMETER_M
+        from ultimate_project.optics.propagation import calibrated_amplitude
+
+        self.records: tuple[ExposureSampleRef, ...] = tuple(coerce_exposure_ref(r) for r in records)
+        self.pupil = calibrated_amplitude(pupil).detach().cpu().numpy()
+        self.include_model_inputs = bool(include_model_inputs)
+        self.telemetry_names: tuple[str, ...] = tuple(str(n) for n in telemetry_names)
+        self.modes = int(modes)
+        self.cadence_s = float(cadence_s)
+        self.command_delay_steps = int(command_delay_steps)
+        self.command_mode = str(command_mode)
+        self.pupil_diameter_px = (
+            int(self.pupil.shape[0]) if pupil_diameter_px is None else int(pupil_diameter_px)
+        )
+        self.fft_size = int(fft_size)
+        self.diameter_m = float(SUBARU_DIAMETER_M) if diameter_m is None else float(diameter_m)
+        self.flux_atol = float(flux_atol)
+        self.indices: tuple[int, ...] = (
+            tuple(int(i) for i in indices) if indices is not None else tuple(range(len(self.records)))
+        )
+
+        if self.command_delay_steps < 0:
+            raise ValueError("command_delay_steps must be nonnegative")
+        if self.command_mode not in ("real", "zero"):
+            raise ValueError(f"Unsupported command_mode={self.command_mode!r}; expected 'real' or 'zero'")
+        if not (math.isfinite(self.cadence_s) and self.cadence_s > 0.0):
+            raise ValueError("cadence_s must be finite and positive")
+        if self.pupil_diameter_px < 1 or self.fft_size < 1:
+            raise ValueError("pupil_diameter_px and fft_size must be positive")
+        if not (math.isfinite(self.diameter_m) and self.diameter_m > 0.0):
+            raise ValueError("diameter_m must be finite and positive")
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        from ultimate_project.optics.propagation import calibrated_amplitude
+        from ultimate_project.training.psfr_losses import normalize_psf_stamps
+
+        exp_idx = int(self.indices[idx])
+        ref = self.records[exp_idx]
+
+        if ref.kind == "tar":
+            assert ref.tar_path is not None
+            _ensure_tar_ref_hydrated(ref)
+            fh_ctx: AbstractContextManager[BinaryIO | None] = ref.tar_path.open("rb")
+        else:
+            fh_ctx = nullcontext(None)
+
+        with fh_ctx as fh:
+            # 1. Validate calibrated pupil parity (reusing indexed obs_stats_and_offsets.npz pupil without extra .tar read)
+            loaded_p = calibrated_amplitude(_read_pupil_with_fh(ref, fh=fh)).numpy()
+            if loaded_p.shape != self.pupil.shape or not np.allclose(
+                loaded_p, self.pupil, rtol=0.0, atol=1e-7
+            ):
+                raise ValueError(f"The registered pupil differs in {ref}")
+
+            # 2. Parse meta.json at most once per window and reuse across all checks and metadata
+            meta = _read_meta_with_fh(ref, fh=fh)
+
+            # 3. Load and validate residual_phase.npy against meta.json
+            phase_gt = _read_member_npy(ref, "residual_phase.npy", out_dtype=np.float32, fh=fh)
+            if phase_gt.ndim != 3 or len(phase_gt) < 1 or phase_gt.shape[1:] != self.pupil.shape:
+                raise ValueError(
+                    f"Expected [T, {self.pupil.shape[0]}, {self.pupil.shape[1]}] residual_phase in {ref}"
+                )
+            n_frames = int(len(phase_gt))
+            if meta:
+                if "n_frames" in meta and meta["n_frames"] is not None and int(meta["n_frames"]) != n_frames:  # type: ignore[arg-type]
+                    raise ValueError(
+                        f"meta.json n_frames={meta['n_frames']} disagrees with {n_frames} in {ref}"
+                    )
+                _validate_phase_metadata(meta, ref)
+            if not np.isfinite(phase_gt[:, self.pupil > 0]).all():
+                raise ValueError(f"Nonfinite residual_phase over illuminated pupil in {ref}")
+
+            # 4. Field catalog validation and on-axis row discovery
+            field_ids = _read_member_npy(ref, "field_ids.npy", fh=fh)
+            field_xy = _read_member_npy(ref, "field_xy_arcsec.npy", fh=fh)
+            on_axis_idx = _validate_field_catalog(field_ids, field_xy, exp_dir=str(ref))
+
+            # 5. Step-mean float64 PSF stamps [N_fields, 2, S, S]
+            psf_j_raw = _read_member_npy(ref, "psf_j.npy", out_dtype=np.float64, fh=fh)
+            psf_k_raw = _read_member_npy(ref, "psf_k.npy", out_dtype=np.float64, fh=fh)
+            if (
+                psf_j_raw.ndim != 3
+                or psf_k_raw.shape != psf_j_raw.shape
+                or psf_j_raw.shape[0] != len(field_ids)
+                or psf_j_raw.shape[1] != psf_j_raw.shape[2]
+                or psf_j_raw.shape[1] < 2
+            ):
+                raise ValueError(f"Invalid psf_j.npy / psf_k.npy shapes in {ref}")
+
+            j_norm = normalize_psf_stamps(
+                torch.from_numpy(psf_j_raw),
+                n_frames=n_frames,
+                flux_atol=self.flux_atol,
+            )
+            k_norm = normalize_psf_stamps(
+                torch.from_numpy(psf_k_raw),
+                n_frames=n_frames,
+                flux_atol=self.flux_atol,
+            )
+            true_stamps = torch.stack((j_norm, k_norm), dim=1)  # [N_fields, 2, S, S] float64
+
+            # 6. Wavelength bands, focal pixel scales, run_id, and campaign (reusing meta)
+            bands_nm = _resolve_bands_nm_from_ref_and_meta(ref, meta, fh=fh)
+            j_mas, k_mas = _resolve_pixel_scales_mas_from_meta(
+                ref,
+                meta,
+                bands_nm,
+                pupil_diameter_px=self.pupil_diameter_px,
+                fft_size=self.fft_size,
+                diameter_m=self.diameter_m,
+            )
+            run_id = _resolve_run_id_from_ref_and_meta(ref, meta) or ref.name
+            campaign = _resolve_campaign_from_ref_and_meta(ref, meta) or "unknown"
+
+            sample: dict[str, Any] = {
+                "exp_idx": exp_idx,
+                "exp_dir": str(ref),
+                "safe_name": ref.safe_name,
+                "run_id": run_id,
+                "campaign": campaign,
+                "on_axis_idx": on_axis_idx,
+                "n_frames": n_frames,
+                "bands_nm": bands_nm,
+                "j_mas": float(j_mas),
+                "k_mas": float(k_mas),
+                "phase_gt": torch.from_numpy(phase_gt),
+                "field_ids": torch.from_numpy(field_ids),
+                "field_xy": torch.from_numpy(field_xy),
+                "true_stamps": true_stamps,
+            }
+
+            # 7. Optional model inputs: SHWFS frames, single-read time_ticks, DM commands, auxiliary telemetry
+            if self.include_model_inputs:
+                frames_arr = _read_member_npy(ref, "shwfs_frames.npy", out_dtype=np.float32, fh=fh)
+                if frames_arr.ndim != 3 or not len(frames_arr):
+                    raise ValueError(f"Expected [T,H,W] detector electrons in {ref}")
+                t_len = int(len(frames_arr))
+                if t_len != n_frames:
+                    raise ValueError(
+                        f"shwfs_frames length {t_len} disagrees with residual_phase length {n_frames} in {ref}"
+                    )
+
+                step_ns = self.cadence_s * 1e9
+                ticks: np.ndarray | None = None
+                if _has_member(ref, "time_ticks.npy"):
+                    ticks = _read_member_npy(ref, "time_ticks.npy", fh=fh).reshape(-1)
+                    if len(ticks) != t_len or (
+                        t_len > 1 and not np.allclose(np.diff(ticks), step_ns, rtol=0, atol=0.5)
+                    ):
+                        raise ValueError(f"Frame times disagree with the configured cadence in {ref}")
+
+                if (
+                    "applied_command_delay_steps" in meta
+                    and meta["applied_command_delay_steps"] is not None
+                    and int(meta["applied_command_delay_steps"]) != self.command_delay_steps  # type: ignore[arg-type]
+                ):
+                    raise ValueError(
+                        f"meta.json applied_command_delay_steps={meta['applied_command_delay_steps']} "
+                        f"disagrees with configured command_delay_steps={self.command_delay_steps} in {ref}"
+                    )
+                if _has_member(ref, "dm_command_time_ticks.npy"):
+                    cmd_ticks = _read_member_npy(ref, "dm_command_time_ticks.npy", fh=fh).reshape(-1)
+                    if len(cmd_ticks) != t_len or not np.isfinite(cmd_ticks).all():
+                        raise ValueError(f"Expected {t_len} finite dm_command_time_ticks in {ref}")
+                    if t_len > 1 and not np.allclose(np.diff(cmd_ticks), step_ns, rtol=0, atol=0.5):
+                        raise ValueError(f"DM command times disagree with the configured cadence in {ref}")
+                    if ticks is not None:
+                        if len(ticks) != t_len or not np.isfinite(ticks).all():
+                            raise ValueError(f"Expected {t_len} finite time_ticks in {ref}")
+                        expected_lag = self.command_delay_steps * step_ns
+                        if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
+                            raise ValueError(
+                                f"dm_command_time_ticks disagrees with expected {self.command_delay_steps}-step "
+                                f"({expected_lag:.0f} ns) delay relative to time_ticks in {ref}"
+                            )
+
+                commands_raw = _read_member_npy(ref, "dm_commands.npy", fh=fh)
+                if commands_raw.shape != (t_len, self.modes):
+                    raise ValueError(
+                        f"Expected one applied {self.modes}-mode command per detector frame in {ref}"
+                    )
+                if not np.isfinite(commands_raw).all():
+                    raise ValueError(f"Nonfinite dm measurements in {ref}")
+                commands = batch_tensor(commands_raw, "cpu")
+                if self.command_mode == "zero":
+                    commands = torch.zeros_like(commands)
+
+                telemetry: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+                for name in self.telemetry_names:
+                    aux = _load_auxiliary_npz(ref, name, fh=fh)
+                    if aux is not None:
+                        values, times = aux
+                        if values.ndim != 2 or min(values.shape) < 1 or times.shape != (len(values),):
+                            raise ValueError(
+                                f"Expected values [readings, features] and frame_positions [readings] for {name} in {ref}"
+                            )
+                        if not np.isfinite(times).all():
+                            raise ValueError(f"Nonfinite acquisition times for {name} in {ref}")
+                        if not np.isfinite(values).all():
+                            raise ValueError(f"Nonfinite {name} measurements in {ref}")
+                        telemetry[name] = (batch_tensor(values, "cpu"), batch_tensor(times, "cpu"))
+
+                sample["frames"] = torch.from_numpy(frames_arr)[None]
+                sample["commands"] = commands
+                sample["telemetry"] = telemetry
+
+        return sample
+
+
 def build_specula_dataloader(
     dataset: torch.utils.data.Dataset[dict[str, Any]],
     *,
@@ -3070,6 +3474,7 @@ def build_specula_dataloader(
 __all__ = [
     "ExposureSampleRef",
     "INDEX_FILENAME",
+    "SpeculaEvalDataset",
     "SpeculaPretrainDataset",
     "SpeculaSupervisedDataset",
     "TarArraySlice",
