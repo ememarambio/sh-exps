@@ -495,8 +495,8 @@ def _capture_supervised_probe(
                 "mtf_true_on_axis_j": mtf_true[0, 0, :].astype(np.float32),
                 "phase_pred_mid_j_rad": p_mid.astype(np.float16),
                 "phase_true_mid_j_rad": t_mid_arr.astype(np.float16),
-                "psf_pred_panel": psf_pred_np[panel_slots].astype(np.float16),
-                "psf_true_panel": psf_true_np[panel_slots].astype(np.float16),
+                "psf_pred_panel": psf_pred_np[panel_slots].astype(np.float32),
+                "psf_true_panel": psf_true_np[panel_slots].astype(np.float32),
             }
     finally:
         if was_training:

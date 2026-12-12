@@ -958,28 +958,47 @@ def _render_fig04_frame(
     ax_psf.set_xlabel("Δx (arcsec)")
     ax_psf.set_ylabel("Δy (arcsec)")
 
-    # Bottom-2: Radial profile in lambda/D
+    # Bottom-2: Radial profile in lambda/D (stationary walk-wide y-limits across all steps)
     ax_rad = fig.add_subplot(gs_bot[0, 1])
     r_ld = data["radial_centers_lam_d"]
     eps = 1e-11
-    ax_rad.plot(r_ld, np.log10(np.maximum(data["walk_radial_true"][step_idx], eps)), color=PALETTE["ink"], lw=1.5, label="Truth")
-    ax_rad.plot(r_ld, np.log10(np.maximum(data["walk_radial_pred"][step_idx], eps)), color=PALETTE["spot"], lw=1.35, ls="--", label="Pred")
+    all_rad_true = np.log10(np.maximum(data["walk_radial_true"], eps))
+    all_rad_pred = np.log10(np.maximum(data["walk_radial_pred"], eps))
+    ax_rad.plot(r_ld, all_rad_true[step_idx], color=PALETTE["ink"], lw=1.5, label="Truth")
+    ax_rad.plot(r_ld, all_rad_pred[step_idx], color=PALETTE["spot"], lw=1.35, ls="--", label="Pred")
     ax_rad.axvline(2.44, color=PALETTE["muted"], lw=0.75, ls=":")
     ax_rad.axvline(16.0, color=PALETTE["navy"], lw=0.75, ls="--")
     ax_rad.set_xlim(0.0, min(32.0, float(r_ld.max())))
+    all_rad_vals = np.concatenate((all_rad_true.ravel(), all_rad_pred.ravel()))
+    finite_rad = all_rad_vals[np.isfinite(all_rad_vals)]
+    if finite_rad.size > 0:
+        rad_lo = float(np.min(finite_rad))
+        rad_hi = float(np.max(finite_rad))
+        rad_span = max(0.5, rad_hi - rad_lo)
+        ax_rad.set_ylim(rad_lo - 0.06 * rad_span, rad_hi + 0.08 * rad_span)
+    else:
+        ax_rad.set_ylim(-11.0, 0.0)
     ax_rad.set_title("Radial Profile (λ/D)", pad=5)
     ax_rad.set_xlabel("Radius r (λ/D)")
     ax_rad.set_ylabel("log₁₀ Intensity")
     ax_rad.legend(loc="upper right", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
 
-    # Bottom-3: Radial MTF vs u / (D / lambda) showing exact cutoff at 1.0
+    # Bottom-3: Radial MTF vs u / (D / lambda) showing exact cutoff at 1.0 (stationary walk-wide y-limits)
     ax_mtf = fig.add_subplot(gs_bot[0, 2])
     u_n = data["mtf_centers_u_norm"]
     ax_mtf.plot(u_n, data["walk_mtf_true"][step_idx], color=PALETTE["ink"], lw=1.5, label="Truth")
     ax_mtf.plot(u_n, data["walk_mtf_pred"][step_idx], color=PALETTE["dm"], lw=1.35, ls="--", label="Pred")
     ax_mtf.axvline(1.0, color=PALETTE["navy"], lw=0.95, ls=":", label="u = D/λ")
     ax_mtf.set_xlim(0.0, min(1.35, float(u_n.max())))
-    ax_mtf.set_ylim(-0.02, max(0.45, float(np.max(data["walk_mtf_true"][step_idx])) * 1.08))
+    all_mtf_vals = np.concatenate(
+        (
+            np.asarray(data["walk_mtf_true"], dtype=np.float64).ravel(),
+            np.asarray(data["walk_mtf_pred"], dtype=np.float64).ravel(),
+        )
+    )
+    finite_mtf = all_mtf_vals[np.isfinite(all_mtf_vals)]
+    mtf_top = max(0.45, float(np.max(finite_mtf)) * 1.08) if finite_mtf.size > 0 else 1.08
+    ax_mtf.set_ylim(-0.02, mtf_top)
     ax_mtf.set_title("Optical MTF & Cutoff", pad=5)
     ax_mtf.set_xlabel("Spatial Freq u / (D/λ)")
     ax_mtf.set_ylabel("Radial MTF")
@@ -1481,19 +1500,40 @@ def _render_fig07_frame(
     ax_s1.set_ylabel("Radial Error (dex)")
     ax_s1.legend(loc="upper left", frameon=True, facecolor=PALETTE["bg"], edgecolor=PALETTE["panel_border"])
 
-    # Bottom-2: MTF relative error slice at cur_step
+    # Bottom-2: MTF relative error slice at cur_step (masked & bounded strictly over physical u <= D/lambda passband)
     ax_s2 = fig.add_subplot(gs_bot[0, 1])
-    u_n = data["mtf_centers_u_norm"]
-    mtf_h = data["mtf_waterfall_hellinger"]
-    mtf_m = data["mtf_waterfall_mse"]
-    mtf_c = data["mtf_waterfall_consistency"]
-    if has_mse and np.isfinite(mtf_m[cursor_idx]).any():
-        ax_s2.plot(u_n, mtf_m[cursor_idx], color=PALETTE["dm"], lw=1.35, ls="--", label="Pixel MSE")
-    ax_s2.plot(u_n, mtf_h[cursor_idx], color=PALETTE["spot"], lw=1.5, label="Sq. Hellinger")
-    if has_cons and np.isfinite(mtf_c[cursor_idx]).any():
-        ax_s2.plot(u_n, mtf_c[cursor_idx], color=PALETTE["omega_dark"], lw=1.45, label="+ 0.1× Fraun.")
+    u_n = np.asarray(data["mtf_centers_u_norm"], dtype=np.float64)
+    passband = u_n <= 1.0 + 1e-6
+    mtf_h = np.asarray(data["mtf_waterfall_hellinger"], dtype=np.float64)
+    mtf_m = np.asarray(data["mtf_waterfall_mse"], dtype=np.float64)
+    mtf_c = np.asarray(data["mtf_waterfall_consistency"], dtype=np.float64)
+
+    def _mask_passband(row: np.ndarray) -> np.ndarray:
+        return np.where(passband, row, np.nan)
+
+    pb_vals: list[np.ndarray] = []
+    h_pb = mtf_h[:, passband]
+    if np.isfinite(h_pb).any():
+        pb_vals.append(h_pb[np.isfinite(h_pb)])
+    if has_mse:
+        m_pb = mtf_m[:, passband]
+        if np.isfinite(m_pb).any():
+            pb_vals.append(m_pb[np.isfinite(m_pb)])
+        m_row = _mask_passband(mtf_m[cursor_idx])
+        if np.isfinite(m_row).any():
+            ax_s2.plot(u_n, m_row, color=PALETTE["dm"], lw=1.35, ls="--", label="Pixel MSE")
+    ax_s2.plot(u_n, _mask_passband(mtf_h[cursor_idx]), color=PALETTE["spot"], lw=1.5, label="Sq. Hellinger")
+    if has_cons:
+        c_pb = mtf_c[:, passband]
+        if np.isfinite(c_pb).any():
+            pb_vals.append(c_pb[np.isfinite(c_pb)])
+        c_row = _mask_passband(mtf_c[cursor_idx])
+        if np.isfinite(c_row).any():
+            ax_s2.plot(u_n, c_row, color=PALETTE["omega_dark"], lw=1.45, label="+ 0.1× Fraun.")
     ax_s2.axvline(1.0, color=PALETTE["navy"], lw=0.9, ls=":", label="u = D/λ")
     ax_s2.set_xlim(0.0, min(1.3, float(u_n[-1])))
+    mtf_pb_max = max((float(np.max(v)) for v in pb_vals), default=0.5)
+    ax_s2.set_ylim(0.0, max(0.05, mtf_pb_max * 1.12))
     ax_s2.set_title("MTF Error vs u / (D/λ)", pad=4)
     ax_s2.set_xlabel("Normalized Freq u / (D/λ)")
     ax_s2.set_ylabel("Rel. MTF Error")

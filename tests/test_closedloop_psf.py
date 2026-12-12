@@ -7524,9 +7524,25 @@ def test_psfr_summary_writer_and_probe_figures_unit_and_leak_safety(
         device=torch.device("cpu"),
     )
     assert sup_probe["phase_pred_mid_j_rad"].dtype == np.float16
-    assert sup_probe["psf_pred_panel"].dtype == np.float16
+    assert sup_probe["phase_true_mid_j_rad"].dtype == np.float16
+    assert sup_probe["psf_pred_panel"].dtype == np.float32
+    assert sup_probe["psf_true_panel"].dtype == np.float32
     assert pre_probe["spot_frame_true_electrons"].dtype == np.float16
     assert pre_probe["dm_true_opd_nm"].dtype == np.float16
+
+    # Verify float32 PSF panels preserve faint positive halo intensities below float16 underflow (< 2.98e-8 down to 1e-12).
+    halo_probe = dict(sup_probe)
+    halo_psf = np.asarray(sup_probe["psf_true_panel"], dtype=np.float32).copy()
+    halo_psf[..., 0, 0] = 1e-12
+    halo_psf[..., 0, 1] = 1e-9
+    halo_probe["psf_true_panel"] = halo_psf
+    halo_npz = tmp_path / "halo_check.npz"
+    np.savez_compressed(halo_npz, **halo_probe)
+    with np.load(halo_npz, allow_pickle=False) as loaded_halo:
+        assert loaded_halo["psf_true_panel"].dtype == np.float32
+        assert loaded_halo["psf_pred_panel"].dtype == np.float32
+        assert float(loaded_halo["psf_true_panel"][..., 0, 0].min()) == pytest.approx(1e-12, rel=1e-5, abs=0.0)
+        assert float(loaded_halo["psf_true_panel"][..., 0, 1].min()) == pytest.approx(1e-9, rel=1e-5, abs=0.0)
 
     def _collect_fig_strings(fig_obj) -> str:
         chunks: list[str] = []
@@ -7546,10 +7562,10 @@ def test_psfr_summary_writer_and_probe_figures_unit_and_leak_safety(
 
     fignums_before = list(plt.get_fignums())
 
-    # Supervised figure inspection + zero/negative float16 PSF log10 eps=1e-12 guard
+    # Supervised figure inspection + zero/negative float32 PSF log10 eps=1e-12 guard
     sup_zero_psf = dict(sup_probe)
-    sup_zero_psf["psf_pred_panel"] = np.zeros_like(sup_probe["psf_pred_panel"], dtype=np.float16)
-    sup_zero_psf["psf_true_panel"] = np.full_like(sup_probe["psf_true_panel"], -1e-4, dtype=np.float16)
+    sup_zero_psf["psf_pred_panel"] = np.zeros_like(sup_probe["psf_pred_panel"], dtype=np.float32)
+    sup_zero_psf["psf_true_panel"] = np.full_like(sup_probe["psf_true_panel"], -1e-4, dtype=np.float32)
     fig_sup = render_supervised_probe_figure(sup_zero_psf)
     try:
         assert isinstance(fig_sup.canvas, FigureCanvasAgg)
@@ -7687,8 +7703,8 @@ plt.close(pre_fig)
 sup_fig = render_supervised_probe_figure({
     "phase_true_mid_j_rad": np.zeros((16, 16), dtype=np.float16),
     "phase_pred_mid_j_rad": np.zeros((16, 16), dtype=np.float16),
-    "psf_true_panel": np.zeros((2, 2, 16, 16), dtype=np.float16),
-    "psf_pred_panel": np.zeros((2, 2, 16, 16), dtype=np.float16),
+    "psf_true_panel": np.zeros((2, 2, 16, 16), dtype=np.float32),
+    "psf_pred_panel": np.zeros((2, 2, 16, 16), dtype=np.float32),
     "radial_bin_centers_lam_d": np.linspace(0.5, 20.0, 8, dtype=np.float32),
     "radial_dex_j": np.zeros(8, dtype=np.float32),
     "radial_dex_k": np.zeros(8, dtype=np.float32),

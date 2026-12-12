@@ -82,6 +82,7 @@ from ultimate_project.training.psfr_runners import (
     companion_history_path,
     companion_probes_dir,
 )
+from ultimate_project.training.psfr_telemetry import _resolve_parent_telemetry_paths
 from ultimate_project.training.schedules import psfr_schedule_bounds, psfr_schedule_lr
 
 MAX_PROBE_BUNDLE_BYTES: int = 100 * 1024 * 1024
@@ -1624,8 +1625,8 @@ def _export_demo_probe_bundle(
     n_ms = len(k_milestones)
     stack_cfg = ExposureConfig(stamp=128, fft_size=512, frame_chunk=8)
 
-    stack_psf_true_on = np.zeros((n_ms, 128, 128), dtype=np.float16)
-    stack_psf_pred_on = np.zeros((n_ms, 128, 128), dtype=np.float16)
+    stack_psf_true_on = np.zeros((n_ms, 128, 128), dtype=np.float32)
+    stack_psf_pred_on = np.zeros((n_ms, 128, 128), dtype=np.float32)
     stack_psf_on_f32 = np.zeros((n_ms, 128, 128), dtype=np.float32)
     stack_psf_zdm_off = np.zeros((n_ms, 128, 128), dtype=np.float32)
     stack_psf_tr_off = np.zeros((n_ms, 128, 128), dtype=np.float32)
@@ -1728,8 +1729,8 @@ def _export_demo_probe_bundle(
             avg_tr = (cum_tr_off * inv_f).astype(np.float32)
 
             stack_int_s[ms_i] = float(cum_frames) * 0.002
-            stack_psf_true_on[ms_i] = avg_ton.astype(np.float16)
-            stack_psf_pred_on[ms_i] = avg_pon.astype(np.float16)
+            stack_psf_true_on[ms_i] = avg_ton.astype(np.float32)
+            stack_psf_pred_on[ms_i] = avg_pon.astype(np.float32)
             stack_psf_on_f32[ms_i] = avg_ton
             stack_psf_zdm_off[ms_i] = avg_zdm
             stack_psf_tr_off[ms_i] = avg_tr
@@ -1986,7 +1987,7 @@ def _export_demo_probe_bundle(
     # Interactive 5x5 FoV x 3 wavelength grid for real-time (x, y, lambda) raycasting in paper_companion/.
     grid_xy_vals = np.linspace(-10.5, 10.5, 5, dtype=np.float32)
     grid_wl_vals = np.array([1250.0, 1650.0, 2200.0], dtype=np.float32)
-    g_psf_crop = np.zeros((5, 5, 3, 64, 64), dtype=np.float16)
+    g_psf_crop = np.zeros((5, 5, 3, 64, 64), dtype=np.float32)
     g_att = np.zeros((5, 5, 3, 32, 32), dtype=np.float16)
     g_spot_f = np.zeros((5, 5, 3), dtype=np.float32)
     g_dm_f = np.zeros((5, 5, 3), dtype=np.float32)
@@ -1997,7 +1998,7 @@ def _export_demo_probe_bundle(
         for ix, qx in enumerate(grid_xy_vals):
             for iw, qwl in enumerate(grid_wl_vals):
                 pp, pt, pa, sf, df = _demo_raycast_point(float(qx), float(qy), float(qwl))
-                g_psf_crop[iy, ix, iw] = pp[32:96, 32:96].astype(np.float16)
+                g_psf_crop[iy, ix, iw] = pp[32:96, 32:96].astype(np.float32)
                 g_att[iy, ix, iw] = pa.astype(np.float16)
                 g_spot_f[iy, ix, iw] = sf
                 g_dm_f[iy, ix, iw] = df
@@ -2250,9 +2251,9 @@ def _export_demo_probe_bundle(
     f8_eff_nm = np.zeros(n_f8, dtype=np.float32)
     f8_px_mas = np.zeros(n_f8, dtype=np.float32)
 
-    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
-    psf_veran_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
-    psf_soft_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
+    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float32)
+    psf_veran_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float32)
+    psf_soft_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float32)
     rad_dex_veran8 = np.zeros((n_f8, n_rad8), dtype=np.float32)
     rad_dex_soft8 = np.zeros((n_f8, n_rad8), dtype=np.float32)
     mtf_true8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
@@ -2287,9 +2288,9 @@ def _export_demo_probe_bundle(
             p_soft_full = np.maximum(0.92 * p_soft_full + 0.08 * gaussian_filter(p_true_full, sigma=1.8), 0.0)
         p_soft_full = p_soft_full * (float(p_true_full.sum()) / max(float(p_soft_full.sum()), 1e-12))
 
-        psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
-        psf_veran_bb8[fi] = p_veran_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
-        psf_soft_bb8[fi] = p_soft_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+        psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
+        psf_veran_bb8[fi] = p_veran_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
+        psf_soft_bb8[fi] = p_soft_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
 
         ev_v = evaluate_psf_stamp_batch(p_veran_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
         ev_s = evaluate_psf_stamp_batch(p_soft_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
@@ -2307,10 +2308,10 @@ def _export_demo_probe_bundle(
 
     psf_true_mono_h8 = integrated_polychromatic_on_axis_psf(
         ph_true_sub, pupil_t_demo, mono_h_filter, cfg
-    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
     psf_veran_mono_h8 = integrated_polychromatic_on_axis_psf(
         ph_pred_sub, pupil_t_demo, mono_h_filter, cfg
-    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+    )[0].numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
 
     # Physical Veran OTF regime separation across On-Axis / Mid-Field / Corner at H-band lambda_eff.
     fov_xy8 = np.array([[0.0, 0.0], [5.25, 5.25], [10.5, 10.5]], dtype=np.float32)
@@ -2496,12 +2497,13 @@ def _load_run_waterfall_from_prefix(
 ) -> dict[str, Any] | None:
     """Load ``.history.jsonl`` + ``.probes/step_*.npz`` from a checkpoint path or prefix."""
     p = Path(run_path)
-    hist_path = p if p.name.endswith(".history.jsonl") else companion_history_path(p)
-    probes_dir = (
-        p.with_name(p.name[: -len(".history.jsonl")] + ".probes")
-        if p.name.endswith(".history.jsonl")
-        else companion_probes_dir(p)
-    )
+    if p.name.endswith(".history.jsonl"):
+        hist_path = p
+        probes_dir = p.with_name(p.name[: -len(".history.jsonl")] + ".probes")
+    else:
+        parent_hist, parent_probes = _resolve_parent_telemetry_paths(p)
+        hist_path = parent_hist if parent_hist is not None else companion_history_path(p)
+        probes_dir = parent_probes if parent_probes is not None else companion_probes_dir(p)
     snap_files = sorted(probes_dir.glob("step_*.npz")) if probes_dir.is_dir() else []
     hist_records = []
     if hist_path.is_file():
@@ -2963,7 +2965,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "walk_mtf_true": walk_ev["mtf_true_radial"].astype(np.float32),
         "grid_xy_arcsec": grid_xy_vals,
         "grid_wavelengths_nm": grid_wl_vals,
-        "grid_psf_crop64": g_psf_cat[:, c0 : c0 + crop_w, c0 : c0 + crop_w].reshape(5, 5, 3, crop_w, crop_w).astype(np.float16),
+        "grid_psf_crop64": g_psf_cat[:, c0 : c0 + crop_w, c0 : c0 + crop_w].reshape(5, 5, 3, crop_w, crop_w).astype(np.float32),
         "grid_pupil_attn": np.concatenate(g_atts, axis=0).reshape(5, 5, 3, cfg.patch_grid, cfg.patch_grid).astype(np.float16),
         "grid_spot_fraction": np.concatenate(g_sfrac, axis=0).reshape(5, 5, 3).astype(np.float32),
         "grid_dm_fraction": np.concatenate(g_dfrac, axis=0).reshape(5, 5, 3).astype(np.float32),
@@ -3021,8 +3023,8 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     k_lookup = {int(k): i for i, k in enumerate(k_milestones.tolist())}
     n_ms = len(k_milestones)
 
-    stack_psf_true_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float16)
-    stack_psf_pred_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float16)
+    stack_psf_true_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
+    stack_psf_pred_on = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
     stack_psf_on_f32 = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
     stack_psf_zdm_off = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
     stack_psf_tr_off = np.zeros((n_ms, cfg.stamp, cfg.stamp), dtype=np.float32)
@@ -3125,8 +3127,8 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 )
 
                 stack_int_s[ms_i] = float(cum_frames) * float(cadence_s)
-                stack_psf_true_on[ms_i] = ref_on.astype(np.float16)
-                stack_psf_pred_on[ms_i] = avg_pon.astype(np.float16)
+                stack_psf_true_on[ms_i] = ref_on.astype(np.float32)
+                stack_psf_pred_on[ms_i] = avg_pon.astype(np.float32)
                 stack_psf_on_f32[ms_i] = ref_on
                 stack_psf_zdm_off[ms_i] = avg_zdm
                 stack_psf_tr_off[ms_i] = avg_tr
@@ -3419,9 +3421,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     f8_eff_nm = np.zeros(n_f8, dtype=np.float32)
     f8_px_mas = np.zeros(n_f8, dtype=np.float32)
 
-    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float16)
-    psf_veran_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float16)
-    psf_soft_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float16)
+    psf_true_bb8 = np.zeros((n_f8, crop8, crop8), dtype=np.float32)
+    psf_veran_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float32)
+    psf_soft_bb8 = np.full((n_f8, crop8, crop8), np.nan, dtype=np.float32)
     rad_dex_veran8 = np.full((n_f8, n_rad8), np.nan, dtype=np.float32)
     rad_dex_soft8 = np.full((n_f8, n_rad8), np.nan, dtype=np.float32)
     mtf_true8 = np.zeros((n_f8, n_mtf8), dtype=np.float32)
@@ -3457,7 +3459,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 .cpu()
                 .numpy()
             )
-            psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+            psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
 
             ev_t_only = evaluate_psf_stamp_batch(
                 p_true_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
@@ -3471,7 +3473,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                     .cpu()
                     .numpy()
                 )
-                psf_veran_bb8[fi] = p_v_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+                psf_veran_bb8[fi] = p_v_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
                 ev_v = evaluate_psf_stamp_batch(
                     p_v_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
                 )
@@ -3488,7 +3490,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                     .cpu()
                     .numpy()
                 )
-                psf_soft_bb8[fi] = p_s_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float16)
+                psf_soft_bb8[fi] = p_s_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
                 ev_s = evaluate_psf_stamp_batch(
                     p_s_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
                 )
@@ -3503,7 +3505,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             .float()
             .cpu()
             .numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8]
-            .astype(np.float16)
+            .astype(np.float32)
         )
         if veran_model is not None and veran_memory is not None:
             psf_veran_mono_h8 = (
@@ -3511,10 +3513,10 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 .float()
                 .cpu()
                 .numpy()[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8]
-                .astype(np.float16)
+                .astype(np.float32)
             )
         else:
-            psf_veran_mono_h8 = np.full((crop8, crop8), np.nan, dtype=np.float16)
+            psf_veran_mono_h8 = np.full((crop8, crop8), np.nan, dtype=np.float32)
 
     fov_xy8 = np.array(
         [[0.0, 0.0], [0.5 * r_max_f, 0.5 * r_max_f], [r_max_f, r_max_f]],

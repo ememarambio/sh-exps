@@ -1474,3 +1474,370 @@ def test_extract_psf_query_sliced_attention_veran_otf_zero_redundant_forward(
     assert psf_probe.shape == psf_ref.shape
     assert torch.allclose(psf_probe, psf_ref, rtol=1e-5, atol=1e-6)
 
+
+def test_float32_psf_probes_step_avg_long_psf_fig04_continuity_and_companion_waterfall(
+    tmp_path: Path,
+) -> None:
+    """Verify float32 PSF probe promotion, step-avg 5000-frame long_psf parity, fig04 continuity, and .best/.stable waterfall."""
+    from dataclasses import asdict
+    import json
+    import shutil
+    import types
+    import numpy as np
+    import torch
+
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry
+    from ultimate_project.models.psfr import ExposureConfig, PSFReconstructionTransformer
+    from ultimate_project.optics.propagation import integrated_on_axis_psf
+    from ultimate_project.visualization.psfr_probes import (
+        MAX_PROBE_BUNDLE_BYTES,
+        _load_long_psf_reference,
+        _load_run_waterfall_from_prefix,
+    )
+
+    # 1. --demo mode: every linear PSF intensity array is np.float32 and bundle < 100 MB.
+    demo_dir = tmp_path / "demo_f32_bundle"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(demo_dir)]) == 0
+    demo_bytes = sum(p.stat().st_size for p in demo_dir.rglob("*") if p.is_file())
+    assert demo_bytes < MAX_PROBE_BUNDLE_BYTES
+
+    with np.load(demo_dir / "fig01_exposure.npz", allow_pickle=False) as f01:
+        assert f01["stack_psf_true_on_axis_j"].dtype == np.float32
+        assert f01["stack_psf_pred_on_axis_j"].dtype == np.float32
+    with np.load(demo_dir / "fig04_query_raycast.npz", allow_pickle=False) as f04:
+        assert f04["grid_psf_crop64"].dtype == np.float32
+        assert f04["walk_psf_pred"].dtype == np.float32
+        assert f04["walk_psf_true"].dtype == np.float32
+    with np.load(demo_dir / "fig08_polychromatic.npz", allow_pickle=False) as f08:
+        for k in ("psf_true_bb", "psf_veran_bb", "psf_softmax_bb", "psf_true_mono_h", "psf_veran_mono_h"):
+            assert f08[k].dtype == np.float32, f"Expected float32 for demo fig08[{k!r}]"
+
+    # 2. Checkpoint mode with step-averaged exposures (containing faint halo pixels 1e-12 < 2.98e-8),
+    #    exact Fraunhofer on-axis stamps (testing fig04 continuity across (0, 0, 1250 nm)),
+    #    step-averaged 5,000-frame long_psf reference, and .best.pt / .stable.pt companion waterfall loading.
+    rng = np.random.default_rng(707)
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[4:28, 4:28] = 1.0
+    field_ids = np.array([-1, 0, 1, 2, 3], dtype=np.int64)
+    field_xy = np.array(
+        [[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [10.5, 10.5]],
+        dtype=np.float32,
+    )
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=4,
+        stamp=16,
+        fft_size=64,
+        psf_head="pixel_softmax",
+    )
+    prop_ns = types.SimpleNamespace(stamp=16, fft_size=64, frame_chunk=4, ref_nm=1250.0)
+    pup_t = torch.from_numpy(pupil)
+
+    win_dirs: list[Path] = []
+    win_j_list: list[np.ndarray] = []
+    win_k_list: list[np.ndarray] = []
+    step_ns = 2_000_000
+    for wi in range(2):
+        wdir = tmp_path / f"win_{wi}"
+        wdir.mkdir()
+        t_len = 2
+        ticks = np.arange(t_len, dtype=np.int64) * step_ns + (10 + wi * t_len) * step_ns
+        phase = (rng.normal(0.0, 0.2, size=(t_len, 32, 32)) * (pupil > 0)).astype(np.float32)
+        on_j = integrated_on_axis_psf(torch.from_numpy(phase)[None], pup_t, torch.tensor([1250.0]), prop_ns)[0].numpy().astype(np.float32)
+        on_k = integrated_on_axis_psf(torch.from_numpy(phase)[None], pup_t, torch.tensor([2200.0]), prop_ns)[0].numpy().astype(np.float32)
+        # Preserve an ultra-faint halo pixel (1e-12 < float16 underflow 2.98e-8) in off-axis stamp while keeping on-axis exact.
+        psf_j = np.stack([on_j] + [on_j.copy() for _ in range(len(field_ids) - 1)], axis=0).astype(np.float32)
+        psf_k = np.stack([on_k] + [on_k.copy() for _ in range(len(field_ids) - 1)], axis=0).astype(np.float32)
+        psf_j[1:, 0, 0] = 1e-12
+        psf_k[1:, 0, 0] = 1e-12
+        # Normalize step-averaged off-axis stamps so 0 < sum <= 1.0 and pixel (0, 0) stays ~1e-12.
+        psf_j[0, 0, 0] = max(float(psf_j[0, 0, 0]), 1e-12)
+        win_j_list.append(psf_j)
+        win_k_list.append(psf_k)
+
+        np.save(wdir / "pupil.npy", pupil)
+        np.save(wdir / "shwfs_frames.npy", rng.uniform(2.0, 15.0, size=(t_len, 28, 28)).astype(np.float32))
+        np.save(wdir / "dm_commands.npy", rng.normal(0.0, 0.3, size=(t_len, 6)).astype(np.float32))
+        np.save(wdir / "time_ticks.npy", ticks)
+        np.save(wdir / "dm_command_time_ticks.npy", ticks - step_ns)
+        np.save(wdir / "residual_phase.npy", phase)
+        np.save(wdir / "field_ids.npy", field_ids)
+        np.save(wdir / "field_xy_arcsec.npy", field_xy)
+        np.save(wdir / "psf_j.npy", psf_j)  # Already 1x step-averaged!
+        np.save(wdir / "psf_k.npy", psf_k)
+        (wdir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run_stack_01",
+                    "sample_kind": "training",
+                    "window_index": wi,
+                    "n_frames": t_len,
+                    "applied_command_delay_steps": 1,
+                    "bands_nm": [1250.0, 2200.0],
+                    "phase_wavelength_nm": 1250.0,
+                    "phase_unit": "rad",
+                }
+            ),
+            encoding="utf-8",
+        )
+        win_dirs.append(wdir)
+
+    # Step-averaged long_psf dir matching the 2 stacked windows (and a 5,000-frame step-averaged long_psf check!).
+    mean_j = (0.5 * (win_j_list[0].astype(np.float64) + win_j_list[1].astype(np.float64))).astype(np.float32)
+    mean_k = (0.5 * (win_k_list[0].astype(np.float64) + win_k_list[1].astype(np.float64))).astype(np.float32)
+
+    long_4 = tmp_path / "long_psf_4"
+    long_4.mkdir()
+    np.save(long_4 / "pupil.npy", pupil)
+    np.save(long_4 / "field_ids.npy", field_ids)
+    np.save(long_4 / "field_xy_arcsec.npy", field_xy)
+    np.save(long_4 / "psf_j.npy", mean_j)  # Already 1x step-averaged!
+    np.save(long_4 / "psf_k.npy", mean_k)
+    (long_4 / "meta.json").write_text(
+        json.dumps({"run_id": "run_stack_01", "sample_kind": "long_psf", "n_frames": 4, "bands_nm": [1250.0, 2200.0]}),
+        encoding="utf-8",
+    )
+
+    long_5000 = tmp_path / "long_psf_5000"
+    long_5000.mkdir()
+    np.save(long_5000 / "pupil.npy", pupil)
+    np.save(long_5000 / "field_ids.npy", field_ids)
+    np.save(long_5000 / "field_xy_arcsec.npy", field_xy)
+    np.save(long_5000 / "psf_j.npy", mean_j)  # 1x step-averaged with n_frames=5000 (zero 1/5000 drop!)
+    np.save(long_5000 / "psf_k.npy", mean_k)
+    (long_5000 / "meta.json").write_text(
+        json.dumps({"run_id": "run_stack_01", "sample_kind": "long_psf", "n_frames": 5000, "bands_nm": [1250.0, 2200.0]}),
+        encoding="utf-8",
+    )
+    lj_5k, lk_5k, n_5k = _load_long_psf_reference(
+        long_5000,
+        primary_run_id="run_stack_01",
+        field_ids=field_ids,
+        field_xy=field_xy,
+    )
+    assert n_5k == 5000
+    assert float(np.sum(np.abs(lj_5k[0].astype(np.float64) - mean_j[0].astype(np.float64)))) <= 1e-5
+    assert float(np.sum(np.abs(lk_5k[0].astype(np.float64) - mean_k[0].astype(np.float64)))) <= 1e-5
+
+    manifest_csv = tmp_path / "val.csv"
+    manifest_csv.write_text("exposure_dir\n" + "\n".join(str(d) for d in win_dirs) + "\n", encoding="utf-8")
+
+    # Build <stem>.pt, <stem>.best.pt, <stem>.stable.pt sharing <stem>.history.jsonl & <stem>.probes/step_*.npz
+    mdl = PSFReconstructionTransformer(pupil, cfg).eval()
+    ckpt_base = tmp_path / "run_model.pt"
+    ckpt_best = tmp_path / "run_model.best.pt"
+    ckpt_stable = tmp_path / "run_model.stable.pt"
+    ckpt_payload = {
+        "epoch": 3,
+        "global_step": 3,
+        "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.2, "cooldown_fraction": 0.2, "total_updates": 3},
+        "settings": {
+            "config": asdict(cfg),
+            "cadence_s": 0.002,
+            "command_delay_steps": 1,
+            "command_mode": "real",
+            "telemetry_features": {},
+        },
+        "model": mdl.state_dict(),
+    }
+    torch.save(ckpt_payload, ckpt_base)
+    shutil.copy2(ckpt_base, ckpt_best)
+    shutil.copy2(ckpt_base, ckpt_stable)
+
+    geom = build_stamp_grid_geometry(cfg.stamp, pupil_diameter_px=32, fft_size=64, patch_grid=4)
+    n_rad = len(geom.radial_centers_lam_d)
+    n_mtf = len(geom.mtf_centers_u_norm)
+    hist_path = tmp_path / "run_model.history.jsonl"
+    probes_dir = tmp_path / "run_model.probes"
+    probes_dir.mkdir()
+    hist_lines = []
+    for st in (1, 2, 3):
+        hist_lines.append(
+            json.dumps(
+                {
+                    "global_step": st,
+                    "epoch": st,
+                    "lr": 2e-4 / st,
+                    "muon_grad_norm": 0.5 / st,
+                    "adamw_grad_norm": 0.3 / st,
+                    "layerscale_rms": {"all": 1e-4 * st},
+                }
+            )
+        )
+        np.savez_compressed(
+            probes_dir / f"step_{st:06d}.npz",
+            probe_kind=np.asarray("supervised"),
+            global_step=np.int64(st),
+            lr=np.float32(2e-4 / st),
+            radial_dex_j=np.full(n_rad, 0.3 / st, dtype=np.float32),
+            mtf_rel_error_j=np.full(n_mtf, 0.2 / st, dtype=np.float32),
+        )
+    hist_path.write_text("\n".join(hist_lines) + "\n", encoding="utf-8")
+
+    # Direct companion waterfall resolution check across .pt, .best.pt, .stable.pt
+    wf_base = _load_run_waterfall_from_prefix(ckpt_base, geom)
+    wf_best = _load_run_waterfall_from_prefix(ckpt_best, geom)
+    wf_stable = _load_run_waterfall_from_prefix(ckpt_stable, geom)
+    assert wf_base is not None and wf_best is not None and wf_stable is not None
+    assert len(wf_base["steps"]) == 3
+    np.testing.assert_array_equal(wf_best["steps"], wf_base["steps"])
+    np.testing.assert_array_equal(wf_stable["steps"], wf_base["steps"])
+
+    # Full psfr probes run passing --checkpoint <stem>.best.pt and --long-psf-dir
+    ckpt_bundle = tmp_path / "ckpt_best_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_best),
+                "--manifest",
+                str(manifest_csv),
+                "--long-psf-dir",
+                str(long_4),
+                "--output-dir",
+                str(ckpt_bundle),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    ckpt_bytes = sum(p.stat().st_size for p in ckpt_bundle.rglob("*") if p.is_file())
+    assert ckpt_bytes < MAX_PROBE_BUNDLE_BYTES
+    man_ckpt = json.loads((ckpt_bundle / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert man_ckpt["stacking_summary"]["long_psf_stack_l1"] <= 1e-5
+
+    with np.load(ckpt_bundle / "fig01_exposure.npz", allow_pickle=False) as f01_c:
+        assert f01_c["stack_psf_true_on_axis_j"].dtype == np.float32
+        assert f01_c["stack_psf_pred_on_axis_j"].dtype == np.float32
+        # Faint halo pixel >= 1e-12 survives float32 without underflowing to 0.0!
+        assert float(f01_c["stack_psf_true_on_axis_j"][0, 0, 0]) >= 1e-12
+
+    with np.load(ckpt_bundle / "fig04_query_raycast.npz", allow_pickle=False) as f04_c:
+        assert f04_c["grid_psf_crop64"].dtype == np.float32
+        assert f04_c["walk_psf_pred"].dtype == np.float32
+        assert f04_c["walk_psf_true"].dtype == np.float32
+        # Continuity across (0, 0, 1250 nm) between catalog FoV query (index 0) and Fraunhofer chromatic query!
+        walk_q = f04_c["walk_queries"]
+        n_fov = int(f04_c["walk_fov_count"])
+        rad_true = f04_c["walk_radial_true"]
+        chroma_j_idx = next(
+            i
+            for i in range(n_fov, len(walk_q))
+            if abs(float(walk_q[i, 0])) <= 1e-5
+            and abs(float(walk_q[i, 1])) <= 1e-5
+            and abs(float(walk_q[i, 2]) - 1250.0) <= 5.0
+        )
+        np.testing.assert_allclose(rad_true[0], rad_true[chroma_j_idx], rtol=1e-4, atol=1e-5)
+
+    with np.load(ckpt_bundle / "fig07_waterfall.npz", allow_pickle=False) as f07_c:
+        assert len(f07_c["steps"]) == 3
+
+    with np.load(ckpt_bundle / "fig08_polychromatic.npz", allow_pickle=False) as f08_c:
+        for k in ("psf_true_bb", "psf_veran_bb", "psf_softmax_bb", "psf_true_mono_h", "psf_veran_mono_h"):
+            assert f08_c[k].dtype == np.float32, f"Expected float32 for ckpt fig08[{k!r}]"
+
+
+def test_fig04_stationary_ylims_and_fig07_passband_mtf_bounding(tmp_path: Path) -> None:
+    """Verify Fig 4 stationary walk-wide y-limits, Fig 7 passband MTF bounding, and psfr render-paper exit 0."""
+    import json
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.visualization import digital_paper as dp_mod
+
+    bundle_dir = tmp_path / "demo_bundle"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+    manifest = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+
+    # 1. Figure 4: ax_rad and ax_mtf y-axis limits are strictly identical (rtol=0, atol=0) across all walk steps.
+    with np.load(bundle_dir / "fig04_query_raycast.npz", allow_pickle=False) as f04:
+        d4 = {k: f04[k] for k in f04.files}
+    n_walk = len(d4["walk_queries"])
+    sample_steps = sorted({0, n_walk // 3, n_walk // 2, n_walk - 1})
+    rad_ylims: list[tuple[float, float]] = []
+    mtf_ylims: list[tuple[float, float]] = []
+    for st in sample_steps:
+        fig = dp_mod._render_fig04_frame(d4, manifest, st, dpi=100)
+        try:
+            ax_rad = next(ax for ax in fig.axes if ax.get_title() == "Radial Profile (λ/D)")
+            ax_mtf = next(ax for ax in fig.axes if ax.get_title() == "Optical MTF & Cutoff")
+            rad_ylims.append(tuple(float(v) for v in ax_rad.get_ylim()))
+            mtf_ylims.append(tuple(float(v) for v in ax_mtf.get_ylim()))
+        finally:
+            plt.close(fig)
+    for yl in rad_ylims[1:]:
+        np.testing.assert_allclose(yl, rad_ylims[0], rtol=0.0, atol=0.0)
+    for yl in mtf_ylims[1:]:
+        np.testing.assert_allclose(yl, mtf_ylims[0], rtol=0.0, atol=0.0)
+
+    # 2. Figure 7: out-of-band (u_n > 1.0 + 1e-6) ~2000.0 spikes are masked and never blow up ax_s2 y-axis.
+    with np.load(bundle_dir / "fig07_waterfall.npz", allow_pickle=False) as f07:
+        d7 = {k: np.array(f07[k], copy=True) for k in f07.files}
+    u_n = np.asarray(d7["mtf_centers_u_norm"], dtype=np.float64)
+    oob_mask = u_n > 1.0 + 1e-6
+    assert bool(oob_mask.any()), "Expected out-of-band bins u_n > 1.0 in fig07_waterfall.npz"
+    for key in ("mtf_waterfall_hellinger", "mtf_waterfall_mse", "mtf_waterfall_consistency"):
+        arr = np.asarray(d7[key], dtype=np.float32)
+        arr[:, ~oob_mask] = np.minimum(arr[:, ~oob_mask], 0.25)
+        arr[:, oob_mask] = 2000.0
+        d7[key] = arr
+
+    n_wf = len(d7["steps"])
+    wf_steps = sorted({0, n_wf // 2, n_wf - 1})
+    s2_ylims: list[tuple[float, float]] = []
+    for ci in wf_steps:
+        fig = dp_mod._render_fig07_frame(d7, manifest, ci, dpi=100)
+        try:
+            ax_s2 = next(ax for ax in fig.axes if ax.get_title() == "MTF Error vs u / (D/λ)")
+            s2_ylims.append(tuple(float(v) for v in ax_s2.get_ylim()))
+            # Verify plotted data lines (excluding vertical axvline at u=1.0) mask out-of-band points to NaN.
+            curve_lines = [ln for ln in ax_s2.get_lines() if len(ln.get_xdata()) == len(u_n)]
+            assert len(curve_lines) >= 1
+            for ln in curve_lines:
+                ydata = np.asarray(ln.get_ydata(), dtype=np.float64)
+                assert bool(np.isnan(ydata[oob_mask]).all())
+                assert bool(np.isfinite(ydata[~oob_mask]).any())
+        finally:
+            plt.close(fig)
+    for yl in s2_ylims[1:]:
+        np.testing.assert_allclose(yl, s2_ylims[0], rtol=0.0, atol=0.0)
+    assert s2_ylims[0][0] == pytest.approx(0.0, abs=0.0)
+    assert s2_ylims[0][1] < 1.0
+
+    # 3. psfr render-paper exits 0 on the demo bundle (static + videos with fast max-video-frames=2).
+    out_figs = tmp_path / "rendered_paper"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "render-paper",
+                str(bundle_dir),
+                "--output-dir",
+                str(out_figs),
+                "--dpi",
+                "100",
+                "--video-dpi",
+                "72",
+                "--max-video-frames",
+                "2",
+            ]
+        )
+        == 0
+    )
+    assert (out_figs / "fig04_query_raycast_chromatic.png").is_file()
+    assert (out_figs / "fig07_wsd_frequency_waterfall.png").is_file()
+
+
