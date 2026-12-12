@@ -61,6 +61,9 @@ from ultimate_project.training import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+from conftest import require_loopback_tcp_port as _require_loopback_tcp_port  # noqa: E402
+from conftest import write_mini_specula_exposure as _write_mini_specula_exposure  # noqa: E402
+
 
 def _extract_return_names(func) -> tuple[str, ...]:
     source = inspect.getsource(func)
@@ -1848,43 +1851,6 @@ def test_cli_psfr_pretrain_and_profile_cpu_smoke(
     )
 
 
-def _write_mini_specula_exposure(
-    exp_dir: Path,
-    pupil: "torch.Tensor",
-    *,
-    seed: int,
-    run_id: str | None = None,
-    with_probe: bool = False,
-    t_steps: int = 4,
-    modes: int = 702,
-) -> None:
-    import json
-    import numpy as np
-
-    exp_dir.mkdir(parents=True, exist_ok=True)
-    step_ns = 2_000_000
-    rng = np.random.default_rng(seed)
-    frames = rng.uniform(0.5, 12.0, size=(t_steps, 224, 224)).astype(np.float32)
-    commands = rng.normal(0.0, 0.4, size=(t_steps, modes)).astype(np.float32)
-    ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
-
-    np.save(exp_dir / "pupil.npy", pupil.numpy().astype(np.float32))
-    np.save(exp_dir / "shwfs_frames.npy", frames)
-    np.save(exp_dir / "dm_commands.npy", commands)
-    np.save(exp_dir / "time_ticks.npy", ticks)
-    np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
-    meta: dict[str, object] = {"applied_command_delay_steps": 1}
-    if run_id is not None:
-        meta["run_id"] = run_id
-    (exp_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    if with_probe:
-        np.savez(
-            exp_dir / "probe.npz",
-            values=rng.normal(0.0, 1.2, size=(2, 3)).astype(np.float32),
-            frame_positions=np.array([0.5, 2.5], dtype=np.float32),
-        )
-
-
 def _ddp_pretrain_worker(rank: int, world_size: int, port: int, args_dict: dict[str, object]) -> None:
     import os
     from types import SimpleNamespace
@@ -2150,6 +2116,7 @@ def test_pretrain_tail_window_scaling_wsd_stable_best_and_mps_bf16(
             torch.testing.assert_close(tensor, uninterrupted_state["pretrainer"][key], rtol=0.0, atol=0.0)
 
 
+@pytest.mark.ddp
 def test_pretrain_two_rank_gloo_ddp_with_sparse_optional_telemetry(tmp_path: Path) -> None:
     import socket
     import torch.multiprocessing as mp
@@ -2185,9 +2152,7 @@ def test_pretrain_two_rank_gloo_ddp_with_sparse_optional_telemetry(tmp_path: Pat
     val_csv.write_text("exposure_dir,max_wind_mps\nddp_val_0,9.0\n", encoding="utf-8")
     ckpt = tmp_path / "ddp_pretrain.pt"
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = _require_loopback_tcp_port()
 
     args_dict: dict[str, object] = dict(
         manifest=train_csv,
@@ -3514,6 +3479,7 @@ def test_psfr_train_transfer_freeze_branching_and_command_modes(
             torch.testing.assert_close(tensor, uninterrupted_zero["model"][key], rtol=0.0, atol=0.0)
 
 
+@pytest.mark.ddp
 def test_psfr_train_two_rank_gloo_ddp_with_frozen_to_unfrozen_transition(tmp_path: Path) -> None:
     import socket
     import torch.multiprocessing as mp
@@ -3548,9 +3514,7 @@ def test_psfr_train_two_rank_gloo_ddp_with_frozen_to_unfrozen_transition(tmp_pat
     val_csv.write_text("exposure_dir\nddp_sup_val_0\n", encoding="utf-8")
     ckpt = tmp_path / "ddp_sup_train.pt"
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    port = _require_loopback_tcp_port()
 
     args_dict: dict[str, object] = dict(
         manifest=train_csv,
@@ -4012,6 +3976,7 @@ def _ddp_psfr_eval_worker(
             os.environ.pop(key, None)
 
 
+@pytest.mark.ddp
 @pytest.mark.parametrize("device", _available_devices())
 def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
     tmp_path: Path, device: str
@@ -4477,9 +4442,7 @@ def test_psfr_eval_end_to_end_pipeline_gt_propagation_baseline_and_ddp(
     # 3. Verify 2-rank Gloo DDP sharding + --save-predictions matches single-process evaluation on CPU!
     if device == "cpu":
         ddp_eval_dir = tmp_path / "pipe_eval_ddp"
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        port = _require_loopback_tcp_port()
 
         ddp_args: dict[str, object] = dict(
             manifest=eval_csv,
@@ -5945,6 +5908,7 @@ def _assert_optimizer_state_close(
                 assert val_a == val_b
 
 
+@pytest.mark.ddp
 @pytest.mark.parametrize("device", _available_devices())
 def test_mid_epoch_checkpoint_sigusr1_resume_and_max_steps_wsd_parity(
     tmp_path: Path, device: str, monkeypatch: pytest.MonkeyPatch
@@ -6235,23 +6199,7 @@ def test_mid_epoch_checkpoint_sigusr1_resume_and_max_steps_wsd_parity(
     assert [r["global_step"] for r in hist_pre_b] == [0, 1, 2, 3, 4, 5]
 
 
-def _require_loopback_tcp_port() -> int:
-    import socket
-
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-            srv.bind(("127.0.0.1", 0))
-            srv.listen(1)
-            probe_port = int(srv.getsockname()[1])
-            with socket.create_connection(("127.0.0.1", probe_port), timeout=0.5):
-                pass
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-    except OSError:
-        pytest.skip("Sandbox restricts loopback TCP connect for 2-rank gloo DDP; runs in unsandboxed pytest")
-
-
+@pytest.mark.ddp
 def test_ddp_sigusr1_mid_epoch_preemption_sync(tmp_path: Path) -> None:
     import socket
     import torch.multiprocessing as mp
@@ -7092,6 +7040,7 @@ def _ddp_reduce_scalar_worker(rank: int, world_size: int, port: int, out_file: P
             os.environ.pop(key, None)
 
 
+@pytest.mark.ddp
 def test_ddp_sweep_reduce_scalar_mean_nonfinite_asymmetric_ranks(tmp_path: Path) -> None:
     import json
     import torch.multiprocessing as mp
@@ -7700,8 +7649,16 @@ def test_psfr_summary_writer_and_probe_figures_unit_and_leak_safety(
         assert list(plt.get_fignums()) == fignums_before
 
     # Subprocess check: pre-imported matplotlib.pyplot + unset MPLCONFIGDIR still yields FigureCanvasAgg & per-UID MPLCONFIGDIR!
+    # Isolate HOME / XDG_* into writable tmp dirs so matplotlib never falls back to its own mkdtemp MPLCONFIGDIR
+    # (which it exports into os.environ when ~/.matplotlib is read-only, e.g. in sandboxes).
     sub_env = os.environ.copy()
     sub_env.pop("MPLCONFIGDIR", None)
+    sub_home = tmp_path / "sub_home"
+    for sub_dir in (sub_home, sub_home / ".config", sub_home / ".cache"):
+        sub_dir.mkdir(parents=True, exist_ok=True)
+    sub_env["HOME"] = str(sub_home)
+    sub_env["XDG_CONFIG_HOME"] = str(sub_home / ".config")
+    sub_env["XDG_CACHE_HOME"] = str(sub_home / ".cache")
     src_str = str(REPO_ROOT / "src")
     sub_env["PYTHONPATH"] = (
         f"{src_str}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_str
@@ -7720,6 +7677,9 @@ from ultimate_project.training.psfr_telemetry import (
 uid_str = str(getattr(os, "getuid", os.getpid)())
 expected_mpl = _default_mplconfigdir()
 assert expected_mpl.endswith(f"mpl_psfr_tb_{uid_str}")
+# If matplotlib itself already exported a fallback MPLCONFIGDIR at import time, setdefault must preserve it.
+ambient_mpl = os.environ.get("MPLCONFIGDIR")
+expected_after = ambient_mpl if ambient_mpl is not None else expected_mpl
 
 pre_fig = render_pretrain_probe_figure({
     "visible_spot_mask_mid": np.ones((4, 4), dtype=np.uint8),
@@ -7728,7 +7688,7 @@ pre_fig = render_pretrain_probe_figure({
     "dm_true_opd_nm": np.zeros((4, 8), dtype=np.float16),
     "dm_recon_dropout_opd_nm": np.zeros((4, 8), dtype=np.float16),
 })
-assert os.environ.get("MPLCONFIGDIR") == expected_mpl
+assert os.environ.get("MPLCONFIGDIR") == expected_after
 assert isinstance(pre_fig.canvas, FigureCanvasAgg)
 plt.close(pre_fig)
 
@@ -8203,6 +8163,7 @@ def test_psfr_pretrain_and_train_tensorboard_streaming_resume_branch_and_zero_ex
         assert lifecycle_events[-1] == "close"
 
 
+@pytest.mark.ddp
 def test_ddp_psfr_pretrain_and_train_rank0_only_tensorboard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -9628,6 +9589,7 @@ def test_psfr_pretrain_eval_only_analytical_perturbation_campaigns_and_tensorboa
     assert not rank1_tb.exists()
 
 
+@pytest.mark.ddp
 def test_ddp_psfr_pretrain_eval_only_two_rank_gloo_parity(tmp_path: Path) -> None:
     import json
     import numpy as np
@@ -10713,6 +10675,7 @@ def test_psfr_train_val_every_steps_and_idempotent_completed_resume(
     assert (ep_ckpt.stat().st_mtime_ns, ep_ckpt.read_bytes(), ep_hist.stat().st_mtime_ns, ep_hist.read_bytes()) == ep_before
 
 
+@pytest.mark.ddp
 def test_psfr_cross_gpu_effective_batch_invariant_mid_epoch_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -10744,10 +10707,10 @@ def test_psfr_cross_gpu_effective_batch_invariant_mid_epoch_resume(
         encoding="utf-8",
     )
 
+    _require_loopback_tcp_port()  # skip in < 0.1 s when loopback TCP connect is blocked
+
     def _free_port() -> int:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
+        return _require_loopback_tcp_port()
 
     # 1. Supervised psfr train: uninterrupted 1-rank (GA=4, 2 steps) vs 1-rank (GA=4, step 1) -> 2-rank DDP (GA=2, step 2).
     sup_ref_ckpt = tmp_path / "sup_ref.pt"
@@ -11357,6 +11320,7 @@ def _ddp_psfr_eval_tb_worker(
             os.environ.pop(key, None)
 
 
+@pytest.mark.ddp
 def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -11465,15 +11429,9 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
         "eval/gt_propagation/overall/hellinger",
         "eval/gt_propagation/j/mtf_rel_error",
         "eval/gt_propagation/k/flux_abs_error",
-        "eval/polychromatic/overall/hellinger",
-        "eval/polychromatic/overall/radial_dex_super_nyquist_wings",
-        "eval/polychromatic/j/hellinger",
-        "eval/polychromatic/h/hellinger",
-        "eval/polychromatic/h/mtf_rel_error",
-        "eval/polychromatic/ks/flux_abs_error",
-        "eval/polychromatic/ks/centroid_error_mas",
     }
     assert required_scalars <= scalar_tags_1r
+    assert not any(tag.startswith("eval/polychromatic/") for tag in scalar_tags_1r)
     for tag in required_scalars:
         evs = ea_1r.Scalars(tag)
         assert len(evs) == 1
@@ -11484,9 +11442,7 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
     out_2r = tmp_path / "eval_2r"
     cache_2r = tmp_path / "baseline_2r.npz"
     tb_2r_root = tmp_path / "tb_2r"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
+    port = _require_loopback_tcp_port()
     ddp_args: dict[str, object] = dict(
         manifest=val_csv,
         checkpoint=ckpt,
@@ -12104,6 +12060,7 @@ def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_
         load_filter_curve(bad_ext)
 
 
+@pytest.mark.ddp
 def test_psfr_eval_polychromatic_veran_otf_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
     """1-rank vs 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for veran_otf polychromatic J/H/Ks + custom filter eval."""
     import json
@@ -12176,9 +12133,7 @@ def test_psfr_eval_polychromatic_veran_otf_two_rank_gloo_ddp_parity(tmp_path: Pa
 
     out_2r = tmp_path / "eval_veran_2r"
     tb_2r_root = tmp_path / "tb_veran_2r"
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
+    port = _require_loopback_tcp_port()
     ddp_args: dict[str, object] = dict(
         manifest=val_csv,
         checkpoint=ckpt,
@@ -13699,6 +13654,7 @@ def _ddp_eval_corrupt_rank1_worker(
         Path(err_out_str).write_text(f"ValueError: {exc}", encoding="utf-8")
 
 
+@pytest.mark.ddp
 def test_psfr_eval_two_rank_gloo_ddp_corrupt_shard_error_propagation(tmp_path: Path) -> None:
     """Verify 2-rank gloo DDP propagates a rank-1 shard ValueError cleanly across all ranks without hanging."""
     import json
@@ -14568,6 +14524,7 @@ def _ddp_eval_stale_cache_heal_worker(
     )
 
 
+@pytest.mark.ddp
 def test_psfr_eval_two_rank_gloo_ddp_stale_baseline_cache_healing(tmp_path: Path) -> None:
     import json
     from dataclasses import asdict

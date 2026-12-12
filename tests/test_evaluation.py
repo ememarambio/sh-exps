@@ -363,7 +363,11 @@ def test_run_evaluation_unet_checkpoint_rmse_klvariance_and_rejections(tmp_path:
     assert rmse_res["num_samples"] == n_samples
     assert np.load(rmse_dir / "mse.npy").shape == (n_samples,)
 
+    from ultimate_project.optics.kl_modes import R0_REFERENCE_WAVELENGTH_UM, _pupil_sha256
+    from ultimate_project.optics.pupil import _validate_pupil_tensor
+
     kl_modes, kl_vars = _make_orthonormal_kl_modes(pupil, num_modes)
+    pupil_sha = _pupil_sha256(_validate_pupil_tensor(pupil.detach().to(device="cpu", dtype=torch.float32)))
     kl_cache_path = tmp_path / "kl_cache.pt"
     torch.save(
         {
@@ -372,11 +376,13 @@ def test_run_evaluation_unet_checkpoint_rmse_klvariance_and_rejections(tmp_path:
             "metadata": {
                 "r0": 0.118,
                 "L0": 20.0,
+                "r0_wavelength_um": R0_REFERENCE_WAVELENGTH_UM,
                 "wavelength_um": WAVELENGTH_UM,
                 "grid_size": 320,
                 "low_res_n": 64,
                 "diameter_m": 7.92223,
                 "num_modes": num_modes,
+                "pupil_sha256": pupil_sha,
             },
         },
         kl_cache_path,

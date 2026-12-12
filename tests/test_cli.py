@@ -20,6 +20,8 @@ from ultimate_project.cli import build_parser, main, parse_args
 from ultimate_project.data.stats import WAVELENGTH_UM
 from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
 
+from conftest import subprocess_env_with_src
+
 
 def _npy_bytes(arr: np.ndarray) -> bytes:
     buf = io.BytesIO()
@@ -52,7 +54,11 @@ def _make_orthonormal_kl_modes(pupil: torch.Tensor, num_modes: int) -> tuple[tor
 
 
 def _save_kl_cache(cache_path: Path, pupil: torch.Tensor, num_modes: int = 4) -> None:
+    from ultimate_project.optics.kl_modes import R0_REFERENCE_WAVELENGTH_UM, _pupil_sha256
+    from ultimate_project.optics.pupil import _validate_pupil_tensor
+
     kl_modes, kl_vars = _make_orthonormal_kl_modes(pupil, num_modes)
+    pupil_sha = _pupil_sha256(_validate_pupil_tensor(pupil.detach().to(device="cpu", dtype=torch.float32)))
     torch.save(
         {
             "kl_modes": kl_modes,
@@ -60,11 +66,13 @@ def _save_kl_cache(cache_path: Path, pupil: torch.Tensor, num_modes: int = 4) ->
             "metadata": {
                 "r0": 0.118,
                 "L0": 20.0,
+                "r0_wavelength_um": R0_REFERENCE_WAVELENGTH_UM,
                 "wavelength_um": WAVELENGTH_UM,
                 "grid_size": int(pupil.shape[0]),
                 "low_res_n": 64,
                 "diameter_m": SUBARU_DIAMETER_M,
                 "num_modes": num_modes,
+                "pupil_sha256": pupil_sha,
             },
         },
         cache_path,
@@ -1115,6 +1123,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
     # Legacy directories and deleted modules must not exist.
     assert not (repo_root / "ultimate_project").exists()
     assert not (repo_root / "scripts").exists()
+    assert not (repo_root / "tests" / "test_scaffold.py").exists()
     src_pkg = repo_root / "src" / "ultimate_project"
     assert src_pkg.is_dir()
     for deleted_file in ("shvit.py", "linear.py", "decoding.py", "flops.py", "constants.py"):
@@ -1122,9 +1131,13 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
 
     pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
     opt_deps = pyproject["project"]["optional-dependencies"]
-    assert opt_deps["dev"] == ["pytest"]
+    assert opt_deps["dev"] == ["pytest", "pytest-timeout"]
     assert opt_deps["notebook"] == ["marimo"]
     assert opt_deps["paper"] == ["pillow", "imageio-ffmpeg"]
+    pytest_ini = pyproject["tool"]["pytest"]["ini_options"]
+    assert "--strict-markers" in pytest_ini["addopts"]
+    assert any(m.startswith("ddp:") for m in pytest_ini["markers"])
+    assert "error::UserWarning:ultimate_project.*" in pytest_ini["filterwarnings"]
 
     expected_exports = {
         "optics",
@@ -2274,6 +2287,7 @@ def test_psfr_eval_num_workers_cli_and_dependency_isolation(tmp_path: Path) -> N
         capture_output=True,
         text=True,
         check=True,
+        env=subprocess_env_with_src(),
     )
     assert "--num-workers" in proc_help.stdout
 
@@ -2324,7 +2338,9 @@ def test_psfr_eval_num_workers_cli_and_dependency_isolation(tmp_path: Path) -> N
         f"'--patch-grid', '4', '--output-dir', {str(out_dir)!r}, '--device', 'cpu'])\n"
         "assert rc == 0\n"
     )
-    proc_iso = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    proc_iso = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True, env=subprocess_env_with_src()
+    )
     assert "[psfr eval] window 1/1 (100.0%)" in proc_iso.stdout
     assert (out_dir / "summary.json").is_file()
     assert (out_dir / "metrics.npz").is_file()
@@ -2434,6 +2450,7 @@ def test_psfr_calibrate_flux_cli_parsing_and_dependency_isolation(tmp_path: Path
         capture_output=True,
         text=True,
         check=True,
+        env=subprocess_env_with_src(),
     )
     for flag in ("--checkpoint", "--output", "--include-companions", "--chromatic-anchors", "--ridge"):
         assert flag in proc_help.stdout
@@ -2517,15 +2534,13 @@ def test_psfr_calibrate_flux_cli_parsing_and_dependency_isolation(tmp_path: Path
         f"'--output', {str(out_ckpt)!r}, '--num-fields', '2', '--chromatic-anchors', '4', '--device', 'cpu'])\n"
         "assert rc == 0\n"
     )
-    proc_iso = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    proc_iso = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True, env=subprocess_env_with_src()
+    )
     assert "[psfr calibrate-flux]" in proc_iso.stdout
     assert out_ckpt.is_file()
 
     # 5. Untracked/gitignored repo-root paths remain unmodified
     for p, prev_mtime in mtimes_before.items():
         assert p.stat().st_mtime_ns == prev_mtime
-
-
-
-
 

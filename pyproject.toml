@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "pytest-timeout"]
 notebook = ["marimo"]
 paper = ["pillow", "imageio-ffmpeg"]
 
@@ -39,5 +39,11 @@ pythonpath = ["src"]
 testpaths = ["tests"]
 markers = [
     "slow: marks full-resolution CPU KL synthesis tests (run all tests with pytest -m '')",
+    "ddp: multi-process gloo DDP tests requiring loopback TCP (skipped cleanly when loopback is blocked)",
 ]
-addopts = "-m 'not slow'"
+# Per-test 600 s timeout: enforced by pytest-timeout (`--timeout=600`) when installed via the `dev` extra,
+# otherwise by the plugin-tolerant SIGALRM hook in tests/conftest.py so bare `pytest` works offline.
+addopts = "-m 'not slow' --strict-markers"
+filterwarnings = [
+    "error::UserWarning:ultimate_project.*",
+]
