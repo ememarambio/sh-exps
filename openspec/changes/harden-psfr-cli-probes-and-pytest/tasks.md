@@ -17,4 +17,4 @@
 
 ## 4. Suite-Wide Local Verification
 
-- [ ] 4.1 Run full local `pytest` (`-m "not slow"`) and `openspec validate harden-psfr-cli-probes-and-pytest --strict`, confirming zero failures, zero hangs, and zero unasserted `ultimate_project` warnings
+- [x] 4.1 Run full local `pytest` (`-m "not slow"`) and `openspec validate harden-psfr-cli-probes-and-pytest --strict`, confirming zero failures, zero hangs, and zero unasserted `ultimate_project` warnings
