@@ -16,6 +16,7 @@ from ultimate_project.models.densevit import (
     MLP,
     RotaryEmbedding,
     ViT5encoder,
+    _apply_rms_norm,
     rotate_half,
 )
 from ultimate_project.models.psfr import (
@@ -61,11 +62,49 @@ def sample_wind_tubes(
     visible, target_frames, target_patches = [], [], []
     device = active.device
     for length in lengths.tolist():
-        segments = (time + length - 1) // length
+        if 1 < length < time:
+            t_offset = int(torch.randint(0, length, (1,), device=device, generator=generator).item())
+        else:
+            t_offset = 0
+        segments = (time + t_offset + length - 1) // length
         order = torch.rand(segments, active.numel(), device=device, generator=generator).argsort(-1)
-        ids = active[order].repeat_interleave(length, dim=0)[:time]
-        visible.append(ids[:, hidden_count:].sort(dim=-1).values)
-        choices = torch.randperm(time * hidden_count, device=device, generator=generator)[:max_targets]
+        ids = active[order].repeat_interleave(length, dim=0)[t_offset : t_offset + time]
+        visible_ids = ids[:, hidden_count:]
+        visible.append(visible_ids.sort(dim=-1).values)
+
+        if length > 4 and time > 1:
+            n_grid_slots = int(active.max().item()) + 1
+            vis_lookup = torch.zeros((time, n_grid_slots), dtype=torch.bool, device=device)
+            vis_lookup.scatter_(1, visible_ids, True)
+            near_vis = vis_lookup.clone()
+            for shift in (1, 2):
+                if shift < time:
+                    near_vis[shift:] |= vis_lookup[:-shift]
+                    near_vis[:-shift] |= vis_lookup[shift:]
+            hidden_ids = ids[:, :hidden_count]
+            t_rows = torch.arange(time, device=device)[:, None].expand(time, hidden_count)
+            is_boundary_leak = near_vis[t_rows, hidden_ids]
+            safe_flat = (~is_boundary_leak).reshape(-1).nonzero(as_tuple=False).flatten()
+            if safe_flat.numel() >= max_targets:
+                perm_safe = torch.randperm(safe_flat.numel(), device=device, generator=generator)[:max_targets]
+                choices = safe_flat[perm_safe]
+            else:
+                unsafe_flat = is_boundary_leak.reshape(-1).nonzero(as_tuple=False).flatten()
+                need = min(max_targets, time * hidden_count) - safe_flat.numel()
+                safe_perm = (
+                    safe_flat[torch.randperm(safe_flat.numel(), device=device, generator=generator)]
+                    if safe_flat.numel() > 0
+                    else safe_flat
+                )
+                if need > 0 and unsafe_flat.numel() > 0:
+                    unsafe_perm = unsafe_flat[
+                        torch.randperm(unsafe_flat.numel(), device=device, generator=generator)[:need]
+                    ]
+                    choices = torch.cat((safe_perm, unsafe_perm), dim=0)
+                else:
+                    choices = safe_perm[:max_targets]
+        else:
+            choices = torch.randperm(time * hidden_count, device=device, generator=generator)[:max_targets]
         target_frames.append(choices // hidden_count)
         target_patches.append(ids[choices // hidden_count, choices % hidden_count])
     return WindTubeMask(torch.stack(visible), torch.stack(target_frames), torch.stack(target_patches), lengths)
@@ -177,8 +216,8 @@ class KeyPosRotaryCrossAttention(nn.Module):
         key_times: torch.Tensor,
     ) -> torch.Tensor:
         b, nq, c = query.shape
-        q = self.q_norm(self._reshape_heads(self.q_proj(query)))
-        k = self.k_norm(self._reshape_heads(self.k_proj(key_input)))
+        q = _apply_rms_norm(self.q_norm, self._reshape_heads(self.q_proj(query)))
+        k = _apply_rms_norm(self.k_norm, self._reshape_heads(self.k_proj(key_input)))
         v = self._reshape_heads(self.v_proj(value_input))
         q = self._apply_time_rope(q, query_times)
         k = self._apply_time_rope(k, key_times)
@@ -214,12 +253,12 @@ class KeyPosRotaryCrossBlock(nn.Module):
         query_times: torch.Tensor,
         key_times: torch.Tensor,
     ) -> torch.Tensor:
-        v_in = self.norm_kv(memory_tokens)
+        v_in = _apply_rms_norm(self.norm_kv, memory_tokens)
         k_in = v_in + key_pos.to(v_in.dtype)
         q = q + self.ls1(
-            self.cross(self.norm_q(q), k_in, v_in, query_times=query_times, key_times=key_times)
+            self.cross(_apply_rms_norm(self.norm_q, q), k_in, v_in, query_times=query_times, key_times=key_times)
         )
-        return q + self.ls2(self.mlp(self.norm2(q)))
+        return q + self.ls2(self.mlp(_apply_rms_norm(self.norm2, q)))
 
 
 class TelemetryReadout(nn.Module):

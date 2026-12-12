@@ -3021,7 +3021,10 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                                         window_counts["veran_fov_smooth"] += 1
                                 if consistency_weight > 0.0:
                                     loss_cons = base_model.on_axis_consistency(
-                                        outputs, queries, detach_propagated=True
+                                        outputs,
+                                        queries,
+                                        detach_propagated=True,
+                                        shape_loss=psf_shape_loss,  # type: ignore[arg-type]
                                     )
                                     micro_loss = micro_loss + consistency_weight * loss_cons
                                     cons_f = float(loss_cons.item())
@@ -3445,7 +3448,11 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
             )
         )
         if args.consistency:
-            loss = loss + 0.1 * model.on_axis_consistency(output, queries)
+            loss = loss + 0.1 * model.on_axis_consistency(
+                output,
+                queries,
+                shape_loss=psf_shape_loss,  # type: ignore[arg-type]
+            )
         loss.backward()
         last_muon_norm, last_adamw_norm = clip_psfr_grad_norms(muon, adamw, max_norm=1.0)
         for optimizer in optimizers:

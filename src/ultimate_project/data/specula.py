@@ -1058,16 +1058,19 @@ def validate_command_timestamps(
     step_ns = cadence_s * 1e9
     if frames > 1 and not np.allclose(np.diff(cmd_ticks), step_ns, rtol=0, atol=0.5):
         raise ValueError(f"DM command times disagree with the configured cadence in {ref}")
-    if _has_member(ref, "time_ticks.npy"):
-        ticks = _read_member_npy(ref, "time_ticks.npy").reshape(-1)
-        if len(ticks) != frames or not np.isfinite(ticks).all():
-            raise ValueError(f"Expected {frames} finite time_ticks in {ref}")
-        expected_lag = delay_steps * step_ns
-        if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
-            raise ValueError(
-                f"dm_command_time_ticks disagrees with expected {delay_steps}-step ({expected_lag:.0f} ns) "
-                f"delay relative to time_ticks in {ref}"
-            )
+    if not _has_member(ref, "time_ticks.npy"):
+        raise ValueError(
+            f"dm_command_time_ticks.npy requires time_ticks.npy to verify command delay in {ref}"
+        )
+    ticks = _read_member_npy(ref, "time_ticks.npy").reshape(-1)
+    if len(ticks) != frames or not np.isfinite(ticks).all():
+        raise ValueError(f"Expected {frames} finite time_ticks in {ref}")
+    expected_lag = delay_steps * step_ns
+    if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
+        raise ValueError(
+            f"dm_command_time_ticks disagrees with expected {delay_steps}-step ({expected_lag:.0f} ns) "
+            f"delay relative to time_ticks in {ref}"
+        )
 
 
 def _load_auxiliary_npz(
@@ -2453,15 +2456,18 @@ def _index_single_observation(
                         raise ValueError(f"Expected {n_frames} finite dm_command_time_ticks in {where_sample}")
                     if n_frames > 1 and not np.allclose(np.diff(cmd_ticks), step_ns, rtol=0, atol=0.5):
                         raise ValueError(f"DM command times disagree with the configured cadence in {where_sample}")
-                    if ticks is not None:
-                        if not np.isfinite(ticks).all():
-                            raise ValueError(f"Expected {n_frames} finite time_ticks in {where_sample}")
-                        expected_lag = delay_steps * step_ns
-                        if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
-                            raise ValueError(
-                                f"dm_command_time_ticks disagrees with expected {delay_steps}-step ({expected_lag:.0f} ns) "
-                                f"delay relative to time_ticks in {where_sample}"
-                            )
+                    if ticks is None:
+                        raise ValueError(
+                            f"dm_command_time_ticks.npy requires time_ticks.npy to verify command delay in {where_sample}"
+                        )
+                    if not np.isfinite(ticks).all():
+                        raise ValueError(f"Expected {n_frames} finite time_ticks in {where_sample}")
+                    expected_lag = delay_steps * step_ns
+                    if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
+                        raise ValueError(
+                            f"dm_command_time_ticks disagrees with expected {delay_steps}-step ({expected_lag:.0f} ns) "
+                            f"delay relative to time_ticks in {where_sample}"
+                        )
 
                 dm_arr = _read_fh_npy(fh, s_arrs["dm_commands.npy"], where_sample, out_dtype=np.float64)
                 if dm_arr.ndim != 2 or dm_arr.shape[0] != n_frames or dm_arr.shape[1] < 1:
@@ -3520,15 +3526,18 @@ class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
                         raise ValueError(f"Expected {t_len} finite dm_command_time_ticks in {ref}")
                     if t_len > 1 and not np.allclose(np.diff(cmd_ticks), step_ns, rtol=0, atol=0.5):
                         raise ValueError(f"DM command times disagree with the configured cadence in {ref}")
-                    if ticks is not None:
-                        if len(ticks) != t_len or not np.isfinite(ticks).all():
-                            raise ValueError(f"Expected {t_len} finite time_ticks in {ref}")
-                        expected_lag = self.command_delay_steps * step_ns
-                        if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
-                            raise ValueError(
-                                f"dm_command_time_ticks disagrees with expected {self.command_delay_steps}-step "
-                                f"({expected_lag:.0f} ns) delay relative to time_ticks in {ref}"
-                            )
+                    if ticks is None:
+                        raise ValueError(
+                            f"dm_command_time_ticks.npy requires time_ticks.npy to verify command delay in {ref}"
+                        )
+                    if len(ticks) != t_len or not np.isfinite(ticks).all():
+                        raise ValueError(f"Expected {t_len} finite time_ticks in {ref}")
+                    expected_lag = self.command_delay_steps * step_ns
+                    if not np.allclose(ticks - cmd_ticks, expected_lag, rtol=0, atol=0.5):
+                        raise ValueError(
+                            f"dm_command_time_ticks disagrees with expected {self.command_delay_steps}-step "
+                            f"({expected_lag:.0f} ns) delay relative to time_ticks in {ref}"
+                        )
 
                 commands_raw = _read_member_npy(ref, "dm_commands.npy", fh=fh)
                 if commands_raw.shape != (t_len, self.modes):

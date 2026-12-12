@@ -8,6 +8,8 @@ from typing import Literal, Mapping
 
 import torch
 
+from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
+
 PSF_SHAPE_LOSS_CHOICES: tuple[str, str, str, str] = ("hellinger", "mse", "sg_chi2", "poisson_kl")
 
 
@@ -78,6 +80,23 @@ def normalize_psf_stamps(
 
     max_flux = 1.0 + flux_atol_f
     raw_flux = raw.sum(dim=(-1, -2))
+    if raw.ndim >= 4:
+        # Decide 1x vs 1 / n_frames independently per leading exposure cube (dim -3 is queries Q).
+        cube_exceeds = (raw_flux > max_flux).any(dim=-1)
+        if not bool(cube_exceeds.any()):
+            return raw
+        scale = torch.where(
+            cube_exceeds,
+            torch.full_like(cube_exceeds, 1.0 / n_frames_f, dtype=dtype),
+            torch.ones_like(cube_exceeds, dtype=dtype),
+        )
+        stamps = raw * scale[..., None, None, None]
+        if not bool((stamps.sum(dim=(-1, -2)) <= max_flux).all()):
+            raise ValueError(
+                "Normalized PSF stamp flux exceeds 1.0 + flux_atol; verify n_frames and unit-flux scaling"
+            )
+        return stamps
+
     if bool((raw_flux <= max_flux).all()):
         return raw
 
@@ -110,37 +129,37 @@ def psf_hellinger_flux_losses(
         raise ValueError("Expected matching square predicted and target PSF stamps [..., S, S]")
     predicted = predicted_psf.float()
     target = target_psf.float()
+    if not predicted.isfinite().all() or (predicted < -float(flux_atol)).any():
+        raise ValueError("Predicted PSF stamps must be finite and nonnegative")
     if not target.isfinite().all() or (target < 0).any():
         raise ValueError("Target PSF stamps must be finite and nonnegative")
+    pred_nonneg = predicted.clamp_min(0.0)
     true_flux = target.sum((-1, -2), keepdim=True)
     if (true_flux > 1.0 + flux_atol).any():
         raise ValueError(
             "Target PSF stamp flux exceeds 1.0 + flux_atol; divide summed SPECULA cubes by n_frames"
         )
-    pred_flux = predicted.sum((-1, -2), keepdim=True)
+    pred_flux = pred_nonneg.sum((-1, -2), keepdim=True)
     valid = true_flux > eps
+    pred_shape = _UnitSumNormalize.apply(pred_nonneg, eps)
+    safe_true_flux = torch.where(valid, true_flux, torch.ones_like(true_flux))
+    true_shape = torch.where(valid, target / safe_true_flux, torch.zeros_like(target))
     if shape_loss == "hellinger":
-        pred_shape = predicted / pred_flux.clamp_min(eps)
-        true_shape = target / true_flux.clamp_min(eps)
         root_error = (pred_shape + eps).sqrt() - (true_shape + eps).sqrt()
         distance = 0.5 * root_error.square().sum((-1, -2), keepdim=True)
+    elif shape_loss == "mse":
+        distance = (pred_shape - true_shape).square().sum((-1, -2), keepdim=True)
+    elif shape_loss == "sg_chi2":
+        bregman_eps = max(float(eps), 1e-9)
+        denom = pred_shape.detach().clamp_min(0.0) + bregman_eps
+        distance = 0.25 * ((pred_shape - true_shape).square() / denom).sum((-1, -2), keepdim=True)
     else:
-        pred_shape = _UnitSumNormalize.apply(predicted, eps)
-        safe_true_flux = torch.where(valid, true_flux, torch.ones_like(true_flux))
-        true_shape = torch.where(valid, target / safe_true_flux, torch.zeros_like(target))
-        if shape_loss == "mse":
-            distance = (pred_shape - true_shape).square().sum((-1, -2), keepdim=True)
-        elif shape_loss == "sg_chi2":
-            bregman_eps = max(float(eps), 1e-9)
-            denom = pred_shape.detach().clamp_min(0.0) + bregman_eps
-            distance = 0.25 * ((pred_shape - true_shape).square() / denom).sum((-1, -2), keepdim=True)
-        else:
-            bregman_eps = max(float(eps), 1e-9)
-            p_eps = pred_shape.clamp_min(0.0) + bregman_eps
-            q_eps = true_shape.clamp_min(0.0) + bregman_eps
-            distance = (
-                q_eps * (torch.log(q_eps) - torch.log(p_eps)) - (q_eps - p_eps)
-            ).sum((-1, -2), keepdim=True).clamp_min(0.0)
+        bregman_eps = max(float(eps), 1e-9)
+        p_eps = pred_shape.clamp_min(0.0) + bregman_eps
+        q_eps = true_shape.clamp_min(0.0) + bregman_eps
+        distance = (
+            q_eps * (torch.log(q_eps) - torch.log(p_eps)) - (q_eps - p_eps)
+        ).sum((-1, -2), keepdim=True).clamp_min(0.0)
     shape = (distance * valid).sum() / valid.sum().clamp_min(1)
     flux = (pred_flux - true_flux).square().mean()
     return shape, flux
@@ -171,7 +190,7 @@ def veran_parity_regularizers(
     oa_phase = parity_aux.get("on_axis_phase")
     oa_batch = parity_aux.get("on_axis_batch_idx")
     if oa_phase is not None and oa_batch is not None and oa_phase.numel() > 0:
-        illuminated = (pupil > 0).to(device=target_phase.device)
+        illuminated = (pupil > PUPIL_SUPPORT_EPS).to(device=target_phase.device)
         if not illuminated.any():
             raise ValueError("Pupil mask must contain at least one illuminated pixel")
         targ_sel = target_phase[oa_batch][..., illuminated].float()
@@ -190,19 +209,26 @@ def veran_parity_regularizers(
         and fourier_modes is not None
         and unique_xy.shape[1] >= 2
     ):
-        modes = torch.cat((z_coeffs.float(), fourier_modes.float()), dim=-1)  # [B, Q_f, T, K]
-        t_frames = float(modes.shape[2])
-        m_flat = modes.flatten(2)  # [B, Q_f, T*K]
-        norm_sq = m_flat.square().sum(dim=-1)  # [B, Q_f]
-        diff_sq = (
-            norm_sq.unsqueeze(2) + norm_sq.unsqueeze(1) - 2.0 * torch.bmm(m_flat, m_flat.transpose(1, 2))
-        ).clamp_min(0.0) / (t_frames * (float(phase_rms) ** 2))
-        xy_f = unique_xy.float()
-        dist_sq = (xy_f.unsqueeze(2) - xy_f.unsqueeze(1)).square().sum(dim=-1)
-        q_f = int(unique_xy.shape[1])
-        off_diag = (~torch.eye(q_f, device=unique_xy.device, dtype=torch.bool)).unsqueeze(0).to(dtype=torch.float32)
-        w = torch.exp(-0.5 * dist_sq / (float(fov_scale_arcsec) ** 2)) * off_diag
-        fov_smooth_loss = (w * diff_sq).sum() / w.sum().clamp_min(1e-12)
+        dev_type = z_coeffs.device.type if z_coeffs.device.type in ("cpu", "cuda", "mps") else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            modes = torch.cat((z_coeffs.float(), fourier_modes.float()), dim=-1)  # [B, Q_f, T, K]
+            t_frames = float(modes.shape[2])
+            m_flat = modes.flatten(2)  # [B, Q_f, T*K]
+            xy_f = unique_xy.float()
+            dist_sq = (xy_f.unsqueeze(2) - xy_f.unsqueeze(1)).square().sum(dim=-1)
+            q_f = int(unique_xy.shape[1])
+            off_diag = (~torch.eye(q_f, device=unique_xy.device, dtype=torch.bool)).unsqueeze(0).to(dtype=torch.float32)
+            w = torch.exp(-0.5 * dist_sq / (float(fov_scale_arcsec) ** 2)) * off_diag
+            inv_norm = 1.0 / (t_frames * (float(phase_rms) ** 2))
+            if q_f <= 16:
+                diff_sq = (m_flat.unsqueeze(2) - m_flat.unsqueeze(1)).square().sum(dim=-1) * inv_norm
+                fov_smooth_loss = (w * diff_sq).sum() / w.sum().clamp_min(1e-12)
+            else:
+                weighted_sum = m_flat.new_zeros(())
+                for i in range(q_f):
+                    diff_i = (m_flat[:, i : i + 1, :] - m_flat).square().sum(dim=-1) * inv_norm
+                    weighted_sum = weighted_sum + (w[:, i, :] * diff_i).sum()
+                fov_smooth_loss = weighted_sum / w.sum().clamp_min(1e-12)
     else:
         fov_smooth_loss = zero
 
@@ -222,7 +248,7 @@ def supervised_losses(
     """FP32 supervised phase MSE (auto-demeaning target piston) plus unit-flux shape and crop-flux MSE."""
     if isinstance(phase_rms, bool) or not math.isfinite(float(phase_rms)) or float(phase_rms) <= 0:
         raise ValueError("phase_rms must be finite and positive")
-    illuminated = pupil > 0
+    illuminated = pupil > PUPIL_SUPPORT_EPS
     if not illuminated.any():
         raise ValueError("Pupil mask must contain at least one illuminated pixel")
     pred_phase = output["phase_j_rad"]

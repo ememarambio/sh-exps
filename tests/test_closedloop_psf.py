@@ -15318,6 +15318,206 @@ def test_dual_pupil_phase_amplitude_and_sub_1e6_dust_support() -> None:
         assert psf_out.shape == (1, 1, 64, 64) and torch.isfinite(psf_out).all()
 
 
+def test_group3_1_hellinger_conditioning_mixed_normalize_and_tf32_free_parity() -> None:
+    """Analytical Hellinger value, all-4-loss zero-flux grad==0 & flux_logit isolation, mixed normalize_psf_stamps, and TF32-free parity."""
+    import math
+    from ultimate_project.training.psfr_losses import (
+        PSF_SHAPE_LOSS_CHOICES,
+        normalize_psf_stamps,
+        psf_hellinger_flux_losses,
+        veran_parity_regularizers,
+    )
+
+    # 1. Exact closed-form 2-pixel Hellinger value (embedded in 2x2 stamp with 2 zero pixels)
+    p = torch.tensor([[[0.81, 0.19], [0.0, 0.0]]], dtype=torch.float32)
+    q = torch.tensor([[[0.25, 0.75], [0.0, 0.0]]], dtype=torch.float32)
+    expected_h2 = 0.5 * ((math.sqrt(0.81) - math.sqrt(0.25)) ** 2 + (math.sqrt(0.19) - math.sqrt(0.75)) ** 2)
+    h2_val, flux_val = psf_hellinger_flux_losses(p, q, shape_loss="hellinger")
+    assert float(h2_val.item()) == pytest.approx(expected_h2, abs=1e-6)
+    assert float(flux_val.item()) == pytest.approx(0.0, abs=1e-12)
+
+    # Negative predictions < -flux_atol raise ValueError; tiny float roundoff [-flux_atol, 0) clamps cleanly
+    p_neg = p.clone()
+    p_neg[0, 1, 1] = -0.01
+    with pytest.raises(ValueError, match="Predicted PSF stamps"):
+        psf_hellinger_flux_losses(p_neg, q, shape_loss="hellinger")
+    p_tiny_neg = p.clone()
+    p_tiny_neg[0, 1, 1] = -1e-7
+    h2_tiny, _ = psf_hellinger_flux_losses(p_tiny_neg, q, shape_loss="hellinger")
+    assert float(h2_tiny.item()) == pytest.approx(expected_h2, abs=1e-5)
+
+    # 2. All 4 shape losses: zero-flux prediction -> exact 0.0 gradient, and high-contrast flux_logit isolation <= 1e-6 * max|g_img|
+    target_2x2 = torch.tensor([[[0.70, 0.15], [0.10, 0.05]]], dtype=torch.float32)
+    for loss_name in PSF_SHAPE_LOSS_CHOICES:
+        # Zero-flux gradient == 0.0 exactly
+        pred_zero = torch.zeros_like(target_2x2, requires_grad=True)
+        shape_z, _ = psf_hellinger_flux_losses(pred_zero, target_2x2, shape_loss=loss_name)
+        shape_z.backward()
+        assert pred_zero.grad is not None
+        assert torch.equal(pred_zero.grad, torch.zeros_like(pred_zero))
+
+        # High-contrast [0.0, -40.0, -2.0, -5.0] spatial softmax * sigmoid(flux_logit)
+        img_logits = torch.tensor([[0.0, -40.0, -2.0, -5.0]], dtype=torch.float32, requires_grad=True)
+        flux_logit = torch.tensor([[0.3]], dtype=torch.float32, requires_grad=True)
+        pred_stamp = (psf_spatial_softmax(img_logits) * flux_logit.sigmoid()).reshape(1, 2, 2)
+        shape_hc, _ = psf_hellinger_flux_losses(pred_stamp, target_2x2, shape_loss=loss_name)
+        shape_hc.backward()
+        assert img_logits.grad is not None and flux_logit.grad is not None
+        g_img_max = float(img_logits.grad.abs().max().item())
+        g_flux_abs = float(flux_logit.grad.abs().max().item())
+        assert g_img_max > 0.0
+        assert g_flux_abs <= 1e-6 * g_img_max, f"{loss_name}: g_flux={g_flux_abs} vs g_img_max={g_img_max}"
+
+    # 3. Mixed 4D [B=2, Q=2, S=4, S=4] batch in normalize_psf_stamps normalizes each cube independently
+    n_frames = 100
+    cube_1x = torch.full((2, 4, 4), 0.90 / 16.0, dtype=torch.float32)  # sum == 0.90 (already step-averaged)
+    cube_summed = torch.full((2, 4, 4), (0.85 * n_frames) / 16.0, dtype=torch.float32)  # sum == 85.0
+    mixed = torch.stack([cube_1x, cube_summed], dim=0)
+    normed = normalize_psf_stamps(mixed, n_frames)
+    torch.testing.assert_close(normed[0], cube_1x, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(normed[1], cube_summed / float(n_frames), atol=1e-6, rtol=1e-6)
+
+    # 4. TF32-free veran_parity_regularizers: identical modes across 2 field stars -> exact 0.0 loss & 0.0 grad
+    orig_prec = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        base_z = torch.randn((1, 1, 4, 27), dtype=torch.float32)
+        base_f = torch.randn((1, 1, 4, 64), dtype=torch.float32)
+        z_dup = base_z.expand(1, 2, 4, 27).clone().detach().requires_grad_(True)
+        f_dup = base_f.expand(1, 2, 4, 64).clone().detach().requires_grad_(True)
+        parity_aux = {
+            "on_axis_phase": None,
+            "on_axis_batch_idx": None,
+            "unique_xy": torch.tensor([[[0.0, 0.0], [5.0, -3.0]]], dtype=torch.float32),
+            "z_coeffs": z_dup,
+            "fourier_modes": f_dup,
+        }
+        _, fov_loss = veran_parity_regularizers(
+            parity_aux, torch.zeros((1, 4, 8, 8)), torch.ones((8, 8))
+        )
+        assert float(fov_loss.item()) == 0.0
+        fov_loss.backward()
+        assert z_dup.grad is not None and f_dup.grad is not None
+        assert torch.equal(z_dup.grad, torch.zeros_like(z_dup))
+        assert torch.equal(f_dup.grad, torch.zeros_like(f_dup))
+    finally:
+        torch.set_float32_matmul_precision(orig_prec)
+
+
+def test_group3_2_on_axis_consistency_query_shape_guard_and_shape_loss_forwarding() -> None:
+    """on_axis_consistency rejects mismatched outputs['psf'].shape[:2] != queries.shape[:2] and forwards shape_loss."""
+    from ultimate_project.training.psfr_losses import PSF_SHAPE_LOSS_CHOICES, psf_hellinger_flux_losses
+
+    torch.manual_seed(32)
+    cfg = _mini_config(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=2, dim=16, heads=2,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=32,
+    )
+    pupil = torch.ones((16, 16))
+    model = PSFReconstructionTransformer(pupil, cfg)
+    frames = torch.rand((1, 2, 28, 28))
+    cmds = torch.randn((1, 2, 6))
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [4.0, -2.0, 2200.0]]])  # [1, 2, 3]
+    outputs = model(frames, cmds, queries)
+
+    # Mismatched query count [1, 4, 3] vs outputs["psf"] [1, 2, 8, 8] raises ValueError
+    mismatched_q = queries.repeat(1, 2, 1)
+    with pytest.raises(ValueError, match="leading shape"):
+        model.on_axis_consistency(outputs, mismatched_q)
+
+    # Each shape_loss choice propagates cleanly under detach_propagated=True and False
+    with torch.no_grad():
+        prop_ref = integrated_on_axis_psf(
+            outputs["phase_j_rad"][:1], model.pupil, queries[0, :1, 2], model.cfg
+        )
+    seen_losses: dict[str, float] = {}
+    for loss_name in PSF_SHAPE_LOSS_CHOICES:
+        model.zero_grad(set_to_none=True)
+        out_det = model(frames, cmds, queries)
+        lc_det = model.on_axis_consistency(out_det, queries, detach_propagated=True, shape_loss=loss_name)
+        s_ref, f_ref = psf_hellinger_flux_losses(out_det["psf"][0:1, 0:1], prop_ref[:, None], shape_loss=loss_name)
+        torch.testing.assert_close(lc_det, s_ref + f_ref, atol=1e-6, rtol=1e-6)
+        seen_losses[loss_name] = float(lc_det.item())
+        lc_det.backward()
+        assert model.phase_decoder.phase_head.weight.grad is None
+
+        model.zero_grad(set_to_none=True)
+        out_att = model(frames, cmds, queries)
+        lc_att = model.on_axis_consistency(out_att, queries, detach_propagated=False, shape_loss=loss_name)
+        lc_att.backward()
+        assert model.phase_decoder.phase_head.weight.grad is not None
+        assert float(model.phase_decoder.phase_head.weight.grad.abs().max().item()) > 0.0
+
+    # Non-Hellinger losses produce distinct values from Hellinger
+    assert not math.isclose(seen_losses["mse"], seen_losses["hellinger"], rel_tol=1e-3)
+
+
+def test_group3_3_wind_tube_offset_boundary_isolation_telemetry_bounds_and_time_ticks(
+    tmp_path: Path,
+) -> None:
+    """Randomized wind-tube phase offsets, +-2 frame boundary target exclusion, validate_readings [0, T-1], and required time_ticks."""
+    import numpy as np
+    from ultimate_project.data.specula import validate_command_timestamps
+    from ultimate_project.models.psfr import validate_readings
+    from ultimate_project.models.psfr_pretrain import sample_wind_tubes
+
+    # 1. Wind tubes: L=17 > 4 at v_max=15 m/s, pitch=0.24757 m, cadence=0.002 s, T=100
+    active = torch.arange(100, dtype=torch.long)
+    pitch_m = 7.92223 / 32.0
+    cadence_s = 0.002
+    wind = torch.tensor([15.0], dtype=torch.float32)  # L = floor(2*0.24757/(0.002*15) + 0.5) = 17
+    first_flips: set[int] = set()
+    for seed in range(25):
+        gen = torch.Generator(device="cpu").manual_seed(1000 + seed)
+        mask = sample_wind_tubes(
+            active, time=100, wind_mps=wind, pitch_m=pitch_m, cadence_s=cadence_s,
+            mask_fraction=0.75, max_targets=64, generator=gen,
+        )
+        assert int(mask.tube_frames.item()) == 17
+        vis = mask.visible[0]  # [100, 25]
+        # Locate first frame t >= 1 where visible set changes
+        diffs = (vis[1:] != vis[:-1]).any(dim=-1).nonzero(as_tuple=False).flatten()
+        assert diffs.numel() > 0
+        first_flips.add(int(diffs[0].item()) + 1)
+
+        # Zero sampled spot targets have the same subaperture visible within +-2 frames
+        vis_lookup = torch.zeros((100, 100), dtype=torch.bool)
+        vis_lookup.scatter_(1, vis, True)
+        for tf, tp in zip(mask.target_frames[0].tolist(), mask.target_patches[0].tolist()):
+            lo, hi = max(0, tf - 2), min(99, tf + 2)
+            assert not bool(vis_lookup[lo : hi + 1, tp].any().item()), (
+                f"Target (t={tf}, patch={tp}) leaked into visible window [{lo}, {hi}]"
+            )
+    # Segment flip frames vary across multiple offsets rather than locking to 17
+    assert len(first_flips) >= 5 and any(f != 17 for f in first_flips)
+
+    # Zero wind -> single constant tube spanning full exposure T with zero internal flips
+    mask_zero = sample_wind_tubes(
+        active, time=20, wind_mps=torch.tensor([0.0]), pitch_m=pitch_m, cadence_s=cadence_s,
+        mask_fraction=0.75, max_targets=16, generator=torch.Generator(device="cpu").manual_seed(7),
+    )
+    assert int(mask_zero.tube_frames.item()) == 20
+    assert torch.equal(mask_zero.visible[0, 1:], mask_zero.visible[0, :-1])
+
+    # 2. validate_readings enforces 0 <= frame_positions <= T - 1
+    frames_t5 = torch.zeros((2, 5, 28, 28))
+    vals_ok = torch.zeros((2, 2, 3))
+    validate_readings(vals_ok, torch.tensor([[0.0, 4.0], [1.25, 3.75]]), frames_t5, 3)
+    with pytest.raises(ValueError, match=r"\[0, 4\]"):
+        validate_readings(vals_ok, torch.tensor([[-0.01, 2.0], [0.5, 1.5]]), frames_t5, 3)
+    with pytest.raises(ValueError, match=r"\[0, 4\]"):
+        validate_readings(vals_ok, torch.tensor([[0.0, 4.01], [0.5, 1.5]]), frames_t5, 3)
+
+    # 3. Missing time_ticks.npy when dm_command_time_ticks.npy exists raises ValueError
+    exp_no_ticks = tmp_path / "exp_missing_ticks"
+    exp_no_ticks.mkdir()
+    step_ns = int(round(cadence_s * 1e9))
+    np.save(exp_no_ticks / "dm_command_time_ticks.npy", np.arange(4, dtype=np.int64) * step_ns)
+    with pytest.raises(ValueError, match="time_ticks.npy"):
+        validate_command_timestamps(exp_no_ticks, frames=4, cadence_s=cadence_s, delay_steps=1)
+
+
+
 
 
 

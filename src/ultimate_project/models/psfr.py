@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any, Iterable, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Literal, Mapping
 import warnings
 
 import torch
@@ -225,6 +225,11 @@ def validate_readings(
         raise ValueError("Expected measurements [B,N,features] and frame coordinates [B,N] on the frame device")
     if not times.isfinite().all() or not values.isfinite().all():
         raise ValueError("Telemetry readings and frame coordinates must be finite")
+    max_frame = float(frames.shape[1] - 1)
+    if (times < 0.0).any() or (times > max_frame).any():
+        raise ValueError(
+            f"Telemetry frame coordinates must lie within [0, {frames.shape[1] - 1}]"
+        )
 
 
 @dataclass
@@ -1917,8 +1922,9 @@ class PSFReconstructionTransformer(nn.Module):
         detach_propagated: bool = True,
         atol: float = 1e-6,
         spectral_filter: SpectralFilter | None = None,
+        shape_loss: Literal["hellinger", "mse", "sg_chi2", "poisson_kl"] = "hellinger",
     ) -> torch.Tensor:
-        """Hellinger shape + crop-flux MSE over on-axis queries (within atol arcsec)."""
+        """Unit-flux PSF shape + crop-flux MSE over on-axis queries (within atol arcsec)."""
         from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
 
         if atol < 0 or not queries.isfinite().all():
@@ -1931,6 +1937,12 @@ class PSFReconstructionTransformer(nn.Module):
                 raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
             if queries.ndim != 3 or queries.shape[-1] not in (2, 3):
                 raise ValueError("Expected queries shaped [B, Q, 2] or [B, Q, 3] when spectral_filter is provided")
+        psf_out = outputs["psf"]
+        if psf_out.ndim != 4 or psf_out.shape[:2] != queries.shape[:2]:
+            raise ValueError(
+                f"Expected outputs['psf'] leading shape [B, Q] to match queries.shape[:2]={tuple(queries.shape[:2])}, "
+                f"got {tuple(psf_out.shape)}"
+            )
         batch, field = (queries[..., :2].abs() <= atol).all(dim=-1).nonzero(as_tuple=True)
         if batch.numel() == 0:
             raise ValueError("Include an on-axis query when requesting consistency loss")
@@ -1949,7 +1961,9 @@ class PSFReconstructionTransformer(nn.Module):
                 propagated = _propagate_on_axis()
         else:
             propagated = _propagate_on_axis()
-        shape, flux = psf_hellinger_flux_losses(outputs["psf"][batch, field], propagated)
+        shape, flux = psf_hellinger_flux_losses(
+            psf_out[batch, field], propagated, shape_loss=shape_loss
+        )
         return shape + flux
 
 
