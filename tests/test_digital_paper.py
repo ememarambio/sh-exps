@@ -1546,21 +1546,40 @@ def test_float32_psf_probes_step_avg_long_psf_fig04_continuity_and_companion_wat
     win_j_list: list[np.ndarray] = []
     win_k_list: list[np.ndarray] = []
     step_ns = 2_000_000
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, 32, dtype=np.float32),
+        np.linspace(-1.0, 1.0, 32, dtype=np.float32),
+        indexing="ij",
+    )
     for wi in range(2):
         wdir = tmp_path / f"win_{wi}"
         wdir.mkdir()
         t_len = 2
         ticks = np.arange(t_len, dtype=np.int64) * step_ns + (10 + wi * t_len) * step_ns
-        phase = (rng.normal(0.0, 0.2, size=(t_len, 32, 32)) * (pupil > 0)).astype(np.float32)
+        # Smooth low-order Zernike-like residual phase over the centered 24x24 pupil so pure unmodified Fraunhofer
+        # on_j genuinely produces positive dark-fringe / outer-halo pixels in [1e-13, 2e-8) (below float16 underflow).
+        z_coeff = rng.normal(0.0, 0.015, size=(t_len, 4)).astype(np.float32)
+        phase = np.stack(
+            [
+                (
+                    z_coeff[t, 0] * xx
+                    + z_coeff[t, 1] * yy
+                    + z_coeff[t, 2] * (xx * xx - yy * yy)
+                    + z_coeff[t, 3] * (xx * xx + yy * yy)
+                )
+                * pupil
+                for t in range(t_len)
+            ],
+            axis=0,
+        ).astype(np.float32)
         on_j = integrated_on_axis_psf(torch.from_numpy(phase)[None], pup_t, torch.tensor([1250.0]), prop_ns)[0].numpy().astype(np.float32)
         on_k = integrated_on_axis_psf(torch.from_numpy(phase)[None], pup_t, torch.tensor([2200.0]), prop_ns)[0].numpy().astype(np.float32)
-        # Preserve an ultra-faint halo pixel (1e-12 < float16 underflow 2.98e-8) in off-axis stamp while keeping on-axis exact.
+        # Keep on-axis stamp 100% pure unmodified Fraunhofer (exact fig04 (0, 0, 1250 nm) continuity) while injecting
+        # an explicit 1e-12 outer-halo pixel (float16(1e-12) == 0.0) on off-axis stamps.
         psf_j = np.stack([on_j] + [on_j.copy() for _ in range(len(field_ids) - 1)], axis=0).astype(np.float32)
         psf_k = np.stack([on_k] + [on_k.copy() for _ in range(len(field_ids) - 1)], axis=0).astype(np.float32)
         psf_j[1:, 0, 0] = 1e-12
         psf_k[1:, 0, 0] = 1e-12
-        # Normalize step-averaged off-axis stamps so 0 < sum <= 1.0 and pixel (0, 0) stays ~1e-12.
-        psf_j[0, 0, 0] = max(float(psf_j[0, 0, 0]), 1e-12)
         win_j_list.append(psf_j)
         win_k_list.append(psf_k)
 
@@ -1721,13 +1740,26 @@ def test_float32_psf_probes_step_avg_long_psf_fig04_continuity_and_companion_wat
     with np.load(ckpt_bundle / "fig01_exposure.npz", allow_pickle=False) as f01_c:
         assert f01_c["stack_psf_true_on_axis_j"].dtype == np.float32
         assert f01_c["stack_psf_pred_on_axis_j"].dtype == np.float32
-        # Faint halo pixel >= 1e-12 survives float32 without underflowing to 0.0!
-        assert float(f01_c["stack_psf_true_on_axis_j"][0, 0, 0]) >= 1e-12
+        # Pure Fraunhofer on_j genuinely contains dark-fringe / outer-halo pixels in [1e-13, 2e-8) that would
+        # underflow to 0.0 in float16, and stack_psf_true_on_axis_j preserves them accurately in float32.
+        for slot_idx, ref_on_j in ((0, win_j_list[0][0]), (-1, mean_j[0])):
+            dark_coords = np.argwhere((ref_on_j >= 1e-13) & (ref_on_j < 2e-8))
+            assert len(dark_coords) > 0, "Expected at least one Fraunhofer dark-fringe pixel in [1e-13, 2e-8)"
+            dy, dx = int(dark_coords[0, 0]), int(dark_coords[0, 1])
+            ref_val = float(ref_on_j[dy, dx])
+            assert 1e-13 <= ref_val < 2e-8
+            assert float(np.float16(ref_val)) == 0.0
+            assert float(f01_c["stack_psf_true_on_axis_j"][slot_idx, dy, dx]) == pytest.approx(
+                ref_val, rel=1e-5, abs=0.0
+            )
 
     with np.load(ckpt_bundle / "fig04_query_raycast.npz", allow_pickle=False) as f04_c:
         assert f04_c["grid_psf_crop64"].dtype == np.float32
         assert f04_c["walk_psf_pred"].dtype == np.float32
         assert f04_c["walk_psf_true"].dtype == np.float32
+        # Off-axis fig04 walk query preserves the injected 1e-12 halo pixel (which underflows to 0.0 in float16).
+        assert float(np.float16(1e-12)) == 0.0
+        assert float(f04_c["walk_psf_true"][1, 0, 0]) == pytest.approx(1e-12, rel=1e-5, abs=0.0)
         # Continuity across (0, 0, 1250 nm) between catalog FoV query (index 0) and Fraunhofer chromatic query!
         walk_q = f04_c["walk_queries"]
         n_fov = int(f04_c["walk_fov_count"])

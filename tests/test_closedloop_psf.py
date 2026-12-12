@@ -14088,13 +14088,24 @@ def _write_mini_step_avg_or_summed_exposure(
     psf_k = np.empty((n_f, stamp_side, stamp_side), dtype=np.float32)
     psf_j[0] = on_j
     psf_k[0] = on_k
+    illum = pupil > 0
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, pupil.shape[0], dtype=np.float32),
+        np.linspace(-1.0, 1.0, pupil.shape[1], dtype=np.float32),
+        indexing="ij",
+    )
     for fi in range(1, n_f):
-        off_j = rng.uniform(0.05, 1.0, size=(stamp_side, stamp_side)).astype(np.float64)
-        off_j = (off_j / off_j.sum()) * float(on_j.sum() * (0.96 - 0.02 * (fi % 4)))
-        off_k = rng.uniform(0.05, 1.0, size=(stamp_side, stamp_side)).astype(np.float64)
-        off_k = (off_k / off_k.sum()) * float(on_k.sum() * (0.97 - 0.015 * (fi % 4)))
-        psf_j[fi] = off_j.astype(np.float32)
-        psf_k[fi] = off_k.astype(np.float32)
+        fx, fy = float(field_xy[fi, 0]), float(field_xy[fi, 1])
+        r_arc = math.hypot(fx, fy)
+        ang = math.atan2(fy, fx)
+        # Genuine bandlimited Fraunhofer off-axis diffraction with anisoplanatic phase RMS increasing smoothly with |theta|.
+        delta_smooth = (0.04 * r_arc) * (
+            xx * math.cos(ang) + yy * math.sin(ang) + 0.5 * (xx * xx - yy * yy)
+        )
+        delta_rand = rng.normal(0.0, 0.05 * r_arc, size=phase.shape).astype(np.float32)
+        ph_off_t = torch.from_numpy((phase + (delta_smooth + delta_rand) * illum).astype(np.float32))[None]
+        psf_j[fi] = integrated_on_axis_psf(ph_off_t, pup_t, torch.tensor([1250.0]), cfg_ns)[0].numpy().astype(np.float32)
+        psf_k[fi] = integrated_on_axis_psf(ph_off_t, pup_t, torch.tensor([2200.0]), cfg_ns)[0].numpy().astype(np.float32)
 
     scale = 1.0 if step_averaged else float(n_frames)
     psf_j_disk = (psf_j * scale).astype(np.float32)
@@ -14235,8 +14246,13 @@ def test_psfr_eval_step_averaged_tar_gt_prop_polychromatic_and_stale_cache_heali
             assert m["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-6)
 
     # 2. Train + eval both pixel_softmax and veran_otf on step-averaged .tar shards + polychromatic J/H/Ks.
+    #    Place 4 illuminated 8x8 subapertures at opposite edges spanning ~240 px (0.9375 D) along both x and y so
+    #    N_sub = 4 CPU speed is preserved while optical baselines span the full [256, 256] aperture diameter D.
     pupil_sub = np.zeros((256, 256), dtype=np.float32)
-    pupil_sub[0:16, 0:16] = 1.0  # 4 illuminated 8x8 subapertures on 32x32 grid for fast CPU smoke
+    pupil_sub[8:16, 120:128] = 1.0
+    pupil_sub[240:248, 120:128] = 1.0
+    pupil_sub[120:128, 8:16] = 1.0
+    pupil_sub[120:128, 240:248] = 1.0
     tr0 = _write_mini_step_avg_or_summed_exposure(
         tmp_path / "tr0.tar",
         as_tar=True,
@@ -14354,6 +14370,19 @@ def test_psfr_eval_step_averaged_tar_gt_prop_polychromatic_and_stale_cache_heali
         with np.load(eval_out / "metrics.npz", allow_pickle=False) as m_npz:
             pred_fluxes = m_npz["model_flux_pred"]
             assert bool((pred_fluxes > 0.0).all()) and bool((pred_fluxes <= 1.0 + 1e-4).all())
+            # Genuine bandlimited Fraunhofer off-axis stamps obey the optical diffraction cutoff (mtf_beyond_cutoff < 1e-2)
+            # and exhibit physically decreasing enclosed crop flux with off-axis radius |theta|.
+            off_mtf_oob = m_npz["target_mtf_beyond_cutoff"][:, 1:, :]
+            assert float(np.max(off_mtf_oob)) < 1e-2
+            assert float(summary["model"]["psf"]["overall"]["mtf_beyond_cutoff_true"]) < 1e-2
+            t_flux = m_npz["target_flux"]  # [N_exp, N_fields, 2]
+            assert float(t_flux[0, 0, 0]) > float(t_flux[0, 1, 0]) > float(t_flux[0, 4, 0])
+            assert float(t_flux[0, 0, 1]) > float(t_flux[0, 1, 1]) > float(t_flux[0, 4, 1])
+            # Full-diameter sparse 4-subaperture baselines populate high-frequency passband MTF out past u_norm = 0.85.
+            u_centers = m_npz["mtf_bin_centers_u_norm"]
+            hi_pb = (u_centers >= 0.85) & (u_centers <= 1.0 + 1e-6)
+            assert bool(hi_pb.any())
+            assert float(np.max(m_npz["model_mtf_true_radial_by_band_zone"][:, 0, hi_pb])) > 1e-3
 
     # Verify fresh baseline_cache carries flux_normalization_version == 2 and exact 1x stamps.
     expected_base = streaming_mean_psf_baseline([tr0, tr1], field_chunk=2)
@@ -14648,15 +14677,56 @@ def test_psfr_calibrate_flux_surgical_recovery_companions_and_branch_from(
     from ultimate_project.data.specula import exposure_frames, exposure_phase_and_psf_queries, exposure_readings
     from ultimate_project.training.psfr_runners import (
         _FLUX_HEAD_STATE_KEYS,
+        _solve_flux_head_fisher_lbfgs,
         companion_checkpoint_path,
         run_psfr_calibrate_flux,
     )
+
+    # 0. Direct physical regression check for _solve_flux_head_fisher_lbfgs: verify non-zero flux.weight recovery
+    #    of a realistic Subaru anisoplanatic + chromatic crop-flux law F_crop(theta, lambda) in [0.65, 0.985]
+    #    on an RMSNorm-normalized D=192 query table (N_q = 512), beating the optimal constant-bias fit by >10x
+    #    and recovering the ground-truth weight direction (cosine_similarity > 0.99).
+    gen = torch.Generator().manual_seed(42)
+    n_q_syn, dim_syn = 512, 192
+    theta_x = (torch.rand(n_q_syn, generator=gen) * 2.0 - 1.0) * 10.5
+    theta_y = (torch.rand(n_q_syn, generator=gen) * 2.0 - 1.0) * 10.5
+    theta_r = torch.hypot(theta_x, theta_y) / 14.85
+    wl_nm = 1170.0 + torch.rand(n_q_syn, generator=gen) * (2310.0 - 1170.0)
+    log_wl = torch.log(wl_nm / 1650.0) / math.log(2310.0 / 1650.0)
+    phys_feats = torch.stack(
+        [theta_r, theta_r.square(), log_wl, theta_r * log_wl, theta_x / 10.5, theta_y / 10.5],
+        dim=-1,
+    )
+    u_basis, _ = torch.linalg.qr(torch.randn(dim_syn, 6, generator=gen))
+    raw_q = (phys_feats @ u_basis.T) * math.sqrt(dim_syn / 6.0) + 0.15 * torch.randn(n_q_syn, dim_syn, generator=gen)
+    q_norm_syn = raw_q * torch.rsqrt(raw_q.square().mean(dim=-1, keepdim=True) + 1e-6)
+    w_dir = (u_basis @ torch.tensor([-0.32, -0.10, 0.24, 0.06, 0.02, -0.02], dtype=torch.float32)).reshape(1, dim_syn)
+    z_raw = (q_norm_syn @ w_dir.T).squeeze(-1)
+    z_lo, z_hi = float(z_raw.min().item()), float(z_raw.max().item())
+    logit_lo, logit_hi = math.log(0.66 / 0.34), math.log(0.982 / 0.018)
+    w_scale = (logit_hi - logit_lo) / (z_hi - z_lo)
+    w_true = w_dir * w_scale
+    b_true = torch.tensor([logit_lo - w_scale * z_lo], dtype=torch.float32)
+    f_true = torch.sigmoid(q_norm_syn @ w_true.T + b_true).squeeze(-1)
+    assert float(f_true.min().item()) >= 0.65 and float(f_true.max().item()) <= 0.985
+    const_bias_mae = float((f_true - f_true.median()).abs().mean().item())
+    assert const_bias_mae > 0.05
+    for ridge_val in (1e-5, 1e-3):
+        w_cal, b_cal = _solve_flux_head_fisher_lbfgs(q_norm_syn, f_true, ridge=ridge_val)
+        f_pred = torch.sigmoid(q_norm_syn @ w_cal.T + b_cal).squeeze(-1)
+        post_mae = float((f_pred - f_true).abs().mean().item())
+        cos_sim = float(torch.nn.functional.cosine_similarity(w_cal, w_true, dim=-1).item())
+        assert post_mae < 0.1 * const_bias_mae, f"ridge={ridge_val}: post_mae={post_mae} vs const={const_bias_mae}"
+        assert cos_sim > 0.99, f"ridge={ridge_val}: cosine_similarity={cos_sim}"
 
     if not hasattr(torch.optim, "Muon"):
         pytest.skip("torch.optim.Muon is required to generate training checkpoints for calibrate-flux")
 
     pupil = np.zeros((256, 256), dtype=np.float32)
-    pupil[0:16, 0:16] = 1.0  # 4 illuminated 8x8 subapertures on 32x32 grid
+    pupil[8:16, 120:128] = 1.0
+    pupil[240:248, 120:128] = 1.0
+    pupil[120:128, 8:16] = 1.0
+    pupil[120:128, 240:248] = 1.0
     field_ids = np.array([-1, 0, 1, 2, 3, 4], dtype=np.int64)
     field_xy = np.array(
         [[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [5.0, 5.0], [10.0, 0.0]],
