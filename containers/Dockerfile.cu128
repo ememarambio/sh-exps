@@ -10,11 +10,12 @@ ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1
 
-# Upgrade torch + torchvision to the latest cu128 nightly (includes 2.12.0.dev20260408+cu128
-# with PR #174824 RMSNorm AutocastCUDA fix + sm_120 Blackwell support for CfCA Driver 570).
-RUN python -m pip install --break-system-packages --no-cache-dir --pre --upgrade \
+# Replace base 2.11.0+cu128 with torch 2.12.0.dev20260408+cu128 nightly
+# (includes PR #174824 RMSNorm AutocastCUDA fix + sm_120 Blackwell support for CfCA Driver 570).
+RUN python -m pip uninstall -y --break-system-packages torch torchvision torchaudio && \
+    python -m pip install --break-system-packages --no-cache-dir --pre \
         --index-url https://download.pytorch.org/whl/nightly/cu128 \
-        torch torchvision
+        torch==2.12.0.dev20260408+cu128 torchvision
 
 # Install ultimate_project core, paper, and dev dependencies from pyproject.toml
 # without altering the CUDA-matched torch / torchvision builds.
