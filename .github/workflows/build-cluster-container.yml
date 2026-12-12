@@ -11,7 +11,7 @@ on:
       image_tag:
         description: "GHCR tag to publish"
         required: true
-        default: "pt2.11.0-cu128"
+        default: "pt2.12-nightly-cu128"
         type: string
 
 permissions:

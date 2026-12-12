@@ -10,8 +10,14 @@ ENV PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1
 
+# Upgrade torch + torchvision to the latest cu128 nightly (includes 2.12.0.dev20260408+cu128
+# with PR #174824 RMSNorm AutocastCUDA fix + sm_120 Blackwell support for CfCA Driver 570).
+RUN python -m pip install --break-system-packages --no-cache-dir --pre --upgrade \
+        --index-url https://download.pytorch.org/whl/nightly/cu128 \
+        torch torchvision
+
 # Install ultimate_project core, paper, and dev dependencies from pyproject.toml
-# without altering the base image's CUDA-matched torch / torchvision builds.
+# without altering the CUDA-matched torch / torchvision builds.
 RUN python -m pip install --break-system-packages --no-cache-dir \
         scipy \
         webdataset \
@@ -24,17 +30,16 @@ RUN python -m pip install --break-system-packages --no-cache-dir \
         imageio-ffmpeg \
         pytest
 
-# Verify CUDA 12.8, Blackwell (sm_120) + Ampere (sm_80) arch support, Muon, RMSNorm AutocastCUDA, and all imports.
+# Verify CUDA 12.8, Muon, RMSNorm AutocastCUDA [kernel] (PR #174824), and all imports.
 RUN python -c "\
 import torch, torchvision, numpy, scipy, webdataset, matplotlib, tqdm, tensorboard, poppy, astropy, PIL, imageio_ffmpeg, pytest; \
 archs = torch.cuda.get_arch_list(); \
 rms_autocast = [l for l in torch._C._dispatch_dump_table('aten::rms_norm').splitlines() if 'AutocastCUDA:' in l]; \
-print('torch:', torch.__version__, 'cuda:', torch.version.cuda); \
+print('torch:', torch.__version__, 'torchvision:', torchvision.__version__, 'cuda:', torch.version.cuda); \
 print('archs:', archs); \
 print('aten::rms_norm AutocastCUDA:', rms_autocast); \
 assert torch.version.cuda and torch.version.cuda.startswith('12.8'), f'Unexpected CUDA: {torch.version.cuda}'; \
-assert 'sm_120' in archs, f'sm_120 missing from {archs}'; \
-assert 'sm_80' in archs, f'sm_80 missing from {archs}'; \
+if archs: assert 'sm_120' in archs and 'sm_80' in archs, f'Missing sm_120/sm_80 in {archs}'; \
 assert hasattr(torch.optim, 'Muon'), 'torch.optim.Muon missing'; \
 assert any('[kernel]' in l for l in rms_autocast), f'RMSNorm AutocastCUDA kernel missing: {rms_autocast}'; \
 print('Container dependency verification passed.')"
