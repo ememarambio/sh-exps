@@ -12,8 +12,8 @@
 
 ## 3. Probes, Production Video Pacing & Strict `allow_nan=False` Companion Contracts
 
-- [ ] 3.1 Make `project_tokens_pca_rgb` (`src/ultimate_project/visualization/psfr_probes.py`) sign- and row-permutation-equivariant (`project_tokens_pca_rgb(-X) == project_tokens_pca_rgb(X)`), and verify in `tests/test_digital_paper.py` alongside negative `ValueError` tests for wrong-head `--veran-otf-checkpoint` and mismatched `--long-psf-dir` (`sample_kind`, `run_id`, field grid, `n_frames`)
-- [ ] 3.2 Enforce `allow_nan=False` across all companion JSON writers in `src/ultimate_project/visualization/digital_paper.py`, and verify in `tests/test_digital_paper.py` across both `--demo` and single-checkpoint `probe_bundle/` exports (`parse_constant` rejection + synthetic un-sanitized `NaN` `ValueError`), default `max_video_frames=None` pacing (`_fig01_pace`, `_fig05_pace`, `_pace_hold_with_end`), `.webp`-failure -> `.gif` animation fallback, and a bidirectional `.npz` key-access spy between `psfr_probes.py` and `digital_paper.py`
+- [x] 3.1 Make `project_tokens_pca_rgb` (`src/ultimate_project/visualization/psfr_probes.py`) sign- and row-permutation-equivariant (`project_tokens_pca_rgb(-X) == project_tokens_pca_rgb(X)`), and verify in `tests/test_digital_paper.py` alongside negative `ValueError` tests for wrong-head `--veran-otf-checkpoint` and mismatched `--long-psf-dir` (`sample_kind`, `run_id`, field grid, `n_frames`)
+- [x] 3.2 Enforce `allow_nan=False` across all companion JSON writers in `src/ultimate_project/visualization/digital_paper.py`, and verify in `tests/test_digital_paper.py` across both `--demo` and single-checkpoint `probe_bundle/` exports (`parse_constant` rejection + synthetic un-sanitized `NaN` `ValueError`), default `max_video_frames=None` pacing (`_fig01_pace`, `_fig05_pace`, `_pace_hold_with_end`), `.webp`-failure -> `.gif` animation fallback, and a bidirectional `.npz` key-access spy between `psfr_probes.py` and `digital_paper.py`
 
 ## 4. Suite-Wide Local Verification
 

@@ -960,6 +960,78 @@ def test_psfr_probes_demo_and_progressive_checkpoint_modes_without_ffmpeg(tmp_pa
             plt.close(fig_trained)
         assert not any("UNTRAINED READOUT" in txt for txt in texts_multi)
 
+    # Single-checkpoint bundle (NaN sentinels for omitted ablations): strict allow_nan=False companion JSON +
+    # bidirectional probe <-> renderer .npz key parity.
+    with pytest.MonkeyPatch.context() as spy_mp:
+        exp_s, hard_s, soft_s = _render_with_npz_key_spy(
+            single_out, tmp_path / "single_figs", tmp_path / "single_comp", spy_mp
+        )
+    _assert_bidirectional_npz_key_parity(single_out, exp_s, hard_s, soft_s)
+    _assert_strict_companion_json(tmp_path / "single_comp")
+
+    # Wrong-head --veran-otf-checkpoint fails fast (pixel_softmax primary + pixel_softmax "veran" checkpoint,
+    # and veran_otf primary + pixel_softmax "veran" checkpoint).
+    neg_out = tmp_path / "neg_bundle"
+    for primary_ckpt, wrong_veran in ((ckpt_primary, ckpt_omega), (ckpt_veran, ckpt_primary)):
+        with pytest.raises(ValueError, match="must use psf_head='veran_otf'"):
+            cli_main(
+                [
+                    "psfr",
+                    "probes",
+                    "--checkpoint",
+                    str(primary_ckpt),
+                    "--exposure-dir",
+                    str(exp_val),
+                    "--veran-otf-checkpoint",
+                    str(wrong_veran),
+                    "--output-dir",
+                    str(neg_out),
+                    "--device",
+                    "cpu",
+                ]
+            )
+
+    # Mismatched --long-psf-dir references (sample_kind, run_id, field grid, n_frames) fail fast.
+    import shutil
+
+    def _long_psf_variant(tag: str, *, meta_update: dict[str, object] | None = None, shift_xy: bool = False) -> Path:
+        variant = tmp_path / f"long_psf_{tag}"
+        shutil.copytree(long_psf_dir, variant)
+        if meta_update:
+            meta_v = json.loads((variant / "meta.json").read_text(encoding="utf-8"))
+            meta_v.update(meta_update)
+            (variant / "meta.json").write_text(json.dumps(meta_v), encoding="utf-8")
+        if shift_xy:
+            ids_v = np.load(variant / "field_ids.npy")
+            xy_v = np.load(variant / "field_xy_arcsec.npy").copy()
+            xy_v[ids_v != -1] = xy_v[ids_v != -1] + 0.25
+            np.save(variant / "field_xy_arcsec.npy", xy_v.astype(xy_v.dtype))
+        return variant
+
+    for variant_dir, err_pat in (
+        (_long_psf_variant("kind", meta_update={"sample_kind": "short_exposure"}), "sample_kind='long_psf'"),
+        (_long_psf_variant("run", meta_update={"run_id": "r_other"}), "run_id"),
+        (_long_psf_variant("grid", shift_xy=True), "Field grid mismatch"),
+        (_long_psf_variant("nframes", meta_update={"n_frames": 0}), "n_frames"),
+    ):
+        with pytest.raises(ValueError, match=err_pat):
+            cli_main(
+                [
+                    "psfr",
+                    "probes",
+                    "--checkpoint",
+                    str(ckpt_primary),
+                    "--exposure-dir",
+                    str(exp_val),
+                    "--long-psf-dir",
+                    str(variant_dir),
+                    "--output-dir",
+                    str(neg_out),
+                    "--device",
+                    "cpu",
+                ]
+            )
+
     # CLI validation rejects mutually exclusive --demo + --checkpoint
     with pytest.raises(SystemExit):
         parse_args(["psfr", "probes", "--demo", "--checkpoint", str(ckpt_primary)])
@@ -1888,3 +1960,237 @@ def test_fig04_stationary_ylims_and_fig07_passband_mtf_bounding(tmp_path: Path) 
     assert (out_figs / "fig04_query_raycast_chromatic.png").is_file()
     assert (out_figs / "fig07_wsd_frequency_waterfall.png").is_file()
 
+def test_project_tokens_pca_rgb_sign_and_row_permutation_equivariance() -> None:
+    """project_tokens_pca_rgb(-X) == project_tokens_pca_rgb(X) and project_tokens_pca_rgb(P @ X) == P @ rgb(X)."""
+    from ultimate_project.visualization.psfr_probes import project_tokens_pca_rgb
+
+    rng = np.random.default_rng(1234)
+    # Skewed non-Gaussian latent factors make every principal axis carry a well-defined third moment.
+    latent = rng.gamma(shape=2.0, scale=1.0, size=(96, 3)) * np.array([3.0, 2.0, 1.2])
+    mixing = rng.normal(size=(3, 12))
+    tokens = (latent @ mixing + 0.05 * rng.normal(size=(96, 12))).astype(np.float32)
+    x_3d = tokens.reshape(4, 24, 12)
+
+    rgb, ratios = project_tokens_pca_rgb(x_3d)
+    rgb_neg, ratios_neg = project_tokens_pca_rgb(-x_3d)
+    np.testing.assert_allclose(rgb_neg, rgb, rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(ratios_neg, ratios, rtol=0.0, atol=1e-6)
+
+    # Row permutation across the flattened [T * A] token axis permutes RGB rows identically.
+    perm = rng.permutation(96)
+    flat_rgb, _ = project_tokens_pca_rgb(tokens[None])
+    perm_rgb, perm_ratios = project_tokens_pca_rgb(tokens[perm][None])
+    np.testing.assert_allclose(perm_rgb[0], flat_rgb[0][perm], rtol=0.0, atol=1e-5)
+    np.testing.assert_allclose(perm_ratios, ratios, rtol=0.0, atol=1e-6)
+    np.testing.assert_allclose(flat_rgb.reshape(4, 24, 3), rgb, rtol=0.0, atol=1e-5)
+
+    # Combined sign flip + permutation, and torch inputs, stay equivariant.
+    both_rgb, _ = project_tokens_pca_rgb(torch.from_numpy(-tokens[perm][None]))
+    np.testing.assert_allclose(both_rgb[0], flat_rgb[0][perm], rtol=0.0, atol=1e-5)
+    assert rgb.dtype == np.float32 and float(rgb.min()) >= 0.0 and float(rgb.max()) <= 1.0
+
+
+class _KeyRecordingDict(dict):
+    """dict that records hard (``__getitem__``) and soft (``get`` / ``in``) key accesses."""
+
+    def __init__(self, data: dict, hard: set, soft: set) -> None:
+        super().__init__(data)
+        self._hard = hard
+        self._soft = soft
+
+    def __getitem__(self, key):  # type: ignore[no-untyped-def]
+        self._hard.add(key)
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):  # type: ignore[no-untyped-def]
+        self._soft.add(key)
+        return super().get(key, default)
+
+    def __contains__(self, key) -> bool:  # type: ignore[no-untyped-def]
+        self._soft.add(key)
+        return super().__contains__(key)
+
+
+def _render_with_npz_key_spy(
+    bundle_dir: Path,
+    out_dir: Path,
+    comp_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], dict[str, set[str]]]:
+    """Run render_paper_suite + export_web_companion_bundle while recording .npz key accesses per file."""
+    from contextlib import contextmanager
+
+    import ultimate_project.visualization.digital_paper as dp_mod
+
+    hard: dict[str, set[str]] = {}
+    soft: dict[str, set[str]] = {}
+    exported: dict[str, set[str]] = {}
+    orig_load = dp_mod._load_bundle_arrays
+
+    def _spy_load(path: Path) -> dict:
+        name = Path(path).name
+        arrays = orig_load(path)
+        exported[name] = set(arrays)
+        return _KeyRecordingDict(arrays, hard.setdefault(name, set()), soft.setdefault(name, set()))
+
+    @contextmanager
+    def _spy_open(path: Path):  # type: ignore[no-untyped-def]
+        yield _spy_load(path)
+
+    monkeypatch.setattr(dp_mod, "_load_bundle_arrays", _spy_load)
+    monkeypatch.setattr(dp_mod, "_open_bundle_npz", _spy_open)
+    monkeypatch.setattr(dp_mod, "_fig_to_rgb", lambda _fig: np.zeros((4, 4, 3), dtype=np.uint8))
+    monkeypatch.setattr(dp_mod, "_resolve_ffmpeg_exe", lambda: None)
+    dp_mod.render_paper_suite(
+        bundle_dir,
+        out_dir,
+        companion_dir=comp_dir,
+        dpi=40,
+        video_dpi=40,
+        max_video_frames=2,
+    )
+    return exported, hard, soft
+
+
+def _assert_bidirectional_npz_key_parity(
+    bundle_dir: Path,
+    exported: dict[str, set[str]],
+    hard: dict[str, set[str]],
+    soft: dict[str, set[str]],
+) -> None:
+    manifest = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert set(exported) == set(manifest["files"])
+    for name, keys in exported.items():
+        read_any = hard.get(name, set()) | soft.get(name, set())
+        dead = keys - read_any
+        assert not dead, f"{name} exports keys never read by digital_paper.py: {sorted(dead)}"
+        phantom = hard.get(name, set()) - keys
+        assert not phantom, f"digital_paper.py hard-reads keys absent from {name}: {sorted(phantom)}"
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Non-RFC-8259 JSON constant {token!r}")
+
+
+def _assert_strict_companion_json(comp_dir: Path) -> None:
+    json_files = sorted(comp_dir.glob("fig0*.json")) + [comp_dir / "companion_manifest.json"]
+    assert len(json_files) == 9
+    for jf in json_files:
+        text = jf.read_text(encoding="utf-8")
+        json.loads(text, parse_constant=_reject_json_constant)
+        for bad in ("NaN", "Infinity"):
+            assert bad not in text, f"{jf.name} contains {bad}"
+
+
+def test_companion_json_allow_nan_false_and_bidirectional_npz_key_spy_demo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--demo companion JSONs are strict RFC 8259, NaN payloads fail fast, and .npz keys match bidirectionally."""
+    import ultimate_project.visualization.digital_paper as dp_mod
+
+    bundle_dir = tmp_path / "demo_bundle"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+    with pytest.MonkeyPatch.context() as spy_mp:
+        exported, hard, soft = _render_with_npz_key_spy(bundle_dir, tmp_path / "figs", tmp_path / "comp", spy_mp)
+    _assert_bidirectional_npz_key_parity(bundle_dir, exported, hard, soft)
+    _assert_strict_companion_json(tmp_path / "comp")
+
+    # A synthetic un-sanitized NaN float flowing into a companion JSON fails fast with ValueError.
+    orig_load = dp_mod._load_bundle_arrays
+
+    def _nan_poisoned(path: Path) -> dict:
+        arrays = dict(orig_load(path))
+        if Path(path).name == "fig02_whiskers.npz":
+            for key, val in list(arrays.items()):
+                if np.issubdtype(np.asarray(val).dtype, np.floating):
+                    arrays[key] = np.full_like(val, np.nan)
+        return arrays
+
+    monkeypatch.setattr(dp_mod, "_load_bundle_arrays", _nan_poisoned)
+    with pytest.raises(ValueError, match="(?i)out of range float values are not JSON compliant|nan"):
+        dp_mod.export_web_companion_bundle(bundle_dir, tmp_path / "figs", tmp_path / "comp_nan", {"figures": {}})
+
+    with pytest.raises(ValueError):
+        dp_mod._companion_json_dumps({"x": float("nan")})
+    with pytest.raises(ValueError):
+        dp_mod._companion_json_dumps({"x": float("inf")})
+
+
+def test_render_paper_default_uncapped_pacing_and_gif_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default max_video_frames=None exercises _fig01_pace, _fig05_pace, and _pace_hold_with_end; WebP failure -> GIF."""
+    from PIL import Image
+
+    import ultimate_project.visualization.digital_paper as dp_mod
+
+    bundle_dir = tmp_path / "demo_bundle"
+    assert cli_main(["psfr", "probes", "--demo", "--output-dir", str(bundle_dir)]) == 0
+
+    recorded: dict[str, list[np.ndarray]] = {}
+
+    def _record_encode(frames_rgb: list[np.ndarray], output_dir: Path, stem: str, *, fps: int = 20) -> dict:
+        recorded[stem] = list(frames_rgb)
+        return {"path": str(output_dir / f"{stem}.mp4"), "format": "mp4", "num_frames": len(frames_rgb), "fps": fps}
+
+    frame_counter = iter(range(10**6))
+
+    def _unique_rgb(_fig: object) -> np.ndarray:
+        arr = np.zeros((4, 4, 3), dtype=np.uint8)
+        arr[0, 0, 0] = next(frame_counter) % 251
+        return arr
+
+    with pytest.MonkeyPatch.context() as pace_mp:
+        pace_mp.setattr(dp_mod, "_encode_animation", _record_encode)
+        pace_mp.setattr(dp_mod, "_fig_to_rgb", _unique_rgb)
+        dp_mod.render_paper_suite(bundle_dir, tmp_path / "figs", dpi=40, video_dpi=40, max_video_frames=None)
+
+    def _unique_count(frames: list[np.ndarray]) -> int:
+        return len({id(f) for f in frames})
+
+    assert set(recorded) == set(dp_mod.PAPER_FIGURE_STEMS)
+    # _fig01_pace: [6, 4, ..., 4, 16] -> 4 n + 14
+    n01 = _unique_count(recorded["fig01_exposure_cinema"])
+    assert n01 >= 3
+    assert len(recorded["fig01_exposure_cinema"]) == 4 * n01 + 14
+    # _fig05_pace: base 3 with 8 / 10 / 16 / 8 holds at buildup start, buildup end, wipe peak, end -> 3 n + 30
+    n05 = _unique_count(recorded["fig05_science_subtraction"])
+    assert n05 > 13
+    assert len(recorded["fig05_science_subtraction"]) == 3 * n05 + 30
+    # _pace_hold_with_end(hold=4, end_extra): 4 n + 4 + end_extra
+    for stem, end_extra in (
+        ("fig03_flowing_pupil_pca_omega", 12),
+        ("fig04_query_raycast_chromatic", 8),
+        ("fig06_multimae_wind_tubes", 16),
+        ("fig07_wsd_frequency_waterfall", 12),
+    ):
+        n_u = _unique_count(recorded[stem])
+        assert n_u >= 2
+        assert len(recorded[stem]) == 4 * n_u + 4 + end_extra, stem
+    # Constant-hold figures: max(16, round(108 / n)) per unique frame
+    for stem in ("fig02_whisker_weather", "fig08_polychromatic_filter_otf"):
+        n_u = _unique_count(recorded[stem])
+        assert len(recorded[stem]) == n_u * max(16, int(round(108 / max(1, n_u)))), stem
+
+    # .webp failure -> non-empty multi-frame .gif fallback when imageio-ffmpeg is unavailable
+    monkeypatch.setattr(dp_mod, "_resolve_ffmpeg_exe", lambda: None)
+    orig_save = Image.Image.save
+
+    def _fail_webp(self: Image.Image, fp: object, format: str | None = None, **kwargs: object) -> None:  # noqa: A002
+        if (format or "").upper() == "WEBP" or str(fp).lower().endswith(".webp"):
+            raise OSError("WebP animation encoder unavailable")
+        return orig_save(self, fp, format=format, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", _fail_webp)
+    frames = [np.full((6, 8, 3), 40 * i, dtype=np.uint8) for i in range(5)]
+    out_dir = tmp_path / "gif_out"
+    out_dir.mkdir()
+    meta = dp_mod._encode_animation(frames, out_dir, "fallback_anim", fps=20)
+    assert meta["format"] == "gif"
+    gif_path = Path(meta["path"])
+    assert gif_path.suffix == ".gif" and gif_path.is_file() and gif_path.stat().st_size > 0
+    assert not list(out_dir.glob("*.webp"))
+    with Image.open(gif_path) as gif_img:
+        assert getattr(gif_img, "n_frames", 1) == 5

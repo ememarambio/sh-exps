@@ -479,9 +479,27 @@ def project_tokens_pca_rgb(
 
     for c_idx in range(k_use):
         vec = vt[c_idx].copy()
-        anchor = int(np.argmax(np.abs(vec)))
-        if vec[anchor] < 0.0:
-            vec = -vec
+        scores = centered @ vec
+        scale = float(np.std(scores))
+        if scale > 1e-12:
+            z = scores / scale
+            m3 = float(np.mean(z * z * z))
+            if abs(m3) > 1e-9:
+                if m3 < 0.0:
+                    vec = -vec
+            else:
+                skew_ext = float(np.max(z) + np.min(z))
+                if abs(skew_ext) > 1e-9:
+                    if skew_ext < 0.0:
+                        vec = -vec
+                else:
+                    anchor = int(np.argmax(np.abs(vec)))
+                    if vec[anchor] < 0.0:
+                        vec = -vec
+        else:
+            anchor = int(np.argmax(np.abs(vec)))
+            if vec[anchor] < 0.0:
+                vec = -vec
         comps[:, c_idx] = vec
         if total_var > 0.0:
             ratios[c_idx] = float((singular_vals[c_idx] ** 2) / total_var)
@@ -3382,10 +3400,14 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 device,
                 frame_chunk_override=frame_chunk_override,
             )
-            extra_loaded_model = sec_m
             if not isinstance(sec_m.psf_decoder, VeranFieldPSFDecoder):
-                softmax_model = sec_m
-                softmax_memory = _encode_secondary(sec_m, sec_s)
+                raise ValueError(
+                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf', "
+                    f"got '{sec_m.cfg.psf_head}'"
+                )
+            extra_loaded_model = sec_m
+            veran_model = sec_m
+            veran_memory = _encode_secondary(sec_m, sec_s)
     else:
         softmax_model, softmax_memory = model, memory
         if veran_otf_arg is not None:

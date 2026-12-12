@@ -6,13 +6,14 @@ without requiring GPUs or raw ``SPECULA`` exposure cubes locally.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import math
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl_psfr_paper")
 
@@ -1849,6 +1850,28 @@ def _link_or_copy_file(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _companion_json_dumps(
+    payload: Any,
+    *,
+    indent: int | None = None,
+    sort_keys: bool = False,
+) -> str:
+    """Serialize companion/render JSON strictly under RFC 8259 (rejecting NaN/Infinity)."""
+    return json.dumps(payload, indent=indent, sort_keys=sort_keys, allow_nan=False)
+
+
+def _load_bundle_arrays(path: Path) -> dict[str, np.ndarray]:
+    """Load an exported ``probe_bundle/`` ``.npz`` file into an in-memory dict and close it."""
+    with np.load(path) as raw:
+        return {k: raw[k] for k in raw.files}
+
+
+@contextmanager
+def _open_bundle_npz(path: Path) -> Iterator[Mapping[str, np.ndarray]]:
+    """Context manager yielding the loaded array mapping for ``path``."""
+    yield _load_bundle_arrays(path)
+
+
 def export_web_companion_bundle(
     bundle_dir: Path,
     render_dir: Path,
@@ -1882,7 +1905,7 @@ def export_web_companion_bundle(
         }
 
     # 1. Fig 1 interactive exposure scrubber assets
-    with np.load(bundle_dir / "fig01_exposure.npz") as f01:
+    with _open_bundle_npz(bundle_dir / "fig01_exposure.npz") as f01:
         pupil = f01["pupil"].astype(np.float32)
         illum = pupil > 0
         ph_lim = max(0.5, float(np.percentile(np.abs(f01["phase_true_j_rad"][:, illum].astype(np.float32)), 98.5)))
@@ -1982,10 +2005,10 @@ def export_web_companion_bundle(
                 "tiles": q2s_tiles,
             },
         }
-    (companion_dir / "fig01.json").write_text(json.dumps(fig01_json), encoding="utf-8")
+    (companion_dir / "fig01.json").write_text(_companion_json_dumps(fig01_json), encoding="utf-8")
 
     # 2. Fig 2 interactive whisker explorer JSON (+y-up field_xy_arcsec & exact e1, e2)
-    with np.load(bundle_dir / "fig02_whiskers.npz") as f02:
+    with _open_bundle_npz(bundle_dir / "fig02_whiskers.npz") as f02:
         fig02_json: dict[str, Any] = {
             "run_ids": [str(r) for r in f02["run_ids"]],
             "bands_nm": [float(b) for b in f02["bands_nm"]],
@@ -2003,10 +2026,10 @@ def export_web_companion_bundle(
                 "mean_psf_hellinger": np.round(f02[f"{reg}_mean_psf_hellinger"], 4).tolist(),
                 "transformer_hellinger": np.round(f02[f"{reg}_transformer_hellinger"], 4).tolist(),
             }
-    (companion_dir / "fig02.json").write_text(json.dumps(fig02_json), encoding="utf-8")
+    (companion_dir / "fig02.json").write_text(_companion_json_dumps(fig02_json), encoding="utf-8")
 
     # 3. Fig 3 interactive PCA depth + Omega register explorer
-    with np.load(bundle_dir / "fig03_tokens_omega.npz") as f03:
+    with _open_bundle_npz(bundle_dir / "fig03_tokens_omega.npz") as f03:
         pca_g = f03["pca_rgb_grid"].astype(np.float32)
         bg_c = np.array(mcolors.to_rgb(PALETTE["panel"]), dtype=np.float32)
         pca_imgs: list[list[str]] = []
@@ -2040,10 +2063,10 @@ def export_web_companion_bundle(
             "pair_token_rms": np.round(f03["pair_token_rms"], 4).tolist(),
             "pair_layerscale_rms": np.round(f03["pair_layerscale_rms"], 5).tolist(),
         }
-    (companion_dir / "fig03.json").write_text(json.dumps(fig03_json), encoding="utf-8")
+    (companion_dir / "fig03.json").write_text(_companion_json_dumps(fig03_json), encoding="utf-8")
 
     # 4. Fig 4 continuous 2D (x, y, lambda) FoV raycast grid
-    with np.load(bundle_dir / "fig04_query_raycast.npz") as f04:
+    with _open_bundle_npz(bundle_dir / "fig04_query_raycast.npz") as f04:
         fig04_json = {
             "grid_xy_arcsec": np.round(f04["grid_xy_arcsec"], 3).tolist(),
             "grid_wavelengths_nm": np.round(f04["grid_wavelengths_nm"], 1).tolist(),
@@ -2068,10 +2091,10 @@ def export_web_companion_bundle(
             "mtf_centers_u_norm": np.round(f04["mtf_centers_u_norm"], 4).tolist(),
             "grid_mtf_pred": np.round(f04["grid_mtf_pred"], 4).tolist(),
         }
-    (companion_dir / "fig04.json").write_text(json.dumps(fig04_json), encoding="utf-8")
+    (companion_dir / "fig04.json").write_text(_companion_json_dumps(fig04_json), encoding="utf-8")
 
     # 5. Fig 5 cumulative 0.2 s -> 10.0 s crowded-field + companion curtain-wipe / blink assets
-    with np.load(bundle_dir / "fig05_subtraction.npz") as f05:
+    with _open_bundle_npz(bundle_dir / "fig05_subtraction.npz") as f05:
         n_m5 = len(f05["stack_integration_s"])
         vis_m5 = (
             np.arange(n_m5, dtype=np.int64)
@@ -2131,10 +2154,10 @@ def export_web_companion_bundle(
                 "astrometry_mas_by_method": np.round(f05["stack_astrometry_error_mas"].T, 2).tolist(),
             },
         }
-    (companion_dir / "fig05.json").write_text(json.dumps(fig05_json), encoding="utf-8")
+    (companion_dir / "fig05.json").write_text(_companion_json_dumps(fig05_json), encoding="utf-8")
 
     # 6. Fig 6 MultiMAE modality-dropout toggle assets
-    with np.load(bundle_dir / "fig06_multimae.npz") as f06:
+    with _open_bundle_npz(bundle_dir / "fig06_multimae.npz") as f06:
         sh_t0 = f06["shwfs_true_electrons"].astype(np.float32)
         vmax_m = max(float(np.nanpercentile(np.arcsinh(np.maximum(sh_t0, 0.0) / 10.0), 99.5)), 1.0)
         illum_m6 = f06["illuminated_mask"].astype(bool)
@@ -2183,7 +2206,7 @@ def export_web_companion_bundle(
                 "dm_mse_dmdrop": round(float(f06["dm_mse_dmdrop"]), 4),
             },
         }
-    (companion_dir / "fig06.json").write_text(json.dumps(fig06_json), encoding="utf-8")
+    (companion_dir / "fig06.json").write_text(_companion_json_dumps(fig06_json), encoding="utf-8")
 
     # 7. Fig 7 scrubbable WSD waterfall JSON (replace NaN with null for valid browser JSON!)
     def _nan_to_none(arr: np.ndarray, decimals: int = 4) -> Any:
@@ -2195,7 +2218,7 @@ def export_web_companion_bundle(
             return [None if not math.isfinite(float(v)) else float(v) for v in rounded]
         return [_nan_to_none(sub, decimals) for sub in rounded]
 
-    with np.load(bundle_dir / "fig07_waterfall.npz") as f07:
+    with _open_bundle_npz(bundle_dir / "fig07_waterfall.npz") as f07:
         fig07_json = {
             "steps": [int(s) for s in f07["steps"]],
             "warmup_end_step": int(f07["warmup_end_step"]),
@@ -2216,7 +2239,7 @@ def export_web_companion_bundle(
             "has_mse_comparison": bool(f07["has_mse_comparison"]),
             "has_consistency_branch": bool(f07["has_consistency_branch"]),
         }
-    (companion_dir / "fig07.json").write_text(json.dumps(fig07_json), encoding="utf-8")
+    (companion_dir / "fig07.json").write_text(_companion_json_dumps(fig07_json), encoding="utf-8")
 
     # 8. Fig 8 interactive polychromatic filter-throughput & Veran Bayesian OTF JSON
     def _stamp_log10_or_none(stamp_arr: np.ndarray) -> Any:
@@ -2225,7 +2248,7 @@ def export_web_companion_bundle(
             return None
         return _nan_to_none(_psf_log10(np.nan_to_num(arr_f, nan=0.0), floor_dex=-4.0), 3)
 
-    with np.load(bundle_dir / "fig08_polychromatic.npz") as f08:
+    with _open_bundle_npz(bundle_dir / "fig08_polychromatic.npz") as f08:
         n_f8 = len(f08["filter_names"])
         fig08_json = {
             "filter_names": [str(x) for x in f08["filter_names"]],
@@ -2265,7 +2288,7 @@ def export_web_companion_bundle(
             "has_veran_otf": bool(f08["has_veran_otf"]),
             "has_head_comparison": bool(f08["has_head_comparison"]),
         }
-    (companion_dir / "fig08.json").write_text(json.dumps(fig08_json), encoding="utf-8")
+    (companion_dir / "fig08.json").write_text(_companion_json_dumps(fig08_json), encoding="utf-8")
 
     comp_manifest = {
         "schema_version": 1,
@@ -2290,7 +2313,7 @@ def export_web_companion_bundle(
         },
     }
     tmp_cm = companion_dir / f"companion_manifest.{os.getpid()}.tmp.json"
-    tmp_cm.write_text(json.dumps(comp_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_cm.write_text(_companion_json_dumps(comp_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp_cm, companion_dir / "companion_manifest.json")
     return comp_manifest
 
@@ -2324,8 +2347,7 @@ def render_paper_suite(
         *,
         pace_fn: Callable[[int], list[int]] | None = None,
     ) -> None:
-        with np.load(b_dir / npz_name) as raw:
-            arrays = {k: raw[k] for k in raw.files}
+        arrays = _load_bundle_arrays(b_dir / npz_name)
 
         with _paper_rc_context():
             fig_static = static_builder(arrays)
@@ -2550,7 +2572,7 @@ def render_paper_suite(
         report["companion_dir"] = str(comp_out.resolve())
 
     tmp_rep = out_dir / f"render_manifest.{os.getpid()}.tmp.json"
-    tmp_rep.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_rep.write_text(_companion_json_dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp_rep, out_dir / "render_manifest.json")
     return report
 
