@@ -287,7 +287,7 @@ def test_encoder_uniform_init_schedules_and_symmetric_exit_rmsnorm(mode: str) ->
     # keeping RMSNorm's float32 eps term well below 1e-5.
     frames = torch.rand(2, 3, 28, 28) * 10.0
     commands = torch.randn(2, 3, cfg.modes) * 10.0
-    aux = {"probe": (torch.randn(2, 2, 2) * 10.0, torch.tensor([[0.25, 1.75], [0.5, 2.5]]))}
+    aux = {"probe": (torch.randn(2, 2, 2) * 10.0, torch.tensor([[0.25, 1.75], [0.5, 1.5]]))}
     with torch.no_grad():
         memory = model.encode(frames, commands, telemetry=aux)
 

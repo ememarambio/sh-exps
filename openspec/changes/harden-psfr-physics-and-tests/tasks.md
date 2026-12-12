@@ -25,4 +25,4 @@
 
 ## 5. Cross-Module Integration Verification
 
-- [ ] 5.1 Run `pytest` across `tests/test_optics.py`, `tests/test_polychromatic_otf.py`, and `tests/test_closedloop_psf.py` (`cpu` and `mps`/`cuda` where available) and `openspec validate harden-psfr-physics-and-tests --strict`, confirming zero failures or `ultimate_project` dtype warnings
+- [x] 5.1 Run `pytest` across `tests/test_optics.py`, `tests/test_polychromatic_otf.py`, and `tests/test_closedloop_psf.py` (`cpu` and `mps`/`cuda` where available) and `openspec validate harden-psfr-physics-and-tests --strict`, confirming zero failures or `ultimate_project` dtype warnings
