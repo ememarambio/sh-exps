@@ -1984,7 +1984,7 @@ def _export_demo_probe_bundle(
         ],
         dtype=np.float64,
     )
-    walk_eval = evaluate_psf_stamp_batch(w_psf_p_arr, w_psf_t_arr, pixel_scales_mas=w_scales, geometry=geom)
+    walk_eval = evaluate_psf_stamp_batch(w_psf_p_arr, w_psf_t_arr, pixel_scales_mas=w_scales, geometry=geom, pupil=pupil)
 
     # Interactive 5x5 FoV x 3 wavelength grid for real-time (x, y, lambda) raycasting in paper_companion/.
     grid_xy_vals = np.linspace(-10.5, 10.5, 5, dtype=np.float32)
@@ -2009,6 +2009,7 @@ def _export_demo_probe_bundle(
                     pt,
                     pixel_scales_mas=analytical_pixel_scale_mas(float(qwl)),
                     geometry=geom,
+                    pupil=pupil,
                 )
                 g_rad[iy, ix, iw] = ev_single["radial_pred"].astype(np.float32)
                 g_mtf[iy, ix, iw] = ev_single["mtf_pred_radial"].astype(np.float32)
@@ -2294,8 +2295,8 @@ def _export_demo_probe_bundle(
         psf_veran_bb8[fi] = p_veran_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
         psf_soft_bb8[fi] = p_soft_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
 
-        ev_v = evaluate_psf_stamp_batch(p_veran_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
-        ev_s = evaluate_psf_stamp_batch(p_soft_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom)
+        ev_v = evaluate_psf_stamp_batch(p_veran_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom, pupil=pupil)
+        ev_s = evaluate_psf_stamp_batch(p_soft_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom, pupil=pupil)
         rad_dex_veran8[fi] = ev_v["radial_dex"][0].astype(np.float32)
         rad_dex_soft8[fi] = ev_s["radial_dex"][0].astype(np.float32)
         mtf_true8[fi] = ev_v["mtf_true_radial"][0].astype(np.float32)
@@ -2834,12 +2835,14 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             true_sub.reshape(-1, cfg.stamp, cfg.stamp),
             pixel_scales_mas=scales_sub,
             geometry=geom,
+            pupil=pupil_np,
         )
         ev_base = evaluate_psf_stamp_batch(
             base_sub.reshape(-1, cfg.stamp, cfg.stamp),
             true_sub.reshape(-1, cfg.stamp, cfg.stamp),
             pixel_scales_mas=scales_sub,
             geometry=geom,
+            pupil=pupil_np,
         )
         rid0 = exposure_run_id(primary_exp) or primary_exp.name
         whisk_arrays = {
@@ -2921,7 +2924,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         ],
         dtype=np.float64,
     )
-    walk_ev = evaluate_psf_stamp_batch(w_psf_pred, w_psf_true, pixel_scales_mas=w_scales, geometry=geom)
+    walk_ev = evaluate_psf_stamp_batch(w_psf_pred, w_psf_true, pixel_scales_mas=w_scales, geometry=geom, pupil=pupil_np)
 
     grid_xy_vals = np.linspace(-r_max_f, r_max_f, 5, dtype=np.float32)
     grid_wl_vals = np.array(
@@ -2947,6 +2950,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         g_psf_cat,
         pixel_scales_mas=j_mas,
         geometry=geom,
+        pupil=pupil_np,
     )
     crop_w = min(64, cfg.stamp)
     c0 = (cfg.stamp - crop_w) // 2
@@ -3464,7 +3468,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
             psf_true_bb8[fi] = p_true_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
 
             ev_t_only = evaluate_psf_stamp_batch(
-                p_true_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
+                p_true_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom, pupil=pupil_np
             )
             mtf_true8[fi] = ev_t_only["mtf_true_radial"][0].astype(np.float32)
 
@@ -3477,7 +3481,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 )
                 psf_veran_bb8[fi] = p_v_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
                 ev_v = evaluate_psf_stamp_batch(
-                    p_v_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
+                    p_v_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom, pupil=pupil_np
                 )
                 rad_dex_veran8[fi] = ev_v["radial_dex"][0].astype(np.float32)
                 mtf_veran8[fi] = ev_v["mtf_pred_radial"][0].astype(np.float32)

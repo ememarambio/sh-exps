@@ -9,6 +9,7 @@ _EXPORTS: dict[str, str] = {
     "BAND_NAMES": "ultimate_project.evaluation.psfr_eval",
     "EVAL_MODES": "ultimate_project.evaluation.runners",
     "FIELD_ZONES": "ultimate_project.evaluation.psfr_eval",
+    "PolychromaticDLReference": "ultimate_project.evaluation.psfr_eval",
     "RADIAL_ZONES": "ultimate_project.evaluation.psfr_eval",
     "StampGridGeometry": "ultimate_project.evaluation.psfr_eval",
     "analytical_pixel_scale_mas": "ultimate_project.evaluation.psfr_eval",

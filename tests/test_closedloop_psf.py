@@ -3709,6 +3709,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         else np.stack((j_true, k_true)),
         pixel_scales_mas=[j_scale_expected, k_scale_expected],
         geometry=geom,
+        dl_peaks=1.0,
     )
     tol_dex = 2e-4 if device == "mps" else 1e-4
     for band_idx in (0, 1):
@@ -3730,7 +3731,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         ) == pytest.approx(res_a["hellinger"][band_idx] ** 2, rel=0.0, abs=1e-12)
 
     # Candidate B: exact ground truth -> zero error across all regimes and zero MTF beyond u = D / lambda!
-    res_b_j = compute_stamp_wing_and_mtf_metrics(j_true, j_true, pixel_scale_mas=j_scale_expected)
+    res_b_j = compute_stamp_wing_and_mtf_metrics(j_true, j_true, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
     assert res_b_j["radial_dex_core"] == pytest.approx(0.0, abs=1e-12)
     assert res_b_j["radial_dex_ao_control"] == pytest.approx(0.0, abs=1e-12)
     assert res_b_j["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-12)
@@ -3759,6 +3760,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         psf_prop,
         psf_prop,
         pixel_scale_mas=j_scale_expected,
+        pupil=circ_pupil,
         pupil_diameter_px=64,
         fft_size=128,
         patch_grid=32,
@@ -3790,7 +3792,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
             j_stretch_flat[in_bin] *= t_mean / s_mean
     j_stretch = j_stretch_flat.reshape(128, 128)
 
-    res_stretch = compute_stamp_wing_and_mtf_metrics(j_stretch, j_true, pixel_scale_mas=j_scale_expected)
+    res_stretch = compute_stamp_wing_and_mtf_metrics(j_stretch, j_true, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
     assert res_stretch["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-7)
     assert res_stretch["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
     assert res_stretch["wing_e2_true"] == pytest.approx(0.0, abs=1e-14)
@@ -3800,7 +3802,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
     assert res_stretch["hellinger_super_nyquist_wings"] > 1e-3
 
     # +y stretch (transpose) flips wing_e1 sign symmetrically (-e1) while keeping wing_e2 == 0.
-    res_stretch_y = compute_stamp_wing_and_mtf_metrics(j_stretch.T, j_true, pixel_scale_mas=j_scale_expected)
+    res_stretch_y = compute_stamp_wing_and_mtf_metrics(j_stretch.T, j_true, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
     assert res_stretch_y["wing_e1_pred"] == pytest.approx(-res_stretch["wing_e1_pred"], rel=0.0, abs=1e-14)
     assert res_stretch_y["wing_e2_pred"] == pytest.approx(0.0, abs=1e-14)
 
@@ -3812,7 +3814,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         1.0 + (geom.r_lam_d / 3.0) ** 2
     ) ** (-11.0 / 6.0)
     psf_kolm *= 0.80 / psf_kolm.sum()
-    res_kolm = compute_stamp_wing_and_mtf_metrics(psf_kolm, psf_kolm, pixel_scale_mas=j_scale_expected)
+    res_kolm = compute_stamp_wing_and_mtf_metrics(psf_kolm, psf_kolm, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
     assert res_kolm["core_e1_true"] == pytest.approx(0.0, abs=1e-14)
     assert res_kolm["core_e2_true"] == pytest.approx(0.0, abs=1e-14)
     assert res_kolm["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
@@ -3825,7 +3827,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         psf_sh = 0.7 * np.exp(-0.5 * (r_sh / 1.0) ** 2) + 0.3 * (1.0 + (r_sh / 3.0) ** 2) ** (-11.0 / 6.0)
         psf_sh *= 0.80 / psf_sh.sum()
         # Full pipeline (compute_stamp_wing_and_mtf_metrics) on UNTRUNCATED border-reaching shifted Kolmogorov halo!
-        res_sh = compute_stamp_wing_and_mtf_metrics(psf_sh, psf_sh, pixel_scale_mas=j_scale_expected)
+        res_sh = compute_stamp_wing_and_mtf_metrics(psf_sh, psf_sh, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
         assert res_sh["core_e1_true"] == pytest.approx(0.0, abs=1e-14)
         assert res_sh["core_e2_true"] == pytest.approx(0.0, abs=1e-14)
         assert res_sh["wing_e1_true"] == pytest.approx(0.0, abs=1e-14)
@@ -3846,7 +3848,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         r_off = np.hypot(geom.xs_px[None, :] - d_px, geom.ys_px[:, None]) * geom.scale_lam_d_per_px
         psf_off = 0.7 * np.exp(-0.5 * (r_off / 1.0) ** 2) + 0.3 * (1.0 + (r_off / 3.0) ** 2) ** (-11.0 / 6.0)
         psf_off *= 0.80 / psf_off.sum()
-        res_off = compute_stamp_wing_and_mtf_metrics(psf_off, psf_kolm, pixel_scale_mas=j_scale_expected)
+        res_off = compute_stamp_wing_and_mtf_metrics(psf_off, psf_kolm, pixel_scale_mas=j_scale_expected, dl_peak=1.0)
         assert res_off["wing_r2_rel_error"] == pytest.approx(0.0, abs=1e-12)
         assert res_off["wing_ellipticity_error"] == pytest.approx(0.0, abs=1e-14)
 
@@ -3857,6 +3859,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         mini_stamp[None],
         pixel_scales_mas=[j_scale_expected],
         geometry=mini_geom,
+        dl_peaks=1.0,
     )
     for k, val in res_mini.items():
         if k == "geometry":
@@ -3874,7 +3877,7 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
     j_ref_clean = j_true.copy()
     j_ref_clean[:, -2:] = 0.0
     shifted_clean = np.roll(j_ref_clean, shift=2, axis=1)
-    res_shift = compute_stamp_wing_and_mtf_metrics(shifted_clean, j_ref_clean, pixel_scale_mas=20.0)
+    res_shift = compute_stamp_wing_and_mtf_metrics(shifted_clean, j_ref_clean, pixel_scale_mas=20.0, dl_peak=1.0)
     assert res_shift["centroid_error_mas"] == pytest.approx(40.0, rel=1e-4)
 
     pupil_2d = np.zeros((16, 16), dtype=np.float32)
@@ -11315,6 +11318,7 @@ def test_supervised_bf16_sdpa_inference_and_physical_invariants(
         psf_prop,
         psf_prop,
         pixel_scale_mas=16.27262,
+        pupil=circ_pupil,
         pupil_diameter_px=64,
         fft_size=128,
         patch_grid=32,
@@ -13381,6 +13385,7 @@ def test_evaluate_psf_stamp_batch_device_float64_parity_and_physics(device: str)
             targ_t,
             pixel_scales_mas=scales,
             geometry=geom,
+            dl_peaks=1.0,
             chunk_size=2,
             device=device,
         )
@@ -13421,7 +13426,7 @@ def test_evaluate_psf_stamp_batch_device_float64_parity_and_physics(device: str)
 
     # Single-stamp wrapper parity (returns Python float scalars + float64 1D curves)
     single = compute_stamp_wing_and_mtf_metrics(
-        pred_t[2], targ_t[2], pixel_scale_mas=28.63981, device=device
+        pred_t[2], targ_t[2], pixel_scale_mas=28.63981, dl_peak=1.0, device=device
     )
     assert isinstance(single["radial_dex_super_nyquist_wings"], float)
     assert isinstance(single["radial_dex"], np.ndarray) and single["radial_dex"].dtype == np.float64
@@ -13433,7 +13438,7 @@ def test_evaluate_psf_stamp_batch_device_float64_parity_and_physics(device: str)
     tmp_geom = build_stamp_grid_geometry(32, pupil_diameter_px=64, fft_size=128, patch_grid=8)
     tmp_id = id(tmp_geom)
     tmp_stamp = np.ones((1, 32, 32), dtype=np.float64) / (32 * 32)
-    evaluate_psf_stamp_batch(tmp_stamp, tmp_stamp, pixel_scales_mas=16.0, geometry=tmp_geom, device=device)
+    evaluate_psf_stamp_batch(tmp_stamp, tmp_stamp, pixel_scales_mas=16.0, geometry=tmp_geom, dl_peaks=1.0, device=device)
     assert any(k[0] == tmp_id for k in _DEVICE_GEOM_CACHE)
     del tmp_geom
     gc.collect()
@@ -15429,12 +15434,18 @@ def test_group3_1_hellinger_conditioning_mixed_normalize_and_tf32_free_parity() 
     # 2. All 4 shape losses: zero-flux prediction -> exact 0.0 gradient, and high-contrast flux_logit isolation <= 1e-6 * max|g_img|
     target_2x2 = torch.tensor([[[0.70, 0.15], [0.10, 0.05]]], dtype=torch.float32)
     for loss_name in PSF_SHAPE_LOSS_CHOICES:
-        # Zero-flux gradient == 0.0 exactly
+        # Zero-flux and positive sub-eps flux gradients == 0.0 exactly (exercises _UnitSumNormalize.backward flux <= eps guard)
         pred_zero = torch.zeros_like(target_2x2, requires_grad=True)
         shape_z, _ = psf_hellinger_flux_losses(pred_zero, target_2x2, shape_loss=loss_name)
         shape_z.backward()
         assert pred_zero.grad is not None
         assert torch.equal(pred_zero.grad, torch.zeros_like(pred_zero))
+
+        pred_sub_eps = torch.full_like(target_2x2, 1e-20, requires_grad=True)
+        shape_sub, _ = psf_hellinger_flux_losses(pred_sub_eps, target_2x2, shape_loss=loss_name)
+        shape_sub.backward()
+        assert pred_sub_eps.grad is not None
+        assert torch.equal(pred_sub_eps.grad, torch.zeros_like(pred_sub_eps))
 
         # High-contrast [0.0, -40.0, -2.0, -5.0] spatial softmax * sigmoid(flux_logit)
         img_logits = torch.tensor([[0.0, -40.0, -2.0, -5.0]], dtype=torch.float32, requires_grad=True)
@@ -15598,20 +15609,23 @@ def test_group3_3_wind_tube_offset_boundary_isolation_telemetry_bounds_and_time_
 
 
 def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
-    """Sub-pixel Airy/Gaussian/Moffat-halo Strehl, FWHM, total-starlight EE50, <0.50 NaN, >1.0 Strehl, and device parity."""
+    """Sub-pixel Airy/Gaussian/Moffat-halo Strehl, FWHM, total-starlight EE50, IRCS DL ref, warnings, and device parity."""
     import numpy as np
     from scipy.optimize import brentq
     from scipy.special import j0, j1
     from ultimate_project.evaluation.psfr_eval import (
+        PolychromaticDLReference,
         analytical_pixel_scale_mas,
         build_stamp_grid_geometry,
         evaluate_psf_stamp_batch,
     )
     from ultimate_project.optics import (
         SUBARU_DIAMETER_M,
-        SpectralFilter,
+        canonical_j_filter,
+        generate_subaru_pupil,
         integrated_polychromatic_on_axis_psf,
     )
+    from ultimate_project.optics.propagation import calibrated_amplitude
 
     # Derive exact analytical Airy FWHM and EE50 directly from Bessel roots
     v_fwhm = float(brentq(lambda v: (2.0 * j1(v) / v) ** 2 - 0.5, 0.1, 3.8))
@@ -15630,7 +15644,7 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
 
     cols_p = torch.arange(n_pupil, dtype=torch.float64)
     rows_p = torch.arange(n_pupil, dtype=torch.float64)
-    shifts = [(0.0, 0.0), (0.25, 0.0), (0.5, 0.5)]
+    shifts = [(0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (0.5, 0.5), (0.37, 0.81)]
 
     # 1. Sub-pixel shifted Airy at Nyquist (16.27 mas/px): Strehl == 1.00 +- 0.015, FWHM & EE50 within <= 4%
     airy_stamps = torch.stack(
@@ -15655,38 +15669,58 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
         assert abs(float(res_airy["fwhm_pred_mas"][i]) - exp_airy_fwhm) / exp_airy_fwhm <= 0.04
         assert abs(float(res_airy["ee50_pred_mas"][i]) - exp_airy_ee50) / exp_airy_ee50 <= 0.04
 
-    # 2. Undersampled IRCS 52.77 mas/px Airy: continuous ~24..29 mas EE50 (no 0.04 mas collapse)
-    sf_ircs = SpectralFilter.monochromatic(1250.0, pixel_scale_mas=52.77, pixel_integration=True)
-    geom_ircs = build_stamp_grid_geometry(
-        s_side, pupil_diameter_px=n_pupil, fft_size=n_fft, scale_lam_d_per_px=52.77 / lam_d_mas
-    )
-    g_ratio = 52.77 / px_nyq
-    ircs_stamps = torch.stack(
-        [
-            integrated_polychromatic_on_axis_psf(
-                ((2.0 * math.pi / n_fft) * (sy * g_ratio * rows_p[:, None] + sx * g_ratio * cols_p[None, :]))[None, None],
-                circ,
-                sf_ircs,
-                cfg,
-            )[0]
-            for sy, sx in [(0.0, 0.0), (0.25, 0.0)]
-        ],
-        dim=0,
-    )
-    res_ircs = evaluate_psf_stamp_batch(
-        ircs_stamps,
-        ircs_stamps,
-        pixel_scales_mas=52.77,
-        geometry=geom_ircs,
-        dl_peaks=float(ircs_stamps[0].max().item()),
-    )
-    assert 22.0 <= float(res_ircs["ee50_pred_mas"][0]) <= 30.0
-    assert 22.0 <= float(res_ircs["ee50_pred_mas"][1]) <= 32.0
+    # Omitting both pupil and dl_peaks emits a UserWarning (filled-circle fallback biases obstructed pupils like Subaru)
+    with pytest.warns(UserWarning, match="filled circular"):
+        evaluate_psf_stamp_batch(airy_stamps[:1], airy_stamps[:1], pixel_scales_mas=px_nyq, geometry=geom_nyq)
 
-    # 3. Sub-pixel shifted 2D Gaussian at Nyquist (16.27 mas/px) and IRCS (52.77 mas/px): FWHM & EE50 <= 4%
+    # 2. Undersampled IRCS 52.77 mas/px polychromatic J (pixel_integration=True) paired with PolychromaticDLReference:
+    #    pixel-phase-matched DL reference keeps Strehl, fwhm_over_dl, and ee50_over_dl == 1.00 +- 0.015 across ALL shifts,
+    #    with continuous non-collapsed EE50 (no 0.04 mas collapse).
+    subaru64 = calibrated_amplitude(generate_subaru_pupil(64)).to(torch.float32)
+    cfg64 = types.SimpleNamespace(fft_size=128, stamp=64, frame_chunk=1, ref_nm=1250.0)
+    sf_ircs = canonical_j_filter(5, pixel_scale_mas=52.77, pixel_integration=True)
+    ref_px_ircs = analytical_pixel_scale_mas(sf_ircs.effective_wavelength_nm, pupil_diameter_px=64, fft_size=128)
+    geom_ircs = build_stamp_grid_geometry(
+        64,
+        pupil_diameter_px=64,
+        fft_size=128,
+        patch_grid=8,
+        scale_lam_d_per_px=(52.77 / ref_px_ircs) * (64.0 / 128.0),
+    )
+    dl_ref_ircs = PolychromaticDLReference(
+        subaru64, sf_ircs, cfg64, geom=geom_ircs, pixel_scale_mas=52.77, device="cpu"
+    )
+    assert dl_ref_ircs.undersampled is True
+    sf_nyq_j = canonical_j_filter(5)
+    geom_nyq64 = build_stamp_grid_geometry(64, pupil_diameter_px=64, fft_size=128, patch_grid=8)
+    dl_ref_nyq = PolychromaticDLReference(
+        subaru64, sf_nyq_j, cfg64, geom=geom_nyq64, pixel_scale_mas=ref_px_ircs, device="cpu"
+    )
+    assert dl_ref_nyq.undersampled is False
+
+    yy64, xx64 = torch.meshgrid(
+        torch.arange(64, dtype=torch.float64) - 32.0,
+        torch.arange(64, dtype=torch.float64) - 32.0,
+        indexing="ij",
+    )
+    gamma_ref_ircs = 52.77 / analytical_pixel_scale_mas(1250.0, pupil_diameter_px=64, fft_size=128)
+    g_per_px_ircs = (2.0 * math.pi * gamma_ref_ircs) / 128.0
+    for sy, sx in shifts:
+        ph_t = ((g_per_px_ircs * sy) * yy64 + (g_per_px_ircs * sx) * xx64).to(torch.float32)[None, None]
+        st_ircs = integrated_polychromatic_on_axis_psf(ph_t, subaru64, sf_ircs, cfg64)[0]
+        dl_p, dl_fw, dl_ee = dl_ref_ircs.reference_for_stamp(st_ircs)
+        ev_ircs = evaluate_psf_stamp_batch(
+            st_ircs, st_ircs, pixel_scales_mas=52.77, geometry=geom_ircs, dl_peaks=dl_p
+        )
+        assert abs(float(ev_ircs["strehl_pred"]) - 1.0) <= 0.015, f"shift=({sy},{sx})"
+        assert abs(float(ev_ircs["fwhm_pred_mas"]) / dl_fw - 1.0) <= 0.015, f"shift=({sy},{sx})"
+        assert abs(float(ev_ircs["ee50_pred_mas"]) / dl_ee - 1.0) <= 0.015, f"shift=({sy},{sx})"
+        assert float(ev_ircs["ee50_pred_mas"]) >= 20.0
+
+    # 3. Sub-pixel shifted Nyquist 2D Gaussian (sigma >= 1.2 px): FWHM & EE50 match analytical within <= 4%
     xs_g = torch.arange(s_side, dtype=torch.float64) - float(s_side // 2)
     ys_g = torch.arange(s_side, dtype=torch.float64) - float(s_side // 2)
-    for px_s, sig_px, geom_use in ((px_nyq, 2.5, geom_nyq), (52.77, 1.2, geom_ircs)):
+    for sig_px in (2.5, 1.2):
         g_batch = torch.stack(
             [
                 torch.exp(-0.5 * ((xs_g[None, :] - sx).square() + (ys_g[:, None] - sy).square()) / (sig_px**2))
@@ -15695,9 +15729,9 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
             ],
             dim=0,
         )
-        res_g = evaluate_psf_stamp_batch(g_batch, g_batch, pixel_scales_mas=px_s, geometry=geom_use)
-        exp_fw = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sig_px * px_s
-        exp_ee = math.sqrt(2.0 * math.log(2.0)) * sig_px * px_s
+        res_g = evaluate_psf_stamp_batch(g_batch, g_batch, pixel_scales_mas=px_nyq, geometry=geom_nyq, dl_peaks=1.0)
+        exp_fw = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sig_px * px_nyq
+        exp_ee = math.sqrt(2.0 * math.log(2.0)) * sig_px * px_nyq
         for i in range(len(shifts)):
             assert abs(float(res_g["fwhm_pred_mas"][i]) - exp_fw) / exp_fw <= 0.04
             assert abs(float(res_g["ee50_pred_mas"][i]) - exp_ee) / exp_ee <= 0.04
@@ -15770,6 +15804,55 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
                 np.testing.assert_allclose(out_cuda64[mk], ref_cpu[mk], rtol=1e-11, atol=1e-11)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Sampling-theorem aliasing limit: without a pixel-phase-matched DL reference, "
+        "a single pixel-integrated IRCS 52.77 mas/px (1.62 lam/D/px) stamp shifted by (0.5, 0.5) px "
+        "cannot invert aliasing (raw Strehl drops to ~0.45, FWHM +35%, EE50 +89%)."
+    ),
+)
+def test_group4_1_undersampled_ircs_unreferenced_aliasing_xfail() -> None:
+    """Record the unreferenced IRCS (52.77 mas/px, 1.62 lam/D/px) (0.5, 0.5) px aliasing boundary."""
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        evaluate_psf_stamp_batch,
+    )
+    from ultimate_project.optics import (
+        canonical_j_filter,
+        generate_subaru_pupil,
+        integrated_polychromatic_on_axis_psf,
+    )
+    from ultimate_project.optics.propagation import calibrated_amplitude
+
+    subaru64 = calibrated_amplitude(generate_subaru_pupil(64)).to(torch.float32)
+    cfg64 = types.SimpleNamespace(fft_size=128, stamp=64, frame_chunk=1, ref_nm=1250.0)
+    sf_ircs = canonical_j_filter(5, pixel_scale_mas=52.77, pixel_integration=True)
+    ref_px_ircs = analytical_pixel_scale_mas(sf_ircs.effective_wavelength_nm, pupil_diameter_px=64, fft_size=128)
+    geom_ircs = build_stamp_grid_geometry(
+        64,
+        pupil_diameter_px=64,
+        fft_size=128,
+        patch_grid=8,
+        scale_lam_d_per_px=(52.77 / ref_px_ircs) * (64.0 / 128.0),
+    )
+    yy64, xx64 = torch.meshgrid(
+        torch.arange(64, dtype=torch.float64) - 32.0,
+        torch.arange(64, dtype=torch.float64) - 32.0,
+        indexing="ij",
+    )
+    gamma_ref = 52.77 / analytical_pixel_scale_mas(1250.0, pupil_diameter_px=64, fft_size=128)
+    g_per_px = (2.0 * math.pi * gamma_ref) / 128.0
+    st0 = integrated_polychromatic_on_axis_psf(torch.zeros((1, 1, 64, 64)), subaru64, sf_ircs, cfg64)[0]
+    ph_half = ((0.5 * g_per_px) * yy64 + (0.5 * g_per_px) * xx64).to(torch.float32)[None, None]
+    st_half = integrated_polychromatic_on_axis_psf(ph_half, subaru64, sf_ircs, cfg64)[0]
+    ev_raw = evaluate_psf_stamp_batch(
+        st_half, st_half, pixel_scales_mas=52.77, geometry=geom_ircs, dl_peaks=float(st0.max().item())
+    )
+    assert abs(float(ev_raw["strehl_pred"]) - 1.0) <= 0.015
+
+
 def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_poly(
     tmp_path: Path,
 ) -> None:
@@ -15826,8 +15909,16 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
             )
         )
 
-    # 3. Disjoint eval for pixel_softmax (omits polychromatic_on_axis) vs veran_otf (includes it),
+    # 3. Disjoint eval for pixel_softmax (omits polychromatic_on_axis) vs veran_otf (includes it + IRCS undersampled flag),
     #    both reporting wide-field J/K strehl_pred, fwhm_pred_mas, ee50_pred_mas, ee50_valid_fraction
+    ircs_curve = tmp_path / "IRCS_J52.npz"
+    np.savez(
+        ircs_curve,
+        wavelengths_nm=np.linspace(1170.0, 1330.0, 5, dtype=np.float64),
+        throughput=np.ones(5, dtype=np.float64),
+        pixel_scale_mas=np.array(52.77, dtype=np.float64),
+        name=np.array("IRCS_J52"),
+    )
     for head in ("pixel_softmax", "veran_otf"):
         ckpt = tmp_path / f"ckpt_{head}.pt"
         run_psfr_train(
@@ -15860,6 +15951,7 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
                 baseline_cache=None,
                 check_gt_propagation=True,
                 save_predictions=False,
+                filter_curve=[str(ircs_curve)] if head == "veran_otf" else None,
                 query_chunk=8,
                 frame_chunk=2,
                 device="cpu",
@@ -15878,7 +15970,38 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
             assert "polychromatic_on_axis" not in on_disk["model"]
         else:
             assert "polychromatic_on_axis" in on_disk
-            assert set(on_disk["polychromatic_on_axis"]["by_filter"].keys()) == {"J", "H", "Ks"}
+            by_f = on_disk["polychromatic_on_axis"]["by_filter"]
+            assert set(by_f.keys()) == {"J", "H", "Ks", "IRCS_J52"}
+            assert by_f["J"]["undersampled"] is False
+            assert by_f["IRCS_J52"]["undersampled"] is True
+            assert math.isfinite(float(by_f["IRCS_J52"]["fwhm_over_dl"]))
+
+    # 4. Wide-field meta.json pixel_scale_mas departing >0.1% from native 0.5*lambda/D raises ValueError fail-fast
+    bad_scale_dir = tmp_path / "va_bad_scale"
+    _write_mini_supervised_specula_exposure(
+        bad_scale_dir, pupil, seed=8103, run_id="val_run_101", with_probe=False
+    )
+    meta_path = bad_scale_dir / "meta.json"
+    meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_obj["pixel_scale_mas"] = {"J": 20.57, "K": 28.64}
+    meta_path.write_text(json.dumps(meta_obj), encoding="utf-8")
+    va_bad_scale_csv = tmp_path / "val_bad_scale.csv"
+    va_bad_scale_csv.write_text("exposure_dir\nva_bad_scale\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="departs by >0.1% from native"):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=va_bad_scale_csv,
+                checkpoint=None,
+                output_dir=tmp_path / "eval_bad_scale",
+                train_manifest=None,
+                baseline_cache=None,
+                check_gt_propagation=True,
+                save_predictions=False,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
 
 
 

@@ -438,6 +438,7 @@ def _capture_supervised_probe(
                 psf_true_np.reshape(-1, cfg.stamp, cfg.stamp),
                 pixel_scales_mas=scales_pair,
                 geometry=geom,
+                pupil=pupil,
             )
 
             rad_dex = batch_metrics["radial_dex"].reshape(len(sel_indices), 2, -1)

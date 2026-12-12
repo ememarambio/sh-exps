@@ -519,6 +519,7 @@ def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: t
     d_sigma2 = uncertainty_structure_function_from_logits(
         logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
     )
+    assert bool((d_sigma2 >= 0.0).all().item())
 
     for lam_nm in (900.0, 1250.0, 1650.0, 2200.0):
         r_coh = coherent_pupil_lag_otf(phase, pupil, lam_nm, ref_nm=1250.0, n_fft=fft_size, frame_chunk=2)
@@ -546,6 +547,7 @@ def test_compact_hann_bochner_nonnegativity_and_diffraction_mtf_cutoff(device: t
             psf_full[0],
             psf_full[0],
             pixel_scale_mas=analytical_pixel_scale_mas(lam_nm, pupil_diameter_px=pupil_side, fft_size=fft_size),
+            pupil=pupil,
             pupil_diameter_px=pupil_side,
             fft_size=fft_size,
             patch_grid=16,
@@ -1445,6 +1447,7 @@ def test_veran_decoder_no_conv_bochner_mtf_step0_defocus_and_muon_partition(devi
                     psf_m[0, 0],
                     psf_m[0, 0],
                     pixel_scale_mas=analytical_pixel_scale_mas(lam_nm, pupil_diameter_px=64, fft_size=128),
+                    pupil=p64,
                     pupil_diameter_px=64,
                     fft_size=128,
                     patch_grid=16,
@@ -2864,6 +2867,8 @@ def test_unclamped_bochner_dtft_preclamp_d_sigma2_and_otf_realizability() -> Non
     d_sigma2 = uncertainty_structure_function_from_logits(
         logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
     )
+    assert bool((d_sigma2 >= 0.0).all().item())
+    assert torch.allclose(d_sigma2, d_total_unclamped.clamp_min(0.0), atol=1e-5)
 
     # 2. OTF realizability: R(0,0)==1, |R(ell)| <= R(0,0), Hermitian R(-ell)==conj(R(ell)), 2D/lambda support,
     #    and UNCLAMPED Matrix DTFT raw intensity >= -1e-6 (not relying on .clamp_min(0.0)).
