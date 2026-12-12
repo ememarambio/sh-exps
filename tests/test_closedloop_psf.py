@@ -15317,6 +15317,63 @@ def test_dual_pupil_phase_amplitude_and_sub_1e6_dust_support() -> None:
         assert seen_pup_px == [256]
         assert psf_out.shape == (1, 1, 64, 64) and torch.isfinite(psf_out).all()
 
+    # Dual-pupil on_axis_consistency (monochromatic & broadband at fft_size=512) and veran_parity_regularizers
+    from ultimate_project.optics import canonical_h_filter, coherent_pupil_lag_otf, fit_exposure_mean_tilt
+    from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, _validate_pupil_tensor
+    from ultimate_project.training.psfr_losses import veran_parity_regularizers
+
+    q_oa = torch.tensor([[[0.0, 0.0, 1250.0], [4.0, -3.0, 2200.0]]])
+    out_dual = model(frames, cmds, q_oa, return_veran_parity_aux=True)
+    # 1. Flat-phase parity: zero phase on 320 vs 256 matches at query_pupil plate scale (~0 consistency loss)
+    flat_outputs_mono = {
+        "phase_j_rad": torch.zeros((1, 2, 320, 320)),
+        "psf": integrated_on_axis_psf(
+            torch.zeros((1, 2, 256, 256)), query_pupil, torch.tensor([1250.0]), cfg
+        )[:, None],
+    }
+    loss_flat_mono = model.on_axis_consistency(flat_outputs_mono, q_oa[:, :1])
+    assert torch.isfinite(loss_flat_mono) and float(loss_flat_mono.item()) < 5e-4
+
+    hf3 = canonical_h_filter(3)
+    from ultimate_project.optics import integrated_polychromatic_on_axis_psf
+    flat_outputs_bb = {
+        "phase_j_rad": torch.zeros((1, 2, 320, 320)),
+        "psf": integrated_polychromatic_on_axis_psf(
+            torch.zeros((1, 2, 256, 256)), query_pupil, hf3, cfg
+        )[:, None],
+    }
+    loss_flat_bb = model.on_axis_consistency(flat_outputs_bb, q_oa[:, :1, :2], spectral_filter=hf3)
+    assert torch.isfinite(loss_flat_bb) and float(loss_flat_bb.item()) < 5e-4
+
+    # Live model outputs also pass on_axis_consistency cleanly at fft_size=512
+    loss_live_cons = model.on_axis_consistency(out_dual, q_oa)
+    assert torch.isfinite(loss_live_cons) and float(loss_live_cons.item()) >= 0.0
+
+    # 2. veran_parity_regularizers resamples [B, T, 256, 256] on_axis_phase onto [320, 320] model.pupil cleanly
+    target_phase_320 = torch.randn((1, 2, 320, 320))
+    l_anchor, l_fov = veran_parity_regularizers(out_dual["veran_parity_aux"], target_phase_320, model.pupil)
+    assert torch.isfinite(l_anchor) and float(l_anchor.item()) >= 0.0
+    assert torch.isfinite(l_fov) and float(l_fov.item()) >= 0.0
+
+    # 3. Dust-only pupil (0 < max <= PUPIL_SUPPORT_EPS) fails fast with ValueError across all pupil validators
+    dust_only = torch.zeros((16, 16), dtype=torch.float32)
+    dust_only[8, 8] = 0.5 * PUPIL_SUPPORT_EPS
+    with pytest.raises(ValueError, match="illuminated"):
+        _validate_pupil_tensor(dust_only)
+    with pytest.raises(ValueError, match="illuminated"):
+        calibrated_amplitude(dust_only)
+    with pytest.raises(ValueError, match="illuminated"):
+        integrated_on_axis_psf(
+            torch.zeros((1, 1, 16, 16)),
+            dust_only,
+            torch.tensor([1250.0]),
+            types.SimpleNamespace(fft_size=32, stamp=8, frame_chunk=1, ref_nm=1250.0),
+        )
+    with pytest.raises(ValueError, match="illuminated"):
+        coherent_pupil_lag_otf(torch.zeros((1, 1, 16, 16)), dust_only, 1250.0)
+    with pytest.raises(ValueError, match="illuminated"):
+        fit_exposure_mean_tilt(torch.zeros((1, 1, 16, 16)), dust_only)
+
 
 def test_group3_1_hellinger_conditioning_mixed_normalize_and_tf32_free_parity() -> None:
     """Analytical Hellinger value, all-4-loss zero-flux grad==0 & flux_logit isolation, mixed normalize_psf_stamps, and TF32-free parity."""

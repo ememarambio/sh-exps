@@ -27,8 +27,8 @@ def _validate_pupil_tensor(pupil: torch.Tensor) -> torch.Tensor:
         raise ValueError("Pupil tensor contains non-finite (NaN or Inf) values.")
     if (pupil < 0).any():
         raise ValueError("Pupil tensor must be nonnegative.")
-    if not (pupil > 0).any():
-        raise ValueError("Pupil tensor must have at least one positive illuminated pixel.")
+    if not (pupil > PUPIL_SUPPORT_EPS).any():
+        raise ValueError("Pupil tensor must have at least one positive illuminated pixel (> 1e-6).")
     return pupil
 
 

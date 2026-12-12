@@ -212,6 +212,14 @@ def test_query_sliced_psf_and_phase_attention_exact_float32_parity(device: str) 
         )
 
     # 2. OnAxisPhaseDecoder query-sliced parity against all-tile reference + N_sel <= 8 guard.
+    #    Use non-trivial LayerScale (gamma=1.0) so any 2D RoPE query/memory coordinate mismatch
+    #    cannot hide behind step-0 1e-4 LayerScale attenuation.
+    from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
+
+    with torch.no_grad():
+        for blk in model.phase_decoder.blocks:
+            blk.ls1.gamma.fill_(1.0)
+            blk.ls2.gamma.fill_(1.0)
     patch_coords = model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]]
     tiles_chosen = [0, 5, 6, 10, 15]
     ph_sliced = extract_phase_query_sliced_attention(
@@ -235,7 +243,7 @@ def test_query_sliced_psf_and_phase_attention_exact_float32_parity(device: str) 
     full_tiles = full_phase.reshape(3, 4, 8, 4, 8).permute(0, 1, 3, 2, 4).reshape(3, 16, 8, 8)
     for out_slot, tile_id in enumerate(tiles_chosen):
         pupil_tile = model.pupil.reshape(4, 8, 4, 8).permute(0, 2, 1, 3).reshape(16, 8, 8)[tile_id]
-        pred_masked = ph_sliced["tile_phase"][:, out_slot].masked_fill(pupil_tile == 0, 0.0)
+        pred_masked = ph_sliced["tile_phase"][:, out_slot].masked_fill(pupil_tile <= PUPIL_SUPPORT_EPS, 0.0)
         torch.testing.assert_close(pred_masked, full_tiles[:, tile_id], rtol=1e-5, atol=1e-6)
 
     with pytest.raises(ValueError, match="N_sel"):

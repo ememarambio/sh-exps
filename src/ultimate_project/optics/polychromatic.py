@@ -118,7 +118,7 @@ def _validate_positive_int(value: Any, name: str) -> int:
 
 
 def _validate_pupil(pupil: torch.Tensor) -> None:
-    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > 0).any():
+    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > PUPIL_SUPPORT_EPS).any():
         raise ValueError("Supply a finite nonnegative 2D amplitude calibration with illuminated pixels")
 
 

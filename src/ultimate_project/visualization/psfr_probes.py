@@ -391,12 +391,14 @@ def extract_phase_query_sliced_attention(
     if any(t < 0 or t >= total_tiles for t in tiles):
         raise ValueError(f"tile_indices must lie in [0, {total_tiles - 1}]")
 
+    from ultimate_project.models.densevit import _apply_rms_norm
+
     idx_t = torch.tensor(tiles, dtype=torch.long, device=frames_mem.device)
     q_sel = base_queries[:, idx_t, :].expand(frames_mem.shape[0], -1, -1)
     query_coords_all = phase_decoder.query_embed.position.get_coords(
         device=frames_mem.device,
         dtype=frames_mem.dtype,
-    )
+    ) * (0.5 * float(phase_decoder.query_embed.grid))
     query_coords_sel = query_coords_all[idx_t]
     mem_coords = patch_coords.to(device=frames_mem.device, dtype=frames_mem.dtype)
 
@@ -412,11 +414,11 @@ def extract_phase_query_sliced_attention(
 
     last_block = phase_decoder.blocks[-1]
     attn_mod = last_block.attn
-    q_in = last_block.norm1(q_sel)
-    m_in = last_block.norm_kv(frames_mem)
+    q_in = _apply_rms_norm(last_block.norm1, q_sel)
+    m_in = _apply_rms_norm(last_block.norm_kv, frames_mem)
 
-    q_h = attn_mod.q_norm(attn_mod._reshape_heads(attn_mod.q_proj(q_in)))
-    k_h = attn_mod.k_norm(attn_mod._reshape_heads(attn_mod.k_proj(m_in)))
+    q_h = _apply_rms_norm(attn_mod.q_norm, attn_mod._reshape_heads(attn_mod.q_proj(q_in)))
+    k_h = _apply_rms_norm(attn_mod.k_norm, attn_mod._reshape_heads(attn_mod.k_proj(m_in)))
     v_h = attn_mod._reshape_heads(attn_mod.v_proj(m_in))
 
     k_rot = attn_mod._apply_rope_to_token_set(
@@ -446,8 +448,8 @@ def extract_phase_query_sliced_attention(
         attn_mod.proj(out_h.transpose(1, 2).reshape(f_cnt, n_sel, q_sel.shape[-1]))
     )
     q_after = q_sel + last_block.ls1(attn_out)
-    q_after = q_after + last_block.ls2(last_block.mlp(last_block.norm2(q_after)))
-    tile_phase = phase_decoder.phase_head(phase_decoder.norm(q_after)).float()
+    q_after = q_after + last_block.ls2(last_block.mlp(_apply_rms_norm(last_block.norm2, q_after)))
+    tile_phase = phase_decoder.phase_head(_apply_rms_norm(phase_decoder.norm, q_after)).float()
 
     return {
         "weights": weights,

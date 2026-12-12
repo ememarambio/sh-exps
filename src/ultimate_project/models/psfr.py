@@ -1948,13 +1948,62 @@ class PSFReconstructionTransformer(nn.Module):
             raise ValueError("Include an on-axis query when requesting consistency loss")
 
         def _propagate_on_axis() -> torch.Tensor:
+            phase_sel = outputs["phase_j_rad"][batch]
+            if self.pupil.shape == self.query_pupil.shape:
+                if spectral_filter is None:
+                    return integrated_on_axis_psf(phase_sel, self.pupil, queries[batch, field, 2], self.cfg)
+                return integrated_polychromatic_on_axis_psf(phase_sel, self.pupil, spectral_filter, self.cfg)
+
+            q_diam = max(self.query_pupil.shape)
+            p_diam = max(self.pupil.shape)
             if spectral_filter is None:
-                return integrated_on_axis_psf(
-                    outputs["phase_j_rad"][batch], self.pupil, queries[batch, field, 2], self.cfg
+                n_fft_otf = max(self.cfg.fft_size, 2 * p_diam)
+                gamma = float(q_diam) / float(p_diam)
+                wls = queries[batch, field, 2]
+                stamps: list[torch.Tensor] = []
+                for idx_row in range(phase_sel.shape[0]):
+                    lam_val = float(wls[idx_row].detach().cpu().item())
+                    r_coh = coherent_pupil_lag_otf(
+                        phase_sel[idx_row : idx_row + 1],
+                        self.pupil,
+                        lam_val,
+                        ref_nm=self.cfg.ref_nm,
+                        n_fft=n_fft_otf,
+                        frame_chunk=self.cfg.frame_chunk,
+                        validate_pupil=False,
+                    )
+                    psf_row = separable_matrix_dtft(
+                        r_coh,
+                        self.cfg.stamp,
+                        self.cfg.fft_size,
+                        gamma=gamma,
+                        pixel_integration=False,
+                    )
+                    stamps.append(psf_row[0])
+                return torch.stack(stamps, dim=0)
+
+            sf_eff = spectral_filter
+            if sf_eff.pixel_scale_mas is None:
+                resolved_mas = sf_eff.resolve_pixel_scale_mas(
+                    pupil_diameter_px=q_diam,
+                    fft_size=self.cfg.fft_size,
                 )
-            return integrated_polychromatic_on_axis_psf(
-                outputs["phase_j_rad"][batch], self.pupil, spectral_filter, self.cfg
-            )
+                sf_eff = SpectralFilter._from_processed(
+                    wavelengths_nm=sf_eff.wavelengths_nm,
+                    throughput=sf_eff.throughput,
+                    weights=sf_eff.weights,
+                    wavelengths_nm_f64=sf_eff._wavelengths_nm_f64,
+                    effective_wavelength_nm=sf_eff.effective_wavelength_nm,
+                    pixel_scale_mas=resolved_mas,
+                    diameter_m=sf_eff.diameter_m,
+                    pixel_integration=sf_eff.pixel_integration,
+                    rel_trim_tol=sf_eff.rel_trim_tol,
+                    reference_spectrum=sf_eff.reference_spectrum,
+                    zenith_angle_deg=sf_eff.zenith_angle_deg,
+                    parallactic_angle_deg=sf_eff.parallactic_angle_deg,
+                    name=sf_eff.name,
+                )
+            return integrated_polychromatic_on_axis_psf(phase_sel, self.pupil, sf_eff, self.cfg)
 
         if detach_propagated:
             with torch.no_grad():

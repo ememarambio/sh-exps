@@ -6,11 +6,13 @@ from typing import Any
 
 import torch
 
+from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
+
 
 def calibrated_amplitude(values: Any) -> torch.Tensor:
     """Validate and return a cloned float32 2D calibrated pupil amplitude tensor."""
     pupil = torch.as_tensor(values, dtype=torch.float32).detach().clone()
-    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > 0).any():
+    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > PUPIL_SUPPORT_EPS).any():
         raise ValueError("Supply a finite nonnegative 2D amplitude calibration with illuminated pixels")
     return pupil
 
@@ -22,7 +24,7 @@ def integrated_on_axis_psf(
     cfg: Any,
 ) -> torch.Tensor:
     """[B,T,H,W] J-band radians and [B] wavelengths -> [B,S,S] mean intensities."""
-    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > 0).any():
+    if pupil.ndim != 2 or not pupil.isfinite().all() or (pupil < 0).any() or not (pupil > PUPIL_SUPPORT_EPS).any():
         raise ValueError("Supply a finite nonnegative 2D amplitude calibration with illuminated pixels")
     if phase_j.ndim != 4 or phase_j.shape[-2:] != pupil.shape or phase_j.shape[1] == 0:
         raise ValueError("Expected a nonempty phase window on the calibrated pupil grid")

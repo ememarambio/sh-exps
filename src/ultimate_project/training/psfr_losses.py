@@ -7,6 +7,7 @@ import numbers
 from typing import Literal, Mapping
 
 import torch
+import torch.nn.functional as F
 
 from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
 
@@ -195,7 +196,13 @@ def veran_parity_regularizers(
             raise ValueError("Pupil mask must contain at least one illuminated pixel")
         targ_sel = target_phase[oa_batch][..., illuminated].float()
         targ_zero = targ_sel - targ_sel.mean(dim=-1, keepdim=True)
-        pred_sel = oa_phase[..., illuminated].float()
+        oa_f = oa_phase.float()
+        if oa_f.shape[-2:] != pupil.shape:
+            oa_f = F.interpolate(oa_f, size=pupil.shape, mode="bilinear", align_corners=False)
+            pred_sel = oa_f[..., illuminated]
+            pred_sel = pred_sel - pred_sel.mean(dim=-1, keepdim=True)
+        else:
+            pred_sel = oa_f[..., illuminated]
         phase_anchor_loss = ((pred_sel - targ_zero) / float(phase_rms)).square().mean()
     else:
         phase_anchor_loss = zero

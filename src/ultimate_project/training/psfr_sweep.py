@@ -827,7 +827,12 @@ def _run_accumulated_step(
                     else:
                         local_nonfinite = True
                 if ctx["consistency_weight"] > 0.0:
-                    l_cons = base_model.on_axis_consistency(outputs, queries, detach_propagated=True)
+                    l_cons = base_model.on_axis_consistency(
+                        outputs,
+                        queries,
+                        detach_propagated=True,
+                        shape_loss=ctx["psf_shape_loss"],
+                    )
                     micro_loss = micro_loss + ctx["consistency_weight"] * l_cons
                     cf = float(l_cons.detach().float().item())
                     if math.isfinite(cf):
