@@ -13688,6 +13688,350 @@ def test_psfr_eval_two_rank_gloo_ddp_corrupt_shard_error_propagation(tmp_path: P
     assert "1250 nm" in err1.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_normalize_psf_stamps_parseval_aware_and_validation(device: str) -> None:
+    # 1. Analytical Parseval pinhole limit: 128^2 / 512^2 = 1 / 16 = 0.0625.
+    pinhole_step = torch.full((2, 128, 128), 1.0 / (512.0**2), device=device, dtype=torch.float32)
+    assert pinhole_step.sum(dim=(-1, -2))[0].item() == pytest.approx(0.0625, rel=0.0, abs=1e-7)
+
+    # Step-averaged pinhole at n_frames=100 is preserved un-divided (rtol=0, atol=0).
+    out_pinhole_1x = normalize_psf_stamps(pinhole_step, n_frames=100)
+    assert out_pinhole_1x.dtype == torch.float32
+    assert out_pinhole_1x.device.type == device
+    torch.testing.assert_close(out_pinhole_1x, pinhole_step, rtol=0.0, atol=0.0)
+
+    # 100-frame summed pinhole (sum = 6.25 > 1 + 1e-4) is divided uniformly to 0.0625.
+    out_pinhole_100x = normalize_psf_stamps(pinhole_step * 100.0, n_frames=100)
+    assert out_pinhole_100x.dtype == torch.float32
+    torch.testing.assert_close(out_pinhole_100x, pinhole_step, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(
+        out_pinhole_100x.sum(dim=(-1, -2)),
+        torch.full((2,), 0.0625, device=device, dtype=torch.float32),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # 2. 1x step-averaged Subaru J/K stamps (sum ~ 0.94..0.98) at n_frames=100 and n_frames=5000.
+    torch.manual_seed(101)
+    base = torch.rand(2, 3, 16, 16, device=device, dtype=torch.float32) + 0.05
+    target_fluxes = torch.tensor([[0.94, 0.96, 0.98], [0.95, 0.97, 0.945]], device=device, dtype=torch.float32)
+    step_avg_f32 = base / base.sum(dim=(-1, -2), keepdim=True) * target_fluxes[..., None, None]
+
+    for n_fr in (1, 100, 5000):
+        out_f32 = normalize_psf_stamps(step_avg_f32, n_frames=n_fr)
+        assert out_f32.dtype == torch.float32
+        torch.testing.assert_close(out_f32, step_avg_f32, rtol=0.0, atol=0.0)
+
+        # Low-precision float16 and bfloat16 upcast cleanly to float32 at 1x.
+        for low_dt in (torch.float16, torch.bfloat16):
+            low = step_avg_f32.to(dtype=low_dt)
+            out_low = normalize_psf_stamps(low, n_frames=n_fr)
+            assert out_low.dtype == torch.float32
+            torch.testing.assert_close(out_low, low.to(dtype=torch.float32), rtol=0.0, atol=0.0)
+
+    if device != "mps":
+        step_avg_f64 = step_avg_f32.to(dtype=torch.float64)
+        for n_fr in (100, 5000):
+            out_f64 = normalize_psf_stamps(step_avg_f64, n_frames=n_fr)
+            assert out_f64.dtype == torch.float64
+            torch.testing.assert_close(out_f64, step_avg_f64, rtol=0.0, atol=0.0)
+
+    # All-zero tensor stays exact zero at 1x.
+    zeros = torch.zeros(2, 8, 8, device=device, dtype=torch.float32)
+    torch.testing.assert_close(normalize_psf_stamps(zeros, n_frames=100), zeros, rtol=0.0, atol=0.0)
+
+    # 3. Mixed-flux n_frames=2 summed cube: bright on-axis (1.60 > 1+1e-4) + faint off-axis (0.80 <= 1+1e-4)
+    # must divide the ENTIRE tensor uniformly by 2.0 -> (0.80, 0.40), NOT elementwise!
+    unit_a = torch.full((8, 8), 1.0 / 64.0, device=device, dtype=torch.float32)
+    mixed_2x = torch.stack((unit_a * 1.60, unit_a * 0.80), dim=0)
+    mixed_norm = normalize_psf_stamps(mixed_2x, n_frames=2)
+    torch.testing.assert_close(mixed_norm, mixed_2x / 2.0, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(
+        mixed_norm.sum(dim=(-1, -2)),
+        torch.tensor([0.80, 0.40], device=device, dtype=torch.float32),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    # 4. Strict ValueError rejection on invalid n_frames, flux_atol, shapes, pixels, and flux overflows.
+    for bad_n in (True, False, 0, -5, float("nan"), float("inf"), float("-inf"), "100", None):
+        with pytest.raises(ValueError, match="n_frames"):
+            normalize_psf_stamps(step_avg_f32, n_frames=bad_n)  # type: ignore[arg-type]
+
+    for bad_atol in (True, False, -1e-4, float("nan"), float("inf"), float("-inf"), "1e-4", None):
+        with pytest.raises(ValueError, match="flux_atol"):
+            normalize_psf_stamps(step_avg_f32, n_frames=100, flux_atol=bad_atol)  # type: ignore[arg-type]
+
+    for bad_shape in (
+        torch.ones(16, device=device),
+        torch.ones(2, 8, 10, device=device),
+        torch.empty(2, 0, 0, device=device),
+    ):
+        with pytest.raises(ValueError, match="square"):
+            normalize_psf_stamps(bad_shape, n_frames=100)
+
+    # NaN / Inf / negative pixels rejected BEFORE scaling (even when total sum <= 1.0).
+    for bad_val in (float("nan"), float("inf"), -1e-6):
+        bad_px = step_avg_f32.clone()
+        bad_px[0, 0, 0, 0] = bad_val
+        with pytest.raises(ValueError, match="finite and nonnegative"):
+            normalize_psf_stamps(bad_px, n_frames=100)
+
+    # n_frames == 1 overflow (sum = 1.05 > 1 + 1e-4) and corrupt n_frames == 100 cube (sum = 150.0 -> 1.50).
+    with pytest.raises(ValueError, match="flux"):
+        normalize_psf_stamps(unit_a[None] * 1.05, n_frames=1)
+    with pytest.raises(ValueError, match="flux"):
+        normalize_psf_stamps(unit_a[None] * 150.0, n_frames=100)
+
+    # 5. End-to-end supervised_losses compatibility on 1x step-averaged and normalized summed targets.
+    pupil = torch.ones(16, 16, device=device, dtype=torch.float32)
+    phase = torch.zeros(2, 3, 16, 16, device=device, dtype=torch.float32)
+    t_1x = normalize_psf_stamps(step_avg_f32, n_frames=100)
+    t_from_sum = normalize_psf_stamps(step_avg_f32 * 100.0, n_frames=100)
+    out = {"phase_j_rad": phase, "psf": t_1x}
+    p1, s1, f1 = supervised_losses(out, phase, t_1x, pupil)
+    p2, s2, f2 = supervised_losses(out, phase, t_from_sum, pupil)
+    assert p1.item() == pytest.approx(0.0, abs=1e-6)
+    assert s1.item() == pytest.approx(0.0, abs=1e-6)
+    assert f1.item() == pytest.approx(0.0, abs=1e-6)
+    torch.testing.assert_close(s1, s2, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(f1, f2, rtol=0.0, atol=1e-6)
+    with pytest.raises(ValueError, match="n_frames"):
+        supervised_losses(out, phase, step_avg_f32 * 100.0, pupil)
+
+
+def test_chunked_baseline_streaming_exposure_wide_scale_locking(tmp_path: Path) -> None:
+    import io
+    import json
+    import tarfile
+    import numpy as np
+
+    from ultimate_project.data.specula import (
+        SpeculaEvalDataset,
+        accumulate_mean_psf_baseline_shard,
+        streaming_mean_psf_baseline,
+    )
+    from ultimate_project.optics import calibrated_amplitude
+
+    rng = np.random.default_rng(2026)
+    pupil = np.zeros((16, 16), dtype=np.float32)
+    pupil[2:14, 2:14] = 1.0
+    pupil_cal = calibrated_amplitude(pupil).numpy()
+
+    n_fields = 6
+    side = 8
+    field_ids = np.array([-1, 0, 1, 2, 3, 4], dtype=np.int64)
+    field_xy = np.array(
+        [[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [5.0, 5.0], [10.0, 0.0]],
+        dtype=np.float32,
+    )
+
+    def _make_stamps(fluxes: list[float]) -> np.ndarray:
+        raw = rng.uniform(0.1, 1.0, size=(len(fluxes), side, side)).astype(np.float64)
+        raw /= raw.sum(axis=(-1, -2), keepdims=True)
+        for i, fl in enumerate(fluxes):
+            raw[i] *= float(fl)
+        return raw.astype(np.float32)
+
+    def _write_dir(
+        exp_dir: Path,
+        *,
+        n_frames: int,
+        psf_j: np.ndarray,
+        psf_k: np.ndarray,
+        run_id: str,
+    ) -> Path:
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        np.save(exp_dir / "pupil.npy", pupil)
+        np.save(exp_dir / "field_ids.npy", field_ids)
+        np.save(exp_dir / "field_xy_arcsec.npy", field_xy)
+        np.save(exp_dir / "residual_phase.npy", np.zeros((n_frames, 16, 16), dtype=np.float32))
+        np.save(exp_dir / "psf_j.npy", psf_j)
+        np.save(exp_dir / "psf_k.npy", psf_k)
+        (exp_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "sample_kind": "training",
+                    "n_frames": n_frames,
+                    "bands_nm": [1250.0, 2200.0],
+                    "phase_wavelength_nm": 1250.0,
+                    "phase_unit": "rad",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return exp_dir
+
+    def _write_tar(
+        tar_path: Path,
+        sample_key: str,
+        *,
+        n_frames: int,
+        psf_j: np.ndarray,
+        psf_k: np.ndarray,
+        run_id: str,
+    ) -> str:
+        members: dict[str, bytes] = {}
+        for name, arr in (
+            ("pupil.npy", pupil),
+            ("field_ids.npy", field_ids),
+            ("field_xy_arcsec.npy", field_xy),
+            ("residual_phase.npy", np.zeros((n_frames, 16, 16), dtype=np.float32)),
+            ("psf_j.npy", psf_j),
+            ("psf_k.npy", psf_k),
+        ):
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            members[f"{sample_key}.{name}"] = buf.getvalue()
+        meta_bytes = json.dumps(
+            {
+                "run_id": run_id,
+                "sample_kind": "training",
+                "n_frames": n_frames,
+                "bands_nm": [1250.0, 2200.0],
+                "phase_wavelength_nm": 1250.0,
+                "phase_unit": "rad",
+            }
+        ).encode("utf-8")
+        members[f"{sample_key}.meta.json"] = meta_bytes
+        with tarfile.open(tar_path, mode="w:") as tf:
+            for mname, payload in members.items():
+                ti = tarfile.TarInfo(name=mname)
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+        return f"{tar_path}#{sample_key}"
+
+    def _eval_dataset_mean(refs: list[Path | str]) -> np.ndarray:
+        ds = SpeculaEvalDataset(
+            refs,
+            pupil_cal,
+            include_model_inputs=False,
+        )
+        return np.mean([ds[i]["true_stamps"].numpy() for i in range(len(ds))], axis=0)
+
+    # 1. Step-averaged .tar shards (sum ~ 0.90..0.97, preserved at 1x across n_frames=100 and n_frames=5000).
+    tar_j0 = _make_stamps([0.96, 0.95, 0.94, 0.93, 0.92, 0.90])
+    tar_k0 = _make_stamps([0.97, 0.96, 0.95, 0.94, 0.93, 0.91])
+    tar_j1 = _make_stamps([0.95, 0.94, 0.93, 0.92, 0.91, 0.90])
+    tar_k1 = _make_stamps([0.96, 0.95, 0.94, 0.93, 0.92, 0.91])
+    tar_ref0 = _write_tar(
+        tmp_path / "step_avg_0.tar", "w0000", n_frames=100, psf_j=tar_j0, psf_k=tar_k0, run_id="tar_r0"
+    )
+    tar_ref1 = _write_tar(
+        tmp_path / "step_avg_1.tar", "w0001", n_frames=5000, psf_j=tar_j1, psf_k=tar_k1, run_id="tar_r1"
+    )
+    tar_refs: list[Path | str] = [tar_ref0, tar_ref1]
+    expected_tar = _eval_dataset_mean(tar_refs)
+    stream_tar = streaming_mean_psf_baseline(tar_refs, field_chunk=2)
+    shard_sum_tar, shard_n_tar = accumulate_mean_psf_baseline_shard(
+        tar_refs,
+        pupil_np=pupil_cal,
+        ref_field_ids=field_ids,
+        ref_field_xy=field_xy,
+        stamp_side=side,
+        field_chunk=2,
+    )
+    assert shard_n_tar == 2
+    np.testing.assert_allclose(stream_tar, expected_tar, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(shard_sum_tar / shard_n_tar, expected_tar, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(
+        stream_tar[:, 0], 0.5 * (tar_j0.astype(np.float64) + tar_j1.astype(np.float64)), rtol=0.0, atol=1e-12
+    )
+
+    # 2. Standard n_frames-summed fixtures (n_frames=100).
+    sum_j0 = _make_stamps([0.94, 0.92, 0.90, 0.88, 0.86, 0.84])
+    sum_k0 = _make_stamps([0.96, 0.95, 0.93, 0.91, 0.89, 0.87])
+    dir_summed = _write_dir(
+        tmp_path / "summed_100",
+        n_frames=100,
+        psf_j=(sum_j0 * 100.0).astype(np.float32),
+        psf_k=(sum_k0 * 100.0).astype(np.float32),
+        run_id="sum_r0",
+    )
+    expected_summed = _eval_dataset_mean([dir_summed])
+    stream_summed = streaming_mean_psf_baseline([dir_summed], field_chunk=2)
+    shard_sum_s, shard_n_s = accumulate_mean_psf_baseline_shard(
+        [dir_summed],
+        pupil_np=pupil_cal,
+        ref_field_ids=field_ids,
+        ref_field_xy=field_xy,
+        stamp_side=side,
+        field_chunk=2,
+    )
+    assert shard_n_s == 1
+    np.testing.assert_allclose(stream_summed, expected_summed, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(shard_sum_s / shard_n_s, expected_summed, rtol=0.0, atol=1e-12)
+
+    # 3. Multi-exposure manifest mixing:
+    #    - Exposure 0: 1x step-averaged .tar (sum ~ 0.90..0.97)
+    #    - Exposure 1: n_frames=2 summed exposure whose chunk 0 (fields 0..1) has raw_flux = 0.80 <= 1.0,
+    #      chunk 1 (fields 2..3, start=2 > 0) has raw_flux = 1.60 > 1.0 + 1e-4, and chunk 2 (fields 4..5)
+    #      has raw_flux = 0.70 <= 1.0 (testing [0:start] back-adjustment AND prior-exposure non-mutation!).
+    late_trigger_j = _make_stamps([0.80, 0.80, 1.60, 1.60, 0.70, 0.70])
+    late_trigger_k = _make_stamps([0.75, 0.85, 1.50, 1.70, 0.65, 0.75])
+    dir_late = _write_dir(
+        tmp_path / "late_trigger_2x",
+        n_frames=2,
+        psf_j=late_trigger_j,
+        psf_k=late_trigger_k,
+        run_id="late_r1",
+    )
+    mixed_refs: list[Path | str] = [tar_ref0, dir_late]
+    expected_mixed = _eval_dataset_mean(mixed_refs)
+    stream_mixed = streaming_mean_psf_baseline(mixed_refs, field_chunk=2)
+    shard_sum_m, shard_n_m = accumulate_mean_psf_baseline_shard(
+        mixed_refs,
+        pupil_np=pupil_cal,
+        ref_field_ids=field_ids,
+        ref_field_xy=field_xy,
+        stamp_side=side,
+        field_chunk=2,
+    )
+    assert shard_n_m == 2
+    np.testing.assert_allclose(stream_mixed, expected_mixed, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(shard_sum_m / shard_n_m, expected_mixed, rtol=0.0, atol=1e-12)
+
+    # Explicitly confirm exposure 0 in chunk 0 was NOT rescaled by 1/2 when exposure 1 flipped on chunk 1:
+    expected_chunk0_j = 0.5 * (tar_j0[:2].astype(np.float64) + late_trigger_j[:2].astype(np.float64) / 2.0)
+    expected_chunk2_j = 0.5 * (tar_j0[4:].astype(np.float64) + late_trigger_j[4:].astype(np.float64) / 2.0)
+    np.testing.assert_allclose(stream_mixed[:2, 0], expected_chunk0_j, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(stream_mixed[4:, 0], expected_chunk2_j, rtol=0.0, atol=1e-12)
+
+    # 4. Invalid inputs fail fast in both streaming_mean_psf_baseline and accumulate_mean_psf_baseline_shard.
+    bad_neg_j = tar_j0.copy()
+    bad_neg_j[3, 0, 0] = -1e-5
+    dir_neg = _write_dir(tmp_path / "bad_neg", n_frames=2, psf_j=bad_neg_j, psf_k=tar_k0, run_id="bad_neg")
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        streaming_mean_psf_baseline([dir_neg], field_chunk=2)
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        accumulate_mean_psf_baseline_shard(
+            [dir_neg],
+            pupil_np=pupil_cal,
+            ref_field_ids=field_ids,
+            ref_field_xy=field_xy,
+            stamp_side=side,
+            field_chunk=2,
+        )
+
+    bad_overflow_j = _make_stamps([0.80, 0.80, 3.00, 1.50, 0.70, 0.70])
+    dir_overflow = _write_dir(
+        tmp_path / "bad_overflow", n_frames=2, psf_j=bad_overflow_j, psf_k=tar_k0, run_id="bad_ovf"
+    )
+    with pytest.raises(ValueError, match="flux"):
+        streaming_mean_psf_baseline([dir_overflow], field_chunk=2)
+    with pytest.raises(ValueError, match="flux"):
+        accumulate_mean_psf_baseline_shard(
+            [dir_overflow],
+            pupil_np=pupil_cal,
+            ref_field_ids=field_ids,
+            ref_field_xy=field_xy,
+            stamp_side=side,
+            field_chunk=2,
+        )
+
+
+
 
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Literal, Mapping
 
 import torch
@@ -43,17 +44,48 @@ def normalize_psf_stamps(
     *,
     flux_atol: float = 1e-4,
 ) -> torch.Tensor:
-    """Convert n_frames-summed unit-flux PSF stamps to mean flux per step in >= float32."""
-    if isinstance(n_frames, bool) or not math.isfinite(float(n_frames)) or float(n_frames) <= 0:
+    """Normalize step-averaged or n_frames-summed unit-flux PSF stamps to mean flux per step in >= float32.
+
+    Already step-averaged cubes (every stamp satisfies ``0 <= sum <= 1.0 + flux_atol``) are preserved
+    un-divided at ``1x`` in ``float32`` (or ``float64`` when ``summed_stamps.dtype == torch.float64``).
+    Cubes with any stamp exceeding ``1.0 + flux_atol`` are treated as ``n_frames``-summed exports and
+    divided uniformly across the entire tensor by ``float(n_frames)``; post-division fluxes exceeding
+    ``1.0 + flux_atol`` raise ``ValueError``.
+    """
+    if isinstance(n_frames, bool) or not isinstance(n_frames, numbers.Real):
         raise ValueError("n_frames must be a finite positive number")
+    n_frames_f = float(n_frames)
+    if not math.isfinite(n_frames_f) or n_frames_f <= 0.0:
+        raise ValueError("n_frames must be a finite positive number")
+
+    if isinstance(flux_atol, bool) or not isinstance(flux_atol, numbers.Real):
+        raise ValueError("flux_atol must be a finite nonnegative number")
+    flux_atol_f = float(flux_atol)
+    if not math.isfinite(flux_atol_f) or flux_atol_f < 0.0:
+        raise ValueError("flux_atol must be a finite nonnegative number")
+
+    if (
+        summed_stamps.ndim < 2
+        or summed_stamps.shape[-1] <= 0
+        or summed_stamps.shape[-1] != summed_stamps.shape[-2]
+    ):
+        raise ValueError("Expected nonempty square PSF stamps [..., S, S]")
+
     dtype = torch.float64 if summed_stamps.dtype == torch.float64 else torch.float32
-    stamps = summed_stamps.to(dtype) / float(n_frames)
-    if stamps.ndim < 2 or stamps.shape[-1] != stamps.shape[-2]:
-        raise ValueError("Expected square PSF stamps [..., S, S]")
-    if not stamps.isfinite().all() or (stamps < 0).any():
+    raw = summed_stamps.to(dtype=dtype)
+    if not bool(torch.isfinite(raw).all()) or not bool((raw >= 0.0).all()):
         raise ValueError("PSF stamps must be finite and nonnegative")
-    if (stamps.sum((-1, -2)) > 1.0 + flux_atol).any():
-        raise ValueError("Normalized PSF stamp flux exceeds 1.0; verify n_frames and unit-flux scaling")
+
+    max_flux = 1.0 + flux_atol_f
+    raw_flux = raw.sum(dim=(-1, -2))
+    if bool((raw_flux <= max_flux).all()):
+        return raw
+
+    stamps = raw / n_frames_f
+    if not bool((stamps.sum(dim=(-1, -2)) <= max_flux).all()):
+        raise ValueError(
+            "Normalized PSF stamp flux exceeds 1.0 + flux_atol; verify n_frames and unit-flux scaling"
+        )
     return stamps
 
 

@@ -14,6 +14,7 @@ import io
 import json
 import math
 import multiprocessing
+import numbers
 import os
 from pathlib import Path
 import struct
@@ -1700,6 +1701,106 @@ def _resolve_exposure_n_frames(ref: ExposureSampleRef, meta: Mapping[str, object
     return candidates[0]
 
 
+def _validate_flux_atol(flux_atol: float) -> float:
+    if isinstance(flux_atol, bool) or not isinstance(flux_atol, numbers.Real):
+        raise ValueError("flux_atol must be a finite nonnegative number")
+    atol_f = float(flux_atol)
+    if not math.isfinite(atol_f) or atol_f < 0.0:
+        raise ValueError("flux_atol must be a finite nonnegative number")
+    return atol_f
+
+
+def _accumulate_exposure_psf_baseline(
+    ref: ExposureSampleRef,
+    accum: np.ndarray,
+    *,
+    n_frames: int | float,
+    n_fields: int,
+    side: int,
+    chunk_size: int,
+    flux_atol: float,
+) -> None:
+    """Stream one exposure's J/K stamps into ``accum`` (``[N_fields, 2, S, S]`` float64) with exposure-wide scale locking."""
+    if isinstance(n_frames, bool) or not isinstance(n_frames, numbers.Real):
+        raise ValueError("n_frames must be a finite positive number")
+    n_frames_f = float(n_frames)
+    if not math.isfinite(n_frames_f) or n_frames_f <= 0.0:
+        raise ValueError("n_frames must be a finite positive number")
+
+    atol_f = _validate_flux_atol(flux_atol)
+    max_flux = 1.0 + atol_f
+
+    if ref.kind == "tar":
+        assert ref.tar_path is not None
+        _ensure_tar_ref_hydrated(ref)
+        fh_ctx: AbstractContextManager[BinaryIO | None] = ref.tar_path.open("rb")
+    else:
+        fh_ctx = nullcontext(None)
+
+    band_fields = ("psf_j.npy", "psf_k.npy")
+    divisors: list[float] = [1.0, 1.0]
+
+    with fh_ctx as fh:
+        for start in range(0, n_fields, chunk_size):
+            stop = min(start + chunk_size, n_fields)
+            expected_count = stop - start
+            for band_idx, field_name in enumerate(band_fields):
+                raw_chunk = _read_member_npy(
+                    ref,
+                    field_name,
+                    indices=slice(start, stop),
+                    out_dtype=np.float64,
+                    fh=fh,
+                )
+                if (
+                    raw_chunk.ndim != 3
+                    or raw_chunk.shape[0] != expected_count
+                    or raw_chunk.shape[1] != raw_chunk.shape[2]
+                    or raw_chunk.shape[1] != side
+                    or raw_chunk.shape[1] < 1
+                ):
+                    raise ValueError(
+                        f"Expected square [{expected_count}, {side}, {side}] {field_name} slice in {ref}"
+                    )
+                if not bool(np.isfinite(raw_chunk).all()) or not bool((raw_chunk >= 0.0).all()):
+                    raise ValueError(f"PSF stamps in {ref} ({field_name}) must be finite and nonnegative")
+
+                raw_flux = raw_chunk.sum(axis=(-1, -2))
+                exceeds_unit = bool((raw_flux > max_flux).any())
+
+                if start == 0:
+                    divisors[band_idx] = n_frames_f if exceeds_unit else 1.0
+                elif exceeds_unit and divisors[band_idx] == 1.0:
+                    scaled_check = raw_chunk / n_frames_f
+                    if not bool((scaled_check.sum(axis=(-1, -2)) <= max_flux).all()):
+                        raise ValueError(
+                            f"Normalized PSF stamp flux in {ref} ({field_name}) exceeds 1.0 + flux_atol; "
+                            "verify n_frames and unit-flux scaling"
+                        )
+                    if n_frames_f != 1.0:
+                        scale_delta = 1.0 - 1.0 / n_frames_f
+                        for prev_start in range(0, start, chunk_size):
+                            prev_stop = min(prev_start + chunk_size, start)
+                            prev_raw = _read_member_npy(
+                                ref,
+                                field_name,
+                                indices=slice(prev_start, prev_stop),
+                                out_dtype=np.float64,
+                                fh=fh,
+                            )
+                            accum[prev_start:prev_stop, band_idx] -= prev_raw * scale_delta
+                    divisors[band_idx] = n_frames_f
+
+                div = divisors[band_idx]
+                scaled_chunk = raw_chunk if div == 1.0 else (raw_chunk / div)
+                if not bool((scaled_chunk.sum(axis=(-1, -2)) <= max_flux).all()):
+                    raise ValueError(
+                        f"Normalized PSF stamp flux in {ref} ({field_name}) exceeds 1.0 + flux_atol; "
+                        "verify n_frames and unit-flux scaling"
+                    )
+                accum[start:stop, band_idx] += scaled_chunk
+
+
 def streaming_mean_psf_baseline(
     records: Sequence[tuple[ExposureLike, float] | ExposureLike],
     *,
@@ -1707,12 +1808,11 @@ def streaming_mean_psf_baseline(
     field_chunk: int = 256,
 ) -> np.ndarray:
     """Stream step-mean ``[N_fields, 2, S, S]`` J/K PSF baseline stamps in float64 across ``records``."""
-    from ultimate_project.training.psfr_losses import normalize_psf_stamps
-
     if not records:
         raise ValueError("Cannot compute streaming_mean_psf_baseline from empty exposure records")
     if isinstance(field_chunk, bool) or int(field_chunk) < 1:
         raise ValueError("field_chunk must be a positive integer")
+    atol_f = _validate_flux_atol(flux_atol)
     chunk_size = int(field_chunk)
 
     ref_ids: np.ndarray | None = None
@@ -1752,21 +1852,15 @@ def streaming_mean_psf_baseline(
         elif accum.shape != (len(field_ids), 2, side, side):
             raise ValueError(f"PSF stamp shape mismatch across baseline exposures in {ref}")
 
-        for start in range(0, len(field_ids), chunk_size):
-            stop = min(start + chunk_size, len(field_ids))
-            j_chunk, k_chunk = exposure_psf_stamps(ref, indices=slice(start, stop), dtype=np.float64)
-            j_norm = normalize_psf_stamps(
-                torch.from_numpy(j_chunk),
-                n_frames=n_frames,
-                flux_atol=flux_atol,
-            ).numpy()
-            k_norm = normalize_psf_stamps(
-                torch.from_numpy(k_chunk),
-                n_frames=n_frames,
-                flux_atol=flux_atol,
-            ).numpy()
-            accum[start:stop, 0] += j_norm
-            accum[start:stop, 1] += k_norm
+        _accumulate_exposure_psf_baseline(
+            ref,
+            accum,
+            n_frames=n_frames,
+            n_fields=len(field_ids),
+            side=side,
+            chunk_size=chunk_size,
+            flux_atol=atol_f,
+        )
 
     assert accum is not None
     accum /= float(len(records))
@@ -1790,12 +1884,12 @@ def accumulate_mean_psf_baseline_shard(
     exact ``(ref_field_ids, ref_field_xy)`` and ``stamp_side`` parity.
     """
     from ultimate_project.optics.propagation import calibrated_amplitude
-    from ultimate_project.training.psfr_losses import normalize_psf_stamps
 
     if isinstance(field_chunk, bool) or int(field_chunk) < 1:
         raise ValueError("field_chunk must be a positive integer")
     if isinstance(stamp_side, bool) or int(stamp_side) < 2:
         raise ValueError("stamp_side must be an integer >= 2")
+    atol_f = _validate_flux_atol(flux_atol)
     chunk_size = int(field_chunk)
     side = int(stamp_side)
     n_fields = int(len(ref_field_ids))
@@ -1845,21 +1939,15 @@ def accumulate_mean_psf_baseline_shard(
                 f"Expected matching [{n_fields}, {side}, {side}] psf_j.npy and psf_k.npy in {ref}"
             )
 
-        for start in range(0, n_fields, chunk_size):
-            stop = min(start + chunk_size, n_fields)
-            j_chunk, k_chunk = exposure_psf_stamps(ref, indices=slice(start, stop), dtype=np.float64)
-            j_norm = normalize_psf_stamps(
-                torch.from_numpy(j_chunk),
-                n_frames=n_frames,
-                flux_atol=flux_atol,
-            ).numpy()
-            k_norm = normalize_psf_stamps(
-                torch.from_numpy(k_chunk),
-                n_frames=n_frames,
-                flux_atol=flux_atol,
-            ).numpy()
-            accum[start:stop, 0] += j_norm
-            accum[start:stop, 1] += k_norm
+        _accumulate_exposure_psf_baseline(
+            ref,
+            accum,
+            n_frames=n_frames,
+            n_fields=n_fields,
+            side=side,
+            chunk_size=chunk_size,
+            flux_atol=atol_f,
+        )
         count += 1
 
     return accum, count
