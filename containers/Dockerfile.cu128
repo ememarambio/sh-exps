@@ -39,7 +39,7 @@ print('torch:', torch.__version__, 'torchvision:', torchvision.__version__, 'cud
 print('archs:', archs); \
 print('aten::rms_norm AutocastCUDA:', rms_autocast); \
 assert torch.version.cuda and torch.version.cuda.startswith('12.8'), f'Unexpected CUDA: {torch.version.cuda}'; \
-if archs: assert 'sm_120' in archs and 'sm_80' in archs, f'Missing sm_120/sm_80 in {archs}'; \
+assert not archs or ('sm_120' in archs and 'sm_80' in archs), f'Missing sm_120/sm_80 in {archs}'; \
 assert hasattr(torch.optim, 'Muon'), 'torch.optim.Muon missing'; \
 assert any('[kernel]' in l for l in rms_autocast), f'RMSNorm AutocastCUDA kernel missing: {rms_autocast}'; \
 print('Container dependency verification passed.')"
