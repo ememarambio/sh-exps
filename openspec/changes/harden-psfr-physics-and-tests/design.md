@@ -1,0 +1,58 @@
+# Design
+
+## Context
+
+`PSFReconstructionTransformer` (`src/ultimate_project/models/psfr.py`), its wave-optics foundation (`src/ultimate_project/optics/`), and its wide-field evaluation pipeline (`src/ultimate_project/evaluation/psfr_eval.py`) operate on closed-loop Subaru AO188+IRCS telemetry (`D = 7.92223 m`, `D_sec = 2.59767 m`, `51.75 deg` asymmetric `1.278 m`-offset spiders, `32 x 32` SHWFS subapertures of `7 x 7` pixels at `700 nm`, `702` DM modes at `500 Hz` / `2 ms` cadence with `1`-step servo delay, `[256, 256]` `1250 nm` residual phase, and `[1,025, 128, 128]` step-averaged Parseval J/K PSF stamps cropped from unit-flux `[512, 512]` FFT grids). See `proposal.md` for audit findings and motivation.
+
+## Goals / Non-Goals
+
+**Goals:**
+- Align spatial and temporal rotary scales across encoder and phase decoder while preserving cross-grid co-registration between `32 x 32` subapertures and `32 x 32` (`8 x 8`-pixel) `[256, 256]` pupil tiles.
+- Enforce strict separation between monochromatic 3D `(x, y, lambda)` `pixel_softmax` decoding (`FieldPSFDecoder`) and physical Fourier/OTF polychromatic `SpectralFilter` + Ciddor DAR propagation (`VeranFieldPSFDecoder`).
+- Deliver sub-pixel-invariant, Parseval-consistent `Strehl`, `FWHM`, and `EE50` across all `1,025` wide-field SPECULA monochromatic J/K ground-truth stamps in vectorized IEEE `float64` (with CUDA device execution and CPU `float64` fallback on MPS).
+- Eliminate `poppy` `float64` subtraction roundoff dust (`~2.27e-13`), KL chromatic `(0.658/0.500)^2` OPD inflation and Nyström half-pixel shift, unconditioned `"hellinger"`/`veran_parity_regularizers` backward numerics, and synchronous wind-tube boundary target leakage.
+- Pair every physical function with analytical closed-form and mutation-killing tests.
+
+**Non-Goals:**
+- Modifying or testing the disjoint legacy SPIE 2026 single-frame pipeline (`models/unet.py`, `training/trainer.py`, `evaluation/runners.py`, `evaluation/metrics.py`, `data/loaders.py`, `visualization/attention.py`, `visualization/training_plots.py`).
+- Maintaining checkpoint compatibility with pre-change `PSFReconstructionTransformer` weights (all PSFR runs will be retrained cleanly).
+- Making Chebyshev node count `P` data-dependent on GPU tensors (which would break batch invariance and add host-device synchronization).
+
+## Decisions
+
+### 1. Physical-Frame `patch_grid / 2` Spatial 2D RoPE Rescaling (`16.0` on `32 x 32`)
+- **Choice**: Multiply `[-1, 1]^2` cell-center rotary coordinates by `0.5 * patch_grid` (`16.0` for `patch_grid = 32`) inside `PSFReconstructionTransformer`'s spatial attention paths (`CommandFrameEncoder.patch_coords` and `OnAxisPhaseDecoder`'s `32 x 32` tile query coordinates, leaving command tokens at `(0.0, 0.0)` and `FourierPosEmbed` dyadic inputs on `[-1, 1]^2`).
+- **Physical rationale**: With `RotaryEmbedding(dim=12, base=1e-4)`, adjacent subapertures (`pitch d = 0.24757 m ~ 2 r_0(500 nm)`) are separated by `Delta = 1.0` rotary unit (`1.0 rad` on fastest channel pair `k = 0`), matching `telemetry_times`'s `1.0` unit per `2 ms` frame step and spanning `[32.0, 0.015] rad` across the 8 m primary mirror so local Shack-Hartmann Poisson kernels and frozen-flow shifts (`0.1..2` subapertures) are resolved across all 6 rotary pairs. Scaling `[-1, 1]^2` by a shared physical aperture factor (`patch_grid / 2`) keeps subaperture keys and pupil-tile queries registered in the same mirror frame, unlike raw pixel indices.
+- **Alternatives rejected**: Keeping `[-1, 1]^2` leaves 4 of 6 rotary pairs `< 5.3 deg` across the entire 8 m mirror; legacy `cfg_dict.setdefault` compatibility shims are unnecessary because all PSFR checkpoints are being retrained.
+
+### 2. Pure 3D `(x, y, lambda)` `FieldPSFDecoder` vs. Wave-Optics `VeranFieldPSFDecoder`
+- **Choice**: Delete `FieldPSFDecoder.query_filter_psf` and `FieldPSFDecoder.accumulate_long_exposure_psf_cube`. `PSFReconstructionTransformer.query_filter_psf` and `accumulate_long_exposure_psf_cube` validate `isinstance(self.psf_decoder, VeranFieldPSFDecoder)` (raising `ValueError` under `psf_head="pixel_softmax"`) and pass `pupil_diameter_px=max(self.query_pupil.shape)`. In `psfr_eval.py`, synthetic `polychromatic_on_axis` runs only when `cfg.psf_head == "veran_otf"`; in `psfr_probes.py`, Fig 08 leaves `psf_softmax_bb` and sibling softmax broadband arrays at their existing `np.nan` sentinels.
+- **Rationale**: `FieldPSFDecoder` predicts discrete non-bandlimited spatial softmax histograms at native `0.5 * lambda / D` for 3D `(x_arcsec, y_arcsec, wavelength_nm)` queries; bolting `SpectralFilter` resampling onto it created `+26%..+125%` unphysical Parseval flux (`sum > 1.0`) and silently dropped Ciddor DAR. True polychromatic throughput integration, Brillouin anti-aliasing, and DAR belong exclusively to the physical OTF + Matrix DTFT head (`veran_otf`).
+
+### 3. Vectorized Sub-Pixel Parseval `Strehl`, `FWHM`, and `EE50` in `evaluate_psf_stamp_batch`
+- **Choice**: Extend `evaluate_psf_stamp_batch` (`evaluation/psfr_eval.py`) to compute `strehl_pred`, `strehl_true`, `strehl_abs_error`, `fwhm_pred_mas`, `fwhm_true_mas`, `fwhm_abs_error_mas`, `ee50_pred_mas`, `ee50_true_mas`, and `ee50_abs_error_mas` in IEEE `float64` (outside AMP autocast) across all wide-field monochromatic J (`1250 nm`) and K (`2200 nm`) ground-truth stamps as well as `veran_otf` on-axis diagnostics:
+  1. **Diffraction-limited reference peak**: For monochromatic native-scale stamps (`gamma = 1`), `dl_peak = (sum(A))^2 / (N_fft^2 * sum(A^2))` directly from the calibrated gray pupil amplitude `A` (or passed explicitly via `dl_peaks` for synthetic broadband `SpectralFilter` diagnostics).
+  2. **Sub-pixel bandlimited `Strehl` peak**: Refine the discrete integer peak `(y_max, x_max)` via 2D sub-pixel Fourier/DFT upsampling (e.g., local `8x` or Newton-refined bandlimited trigonometric evaluation around `(y_max, x_max)` using the stamp's `2D` RFFT spectrum already computed for radial MTF!) and divide by `dl_peak` **without clamping `<= 1.0`**, so `Strehl` is invariant (`1.000 +- 0.01`) under arbitrary `(0..0.5) px` sub-pixel tip/tilt while honestly exposing any unphysical super-diffraction `pixel_softmax` spikes (`strehl_pred > 1.0`).
+  3. **Unit-total-starlight continuous-aperture `EE50`**: Center at the border-safe sub-pixel core centroid (`_adaptive_gaussian_centroids_batch`). Evaluate cumulative **raw un-renormalized** stamp flux (`denom = 1.0`, matching SPECULA's full-`512x512` unit-flux Parseval convention prior to `[128, 128]` cropping) using exact/sub-pixel-subdivided pixel-area circle overlap (e.g., `5 x 5` Gauss-Legendre / supersampled sub-pixels within `r <= 6 px` transitioning cleanly to exact pixel quadrature at larger `r`) and monotone radial root-finding for `E(R) == 0.50`. Stamps with total captured flux `stamp.sum() < 0.50` return `np.nan` for `ee50_*_mas` (with valid-finite reductions in `summary.json`).
+  4. **Sub-pixel radial `FWHM`**: Evaluate azimuthally averaged intensity profile centered on the sub-pixel peak `(y_peak_sub, x_peak_sub)` (using sub-pixel bilinear/Fourier ring sampling at `0.25 px` radial steps) to locate the first radial crossing of `0.5 * peak_sub`.
+
+### 4. Pupil Support Thresholding (`1e-6`), Clean `poppy` Roundoff & Fixed KL Eigenproblem
+- **Choice**:
+  - In `generate_subaru_pupil` (`optics/pupil.py`), clamp analytic `poppy` values `< 1e-7` to `0.0` (removing the `112` `2.27e-13` `float64` `1.0 - 1.0` subtraction artifacts while staying well within `specula.py`'s `atol=1e-7` `.tar` pupil check).
+  - Define canonical binary support `PUPIL_SUPPORT_EPS = 1e-6` (`pupil > 1e-6`) across phase MSE/piston demeaning (`psfr_losses.py`), `OnAxisPhaseDecoder` zero-masking and QR-Zernike basis (`psfr.py`), `fit_exposure_mean_tilt` (`polychromatic.py`), and `build_kl_modes` (`kl_modes.py`), while preserving exact continuous gray amplitude `A` in `integrated_on_axis_psf` and `coherent_pupil_lag_otf` (`illuminated_subapertures` remains `788` on Subaru `256 x 256`).
+  - In `build_kl_modes` (`optics/kl_modes.py`): (a) scale phase-to-OPD eigenvalues using `r0`'s reference wavelength `r0_wavelength_um = 0.500` (`(0.500 / (2*pi))^2`, since atmospheric OPD in non-dispersive air is achromatic and `r0(lambda) = r0(0.5) * (lambda/0.5)^(6/5)` cancels `lambda^2`); (b) use pixel-center physical coordinates `((idx + 0.5) - N / 2.0) * dx` on both `low_res_n` and `grid_size` grids and area-averaged low-res mask downsampling; and (c) include `pupil_sha256` and `low_res_n` in KL cache metadata, raising `ValueError` on mismatch.
+
+### 5. Floating-Point Conditioning of Losses, Parity Regularizers, and Wind-Tube Pretraining
+- **Choice**:
+  - **`psf_hellinger_flux_losses` (`psfr_losses.py`)**: Reject `predicted < -flux_atol` with `ValueError` (clamping tiny negative float roundoff `[-flux_atol, 0)` to `0.0`), and compute `pred_shape = _UnitSumNormalize.apply(predicted.clamp_min(0.0), eps)` across **all four** `PSF_SHAPE_LOSS_CHOICES` (`"hellinger"` included) so backward projection `(g - sum(g * s)) / safe_flux` runs in `float64` (`float32` on MPS) with exact zero gradient when `pred_flux <= eps` and zero `flux_logit` leakage.
+  - **`normalize_psf_stamps` (`psfr_losses.py`)**: Evaluate `(raw_flux > 1.0 + flux_atol)` per leading exposure/cube slice (`dim=(-1, -2)`) when `ndim >= 4` (or per 3D `[Q, S, S]` cube) rather than collapsing mixed batches with a single global `.all()`.
+  - **`on_axis_consistency` (`psfr.py`)**: Require `outputs["psf"].shape[:2] == queries.shape[:2]` and accept `shape_loss: Literal["hellinger", "mse", "sg_chi2", "poisson_kl"] = "hellinger"`, forwarded from `psfr train` / `psfr profile`.
+  - **`veran_parity_regularizers` (`psfr_losses.py`)**: Replace `norm_sq_i + norm_sq_j - 2 * torch.bmm(m, m.T)` with direct pairwise difference norms in `float32` (with autocast disabled) so identical modes yield exact `0.0` loss and `0.0` gradient even when CUDA TF32 matmuls are enabled.
+  - **`InterleavedExposureEncoder.norm` (`psfr.py`)**: Cast inputs/weights consistently so `nn.RMSNorm` emits zero PyTorch dtype-mismatch `UserWarning`s under `bfloat16` autocast.
+  - **`sample_wind_tubes` (`psfr_pretrain.py`)**: Draw per-exposure random offset `t_offset` in `[0, length - 1]` before slicing `repeat_interleave(length)` to `[:time]`, and filter candidate masked target slots `(t, slot)` to exclude slots where the same subaperture is visible within `[max(0, t - 2), min(time - 1, t + 2)]` whenever `length > 4` and at least `max_targets` isolated slots exist (falling back cleanly to remaining masked slots for short tubes).
+
+## Risks / Trade-offs
+
+- **[Risk] Sub-pixel Fourier peak interpolation cost across `1,025` wide-field stamps** -> **Mitigation**: `evaluate_psf_stamp_batch` already computes chunked `[chunk, 128, 128]` `float64` tensors on CUDA/CPU; evaluating a vectorized `2D` quadratic/sinc refinement or `9 x 9` local DFT patch around each stamp's `argmax` adds `< 2%` runtime without allocating full `8x`-padded `[chunk, 1024, 1024]` FFT grids.
+- **[Risk] `NaN` `EE50` values in `summary.json` aggregations when `stamp.sum() < 0.50`** -> **Mitigation**: Aggregate `ee50_*` summary means using finite-mask reductions (`np.nanmean` / finite count) and record `ee50_valid_fraction` so extreme open-loop halo spill never poisons JSON serialization with `NaN`.
+- **[Risk] Existing KL `.pt` cache files lack `pupil_sha256`** -> **Mitigation**: When `cache_path` is passed and metadata lacks `pupil_sha256` or mismatches `low_res_n`/`pupil_sha256`, raise a clear `ValueError` instructing the caller to delete or regenerate the stale cache.

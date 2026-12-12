@@ -1,0 +1,43 @@
+# Proposal
+
+## Why
+
+A multidisciplinary wave-optics, adaptive-optics, and mutation-testing audit of the `PSFReconstructionTransformer` (`psfr`) and `ultimate_project.optics` subsystems revealed that ~92% line execution coverage currently hides critical assertion blind spots and **ten active physics, astronomical-metric, and numerical defects** (including collapsed 2D spatial RoPE scales, ad-hoc unphysical `SpectralFilter` resampling bolted onto `FieldPSFDecoder`, missing wide-field monochromatic J/K `Strehl`/`FWHM`/`EE50` metrics alongside a broken `0.04 mas` undersampled `EE50` branch and halo crop-renormalization bias, `+73.2%` chromatic OPD inflation and `2 px` Nyström shift in `kl_modes.py`, `poppy` `2.27e-13` blocked-dust pixels weighted equally in phase masks, unconditioned backward gradients on default `"hellinger"`, and `7%` synchronous wind-tube boundary copy targets). Hardening these physical implementations alongside first-principles analytical and mutation-killing tests ensures every optical, AO-telemetry, and transformer invariant is scientifically trustworthy before launching the next round of Subaru/ULTIMATE CFCA training runs.
+
+## What Changes
+
+- **BREAKING (PSFR Checkpoint Clean Break) — Co-registered 2D Spatial RoPE Scaling**: Scale normalized `[-1, 1]^2` spatial rotary coordinates in `PSFReconstructionTransformer` (`CommandFrameEncoder`, `InterleavedExposureEncoder`, and `OnAxisPhaseDecoder`) by `patch_grid / 2` (`16.0` on the `32 x 32` subaperture grid) so `1` subaperture step equals `1.0` rotary unit (matching `1` temporal frame step in `telemetry_times` and activating the full multi-scale rotary spectrum while keeping `[256, 256]` pupil-tile queries co-registered). All PSFR checkpoints will be retrained cleanly with no legacy scale fallback.
+- **BREAKING — Restore Pure 3D `(x, y, lambda)` `FieldPSFDecoder` (`pixel_softmax`)**: Remove `query_filter_psf` and `SpectralFilter`-based `accumulate_long_exposure_psf_cube` from `FieldPSFDecoder` (restoring its pre-OTF commit-`f04d115` monochromatic 3D `(x_arcsec, y_arcsec, wavelength_nm)` point-query contract). Restrict `PSFReconstructionTransformer.query_filter_psf`, `accumulate_long_exposure_psf_cube`, `psfr eval` synthetic `polychromatic_on_axis` diagnostics, and `psfr probes` Fig 08 broadband filter curves strictly to `psf_head="veran_otf"` (`VeranFieldPSFDecoder`, fixing `pupil_diameter_px=max(self.query_pupil.shape)`), raising `ValueError` if `query_filter_psf` is called on `pixel_softmax`.
+- **Wide-Field Monochromatic & Synthetic Diagnostic `Strehl`, `FWHM`, and `EE50` (`psfr_eval.py`)**:
+  - Add vectorized `Strehl`, `FWHM` (`mas`), and `EE50` (`mas`) directly to `evaluate_psf_stamp_batch` across all `1,025` real SPECULA monochromatic J (`1250 nm`) and K (`2200 nm`) ground-truth field stamps (and reuse the same engine for `veran_otf`'s synthetic on-axis `polychromatic_on_axis` propagation diagnostic).
+  - Compute `EE50` against unit total Parseval starlight (`raw cumulative flux == 0.50` without dividing by `stamp.sum()`, returning `NaN` when `stamp.sum() < 0.50`) via continuous sub-pixel pixel-area aperture integration around border-safe centroids (fixing the `0.04 mas` undersampled IRCS `52.77 mas/px` branch and `-29%..-41%` seeing-halo crop bias), continuous sub-pixel radial `FWHM`, and unclamped sub-pixel Fourier-interpolated peak `Strehl`.
+- **Wave-Optics, Gray-Pupil Support & Karhunen-Loève Physical Fidelity (`optics/`)**:
+  - Clean `< 1e-7` `poppy` `float64` subtraction roundoff dust (`2.27e-13`) to `0.0` in `generate_subaru_pupil` and use `pupil > 1e-6` wherever binary illuminated support masks are constructed (phase MSE/piston demeaning, exposure tilt fitting, QR-Zernike basis, and KL synthesis), preserving all `788` active subapertures, SPECULA `.tar` `atol=1e-7` validation, and exact gray amplitude `A` in Fraunhofer/OTF optical propagation.
+  - Fix `build_kl_modes` (`optics/kl_modes.py`) to compute achromatic atmospheric OPD variance in `um^2` at `r0`'s `0.500 um` reference wavelength (eliminating `+73.2%` `(0.658/0.500)^2` inflation), include `+0.5` pixel-center offsets on both low-res and high-res Nyström grids (eliminating the `2.0 px` top-left shift and `39.7%` circular Tip/Tilt asymmetry), and validate `(pupil_sha256, low_res_n)` when reloading KL disk caches.
+  - Enforce Nyquist `fft_size >= 2 * max(pupil.shape) - 1` (or explicit guard), `stamp <= fft_size`, and exact DC centering in `propagation.py` / `ExposureConfig`.
+- **Conditioned Hellinger/Consistency Losses, Wind-Tube Boundary Isolation & Causality Guards**:
+  - Route default `shape_loss="hellinger"` through `_UnitSumNormalize` (`float64` radial-free backward, zero gradient at zero flux) + `.clamp_min(0.0)` (rejecting negative predictions cleanly without silent `NaN`); normalize per-cube in `normalize_psf_stamps`; validate `outputs["psf"].shape[:2] == queries.shape[:2]` and forward `shape_loss` in `on_axis_consistency`; replace `bmm` expansion in `veran_parity_regularizers` with direct pairwise differences (`0.0` on identical modes under FP32/TF32); and eliminate `RMSNorm` `bfloat16`/`float32` dtype warnings in `InterleavedExposureEncoder`.
+  - Randomize initial tube segment offset `t_offset in [0, L - 1]` and exclude `+-2`-frame visibility-flip boundary slots from `sample_wind_tubes` pretraining targets when `L > 4`.
+  - Call `validate_disjoint_exposure_splits` in `psfr eval --train-manifest` (preserving `run_id=None` path fallback), require `time_ticks.npy` whenever `dm_command_time_ticks.npy` is present, and enforce `0 <= frame_positions <= T - 1` in `validate_readings`.
+- **First-Principles Physical & Mutation-Killing Test Additions (`test_optics.py`, `test_polychromatic_otf.py`, `test_closedloop_psf.py`)**:
+  - Add analytical von Kármán `C(0)` / Kolmogorov `6.8839 (r/r0)^(5/3)` / achromatic symmetric KL / Subaru spider-obscuration tests, gray-amplitude Fraunhofer Strehl peak test, multi-frame bimodal incoherent propagation test, unclamped Bochner DTFT & pre-clamp `D_sigma2 >= 0` OTF realizability tests, zero-mean `+-8..12 px` windshake Chebyshev parity tests, sub-pixel-shifted (`0, 0.25, 0.5 px`) Airy/Gaussian/Kolmogorov-halo `EE50`/`FWHM`/`Strehl` tests across Nyquist & `52.77 mas/px`, analytical Hellinger value & all-4 loss conditioning tests, `phase_pupil_amplitude` dual-pupil tests, encoder batch-independence (`B >= 2`) & `apply_frame_block` isolation tests, and 2D/1D RoPE relative-position discrimination tests.
+
+## Capabilities
+
+### New Capabilities
+<!-- None; all behaviors extend existing canonical optics and closed-loop PSFR capabilities. -->
+
+### Modified Capabilities
+- `shwfs-data-and-optics`: Clean `< 1e-7` `poppy` subtraction roundoff in Subaru pupil generation, enforce `pupil > 1e-6` illuminated support, and require achromatic `0.500 um`-referenced von Kármán OPD eigenvalues, `+0.5`-centered symmetric Nyström grids, and `(pupil_sha256, low_res_n)` cache validation in KL synthesis.
+- `closedloop-psf-reconstructors`: Co-register 2D spatial RoPE at `patch_grid / 2` (`16.0`), restore `FieldPSFDecoder` (`pixel_softmax`) to pure 3D `(x, y, lambda)` queries (restricting `SpectralFilter` / DAR querying to `veran_otf`), add unit-total-starlight sub-pixel `Strehl`/`FWHM`/`EE50` across wide-field monochromatic J/K evaluation and synthetic `veran_otf` on-axis diagnostics, harden `"hellinger"`/`on_axis_consistency`/`veran_parity_regularizers`/`normalize_psf_stamps` conditioning, isolate wind-tube segment-boundary targets, and tighten timestamp/split/propagation guards.
+
+## Impact
+
+- **Affected Source Modules**:
+  - `src/ultimate_project/optics/{pupil.py, kl_modes.py, propagation.py, polychromatic.py}`
+  - `src/ultimate_project/models/{psfr.py, psfr_pretrain.py, densevit.py}` (shared rotary/coordinate interface only; legacy single-frame `unet`/`trainer`/`runners`/`loaders` are untouched)
+  - `src/ultimate_project/training/{psfr_losses.py, psfr_runners.py}`
+  - `src/ultimate_project/evaluation/psfr_eval.py`
+  - `src/ultimate_project/visualization/psfr_probes.py` (Fig 08 `pixel_softmax` broadband call removed, keeping existing `NaN` sentinel)
+- **Affected Test Suites**: `tests/test_optics.py`, `tests/test_polychromatic_otf.py`, `tests/test_closedloop_psf.py`.
+- **Checkpoints & Compatibility**: Intentional clean break on saved `PSFReconstructionTransformer` / `TubeMaskPretrainer` checkpoints (spatial RoPE rescaled by `patch_grid / 2 = 16.0`) and KL `.pt` caches (invalidated if missing `pupil_sha256` / `low_res_n` metadata); `100%` compatible with existing SPECULA `.tar` archives and `obs_stats_and_offsets.npz` indexes.
