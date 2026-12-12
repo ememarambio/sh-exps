@@ -648,7 +648,7 @@ def test_optics_standalone_invalid_pupil_rejected() -> None:
         with pytest.raises(ValueError, match="finite"):
             integrated_on_axis_psf(phase, bad, wl, cfg)
 
-    # Invalid phase shape/empty time, invalid wavelength, and undersized FFT grid
+    # Invalid phase shape/empty time, invalid wavelength, sub-Nyquist FFT grid, and stamp > fft_size
     valid_pupil = torch.ones(16, 16)
     with pytest.raises(ValueError, match="nonempty phase window"):
         integrated_on_axis_psf(torch.zeros(1, 0, 16, 16), valid_pupil, wl, cfg)
@@ -661,6 +661,22 @@ def test_optics_standalone_invalid_pupil_rejected() -> None:
             wl,
             types.SimpleNamespace(stamp=8, fft_size=8, frame_chunk=4, ref_nm=1250.0),
         )
+    with pytest.raises(ValueError, match="Nyquist"):
+        integrated_on_axis_psf(
+            phase,
+            valid_pupil,
+            wl,
+            types.SimpleNamespace(stamp=8, fft_size=30, frame_chunk=4, ref_nm=1250.0),
+        )
+    with pytest.raises(ValueError, match="stamp"):
+        integrated_on_axis_psf(
+            phase,
+            valid_pupil,
+            wl,
+            types.SimpleNamespace(stamp=34, fft_size=32, frame_chunk=4, ref_nm=1250.0),
+        )
+    with pytest.raises(ValueError, match="crop symmetrically"):
+        ExposureConfig(stamp=64, fft_size=32)
 
 
 @pytest.mark.parametrize("device", _available_devices())
@@ -678,13 +694,14 @@ def test_optics_fraunhofer_airy_tiptilt_and_marechal_invariants(device: str) -> 
     rr = torch.sqrt((xx - 127.5) ** 2 + (yy - 127.5) ** 2)
     circ_pupil = (rr <= 128.0).float()
     ann_pupil = ((rr <= 128.0) & (rr >= 0.33 * 128.0)).float()
+    gray_pupil = torch.where(rr <= 128.0, 0.25 + 0.70 * torch.exp(-1.5 * (rr / 128.0).square()), torch.zeros_like(rr))
 
     zero_phase = torch.zeros(1, 1, n_pupil, n_pupil, device=device, dtype=torch.float32)
     wl_j = torch.tensor([1250.0], device=device)
     wl_k = torch.tensor([2200.0], device=device)
 
-    # B1: Flat-wavefront circular & annular Fraunhofer diffraction peak + Parseval amplitude + Airy dark ring.
-    for pupil in (circ_pupil, ann_pupil):
+    # B1: Flat-wavefront circular, annular, and gray-apodized Fraunhofer diffraction peak + Parseval amplitude + Airy dark ring.
+    for pupil in (circ_pupil, ann_pupil, gray_pupil):
         psf = integrated_psf(zero_phase, pupil, wl_j, cfg)[0]  # [128, 128]
         peak_flat = int(psf.argmax().item())
         peak_row, peak_col = divmod(peak_flat, 128)
@@ -747,6 +764,14 @@ def test_optics_fraunhofer_airy_tiptilt_and_marechal_invariants(device: str) -> 
     dx_ky, dy_ky = _window_centroid(psf_ky, center + 5, center)
     assert abs(dx_kx - k_shift) <= 0.10 and abs(dy_kx) <= 0.05
     assert abs(dx_ky) <= 0.05 and abs(dy_ky - k_shift) <= 0.10
+
+    # B2b: T=2 opposing tilt [+4 px, -4 px] (zero time-average phase) produces bimodal half-height peaks, not a central Airy peak.
+    opposing_x = torch.cat([0.5 * phi_x, -0.5 * phi_x], dim=1)  # [1, 2, 256, 256]
+    assert float(opposing_x.mean(dim=1).abs().max().item()) == 0.0
+    psf_opposing = integrated_psf(opposing_x, circ_pupil, wl_j, cfg)[0].cpu()
+    assert float(psf_opposing[center, center + 4].item()) == pytest.approx(0.5 * peak_val, rel=2e-2)
+    assert float(psf_opposing[center, center - 4].item()) == pytest.approx(0.5 * peak_val, rel=2e-2)
+    assert float(psf_opposing[center, center].item()) < 0.02 * peak_val
 
     # B3: Coherent Fraunhofer Strehl vs Maréchal limit exp(-sigma_phi^2) at sigma_phi = 0.15 rad.
     xn = (xx - 127.5) / 128.0

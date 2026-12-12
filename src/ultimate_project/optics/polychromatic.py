@@ -14,7 +14,7 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
-from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
+from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 
 _RAD_TO_MAS: float = 180.0 * 3600.0 * 1000.0 / math.pi
 _REFERENCE_SPECTRUM_CHOICES: tuple[str, ...] = ("raw", "photon_flat_flam", "ab_flat_fnu")
@@ -1110,7 +1110,7 @@ def _get_cached_tilt_fit_weights(
 
     h_p, w_p = int(pupil.shape[0]), int(pupil.shape[1])
     with torch.no_grad():
-        mask_cpu = pupil.detach().to(device="cpu") > 0
+        mask_cpu = pupil.detach().to(device="cpu") > PUPIL_SUPPORT_EPS
         y_1d_cpu = torch.arange(h_p, dtype=torch.float64) - 0.5 * float(h_p)
         x_1d_cpu = torch.arange(w_p, dtype=torch.float64) - 0.5 * float(w_p)
         yy_cpu = y_1d_cpu[:, None].expand(h_p, w_p)
@@ -1153,12 +1153,12 @@ def fit_exposure_mean_tilt(
     *,
     validate_pupil: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Fit and remove the exposure-mean linear tip-tilt plane over illuminated pixels ``pupil > 0``.
+    """Fit and remove the exposure-mean linear tip-tilt plane over illuminated pixels ``pupil > 1e-6``.
 
     Fits ``g_bar_y * y + g_bar_x * x`` (in ``rad/px`` at ``ref_nm`` on centered pixel coordinates
     ``y = arange(H_p) - H_p / 2``, ``x = arange(W_p) - W_p / 2``) via exact demeaned 2x2
     least-squares projection of the exposure-mean phase across frames ``T``, returning
-    ``(g_bar_y, g_bar_x, tilde_phi)`` where ``tilde_phi`` is masked to ``0`` outside ``pupil > 0``.
+    ``(g_bar_y, g_bar_x, tilde_phi)`` where ``tilde_phi`` is masked to ``0`` outside ``pupil > 1e-6``.
     """
     if validate_pupil:
         _validate_pupil(pupil)

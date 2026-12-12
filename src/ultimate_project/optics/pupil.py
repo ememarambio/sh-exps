@@ -14,6 +14,7 @@ SPIDER_OFFSET_M = 1.278
 SPIDER_ANGLE_DEG = 51.75
 SPIDER_THICK_M = 0.224
 DEFAULT_PUPIL_GRID = 320
+PUPIL_SUPPORT_EPS = 1e-6
 
 PathLike = Union[str, Path]
 
@@ -63,7 +64,9 @@ def generate_subaru_pupil(
     optic = poppy.CompoundAnalyticOptic(opticslist=[ap, sec], name="AO188+IRCS")
     mask = optic.sample(npix=int(npix), grid_size=SUBARU_DIAMETER_M, what="amplitude")
 
-    pupil = torch.as_tensor(np.asarray(mask), dtype=dtype)
+    mask_arr = np.asarray(mask)
+    mask_arr = np.where((mask_arr >= 0.0) & (mask_arr < 1e-7), 0.0, mask_arr)
+    pupil = torch.as_tensor(mask_arr, dtype=dtype)
     if device is not None:
         pupil = pupil.to(device=torch.device(device))
     return _validate_pupil_tensor(pupil)

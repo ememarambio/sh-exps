@@ -28,14 +28,20 @@ def integrated_on_axis_psf(
         raise ValueError("Expected a nonempty phase window on the calibrated pupil grid")
     if wavelength_nm.shape != phase_j.shape[:1] or not wavelength_nm.isfinite().all() or (wavelength_nm <= 0).any():
         raise ValueError("Supply one finite positive wavelength in nm per exposure")
-    n = cfg.fft_size
-    if n < max(pupil.shape):
-        raise ValueError("FFT grid must contain the full pupil")
-    start = (n - cfg.stamp) // 2
-    crop = slice(start, start + cfg.stamp)
+    n = int(cfg.fft_size)
+    stamp = int(cfg.stamp)
+    min_fft = 2 * max(pupil.shape) - 1
+    if n < min_fft:
+        raise ValueError(
+            f"FFT grid (fft_size={n}) must be at least Nyquist 2 * max(pupil.shape) - 1 = {min_fft}"
+        )
+    if stamp <= 0 or stamp > n:
+        raise ValueError(f"PSF stamp size ({stamp}) must satisfy 1 <= stamp <= fft_size ({n})")
+    start = (n // 2) - (stamp // 2)
+    crop = slice(start, start + stamp)
     dtype = torch.float64 if phase_j.dtype == torch.float64 else torch.float32
     scale = cfg.ref_nm / wavelength_nm.to(dtype)[:, None, None, None]
-    total = phase_j.new_zeros((phase_j.shape[0], cfg.stamp, cfg.stamp), dtype=dtype)
+    total = phase_j.new_zeros((phase_j.shape[0], stamp, stamp), dtype=dtype)
     for chunk in phase_j.split(cfg.frame_chunk, dim=1):
         angle = chunk.to(dtype) * scale
         field = pupil.to(dtype) * torch.complex(angle.cos(), angle.sin())

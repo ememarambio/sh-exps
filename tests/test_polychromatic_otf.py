@@ -2812,3 +2812,158 @@ def test_chebyshev_gt_polychromatic_parity_broadband_and_200plus_filter_curves(
                 assert hell64 < 1e-6, f"{fname}: float64 Chebyshev Hellinger={hell64} >= 1e-6"
 
 
+def test_fit_exposure_mean_tilt_ignores_sub_1e6_dust_pixels() -> None:
+    """fit_exposure_mean_tilt masks on pupil > 1e-6 so 2.27e-13 roundoff dust cannot corrupt tilt fits."""
+    pupil = _circular_pupil(64, device=torch.device("cpu"), dtype=torch.float32)
+    pupil_dust = pupil.clone()
+    pupil_dust[0, 0] = 2.27e-13
+    pupil_dust[0, 63] = 5.0e-7
+
+    rows = torch.arange(64, dtype=torch.float32) - 32.0
+    cols = torch.arange(64, dtype=torch.float32) - 32.0
+    g_y_true, g_x_true = -0.25, 0.40
+    phase = (g_y_true * rows[:, None] + g_x_true * cols[None, :])[None, None].expand(1, 3, 64, 64).clone()
+    phase[:, :, 0, 0] = 1e6
+    phase[:, :, 0, 63] = -1e6
+
+    g_y_clean, g_x_clean, tilde_clean = fit_exposure_mean_tilt(phase, pupil)
+    g_y_dust, g_x_dust, tilde_dust = fit_exposure_mean_tilt(phase, pupil_dust)
+    assert torch.allclose(g_y_dust, g_y_clean, atol=1e-7)
+    assert torch.allclose(g_x_dust, g_x_clean, atol=1e-7)
+    assert math.isclose(float(g_y_dust.item()), g_y_true, abs_tol=1e-5)
+    assert math.isclose(float(g_x_dust.item()), g_x_true, abs_tol=1e-5)
+    assert float(tilde_dust[:, :, 0, 0].abs().max().item()) == 0.0
+    assert float(tilde_dust[:, :, 0, 63].abs().max().item()) == 0.0
+
+
+def test_unclamped_bochner_dtft_preclamp_d_sigma2_and_otf_realizability() -> None:
+    """Verify pre-clamp D_sigma2 >= -1e-6, OTF realizability axioms, and unclamped Matrix DTFT >= -1e-6."""
+    pupil_side, n_fft, stamp = 64, 128, 32
+    pupil = _circular_pupil(pupil_side, device=torch.device("cpu"), dtype=torch.float32)
+    radial_templates, angular_harmonics = build_compact_hann_psd_templates(
+        n_fft, num_rings=6, device="cpu", dtype=torch.float32
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(2027)
+    phase = 0.8 * torch.randn((2, 6, pupil_side, pupil_side), generator=gen, dtype=torch.float32)
+    logits = 4.0 * torch.randn((2, uncertainty_logit_dim(6)), generator=gen, dtype=torch.float32)
+
+    # 1. Pre-clamp D_sigma2 >= -1e-6 (directly from ifft2(PSD) + Cholesky without .clamp_min(0.0))
+    d_tt = cholesky_tip_tilt_structure_function(logits[..., :3], (pupil_side, pupil_side), softplus_bias=-3.0)
+    psd_hann = compact_hann_psd_from_logits(logits[..., 3:], radial_templates, angular_harmonics, softplus_bias=-3.0)
+    b_full = torch.fft.fftshift(torch.fft.ifft2(psd_hann).real, dim=(-2, -1))
+    c_mid = n_fft // 2
+    b_crop = b_full[..., c_mid - (pupil_side - 1) : c_mid + pupil_side, c_mid - (pupil_side - 1) : c_mid + pupil_side]
+    b_center = b_crop[..., pupil_side - 1 : pupil_side, pupil_side - 1 : pupil_side]
+    d_hann_unclamped = 2.0 * (b_center - b_crop)
+    d_total_unclamped = d_tt + d_hann_unclamped
+    assert float(d_total_unclamped.min().item()) >= -1e-6
+
+    d_sigma2 = uncertainty_structure_function_from_logits(
+        logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+    )
+
+    # 2. OTF realizability: R(0,0)==1, |R(ell)| <= R(0,0), Hermitian R(-ell)==conj(R(ell)), 2D/lambda support,
+    #    and UNCLAMPED Matrix DTFT raw intensity >= -1e-6 (not relying on .clamp_min(0.0)).
+    lag_len = 2 * pupil_side - 1
+    center = pupil_side - 1
+    lag_coords = torch.arange(lag_len, dtype=torch.float32) - float(center)
+    outside_disk = torch.hypot(lag_coords[None, :], lag_coords[:, None]) > float(pupil_side - 1)
+
+    for lam_nm in (900.0, 1250.0, 1650.0, 2200.0):
+        r_coh = coherent_pupil_lag_otf(phase, pupil, lam_nm, ref_nm=1250.0, n_fft=n_fft, frame_chunk=2)
+        r_unc = uncertainty_pupil_lag_otf(d_sigma2, lam_nm, ref_nm=1250.0)
+        r_total = r_coh * r_unc
+
+        for r_mat in (r_coh, r_total):
+            c0 = r_mat[:, center, center]
+            assert torch.allclose(c0.real, torch.ones_like(c0.real), atol=1e-6)
+            assert torch.allclose(c0.imag, torch.zeros_like(c0.imag), atol=1e-6)
+            assert float((r_mat.abs() - c0.real[:, None, None]).max().item()) <= 1e-6
+            assert torch.allclose(torch.flip(r_mat, dims=(-2, -1)), r_mat.conj(), atol=1e-6)
+            assert float(r_mat[:, outside_disk].abs().max().item()) < 1e-6
+
+        assert torch.allclose(r_unc[:, center, center], torch.ones_like(r_unc[:, center, center]), atol=1e-6)
+
+        # Evaluate raw UNCLAMPED Matrix DTFT directly from build_dtft_matrices
+        for gamma_val, px_int in ((1.0, False), (1.35, True)):
+            c_mat, s_mat = build_dtft_matrices(
+                lag_len, stamp, n_fft, gamma=gamma_val, pixel_integration=px_int, device="cpu", dtype=torch.float32
+            )
+            a_mat = r_total.real
+            b_mat = r_total.imag
+            re_y = _ieee_fp32_matmul(c_mat, a_mat) + _ieee_fp32_matmul(s_mat, b_mat)
+            im_y = _ieee_fp32_matmul(c_mat, b_mat) - _ieee_fp32_matmul(s_mat, a_mat)
+            raw_dtft = ((gamma_val * gamma_val) / float(n_fft * n_fft)) * (
+                _ieee_fp32_matmul(re_y, c_mat.T) + _ieee_fp32_matmul(im_y, s_mat.T)
+            )
+            assert float(raw_dtft.min().item()) >= -1e-6
+
+
+def _build_windshake_phase(
+    pupil_side: int,
+    n_fft: int,
+    shake_px: float,
+    seed: int = 414,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct [2, 4, pupil_side, pupil_side] turbulent phase with zero-mean [+shake, -shake, +shake, -shake] windshake."""
+    pupil = _circular_pupil(pupil_side, device=torch.device("cpu"), dtype=torch.float32)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    noise = torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=torch.float32)
+    freqs = torch.fft.fftfreq(pupil_side, dtype=torch.float32) * float(pupil_side)
+    ky, kx = torch.meshgrid(freqs, freqs, indexing="ij")
+    kr = torch.hypot(ky, kx).clamp_min(1.0)
+    spec = kr.pow(-11.0 / 6.0)
+    spec[0, 0] = 0.0
+    turb = torch.fft.ifft2(torch.fft.fft2(noise) * spec).real
+    mask = pupil > 1e-6
+    t_mean = (turb * mask).sum(dim=(-2, -1), keepdim=True) / mask.sum()
+    t_std = (((turb - t_mean).square() * mask).sum(dim=(-2, -1), keepdim=True) / mask.sum()).sqrt()
+    turb = (turb - t_mean) / t_std * 0.85
+
+    cols = torch.arange(pupil_side, dtype=torch.float32) - 0.5 * float(pupil_side)
+    g_shake = 2.0 * math.pi * shake_px / float(n_fft)
+    signs = torch.tensor([1.0, -1.0, 1.0, -1.0], dtype=torch.float32)[None, :, None, None]
+    shake = signs * (g_shake * cols[None, None, None, :])
+    return pupil, (turb + shake) * mask.to(torch.float32)
+
+
+def test_chebyshev_zero_mean_windshake_parity_and_batch_invariance() -> None:
+    """Zero-mean [+10 px, -10 px, +10 px, -10 px] temporal windshake maintains Chebyshev parity and batch invariance."""
+    from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
+
+    pupil_side, n_fft, stamp = 256, 512, 128
+    pupil, phase = _build_windshake_phase(pupil_side, n_fft, shake_px=10.0)
+    cfg = _OpticalCfg(fft_size=n_fft, stamp=stamp, ref_nm=1250.0, frame_chunk=2)
+    h_filter = canonical_h_filter(num_wavelengths=11)
+
+    psf_cheb = integrated_polychromatic_on_axis_psf(phase, pupil, h_filter, cfg, use_chebyshev=True)
+    psf_exact = integrated_polychromatic_on_axis_psf(phase, pupil, h_filter, cfg, use_chebyshev=False)
+    assert float((psf_cheb - psf_exact).abs().max().item()) <= 1e-5
+    h_sq, _ = psf_hellinger_flux_losses(psf_cheb, psf_exact)
+    assert float(h_sq.item()) < 1e-6
+
+    # Single-item vs co-batched batch invariance (atol=1e-7)
+    psf_single_0 = integrated_polychromatic_on_axis_psf(phase[:1], pupil, h_filter, cfg, use_chebyshev=True)
+    psf_single_1 = integrated_polychromatic_on_axis_psf(phase[1:2], pupil, h_filter, cfg, use_chebyshev=True)
+    assert torch.allclose(psf_cheb[:1], psf_single_0, atol=1e-7)
+    assert torch.allclose(psf_cheb[1:2], psf_single_1, atol=1e-7)
+
+
+@pytest.mark.xfail(
+    reason="Documented static-P Chebyshev limitation: zero-mean +-24 px windshake exceeds 1e-5 max_abs with P=ceil(2.5+25*delta_s).",
+    strict=True,
+)
+def test_chebyshev_extreme_windshake_24px_static_node_limitation() -> None:
+    """Documents the known static-node-count P boundary under extreme +-24 px zero-mean windshake."""
+    pupil_side, n_fft, stamp = 256, 512, 128
+    pupil, phase = _build_windshake_phase(pupil_side, n_fft, shake_px=24.0)
+    cfg = _OpticalCfg(fft_size=n_fft, stamp=stamp, ref_nm=1250.0, frame_chunk=2)
+    h_filter = canonical_h_filter(num_wavelengths=11)
+
+    psf_cheb = integrated_polychromatic_on_axis_psf(phase[:1], pupil, h_filter, cfg, use_chebyshev=True)
+    psf_exact = integrated_polychromatic_on_axis_psf(phase[:1], pupil, h_filter, cfg, use_chebyshev=False)
+    assert float((psf_cheb - psf_exact).abs().max().item()) <= 1e-5
+
+
+

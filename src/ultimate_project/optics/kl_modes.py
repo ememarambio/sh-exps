@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from pathlib import Path
@@ -14,12 +15,20 @@ from scipy.special import gamma, kv
 
 from ultimate_project.optics.pupil import (
     DEFAULT_PUPIL_GRID,
+    PUPIL_SUPPORT_EPS,
     SUBARU_DIAMETER_M,
     _validate_pupil_tensor,
     generate_subaru_pupil,
 )
 
+R0_REFERENCE_WAVELENGTH_UM = 0.500
 PathLike = Union[str, Path]
+
+
+def _pupil_sha256(pupil_cpu: torch.Tensor) -> str:
+    """Return a deterministic SHA-256 hex digest of a float32 CPU pupil tensor."""
+    arr = np.ascontiguousarray(pupil_cpu.detach().to(device="cpu", dtype=torch.float32).numpy(), dtype="<f4")
+    return hashlib.sha256(arr.tobytes()).hexdigest()
 
 
 @torch.no_grad()
@@ -100,29 +109,34 @@ def _load_kl_cache(
     num_modes: int,
     r0: float,
     L0: float,
-    wavelength_um: float,
     grid_size: int,
+    low_res_n: int,
     diameter_m: float,
+    pupil_sha256: str,
     target_device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Load cached KL modes and eigenvalues after validating physical metadata."""
+    """Load cached KL modes and eigenvalues after validating physical and geometry metadata."""
     payload = torch.load(cache_file, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict) or "kl_modes" not in payload or "eigenvalues_um2" not in payload:
-        raise ValueError(f"Invalid KL cache format in {cache_file}.")
+        raise ValueError(f"Invalid KL cache format in {cache_file}. Delete or regenerate the cache.")
 
     metadata = payload.get("metadata", {})
-    if not metadata:
-        raise ValueError(f"KL cache {cache_file} is missing required metadata.")
+    if not isinstance(metadata, dict) or not metadata:
+        raise ValueError(
+            f"KL cache {cache_file} is missing required metadata. Delete or regenerate the stale cache."
+        )
 
     checks = [
         ("r0", float(r0)),
         ("L0", float(L0)),
-        ("wavelength_um", float(wavelength_um)),
+        ("r0_wavelength_um", float(R0_REFERENCE_WAVELENGTH_UM)),
         ("diameter_m", float(diameter_m)),
     ]
     for key, expected in checks:
         if key not in metadata:
-            raise ValueError(f"KL cache {cache_file} metadata missing '{key}'.")
+            raise ValueError(
+                f"KL cache {cache_file} metadata missing '{key}'. Delete or regenerate the stale cache."
+            )
         actual = float(metadata[key])
         if not math.isclose(actual, expected, rel_tol=1e-6, abs_tol=1e-9):
             raise ValueError(
@@ -130,10 +144,28 @@ def _load_kl_cache(
                 f"cached={actual}, expected={expected}."
             )
 
-    cached_grid = int(metadata.get("grid_size", -1))
-    if cached_grid != grid_size:
+    for int_key, expected_int in (("grid_size", int(grid_size)), ("low_res_n", int(low_res_n))):
+        if int_key not in metadata:
+            raise ValueError(
+                f"KL cache {cache_file} metadata missing '{int_key}'. Delete or regenerate the stale cache."
+            )
+        actual_int = int(metadata[int_key])
+        if actual_int != expected_int:
+            raise ValueError(
+                f"KL cache {cache_file} metadata mismatch for '{int_key}': "
+                f"cached={actual_int}, expected={expected_int}."
+            )
+
+    cached_sha = metadata.get("pupil_sha256")
+    if not isinstance(cached_sha, str) or not cached_sha:
         raise ValueError(
-            f"KL cache {cache_file} grid_size mismatch: cached={cached_grid}, expected={grid_size}."
+            f"KL cache {cache_file} metadata missing 'pupil_sha256'. Delete or regenerate the stale cache."
+        )
+    if cached_sha != pupil_sha256:
+        raise ValueError(
+            f"KL cache {cache_file} metadata mismatch for 'pupil_sha256': "
+            f"cached={cached_sha[:12]}..., expected={pupil_sha256[:12]}.... "
+            "Delete or regenerate the cache for the current pupil."
         )
 
     kl_modes = payload["kl_modes"]
@@ -188,7 +220,11 @@ def build_kl_modes(
 
     if pupil_cpu.shape[0] != pupil_cpu.shape[1]:
         raise ValueError(f"Pupil must be square, got shape {tuple(pupil_cpu.shape)}.")
+    mask_high_cpu = pupil_cpu > PUPIL_SUPPORT_EPS
+    if not mask_high_cpu.any():
+        raise ValueError(f"Pupil must have at least one illuminated pixel > {PUPIL_SUPPORT_EPS}.")
     grid_size = int(pupil_cpu.shape[0])
+    pupil_sha = _pupil_sha256(pupil_cpu)
 
     if cache_path is not None:
         cache_file = Path(cache_path)
@@ -198,26 +234,33 @@ def build_kl_modes(
                 num_modes=num_modes,
                 r0=r0,
                 L0=L0,
-                wavelength_um=wavelength_um,
                 grid_size=grid_size,
+                low_res_n=low_res_n,
                 diameter_m=diameter_m,
+                pupil_sha256=pupil_sha,
                 target_device=target_device,
             )
 
     dx = float(diameter_m) / float(grid_size)
     dx_low = float(diameter_m) / float(low_res_n)
 
-    mask_low = (
-        F.interpolate(
-            pupil_cpu.unsqueeze(0).unsqueeze(0),
+    support_high_f32 = mask_high_cpu.to(torch.float32).unsqueeze(0).unsqueeze(0)
+    if low_res_n <= grid_size:
+        low_frac = F.interpolate(
+            support_high_f32,
+            size=(low_res_n, low_res_n),
+            mode="area",
+        ).squeeze(0).squeeze(0)
+    else:
+        low_frac = F.interpolate(
+            support_high_f32,
             size=(low_res_n, low_res_n),
             mode="bilinear",
             align_corners=False,
-        )
-        .squeeze(0)
-        .squeeze(0)
-        > 0
-    )
+        ).squeeze(0).squeeze(0)
+    mask_low = low_frac >= 0.5
+    if not mask_low.any():
+        mask_low = low_frac > 0.0
     y_idx_low, x_idx_low = torch.where(mask_low)
     n_low_active = int(y_idx_low.numel())
     if num_modes >= n_low_active:
@@ -226,8 +269,8 @@ def build_kl_modes(
             f"active low-res pixels ({n_low_active}) for piston-free KL modes."
         )
 
-    x_phys_low = (x_idx_low.to(torch.float64) - (low_res_n // 2)) * dx_low
-    y_phys_low = (y_idx_low.to(torch.float64) - (low_res_n // 2)) * dx_low
+    x_phys_low = ((x_idx_low.to(torch.float64) + 0.5) - 0.5 * float(low_res_n)) * dx_low
+    y_phys_low = ((y_idx_low.to(torch.float64) + 0.5) - 0.5 * float(low_res_n)) * dx_low
     r_matrix_low = torch.sqrt(
         (x_phys_low.unsqueeze(1) - x_phys_low.unsqueeze(0)) ** 2
         + (y_phys_low.unsqueeze(1) - y_phys_low.unsqueeze(0)) ** 2
@@ -248,11 +291,10 @@ def build_kl_modes(
     eigenvectors_low = eigenvectors_low[:, idx_sort][:, :num_modes]
 
     # Nystrom extension to the high-resolution pupil grid in float32 on target_device.
-    mask_high_cpu = pupil_cpu > 0
     y_idx_high, x_idx_high = torch.where(mask_high_cpu)
 
-    x_phys_high = (x_idx_high.to(device=target_device, dtype=torch.float32) - (grid_size // 2)) * dx
-    y_phys_high = (y_idx_high.to(device=target_device, dtype=torch.float32) - (grid_size // 2)) * dx
+    x_phys_high = ((x_idx_high.to(device=target_device, dtype=torch.float32) + 0.5) - 0.5 * float(grid_size)) * dx
+    y_phys_high = ((y_idx_high.to(device=target_device, dtype=torch.float32) + 0.5) - 0.5 * float(grid_size)) * dx
     x_phys_low_dev = x_phys_low.to(device=target_device, dtype=torch.float32)
     y_phys_low_dev = y_phys_low.to(device=target_device, dtype=torch.float32)
 
@@ -279,8 +321,10 @@ def build_kl_modes(
 
     q_modes = _qr_orthonormalize_zero_mean(eigenvectors, target_device=target_device)
 
+    # Atmospheric OPD in non-dispersive air is achromatic: r0 is specified at 0.500 um,
+    # so phase-to-OPD conversion cancels wavelength_um^2 identically.
     scale = ((float(grid_size) / float(low_res_n)) ** 2) * (
-        (float(wavelength_um) / (2.0 * math.pi)) ** 2
+        (R0_REFERENCE_WAVELENGTH_UM / (2.0 * math.pi)) ** 2
     )
     eigenvalues_um2 = (eigenvalues_low.clamp_min(0.0) * scale).to(
         device=target_device, dtype=torch.float32
@@ -304,11 +348,13 @@ def build_kl_modes(
             "metadata": {
                 "r0": float(r0),
                 "L0": float(L0),
+                "r0_wavelength_um": float(R0_REFERENCE_WAVELENGTH_UM),
                 "wavelength_um": float(wavelength_um),
                 "grid_size": int(grid_size),
                 "low_res_n": int(low_res_n),
                 "diameter_m": float(diameter_m),
                 "num_modes": int(num_modes),
+                "pupil_sha256": pupil_sha,
             },
         }
         torch.save(payload, tmp_file)

@@ -6,6 +6,7 @@ import importlib
 from typing import Any
 
 DEFAULT_PUPIL_GRID = 320
+PUPIL_SUPPORT_EPS = 1e-6
 SPIDER_ANGLE_DEG = 51.75
 SPIDER_OFFSET_M = 1.278
 SPIDER_THICK_M = 0.224
@@ -44,6 +45,7 @@ _EXPORTS: dict[str, str] = {
 
 __all__ = [
     "DEFAULT_PUPIL_GRID",
+    "PUPIL_SUPPORT_EPS",
     "SPIDER_ANGLE_DEG",
     "SPIDER_OFFSET_M",
     "SPIDER_THICK_M",
