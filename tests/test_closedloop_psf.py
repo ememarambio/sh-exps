@@ -5908,7 +5908,6 @@ def _assert_optimizer_state_close(
                 assert val_a == val_b
 
 
-@pytest.mark.ddp
 @pytest.mark.parametrize("device", _available_devices())
 def test_mid_epoch_checkpoint_sigusr1_resume_and_max_steps_wsd_parity(
     tmp_path: Path, device: str, monkeypatch: pytest.MonkeyPatch

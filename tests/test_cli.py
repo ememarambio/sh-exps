@@ -2611,6 +2611,7 @@ PSFR_REJECTION_TABLE: list[tuple[list[str], str]] = [
     ([*_PSFR_PRE, "--weight-decay", "-1"], "weight-decay must be nonnegative"),
     ([*_PSFR_PRE, "--clip-grad", "-1"], "clip-grad must be nonnegative"),
     ([*_PSFR_PRE, "--telemetry-source", "dm"], "Telemetry source names must be distinct identifiers"),
+    ([*_PSFR_PRE, "--dim", "18", "--heads", "2"], "divisible by 4 * heads"),
     # psfr pretrain --eval-only
     ([*_PSFR_PRE_EVAL, "--resume"], "--eval-only and --resume are mutually exclusive"),
     (["psfr", "pretrain", "--eval-only", "--checkpoint", "{ckpt}"], "--val-manifest is required with --eval-only"),
@@ -2717,11 +2718,29 @@ PSFR_REJECTION_TABLE: list[tuple[list[str], str]] = [
         "Loss weights must be finite, nonnegative, and not all zero",
     ),
     ([*_PSFR_LR, "--val-queries", "-2"], "--val-queries must be a positive integer or 'all'"),
+    ([*_PSFR_LR, "--val-queries", "abc"], "--val-queries must be a positive integer or 'all'"),
     ([*_PSFR_LR, "--telemetry-source", "dm"], "Telemetry source names must be distinct identifiers"),
+    ([*_PSFR_LR, "--dim", "18", "--heads", "2"], "divisible by 4 * heads"),
+    ([*_PSFR_LR, "--lr-min", "1e-2", "--lr-max", "1e-4"], "Expected finite 0 < --lr-min <= --lr-max"),
+    ([*_PSFR_LR, "--lr-test-steps", "0"], "--lr-test-steps must be positive"),
+    ([*_PSFR_LR, "--lr-beta", "1.0"], "--lr-beta must be in (0, 1)"),
+    ([*_PSFR_LR, "--beta1", "1.0"], "--beta1 must be in (0, 1)"),
+    ([*_PSFR_LR, "--weight-decay", "-1"], "--weight-decay must be nonnegative"),
     # psfr sobol-sweep
     (["psfr", "sobol-sweep", "--aggregate-only", "--trial-index", "0"], "--aggregate-only and --trial-index are mutually exclusive"),
     (["psfr", "sobol-sweep", "{tmp}/train.csv", "--subaperture-pitch-m", "0.25"], "psfr sobol-sweep requires --val-manifest"),
     ([*_PSFR_SOBOL, "--max-targets", "0"], "--max-targets must be positive"),
+    ([*_PSFR_SOBOL, "--qr-draws", "0"], "--qr-draws must be positive"),
+    ([*_PSFR_SOBOL, "--sweep-steps", "0"], "--sweep-steps must be positive"),
+    ([*_PSFR_SOBOL, "--qr-draws", "4", "--trial-index", "4"], "--trial-index must satisfy 0 <= trial-index < qr-draws"),
+    ([*_PSFR_SOBOL, "--qr-lr-min", "1e-4"], "Specify both --qr-lr-min and --qr-lr-max, or omit both"),
+    ([*_PSFR_SOBOL, "--qr-lr-min", "1e-2", "--qr-lr-max", "1e-4"], "Expected finite 0 < --qr-lr-min <= --qr-lr-max"),
+    ([*_PSFR_SOBOL, "--qr-beta1-min", "0.98", "--qr-beta1-max", "0.85"], "Expected 0 < --qr-beta1-min < --qr-beta1-max < 1"),
+    (
+        [*_PSFR_SOBOL, "--qr-weight-decay-min", "0.5", "--qr-weight-decay-max", "0.1"],
+        "Expected finite 0 < --qr-weight-decay-min <= --qr-weight-decay-max",
+    ),
+    ([*_PSFR_SOBOL, "--warmup-fraction", "0.7", "--cooldown-fraction", "0.5"], "warmup_fraction + cooldown_fraction"),
 ]
 
 

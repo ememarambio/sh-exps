@@ -2147,32 +2147,48 @@ def test_render_paper_default_uncapped_pacing_and_gif_fallback(
         pace_mp.setattr(dp_mod, "_fig_to_rgb", _unique_rgb)
         dp_mod.render_paper_suite(bundle_dir, tmp_path / "figs", dpi=40, video_dpi=40, max_video_frames=None)
 
-    def _unique_count(frames: list[np.ndarray]) -> int:
-        return len({id(f) for f in frames})
+    import itertools
+
+    def _run_lengths(frames: list[np.ndarray]) -> list[int]:
+        return [sum(1 for _ in g) for _k, g in itertools.groupby(frames, key=id)]
 
     assert set(recorded) == set(dp_mod.PAPER_FIGURE_STEMS)
     # _fig01_pace: [6, 4, ..., 4, 16] -> 4 n + 14
-    n01 = _unique_count(recorded["fig01_exposure_cinema"])
+    reps01 = _run_lengths(recorded["fig01_exposure_cinema"])
+    n01 = len(reps01)
     assert n01 >= 3
+    assert reps01 == [6, *([4] * (n01 - 2)), 16]
     assert len(recorded["fig01_exposure_cinema"]) == 4 * n01 + 14
     # _fig05_pace: base 3 with 8 / 10 / 16 / 8 holds at buildup start, buildup end, wipe peak, end -> 3 n + 30
-    n05 = _unique_count(recorded["fig05_science_subtraction"])
+    reps05 = _run_lengths(recorded["fig05_science_subtraction"])
+    n05 = len(reps05)
     assert n05 > 13
+    expected05 = [3] * n05
+    expected05[0] = 8
+    expected05[n05 - 13 - 1] = 10
+    expected05[n05 - 13 + 7] = 16
+    expected05[-1] = 8
+    assert reps05 == expected05
     assert len(recorded["fig05_science_subtraction"]) == 3 * n05 + 30
-    # _pace_hold_with_end(hold=4, end_extra): 4 n + 4 + end_extra
+    # _pace_hold_with_end(hold=4, end_extra): [8, 4, ..., 4, 4 + end_extra] -> 4 n + 4 + end_extra
     for stem, end_extra in (
         ("fig03_flowing_pupil_pca_omega", 12),
         ("fig04_query_raycast_chromatic", 8),
         ("fig06_multimae_wind_tubes", 16),
         ("fig07_wsd_frequency_waterfall", 12),
     ):
-        n_u = _unique_count(recorded[stem])
+        reps_u = _run_lengths(recorded[stem])
+        n_u = len(reps_u)
         assert n_u >= 2
+        assert reps_u == [8, *([4] * (n_u - 2)), 4 + end_extra], stem
         assert len(recorded[stem]) == 4 * n_u + 4 + end_extra, stem
     # Constant-hold figures: max(16, round(108 / n)) per unique frame
     for stem in ("fig02_whisker_weather", "fig08_polychromatic_filter_otf"):
-        n_u = _unique_count(recorded[stem])
-        assert len(recorded[stem]) == n_u * max(16, int(round(108 / max(1, n_u)))), stem
+        reps_c = _run_lengths(recorded[stem])
+        n_u = len(reps_c)
+        expected_hold = max(16, int(round(108 / max(1, n_u))))
+        assert reps_c == [expected_hold] * n_u, stem
+        assert len(recorded[stem]) == n_u * expected_hold, stem
 
     # .webp failure -> non-empty multi-frame .gif fallback when imageio-ffmpeg is unavailable
     monkeypatch.setattr(dp_mod, "_resolve_ffmpeg_exe", lambda: None)
