@@ -3238,12 +3238,15 @@ class SpeculaSupervisedDataset(torch.utils.data.Dataset[dict[str, Any]]):
         cadence_s: float = 0.002,
         command_delay_steps: int = 1,
         command_mode: str = "real",
+        mode: Literal["train", "val"] = "train",
         num_fields: int = 16,
         seed: int = 19,
         epoch: int = 0,
         indices: Sequence[int] | None = None,
         flux_atol: float = 1e-4,
     ) -> None:
+        if mode not in ("train", "val"):
+            raise ValueError(f"Unsupported SpeculaSupervisedDataset mode {mode!r}; expected 'train' or 'val'")
         self.records: tuple[ExposureSampleRef, ...] = tuple(coerce_exposure_ref(r) for r in records)
         self.pupil = _validate_pupil_array(pupil)
         self.names = tuple(str(n) for n in names)
@@ -3251,6 +3254,7 @@ class SpeculaSupervisedDataset(torch.utils.data.Dataset[dict[str, Any]]):
         self.cadence_s = float(cadence_s)
         self.command_delay_steps = int(command_delay_steps)
         self.command_mode = str(command_mode)
+        self.mode: Literal["train", "val"] = mode
         self.num_fields = int(num_fields)
         self.seed = int(seed)
         self.epoch = int(epoch)
@@ -3284,22 +3288,34 @@ class SpeculaSupervisedDataset(torch.utils.data.Dataset[dict[str, Any]]):
         }
 
         step_seed = fold_sample_seed(self.seed, self.epoch, sample_index)
-        field_ids, _ = exposure_field_catalog(ref)
-        selected_fields = sample_training_field_indices(
-            field_ids,
-            self.num_fields,
-            generator=torch.Generator(device="cpu").manual_seed(step_seed),
-        )
-        target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
-            ref,
-            self.pupil,
-            mode="train",
-            num_fields=self.num_fields,
-            generator=torch.Generator(device="cpu").manual_seed(step_seed),
-            device="cpu",
-            frames_expected=t_len,
-            flux_atol=self.flux_atol,
-        )
+        field_ids, field_xy = exposure_field_catalog(ref)
+        if self.mode == "val":
+            selected_fields = select_stratified_field_indices(field_ids, field_xy, self.num_fields)
+            target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
+                ref,
+                self.pupil,
+                mode="val",
+                num_fields=self.num_fields,
+                device="cpu",
+                frames_expected=t_len,
+                flux_atol=self.flux_atol,
+            )
+        else:
+            selected_fields = sample_training_field_indices(
+                field_ids,
+                self.num_fields,
+                generator=torch.Generator(device="cpu").manual_seed(step_seed),
+            )
+            target_phase, queries, target_stamps = exposure_phase_and_psf_queries(
+                ref,
+                self.pupil,
+                mode="train",
+                num_fields=self.num_fields,
+                generator=torch.Generator(device="cpu").manual_seed(step_seed),
+                device="cpu",
+                frames_expected=t_len,
+                flux_atol=self.flux_atol,
+            )
 
         return {
             "sample_index": sample_index,

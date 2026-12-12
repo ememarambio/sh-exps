@@ -22,6 +22,7 @@ import torch.distributed as dist
 from ultimate_project.data.specula import (
     ExposureLike,
     SpeculaEvalDataset,
+    _resolve_exposure_n_frames,
     accumulate_mean_psf_baseline_shard,
     batch_tensor,
     build_specula_dataloader,
@@ -1470,12 +1471,61 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     or baseline_stamps.shape[2] < 2
                     or not np.isfinite(baseline_stamps).all()
                     or (baseline_stamps < 0.0).any()
+                    or not bool((baseline_stamps.sum(axis=(-1, -2)) <= 1.0 + 1e-4).all())
                 ):
                     raise ValueError(
                         f"Baseline cache {baseline_cache} contains invalid mean_psf_stamps array "
                         f"with shape {baseline_stamps.shape}"
                     )
-        elif train_manifest_path is not None:
+                cache_flux_version = (
+                    int(np.asarray(cached["flux_normalization_version"]).reshape(-1)[0])
+                    if "flux_normalization_version" in cached.files
+                    else 0
+                )
+                if cache_flux_version < 2:
+                    eval0_ref = coerce_exposure_ref(eval_records[0])
+                    eval0_meta = exposure_meta(eval0_ref)
+                    eval0_n_frames = _resolve_exposure_n_frames(eval0_ref, eval0_meta)
+                    on_idx = int(np.flatnonzero(eval_ref_field_ids == -1)[0])
+                    eval0_j_on, eval0_k_on = exposure_psf_stamps(
+                        eval0_ref, indices=slice(on_idx, on_idx + 1), dtype=np.float64
+                    )
+                    eval0_on_flux = np.array(
+                        [
+                            float(
+                                normalize_psf_stamps(
+                                    torch.from_numpy(eval0_j_on), n_frames=eval0_n_frames
+                                )
+                                .sum()
+                                .item()
+                            ),
+                            float(
+                                normalize_psf_stamps(
+                                    torch.from_numpy(eval0_k_on), n_frames=eval0_n_frames
+                                )
+                                .sum()
+                                .item()
+                            ),
+                        ],
+                        dtype=np.float64,
+                    )
+                    cached_on_flux = baseline_stamps[on_idx].sum(axis=(-1, -2))
+                    if any(
+                        float(eval0_on_flux[b]) > 1e-3
+                        and 0.0 < float(cached_on_flux[b]) < 0.1 * float(eval0_on_flux[b])
+                        for b in range(2)
+                    ):
+                        if train_manifest_path is None:
+                            raise ValueError(
+                                f"Baseline cache {baseline_cache} has stale double-divided flux "
+                                f"(cached on-axis J/K flux={cached_on_flux.tolist()} < 0.1x "
+                                f"evaluation on-axis flux {eval0_on_flux.tolist()}); "
+                                "supply --train-manifest to regenerate it"
+                            )
+                        baseline_stamps = None
+                        baseline_field_ids = None
+                        baseline_field_xy = None
+        if baseline_stamps is None and train_manifest_path is not None:
             train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
             baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
             if not np.array_equal(baseline_field_ids, eval_ref_field_ids) or not np.allclose(
@@ -1539,6 +1589,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             "field_xy": np.asarray(baseline_field_xy, dtype=np.float32),
                             "pupil": np.asarray(pupil_np, dtype=np.float32),
                             "num_exposures": np.asarray(total_count, dtype=np.int64),
+                            "flux_normalization_version": np.asarray(2, dtype=np.int64),
                         },
                         baseline_cache,
                     )

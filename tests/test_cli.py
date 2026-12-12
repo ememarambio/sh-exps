@@ -1336,6 +1336,7 @@ def test_cli_entrypoints_and_legacy_cleanup() -> None:
                 "pretrain",
                 "train",
                 "eval",
+                "calibrate-flux",
                 "profile",
                 "lr-range",
                 "sobol-sweep",
@@ -2327,6 +2328,198 @@ def test_psfr_eval_num_workers_cli_and_dependency_isolation(tmp_path: Path) -> N
     assert "[psfr eval] window 1/1 (100.0%)" in proc_iso.stdout
     assert (out_dir / "summary.json").is_file()
     assert (out_dir / "metrics.npz").is_file()
+
+    # 5. Untracked/gitignored repo-root paths remain unmodified
+    for p, prev_mtime in mtimes_before.items():
+        assert p.stat().st_mtime_ns == prev_mtime
+
+
+def test_psfr_calibrate_flux_cli_parsing_and_dependency_isolation(tmp_path: Path) -> None:
+    """Verify psfr calibrate-flux CLI flags/errors, optional dependency isolation, and sentinel mtime safety."""
+    import json
+    from dataclasses import asdict
+    from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer
+
+    repo_root = Path(__file__).resolve().parent.parent
+    protected_paths = [
+        repo_root / name
+        for name in ("dev.py", "slurm", "output", "__marimo__", ".agents", "presentation", "paper_companion")
+        if (repo_root / name).exists()
+    ]
+    mtimes_before = {p: p.stat().st_mtime_ns for p in protected_paths}
+
+    manifest = tmp_path / "train.csv"
+    ckpt = tmp_path / "model.pt"
+    out_ckpt = tmp_path / "model_cal.pt"
+
+    # 1. Defaults and explicit flag parsing
+    ns_def = parse_args(["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt)])
+    assert ns_def.command == "psfr"
+    assert ns_def.psfr_command == "calibrate-flux"
+    assert ns_def.manifest == manifest
+    assert ns_def.checkpoint == ckpt
+    assert ns_def.output is None
+    assert ns_def.include_companions is False
+    assert ns_def.max_exposures == 256
+    assert ns_def.num_fields == 64
+    assert ns_def.chromatic_anchors == 8
+    assert ns_def.ridge == pytest.approx(1e-3)
+    assert ns_def.num_workers == 0
+    assert ns_def.frame_chunk == 25
+    assert ns_def.device is None
+    assert ns_def.seed == 0
+
+    ns_custom = parse_args(
+        [
+            "psfr",
+            "calibrate-flux",
+            str(manifest),
+            "--checkpoint",
+            str(ckpt),
+            "--output",
+            str(out_ckpt),
+            "--max-exposures",
+            "16",
+            "--num-fields",
+            "8",
+            "--chromatic-anchors",
+            "4",
+            "--ridge",
+            "5e-4",
+            "--num-workers",
+            "2",
+            "--frame-chunk",
+            "10",
+            "--device",
+            "cpu",
+            "--seed",
+            "7",
+        ]
+    )
+    assert ns_custom.output == out_ckpt
+    assert ns_custom.max_exposures == 16
+    assert ns_custom.num_fields == 8
+    assert ns_custom.chromatic_anchors == 4
+    assert ns_custom.ridge == pytest.approx(5e-4)
+    assert ns_custom.num_workers == 2
+    assert ns_custom.frame_chunk == 10
+    assert ns_custom.device == "cpu"
+    assert ns_custom.seed == 7
+
+    ns_comp = parse_args(
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--include-companions"]
+    )
+    assert ns_comp.include_companions is True
+
+    # 2. Invalid argument combinations & ranges fail with exit code 2
+    for bad_argv in (
+        ["psfr", "calibrate-flux", str(manifest)],  # missing --checkpoint
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--output", str(out_ckpt), "--include-companions"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--output", "   "],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--max-exposures", "0"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--num-fields", "0"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--chromatic-anchors", "-1"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--ridge", "-0.1"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--ridge", "nan"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--num-workers", "-1"],
+        ["psfr", "calibrate-flux", str(manifest), "--checkpoint", str(ckpt), "--frame-chunk", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc_bad:
+            parse_args(bad_argv)
+        assert exc_bad.value.code == 2
+
+    # 3. --help documents calibrate-flux flags
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "ultimate_project", "psfr", "calibrate-flux", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for flag in ("--checkpoint", "--output", "--include-companions", "--chromatic-anchors", "--ridge"):
+        assert flag in proc_help.stdout
+
+    # 4. Isolated subprocess execution without marimo, imageio-ffmpeg, webdataset, poppy, or tensorboard
+    exp_dir = tmp_path / "cal_exp0"
+    exp_dir.mkdir()
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[8:24, 8:24] = 1.0
+    t_steps = 3
+    step_ns = 2_000_000
+    ticks = np.arange(t_steps, dtype=np.int64) * step_ns + 10 * step_ns
+    np.save(exp_dir / "pupil.npy", pupil)
+    np.save(exp_dir / "shwfs_frames.npy", np.ones((t_steps, 28, 28), dtype=np.float32) * 5.0)
+    np.save(exp_dir / "dm_commands.npy", np.zeros((t_steps, 6), dtype=np.float32))
+    np.save(exp_dir / "time_ticks.npy", ticks)
+    np.save(exp_dir / "dm_command_time_ticks.npy", ticks - step_ns)
+    np.save(exp_dir / "residual_phase.npy", np.zeros((t_steps, 32, 32), dtype=np.float32))
+    np.save(exp_dir / "field_ids.npy", np.array([-1, 0], dtype=np.int64))
+    np.save(exp_dir / "field_xy_arcsec.npy", np.array([[0.0, 0.0], [5.0, -5.0]], dtype=np.float32))
+    stamp_j = np.full((2, 8, 8), 0.94 / 64.0, dtype=np.float32)
+    stamp_k = np.full((2, 8, 8), 0.96 / 64.0, dtype=np.float32)
+    np.save(exp_dir / "psf_j.npy", stamp_j)
+    np.save(exp_dir / "psf_k.npy", stamp_k)
+    (exp_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "run_id": "cal_iso_run",
+                "sample_kind": "training",
+                "n_frames": t_steps,
+                "applied_command_delay_steps": 1,
+                "bands_nm": [1250.0, 2200.0],
+                "phase_wavelength_nm": 1250.0,
+                "phase_unit": "rad",
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest.write_text(f"exposure_dir\n{exp_dir}\n", encoding="utf-8")
+
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=3,
+        stamp=8,
+        fft_size=64,
+        psf_head="pixel_softmax",
+    )
+    mdl = PSFReconstructionTransformer(pupil, cfg)
+    with torch.no_grad():
+        mdl.psf_decoder.flux.bias.fill_(-4.5)
+    torch.save(
+        {
+            "model": mdl.state_dict(),
+            "settings": {
+                "config": asdict(cfg),
+                "command_mode": "real",
+                "cadence_s": 0.002,
+                "command_delay_steps": 1,
+                "telemetry_features": {},
+                "encoder_lr_scale": 1.0,
+            },
+            "schedule": {"name": "wsd"},
+        },
+        ckpt,
+    )
+
+    script = (
+        "import sys\n"
+        "for mod in ('marimo', 'imageio', 'imageio_ffmpeg', 'webdataset', 'poppy', 'tensorboard'):\n"
+        "    sys.modules[mod] = None\n"
+        "from ultimate_project.cli import main\n"
+        f"rc = main(['psfr', 'calibrate-flux', {str(manifest)!r}, '--checkpoint', {str(ckpt)!r}, "
+        f"'--output', {str(out_ckpt)!r}, '--num-fields', '2', '--chromatic-anchors', '4', '--device', 'cpu'])\n"
+        "assert rc == 0\n"
+    )
+    proc_iso = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert "[psfr calibrate-flux]" in proc_iso.stdout
+    assert out_ckpt.is_file()
 
     # 5. Untracked/gitignored repo-root paths remain unmodified
     for p, prev_mtime in mtimes_before.items():

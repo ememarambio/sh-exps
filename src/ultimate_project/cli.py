@@ -1191,6 +1191,81 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Ranked summary CSV filename under outdir (default: psfr_sobol_summary.csv).",
     )
 
+    calibrate_flux = psfr_sub.add_parser(
+        "calibrate-flux",
+        help="Surgically recalibrate pixel_softmax psf_decoder.flux.{weight, bias} to 1x Parseval crop flux.",
+    )
+    calibrate_flux.add_argument(
+        "manifest",
+        type=Path,
+        help="CSV manifest listing training SPECULA exposures (1 window sampled per unique run_id).",
+    )
+    calibrate_flux.add_argument(
+        "--checkpoint",
+        type=Path,
+        required=True,
+        help="Supervised pixel_softmax PSF-Reconstruction Transformer checkpoint (.pt).",
+    )
+    calibrate_flux.add_argument(
+        "--output",
+        type=_optional_nonempty_path,
+        default=None,
+        help="Optional output checkpoint path (leaves --checkpoint untouched; mutually exclusive with --include-companions).",
+    )
+    calibrate_flux.add_argument(
+        "--include-companions",
+        action="store_true",
+        default=False,
+        help="Also recalibrate sibling <base>.pt, <base>.best.pt, and <base>.stable.pt checkpoints in place.",
+    )
+    calibrate_flux.add_argument(
+        "--max-exposures",
+        type=int,
+        default=256,
+        help="Maximum unique run_id exposures to sample (1 window per run_id, default: 256).",
+    )
+    calibrate_flux.add_argument(
+        "--num-fields",
+        type=int,
+        default=64,
+        help="Number of radially stratified catalog fields per exposure (default: 64).",
+    )
+    calibrate_flux.add_argument(
+        "--chromatic-anchors",
+        type=int,
+        default=8,
+        help="Number of on-axis 1170..2310 nm Fraunhofer chromatic anchor queries per exposure (default: 8).",
+    )
+    calibrate_flux.add_argument(
+        "--ridge",
+        type=float,
+        default=1e-3,
+        help="L2 ridge regularization weight on psf_decoder.flux.weight (default: 1e-3).",
+    )
+    calibrate_flux.add_argument(
+        "--num-workers",
+        type=int,
+        default=0,
+        help="DataLoader worker processes (default: 0).",
+    )
+    calibrate_flux.add_argument(
+        "--frame-chunk",
+        type=int,
+        default=25,
+        help="Frame chunk size for local encoder blocks and Fraunhofer propagation (default: 25).",
+    )
+    calibrate_flux.add_argument(
+        "--device",
+        default=None,
+        help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto when omitted).",
+    )
+    calibrate_flux.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Random seed for deterministic 1-window-per-run_id sampling (default: 0).",
+    )
+
     probes = psfr_sub.add_parser(
         "probes",
         help="Export a cluster-safe (< 100 MB, zero-FFmpeg/Node) probe_bundle/ for PSF-Reconstruction Transformer figures.",
@@ -1651,6 +1726,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--diameter-m must be positive")
         if args.num_workers is not None and args.num_workers < 0:
             parser.error("--num-workers must be nonnegative")
+    elif args.command == "psfr" and args.psfr_command == "calibrate-flux":
+        if args.output is not None and bool(args.include_companions):
+            parser.error("--output and --include-companions are mutually exclusive")
+        if args.max_exposures < 1:
+            parser.error("--max-exposures must be >= 1")
+        if args.num_fields < 1:
+            parser.error("--num-fields must be >= 1")
+        if args.chromatic_anchors < 0:
+            parser.error("--chromatic-anchors must be >= 0")
+        if not math.isfinite(args.ridge) or args.ridge < 0.0:
+            parser.error("--ridge must be finite and >= 0.0")
+        if args.num_workers < 0:
+            parser.error("--num-workers must be >= 0")
+        if args.frame_chunk < 1:
+            parser.error("--frame-chunk must be >= 1")
     elif args.command == "psfr" and args.psfr_command == "probes":
         if not args.demo and args.exposure_dir is None and args.manifest is None:
             parser.error("psfr probes with --checkpoint requires --exposure-dir or --manifest")
@@ -1930,6 +2020,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ultimate_project.evaluation.psfr_eval import run_psfr_eval
 
             run_psfr_eval(args)
+            return 0
+        if args.psfr_command == "calibrate-flux":
+            from ultimate_project.training.psfr_runners import run_psfr_calibrate_flux
+
+            run_psfr_calibrate_flux(args)
             return 0
         if args.psfr_command == "profile":
             from ultimate_project.training.psfr_runners import run_psfr_profile

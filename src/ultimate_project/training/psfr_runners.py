@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import AbstractContextManager, nullcontext
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import math
+import numbers
 import os
 from pathlib import Path
+import shutil
 import signal
 import statistics
 import threading
@@ -32,6 +34,7 @@ from ultimate_project.data.specula import (
     exposure_meta,
     exposure_phase_and_psf_queries,
     exposure_pupil,
+    exposure_run_id,
     read_exposures,
     read_supervised_exposures,
     resolve_specula_num_workers,
@@ -47,10 +50,15 @@ from ultimate_project.models import (
     TelemetryAdapter,
     TubeMaskPretrainer,
 )
+from ultimate_project.optics.propagation import (
+    calibrated_amplitude,
+    integrated_on_axis_psf,
+)
 from ultimate_project.training.distributed import (
     cleanup_distributed,
     is_main_process,
     optimizer_to_device,
+    resolve_device,
     setup_distributed,
 )
 from ultimate_project.training.optimizers import (
@@ -58,6 +66,8 @@ from ultimate_project.training.optimizers import (
     build_pretrainer_optimizers,
     clip_psfr_grad_norms,
     freeze_encoder_for_step,
+    partition_exposure_encoder_decoder_parameters,
+    partition_exposure_parameters,
     set_all_lrs,
     zero_optimizers,
 )
@@ -3497,6 +3507,536 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     return report
 
 
+_FLUX_HEAD_STATE_KEYS: frozenset[str] = frozenset(
+    {"psf_decoder.flux.weight", "psf_decoder.flux.bias"}
+)
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _resolve_flux_cal_targets(checkpoint_path: Path, include_companions: bool) -> list[Path]:
+    primary = checkpoint_path.resolve()
+    if not primary.is_file():
+        raise ValueError(f"Checkpoint {primary} does not exist or is not a file")
+    if not include_companions:
+        return [primary]
+
+    suffix = primary.suffix or ".pt"
+    name = primary.name
+    if name.endswith(f".pre_fluxcal{suffix}"):
+        raise ValueError(f"Refusing to run --include-companions on backup checkpoint {primary}")
+    if name.endswith(f".best{suffix}"):
+        base_stem = name[: -len(f".best{suffix}")]
+    elif name.endswith(f".stable{suffix}"):
+        base_stem = name[: -len(f".stable{suffix}")]
+    elif name.endswith(suffix):
+        base_stem = name[: -len(suffix)]
+    else:
+        base_stem = name
+
+    candidates = [
+        primary,
+        primary.with_name(f"{base_stem}{suffix}").resolve(),
+        primary.with_name(f"{base_stem}.best{suffix}").resolve(),
+        primary.with_name(f"{base_stem}.stable{suffix}").resolve(),
+    ]
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen or not cand.is_file():
+            continue
+        if cand.name.endswith(f".pre_fluxcal{suffix}"):
+            continue
+        seen.add(cand)
+        targets.append(cand)
+    return targets
+
+
+def _decode_psf_query_latents(
+    psf_decoder: Any,
+    memory: Any,
+    queries: torch.Tensor,
+) -> torch.Tensor:
+    """Execute ``FieldPSFDecoder`` strictly up to ``psf_decoder.norm(q)`` in float32, skipping ``image``/softmax."""
+    if queries.ndim != 3 or queries.shape[0] != memory.subapertures.shape[0] or queries.shape[-1] != 3:
+        raise ValueError("Expected science queries [B,Q,3] in arcsec, arcsec, nm")
+    if not queries.isfinite().all() or (queries[..., 2] <= 0).any():
+        raise ValueError("Query coordinates must be finite and wavelengths positive")
+    field = queries[..., :2] / psf_decoder.cfg.field_radius_arcsec
+    band = torch.log(queries[..., 2:] / psf_decoder.cfg.ref_nm)
+    q = psf_decoder.embed(torch.cat((field, band), -1).to(memory.subapertures.dtype))
+    memory_tokens, key_pos = psf_decoder._build_memory_and_key_pos(memory)
+    for block in psf_decoder.blocks:
+        q = block(q, memory_tokens, key_pos)
+    return psf_decoder.norm(q).float()
+
+
+def _solve_flux_head_fisher_lbfgs(
+    q_all: torch.Tensor,
+    f_all: torch.Tensor,
+    *,
+    ridge: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fit ``psf_decoder.flux.{weight, bias}`` via float64 Fisher-Cholesky warm-start + float32 strong-Wolfe L-BFGS."""
+    q32 = q_all.detach().to(device="cpu", dtype=torch.float32)
+    f32 = f_all.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    n_q, dim = int(q32.shape[0]), int(q32.shape[1])
+    if n_q < 1 or dim < 1:
+        raise ValueError("Cannot calibrate flux head on empty query table")
+
+    q64 = q32.to(torch.float64)
+    f64 = f32.to(torch.float64)
+    y = f64.clamp(1e-6, 1.0 - 1e-6)
+    z = torch.log(y / (1.0 - y))
+    omega = (y * (1.0 - y)).square().clamp_min(1e-12)
+
+    ones = torch.ones((n_q, 1), dtype=torch.float64)
+    x_aug = torch.cat((q64, ones), dim=1)  # [N_q, D + 1]
+    a_mat = ((x_aug.T * omega.unsqueeze(0)) @ x_aug) / float(n_q)
+    reg = torch.full((dim + 1,), float(ridge), dtype=torch.float64)
+    reg[-1] = 0.0
+    a_reg = a_mat + torch.diag(reg)
+    rhs = (x_aug.T @ (omega * z)) / float(n_q)
+
+    l_fac, info = torch.linalg.cholesky_ex(a_reg)
+    if int(info.item()) == 0:
+        theta0 = torch.cholesky_solve(rhs.unsqueeze(1), l_fac).squeeze(1)
+    else:
+        theta0 = torch.linalg.lstsq(a_reg, rhs.unsqueeze(1)).solution.squeeze(1)
+
+    w0 = theta0[:dim].to(torch.float32).reshape(1, dim)
+    b0 = theta0[dim : dim + 1].to(torch.float32).reshape(1)
+
+    ridge_f = float(ridge)
+
+    def _objective(w_t: torch.Tensor, b_t: torch.Tensor) -> torch.Tensor:
+        pred = torch.sigmoid(q32 @ w_t.T + b_t).squeeze(-1)
+        return (pred - f32).square().mean() + ridge_f * w_t.square().sum()
+
+    with torch.no_grad():
+        loss_warm = float(_objective(w0, b0).item())
+
+    w_opt = w0.clone().detach().requires_grad_(True)
+    b_opt = b0.clone().detach().requires_grad_(True)
+    optimizer = torch.optim.LBFGS(
+        [w_opt, b_opt],
+        lr=1.0,
+        max_iter=100,
+        history_size=50,
+        tolerance_grad=1e-9,
+        tolerance_change=1e-11,
+        line_search_fn="strong_wolfe",
+    )
+
+    def _closure() -> torch.Tensor:
+        optimizer.zero_grad()
+        loss = _objective(w_opt, b_opt)
+        loss.backward()
+        return loss
+
+    optimizer.step(_closure)
+    with torch.no_grad():
+        loss_lbfgs = float(_objective(w_opt, b_opt).item())
+        if (
+            math.isfinite(loss_lbfgs)
+            and loss_lbfgs <= loss_warm
+            and bool(torch.isfinite(w_opt).all())
+            and bool(torch.isfinite(b_opt).all())
+        ):
+            return w_opt.detach().clone(), b_opt.detach().clone()
+    return w0.detach().clone(), b0.detach().clone()
+
+
+def _pop_flux_adamw_state(
+    adamw_sd: dict[str, Any],
+    model: PSFReconstructionTransformer,
+    *,
+    encoder_lr_scale: float,
+) -> list[int]:
+    """Remove the 2 ``psf_decoder.flux`` parameter entries from saved ``AdamW`` state without needing ``Muon``."""
+    param_groups = adamw_sd.get("param_groups")
+    state_dict = adamw_sd.get("state")
+    if not isinstance(param_groups, list) or not isinstance(state_dict, dict):
+        raise ValueError("Invalid saved AdamW state_dict structure in checkpoint")
+
+    if float(encoder_lr_scale) == 1.0:
+        _muon, decay_params, no_decay_params = partition_exposure_parameters(model)
+        expected_groups = [decay_params, no_decay_params]
+    else:
+        split = partition_exposure_encoder_decoder_parameters(model)
+        expected_groups = [
+            split["enc_decay"],
+            split["enc_no_decay"],
+            split["dec_decay"],
+            split["dec_no_decay"],
+        ]
+
+    if len(expected_groups) != len(param_groups):
+        raise ValueError(
+            f"Saved AdamW param_groups count ({len(param_groups)}) disagrees with expected "
+            f"{len(expected_groups)} groups for encoder_lr_scale={encoder_lr_scale}"
+        )
+
+    flux_param_ids = {id(model.psf_decoder.flux.weight), id(model.psf_decoder.flux.bias)}
+    popped: list[int] = []
+    for g_idx, (exp_grp, saved_grp) in enumerate(zip(expected_groups, param_groups, strict=True)):
+        saved_ids = saved_grp.get("params")
+        if not isinstance(saved_ids, list) or len(saved_ids) != len(exp_grp):
+            raise ValueError(
+                f"Saved AdamW param_group[{g_idx}] length "
+                f"({len(saved_ids) if isinstance(saved_ids, list) else 'invalid'}) "
+                f"disagrees with expected length {len(exp_grp)}"
+            )
+        for p_idx, param in enumerate(exp_grp):
+            if id(param) in flux_param_ids:
+                key = int(saved_ids[p_idx])
+                state_dict.pop(key, None)
+                popped.append(key)
+
+    if len(popped) != 2:
+        raise ValueError(f"Expected to locate 2 psf_decoder.flux AdamW parameter indices, found {len(popped)}")
+    return popped
+
+
+def _non_flux_state_equal(
+    sd_a: dict[str, torch.Tensor],
+    sd_b: dict[str, torch.Tensor],
+) -> bool:
+    keys_a = {k for k in sd_a if k not in _FLUX_HEAD_STATE_KEYS}
+    keys_b = {k for k in sd_b if k not in _FLUX_HEAD_STATE_KEYS}
+    if keys_a != keys_b:
+        return False
+    for k in keys_a:
+        ta, tb = sd_a[k], sd_b[k]
+        if ta.dtype != tb.dtype or ta.shape != tb.shape or not torch.equal(ta, tb):
+            return False
+    return True
+
+
+def run_psfr_calibrate_flux(args: Any) -> dict[str, Any]:
+    """Surgically recalibrate ``psf_decoder.flux.{weight, bias}`` on ``pixel_softmax`` checkpoints to 1x Parseval flux."""
+    manifest_path = Path(args.manifest)
+    checkpoint_path = Path(args.checkpoint)
+    raw_output = getattr(args, "output", None)
+    output_path = Path(raw_output) if raw_output is not None else None
+    include_companions = bool(getattr(args, "include_companions", False))
+
+    if output_path is not None and include_companions:
+        raise ValueError("--output and --include-companions are mutually exclusive")
+
+    raw_max_exp = getattr(args, "max_exposures", 256)
+    raw_num_fields = getattr(args, "num_fields", 64)
+    raw_anchors = getattr(args, "chromatic_anchors", 8)
+    raw_ridge = getattr(args, "ridge", 1e-3)
+    raw_num_workers = getattr(args, "num_workers", 0)
+    raw_frame_chunk = getattr(args, "frame_chunk", 25)
+    raw_seed = getattr(args, "seed", 0)
+    device_arg = getattr(args, "device", None)
+
+    if isinstance(raw_max_exp, bool) or not isinstance(raw_max_exp, numbers.Integral) or int(raw_max_exp) < 1:
+        raise ValueError("max_exposures must be an integer >= 1")
+    if isinstance(raw_num_fields, bool) or not isinstance(raw_num_fields, numbers.Integral) or int(raw_num_fields) < 1:
+        raise ValueError("num_fields must be an integer >= 1")
+    if isinstance(raw_anchors, bool) or not isinstance(raw_anchors, numbers.Integral) or int(raw_anchors) < 0:
+        raise ValueError("chromatic_anchors must be an integer >= 0")
+    if (
+        isinstance(raw_ridge, bool)
+        or not isinstance(raw_ridge, numbers.Real)
+        or not math.isfinite(float(raw_ridge))
+        or float(raw_ridge) < 0.0
+    ):
+        raise ValueError("ridge must be a finite nonnegative number")
+    if isinstance(raw_num_workers, bool) or not isinstance(raw_num_workers, numbers.Integral) or int(raw_num_workers) < 0:
+        raise ValueError("num_workers must be an integer >= 0")
+    if isinstance(raw_frame_chunk, bool) or not isinstance(raw_frame_chunk, numbers.Integral) or int(raw_frame_chunk) < 1:
+        raise ValueError("frame_chunk must be an integer >= 1")
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, numbers.Integral):
+        raise ValueError("seed must be an integer")
+
+    max_exposures = int(raw_max_exp)
+    num_fields = int(raw_num_fields)
+    chromatic_anchors = int(raw_anchors)
+    ridge = float(raw_ridge)
+    num_workers = int(raw_num_workers)
+    frame_chunk = int(raw_frame_chunk)
+    seed = int(raw_seed)
+
+    target_paths = _resolve_flux_cal_targets(checkpoint_path, include_companions)
+
+    # Load and validate all target checkpoints upfront before touching disk.
+    records = read_supervised_exposures(manifest_path, reject_long_psf=True)
+    pupil_np = calibrated_amplitude(exposure_pupil(records[0])).numpy()
+
+    loaded_targets: list[tuple[Path, dict[str, Any], ExposureConfig, dict[str, Any]]] = []
+    for t_path in target_paths:
+        saved = torch.load(t_path, map_location="cpu", weights_only=True)
+        if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
+            raise ValueError(f"Checkpoint {t_path} is not a valid supervised PSFR checkpoint")
+        saved_settings = dict(saved["settings"])
+        if "config" not in saved_settings:
+            raise ValueError(f"Checkpoint {t_path} is missing settings['config']")
+        ckpt_cfg_dict = dict(saved_settings["config"])
+        ckpt_cfg_dict.setdefault("num_registers", 4)
+        ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax")
+        ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+        ckpt_cfg_dict.setdefault("zernike_max_order", 6)
+        ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
+        ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
+        psf_head = str(ckpt_cfg_dict["psf_head"])
+        if psf_head != "pixel_softmax":
+            raise ValueError(
+                f"psfr calibrate-flux only supports psf_head='pixel_softmax'; got {psf_head!r} in {t_path}"
+            )
+        model_sd = saved["model"]
+        if not isinstance(model_sd, dict) or not _FLUX_HEAD_STATE_KEYS.issubset(model_sd):
+            raise ValueError(f"Checkpoint {t_path} is missing psf_decoder.flux parameters")
+        ckpt_pupil = model_sd["pupil"].cpu().numpy()
+        if not np.array_equal(ckpt_pupil, pupil_np):
+            raise ValueError(f"Manifest pupil differs from checkpoint pupil in {t_path}")
+        cfg = ExposureConfig(**ckpt_cfg_dict)
+        loaded_targets.append((t_path, saved, cfg, saved_settings))
+
+    # Deterministic 1-window-per-unique-run_id sampling across up to max_exposures runs.
+    by_run: dict[str, list[Any]] = {}
+    for rec in records:
+        ref = coerce_exposure_ref(rec)
+        rid = exposure_run_id(ref) or ref.name
+        by_run.setdefault(rid, []).append(ref)
+    sorted_run_ids = sorted(by_run.keys())
+    rng = np.random.default_rng(seed)
+    if len(sorted_run_ids) > max_exposures:
+        chosen_run_idx = np.sort(rng.choice(len(sorted_run_ids), size=max_exposures, replace=False))
+        selected_run_ids = [sorted_run_ids[int(i)] for i in chosen_run_idx]
+    else:
+        selected_run_ids = sorted_run_ids
+    selected_records = [by_run[rid][int(rng.integers(0, len(by_run[rid])))] for rid in selected_run_ids]
+
+    device = resolve_device(device_arg if device_arg is not None else "auto")
+    if device.type == "mps":
+        check_mps_bf16()
+    use_bf16 = device.type == "mps" or (device.type == "cuda" and torch.cuda.is_bf16_supported())
+
+    anchor_wls_nm = (
+        np.linspace(1170.0, 2310.0, chromatic_anchors, dtype=np.float64)
+        if chromatic_anchors > 1
+        else (np.array([1740.0], dtype=np.float64) if chromatic_anchors == 1 else np.empty((0,), dtype=np.float64))
+    )
+
+    cached_extractions: list[
+        tuple[dict[str, Any], dict[str, torch.Tensor], torch.Tensor, torch.Tensor, PSFReconstructionTransformer]
+    ] = []
+    results_by_path: dict[str, dict[str, Any]] = {}
+
+    for t_path, saved, cfg, saved_settings in loaded_targets:
+        orig_sd: dict[str, torch.Tensor] = saved["model"]
+        command_mode = str(saved_settings.get("command_mode", "real"))
+        cadence_s = float(saved_settings.get("cadence_s", 0.002))
+        command_delay_steps = int(saved_settings.get("command_delay_steps", 1))
+        telemetry_features = {
+            str(k): int(v) for k, v in dict(saved_settings.get("telemetry_features", {})).items()
+        }
+        telemetry_names = sorted(telemetry_features)
+
+        cfg_no_chunk = asdict(cfg)
+        cfg_no_chunk.pop("frame_chunk", None)
+        meta_sig = {
+            "cfg": cfg_no_chunk,
+            "command_mode": command_mode,
+            "cadence_s": cadence_s,
+            "command_delay_steps": command_delay_steps,
+            "telemetry_features": telemetry_features,
+        }
+
+        reused_q_norm = False
+        q_all: torch.Tensor | None = None
+        f_all: torch.Tensor | None = None
+        model_cpu: PSFReconstructionTransformer | None = None
+        for prev_sig, prev_sd, prev_q, prev_f, prev_model_cpu in cached_extractions:
+            if prev_sig == meta_sig and _non_flux_state_equal(orig_sd, prev_sd):
+                q_all = prev_q
+                f_all = prev_f
+                model_cpu = prev_model_cpu
+                reused_q_norm = True
+                break
+
+        if q_all is None or f_all is None or model_cpu is None:
+            run_cfg = replace(cfg, frame_chunk=frame_chunk)
+            adapters = {
+                name: TelemetryAdapter(telemetry_features[name], run_cfg.dim)
+                for name in telemetry_names
+            }
+            model = PSFReconstructionTransformer(pupil_np, run_cfg, telemetry_adapters=adapters)
+            load_sd = dict(orig_sd)
+            load_sd.setdefault(
+                "encoder.spatial.command_scale",
+                torch.ones(run_cfg.modes, dtype=torch.float32),
+            )
+            model.load_state_dict(load_sd, strict=True)
+            model = model.to(device).eval()
+
+            dataset = SpeculaSupervisedDataset(
+                selected_records,
+                pupil_np,
+                telemetry_names,
+                run_cfg.modes,
+                cadence_s=cadence_s,
+                command_delay_steps=command_delay_steps,
+                command_mode=command_mode,
+                mode="val",
+                num_fields=num_fields,
+                seed=seed,
+            )
+            loader = build_specula_dataloader(dataset, num_workers=num_workers, device=device)
+
+            q_chunks: list[torch.Tensor] = []
+            f_chunks: list[torch.Tensor] = []
+            anchor_q_template: torch.Tensor | None = None
+            if chromatic_anchors > 0:
+                anchor_q_template = torch.zeros((1, chromatic_anchors, 3), device=device, dtype=torch.float32)
+                anchor_q_template[0, :, 2] = torch.tensor(anchor_wls_nm, device=device, dtype=torch.float32)
+
+            with torch.inference_mode():
+                for batch in loader:
+                    non_blocking = device.type == "cuda"
+                    frames = batch["frames"].to(device, non_blocking=non_blocking)
+                    commands = batch["commands"].to(device, non_blocking=non_blocking)
+                    telemetry = {
+                        name: (
+                            vals.to(device, non_blocking=non_blocking),
+                            ts.to(device, non_blocking=non_blocking),
+                        )
+                        for name, (vals, ts) in batch["telemetry"].items()
+                    }
+                    queries = batch["queries"].to(device, non_blocking=non_blocking)
+                    target_stamps = batch["target_stamps"].to(device, non_blocking=non_blocking)
+                    cat_fluxes = target_stamps.to(torch.float32).sum(dim=(-1, -2))
+
+                    if anchor_q_template is not None:
+                        target_phase = batch["target_phase"].to(device, non_blocking=non_blocking)
+                        anchor_flux_list = []
+                        for wl_nm in anchor_wls_nm:
+                            wl_t = torch.tensor([float(wl_nm)], device=device, dtype=torch.float32)
+                            psf_anchor = integrated_on_axis_psf(target_phase, model.pupil, wl_t, model.cfg)
+                            anchor_flux_list.append(psf_anchor.to(torch.float32).sum(dim=(-1, -2)))
+                        anchor_fluxes = torch.stack(anchor_flux_list, dim=1)  # [1, K]
+                        all_queries = torch.cat((queries, anchor_q_template), dim=1)
+                        all_fluxes = torch.cat((cat_fluxes, anchor_fluxes), dim=1)
+                    else:
+                        all_queries = queries
+                        all_fluxes = cat_fluxes
+
+                    if (
+                        not bool(torch.isfinite(all_fluxes).all())
+                        or not bool((all_fluxes >= 0.0).all())
+                        or not bool((all_fluxes <= 1.0 + 1e-4).all())
+                    ):
+                        raise ValueError(
+                            "Calibration target crop fluxes must be finite and within [0, 1 + 1e-4]"
+                        )
+
+                    with _sdpa_backend_context(device), torch.autocast(
+                        device.type, dtype=torch.bfloat16, enabled=use_bf16
+                    ):
+                        memory = model.encode(frames, commands, telemetry=telemetry)
+                        q_norm = _decode_psf_query_latents(model.psf_decoder, memory, all_queries)
+
+                    q_chunks.append(q_norm[0].detach().to(device="cpu", dtype=torch.float32))
+                    f_chunks.append(all_fluxes[0].detach().to(device="cpu", dtype=torch.float32))
+
+            q_all = torch.cat(q_chunks, dim=0)
+            f_all = torch.cat(f_chunks, dim=0)
+            model_cpu = model.to("cpu")
+            cached_extractions.append((meta_sig, orig_sd, q_all, f_all, model_cpu))
+
+        w_orig = orig_sd["psf_decoder.flux.weight"].detach().to(device="cpu", dtype=torch.float32)
+        b_orig = orig_sd["psf_decoder.flux.bias"].detach().to(device="cpu", dtype=torch.float32)
+        with torch.no_grad():
+            pred_before = torch.sigmoid(q_all @ w_orig.T + b_orig).squeeze(-1)
+            pre_mae = float((pred_before - f_all).abs().mean().item())
+            pre_mse = float((pred_before - f_all).square().mean().item())
+
+        w_cal, b_cal = _solve_flux_head_fisher_lbfgs(q_all, f_all, ridge=ridge)
+        with torch.no_grad():
+            pred_after = torch.sigmoid(q_all @ w_cal.T + b_cal).squeeze(-1)
+            if (
+                not bool(torch.isfinite(pred_after).all())
+                or not bool((pred_after > 0.0).all())
+                or not bool((pred_after <= 1.0).all())
+            ):
+                raise ValueError("Calibrated crop-flux predictions violate 0.0 < F_hat <= 1.0")
+            post_mae = float((pred_after - f_all).abs().mean().item())
+            post_mse = float((pred_after - f_all).square().mean().item())
+
+        new_sd = dict(orig_sd)
+        new_sd["psf_decoder.flux.weight"] = w_cal.to(
+            dtype=orig_sd["psf_decoder.flux.weight"].dtype, device="cpu"
+        ).clone()
+        new_sd["psf_decoder.flux.bias"] = b_cal.to(
+            dtype=orig_sd["psf_decoder.flux.bias"].dtype, device="cpu"
+        ).clone()
+        if not _non_flux_state_equal(new_sd, orig_sd):
+            raise AssertionError("Non-flux state_dict tensors diverged during flux head calibration")
+        saved["model"] = new_sd
+
+        popped_keys: list[int] = []
+        opts = saved.get("optimizers")
+        if isinstance(opts, dict) and isinstance(opts.get("adamw"), dict):
+            popped_keys = _pop_flux_adamw_state(
+                opts["adamw"],
+                model_cpu,
+                encoder_lr_scale=float(saved_settings.get("encoder_lr_scale", 1.0)),
+            )
+
+        cal_meta = {
+            "method": "fisher_cholesky_lbfgs",
+            "ridge": ridge,
+            "num_exposures": len(selected_records),
+            "num_fields": num_fields,
+            "chromatic_anchors": chromatic_anchors,
+            "num_queries": int(q_all.shape[0]),
+            "seed": seed,
+            "reused_q_norm": reused_q_norm,
+            "pre_flux_mae": pre_mae,
+            "post_flux_mae": post_mae,
+            "pre_flux_mse": pre_mse,
+            "post_flux_mse": post_mse,
+            "pred_flux_min": float(pred_after.min().item()),
+            "pred_flux_max": float(pred_after.max().item()),
+            "weight_l2_norm": float(w_cal.norm().item()),
+            "bias": float(b_cal.item()),
+            "popped_adamw_state_keys": popped_keys,
+        }
+        saved["flux_head_calibration"] = cal_meta
+
+        if output_path is None:
+            backup_path = t_path.with_suffix(".pre_fluxcal.pt")
+            if not backup_path.exists():
+                _atomic_copy_file(t_path, backup_path)
+            _atomic_save_checkpoint(saved, t_path)
+            dest_path = t_path
+        else:
+            _atomic_save_checkpoint(saved, output_path)
+            dest_path = output_path
+
+        results_by_path[str(dest_path)] = cal_meta
+        print(
+            f"[psfr calibrate-flux] {dest_path.name}: "
+            f"pre_mae={pre_mae:.6f} -> post_mae={post_mae:.6f} "
+            f"(N_exp={len(selected_records)}, N_q={int(q_all.shape[0])}, reused_q_norm={reused_q_norm})"
+        )
+
+    return {
+        "manifest": str(manifest_path.resolve()),
+        "num_exposures": len(selected_records),
+        "checkpoints": results_by_path,
+    }
+
+
 __all__ = [
     "COMMAND_MODE_CHOICES",
     "LAYERSCALE_LOG_INTERVAL",
@@ -3512,6 +4052,7 @@ __all__ = [
     "encoder_training_settings",
     "resolve_pretrain_sobol_hyperparams",
     "resolve_sobol_hyperparams",
+    "run_psfr_calibrate_flux",
     "run_psfr_pretrain",
     "run_psfr_pretrain_eval",
     "run_psfr_profile",

@@ -78,6 +78,7 @@ _EXPORTS: dict[str, str] = {
     "resolve_resume_path": "ultimate_project.training.checkpoints",
     "run_const_lr_sweep": "ultimate_project.training.lr_search",
     "run_lr_range_test": "ultimate_project.training.lr_search",
+    "run_psfr_calibrate_flux": "ultimate_project.training.psfr_runners",
     "run_psfr_lr_range": "ultimate_project.training.psfr_sweep",
     "run_psfr_pretrain": "ultimate_project.training.psfr_runners",
     "run_psfr_pretrain_eval": "ultimate_project.training.psfr_runners",

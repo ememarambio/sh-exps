@@ -14031,6 +14031,968 @@ def test_chunked_baseline_streaming_exposure_wide_scale_locking(tmp_path: Path) 
         )
 
 
+def _write_mini_step_avg_or_summed_exposure(
+    dest: Path,
+    *,
+    as_tar: bool,
+    sample_key: str,
+    pupil: "np.ndarray",
+    field_ids: "np.ndarray",
+    field_xy: "np.ndarray",
+    n_frames: int,
+    modes: int,
+    frame_size: int = 28,
+    stamp_side: int = 8,
+    fft_size: int = 64,
+    run_id: str,
+    step_averaged: bool,
+    seed: int,
+) -> str:
+    import io
+    import json
+    import tarfile
+    import types
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    step_ns = 2_000_000
+    ticks = np.arange(n_frames, dtype=np.int64) * step_ns + 10 * step_ns
+    frames = rng.uniform(2.0, 20.0, size=(n_frames, frame_size, frame_size)).astype(np.float32)
+    dm = rng.normal(0.0, 0.5, size=(n_frames, modes)).astype(np.float32)
+    phase = (rng.normal(0.0, 0.25, size=(n_frames, pupil.shape[0], pupil.shape[1])) * (pupil > 0)).astype(np.float32)
+
+    cfg_ns = types.SimpleNamespace(stamp=stamp_side, fft_size=fft_size, frame_chunk=min(25, n_frames), ref_nm=1250.0)
+    ph_t = torch.from_numpy(phase)[None]
+    pup_t = torch.from_numpy(pupil)
+    on_j = integrated_on_axis_psf(ph_t, pup_t, torch.tensor([1250.0]), cfg_ns)[0].numpy().astype(np.float32)
+    on_k = integrated_on_axis_psf(ph_t, pup_t, torch.tensor([2200.0]), cfg_ns)[0].numpy().astype(np.float32)
+
+    n_f = len(field_ids)
+    psf_j = np.empty((n_f, stamp_side, stamp_side), dtype=np.float32)
+    psf_k = np.empty((n_f, stamp_side, stamp_side), dtype=np.float32)
+    psf_j[0] = on_j
+    psf_k[0] = on_k
+    for fi in range(1, n_f):
+        off_j = rng.uniform(0.05, 1.0, size=(stamp_side, stamp_side)).astype(np.float64)
+        off_j = (off_j / off_j.sum()) * float(on_j.sum() * (0.96 - 0.02 * (fi % 4)))
+        off_k = rng.uniform(0.05, 1.0, size=(stamp_side, stamp_side)).astype(np.float64)
+        off_k = (off_k / off_k.sum()) * float(on_k.sum() * (0.97 - 0.015 * (fi % 4)))
+        psf_j[fi] = off_j.astype(np.float32)
+        psf_k[fi] = off_k.astype(np.float32)
+
+    scale = 1.0 if step_averaged else float(n_frames)
+    psf_j_disk = (psf_j * scale).astype(np.float32)
+    psf_k_disk = (psf_k * scale).astype(np.float32)
+
+    meta = {
+        "run_id": run_id,
+        "sample_kind": "training",
+        "n_frames": n_frames,
+        "applied_command_delay_steps": 1,
+        "bands_nm": [1250.0, 2200.0],
+        "phase_wavelength_nm": 1250.0,
+        "phase_unit": "rad",
+        "stamp_size": stamp_side,
+        "full_psf_size": fft_size,
+    }
+    arrays = {
+        "pupil.npy": pupil,
+        "shwfs_frames.npy": frames,
+        "dm_commands.npy": dm,
+        "time_ticks.npy": ticks,
+        "dm_command_time_ticks.npy": ticks - step_ns,
+        "residual_phase.npy": phase,
+        "field_ids.npy": field_ids,
+        "field_xy_arcsec.npy": field_xy,
+        "psf_j.npy": psf_j_disk,
+        "psf_k.npy": psf_k_disk,
+    }
+    if as_tar:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(dest, mode="w:") as tf:
+            for fname, arr in arrays.items():
+                buf = io.BytesIO()
+                np.save(buf, arr)
+                payload = buf.getvalue()
+                ti = tarfile.TarInfo(name=f"{sample_key}.{fname}")
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            meta_bytes = json.dumps(meta).encode("utf-8")
+            ti_m = tarfile.TarInfo(name=f"{sample_key}.meta.json")
+            ti_m.size = len(meta_bytes)
+            tf.addfile(ti_m, io.BytesIO(meta_bytes))
+        return f"{dest}#{sample_key}"
+
+    dest.mkdir(parents=True, exist_ok=True)
+    for fname, arr in arrays.items():
+        np.save(dest / fname, arr)
+    (dest / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return str(dest)
+
+
+def test_psfr_eval_step_averaged_tar_gt_prop_polychromatic_and_stale_cache_healing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import streaming_mean_psf_baseline
+    from ultimate_project.evaluation import psfr_eval
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for supervised psfr train + eval smoke")
+
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[4:28, 4:28] = 1.0
+    field_ids = np.array([-1, 0, 1, 2, 3], dtype=np.int64)
+    field_xy = np.array(
+        [[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [10.0, 10.0]],
+        dtype=np.float32,
+    )
+
+    # 1. Standalone --check-gt-propagation on 100-frame step-averaged .tar AND 100-frame summed dir.
+    tar_100 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "gt_step_avg_100.tar",
+        as_tar=True,
+        sample_key="w0000",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=100,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="gt_tar_100",
+        step_averaged=True,
+        seed=11,
+    )
+    dir_100 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "gt_summed_100",
+        as_tar=False,
+        sample_key="",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=100,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="gt_dir_100",
+        step_averaged=False,
+        seed=11,
+    )
+    for label, entry in (("tar1x", tar_100), ("dir100x", dir_100)):
+        man = tmp_path / f"gt_{label}.csv"
+        man.write_text(f"exposure_dir\n{entry}\n", encoding="utf-8")
+        out_dir = tmp_path / f"gt_out_{label}"
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "eval",
+                    str(man),
+                    "--check-gt-propagation",
+                    "--patch-grid",
+                    "4",
+                    "--frame-chunk",
+                    "25",
+                    "--num-workers",
+                    "0",
+                    "--output-dir",
+                    str(out_dir),
+                    "--device",
+                    "cpu",
+                ]
+            )
+            == 0
+        )
+        summary_gt = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        for band in ("J", "K"):
+            m = summary_gt["gt_propagation"]["by_band"][band]
+            assert m["hellinger"] == pytest.approx(0.0, abs=1e-6)
+            assert m["flux_abs_error"] == pytest.approx(0.0, abs=1e-6)
+            assert m["radial_dex_core"] == pytest.approx(0.0, abs=1e-6)
+            assert m["radial_dex_ao_control"] == pytest.approx(0.0, abs=1e-6)
+            assert m["radial_dex_super_nyquist_wings"] == pytest.approx(0.0, abs=1e-6)
+
+    # 2. Train + eval both pixel_softmax and veran_otf on step-averaged .tar shards + polychromatic J/H/Ks.
+    pupil_sub = np.zeros((256, 256), dtype=np.float32)
+    pupil_sub[0:16, 0:16] = 1.0  # 4 illuminated 8x8 subapertures on 32x32 grid for fast CPU smoke
+    tr0 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "tr0.tar",
+        as_tar=True,
+        sample_key="tr0",
+        pupil=pupil_sub,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=2,
+        modes=702,
+        frame_size=224,
+        stamp_side=128,
+        fft_size=512,
+        run_id="train_run_0",
+        step_averaged=True,
+        seed=21,
+    )
+    tr1 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "tr1.tar",
+        as_tar=True,
+        sample_key="tr1",
+        pupil=pupil_sub,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=2,
+        modes=702,
+        frame_size=224,
+        stamp_side=128,
+        fft_size=512,
+        run_id="train_run_1",
+        step_averaged=True,
+        seed=22,
+    )
+    va0 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "va0.tar",
+        as_tar=True,
+        sample_key="va0",
+        pupil=pupil_sub,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=2,
+        modes=702,
+        frame_size=224,
+        stamp_side=128,
+        fft_size=512,
+        run_id="val_run_0",
+        step_averaged=True,
+        seed=23,
+    )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text(f"exposure_dir\n{tr0}\n{tr1}\n", encoding="utf-8")
+    val_csv.write_text(f"exposure_dir\n{va0}\n", encoding="utf-8")
+
+    pix_ckpt = tmp_path / "pix.pt"
+    cache_path = tmp_path / "baseline_cache.npz"
+    for head_name, ckpt_path in (("pixel_softmax", pix_ckpt), ("veran_otf", tmp_path / "veran.pt")):
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "train",
+                    str(train_csv),
+                    "--val-manifest",
+                    str(val_csv),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--psf-head",
+                    head_name,
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--frame-chunk",
+                    "4",
+                    "--val-queries",
+                    "5",
+                    "--epochs",
+                    "1",
+                    "--grad-accum",
+                    "1",
+                    "--num-workers",
+                    "0",
+                    "--no-probes",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            == 0
+        )
+        eval_out = tmp_path / f"eval_{head_name}"
+        eval_args = SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt_path,
+            output_dir=eval_out,
+            train_manifest=train_csv,
+            baseline_cache=(cache_path if head_name == "pixel_softmax" else None),
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+        )
+        summary = psfr_eval.run_psfr_eval(eval_args)
+        poly = summary["polychromatic_on_axis"]["by_filter"]
+        for band_key in ("J", "H", "Ks"):
+            assert band_key in poly
+            assert math.isfinite(poly[band_key]["strehl"])
+            assert math.isfinite(poly[band_key]["radial_dex_core"])
+            assert math.isfinite(poly[band_key]["flux_abs_error"])
+            assert 0.0 < poly[band_key]["strehl_true"] <= 1.0 + 1e-4
+        with np.load(eval_out / "metrics.npz", allow_pickle=False) as m_npz:
+            pred_fluxes = m_npz["model_flux_pred"]
+            assert bool((pred_fluxes > 0.0).all()) and bool((pred_fluxes <= 1.0 + 1e-4).all())
+
+    # Verify fresh baseline_cache carries flux_normalization_version == 2 and exact 1x stamps.
+    expected_base = streaming_mean_psf_baseline([tr0, tr1], field_chunk=2)
+    with np.load(cache_path, allow_pickle=False) as c_fresh:
+        assert int(c_fresh["flux_normalization_version"]) == 2
+        np.testing.assert_allclose(c_fresh["mean_psf_stamps"], expected_base, rtol=0.0, atol=1e-12)
+        c_pupil = c_fresh["pupil"].copy()
+        c_ids = c_fresh["field_ids"].copy()
+        c_xy = c_fresh["field_xy"].copy()
+
+    # 3. Stale double-divided (1/100-scaled, unversioned) baseline cache:
+    #    - Fails fast with ValueError when --train-manifest is omitted.
+    stale_cache = tmp_path / "stale_cache.npz"
+    np.savez_compressed(
+        stale_cache,
+        mean_psf_stamps=(expected_base / 100.0).astype(np.float64),
+        field_ids=c_ids,
+        field_xy=c_xy,
+        pupil=c_pupil,
+        num_exposures=np.asarray(2, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="stale"):
+        psfr_eval.run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=pix_ckpt,
+                output_dir=tmp_path / "eval_stale_fail",
+                train_manifest=None,
+                baseline_cache=stale_cache,
+                num_workers=0,
+                frame_chunk=4,
+                device="cpu",
+            )
+        )
+
+    #    - Automatically heals and atomically overwrites with flux_normalization_version == 2 when --train-manifest is given.
+    psfr_eval.run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=pix_ckpt,
+            output_dir=tmp_path / "eval_stale_healed",
+            train_manifest=train_csv,
+            baseline_cache=stale_cache,
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+        )
+    )
+    with np.load(stale_cache, allow_pickle=False) as c_healed:
+        assert int(c_healed["flux_normalization_version"]) == 2
+        np.testing.assert_allclose(c_healed["mean_psf_stamps"], expected_base, rtol=0.0, atol=1e-12)
+
+    #    - Subsequent reuse without --train-manifest succeeds without rescanning train.csv!
+    def _forbid_rescan(*_a, **_kw):
+        raise AssertionError("Healed baseline_cache should be reused without rescanning train.csv")
+
+    monkeypatch.setattr(psfr_eval, "accumulate_mean_psf_baseline_shard", _forbid_rescan)
+    psfr_eval.run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=pix_ckpt,
+            output_dir=tmp_path / "eval_healed_reuse",
+            train_manifest=None,
+            baseline_cache=stale_cache,
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+        )
+    )
+
+    # 4. Corrupt caches (sum > 1 + 1e-4 or negative pixel) raise ValueError.
+    for tag, bad_stamps in (
+        ("overflow", expected_base * 2.5),
+        ("negative", np.where(np.arange(expected_base.size).reshape(expected_base.shape) == 0, -1e-4, expected_base)),
+    ):
+        corrupt_cache = tmp_path / f"corrupt_{tag}.npz"
+        np.savez_compressed(
+            corrupt_cache,
+            mean_psf_stamps=bad_stamps.astype(np.float64),
+            field_ids=c_ids,
+            field_xy=c_xy,
+            pupil=c_pupil,
+            flux_normalization_version=np.asarray(2, dtype=np.int64),
+        )
+        with pytest.raises(ValueError, match="invalid mean_psf_stamps"):
+            psfr_eval.run_psfr_eval(
+                SimpleNamespace(
+                    manifest=val_csv,
+                    checkpoint=pix_ckpt,
+                    output_dir=tmp_path / f"eval_corrupt_{tag}",
+                    train_manifest=train_csv,
+                    baseline_cache=corrupt_cache,
+                    num_workers=0,
+                    frame_chunk=4,
+                    device="cpu",
+                )
+            )
+
+
+def _ddp_eval_stale_cache_heal_worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    val_manifest_str: str,
+    train_manifest_str: str,
+    ckpt_str: str,
+    cache_str: str,
+    out_dir_str: str,
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    run_psfr_eval(
+        SimpleNamespace(
+            manifest=Path(val_manifest_str),
+            checkpoint=Path(ckpt_str),
+            output_dir=Path(out_dir_str),
+            train_manifest=Path(train_manifest_str),
+            baseline_cache=Path(cache_str),
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+        )
+    )
+
+
+def test_psfr_eval_two_rank_gloo_ddp_stale_baseline_cache_healing(tmp_path: Path) -> None:
+    import json
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+
+    from ultimate_project.data.specula import streaming_mean_psf_baseline
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+
+    port = _require_loopback_tcp_port()
+
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[4:28, 4:28] = 1.0
+    field_ids = np.array([-1, 0, 1, 2], dtype=np.int64)
+    field_xy = np.array([[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [5.0, 5.0]], dtype=np.float32)
+
+    tr0 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "ddp_tr0.tar",
+        as_tar=True,
+        sample_key="tr0",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=4,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="ddp_tr_0",
+        step_averaged=True,
+        seed=31,
+    )
+    tr1 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "ddp_tr1.tar",
+        as_tar=True,
+        sample_key="tr1",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=4,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="ddp_tr_1",
+        step_averaged=True,
+        seed=32,
+    )
+    va0 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "ddp_va0.tar",
+        as_tar=True,
+        sample_key="va0",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=4,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="ddp_va_0",
+        step_averaged=True,
+        seed=33,
+    )
+    va1 = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "ddp_va1.tar",
+        as_tar=True,
+        sample_key="va1",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=4,
+        modes=6,
+        stamp_side=8,
+        fft_size=64,
+        run_id="ddp_va_1",
+        step_averaged=True,
+        seed=34,
+    )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text(f"exposure_dir\n{tr0}\n{tr1}\n", encoding="utf-8")
+    val_csv.write_text(f"exposure_dir\n{va0}\n{va1}\n", encoding="utf-8")
+
+    cfg = _mini_config(frame_chunk=4, stamp=8, fft_size=64, encoder_pairs=1, phase_depth=1, psf_depth=1)
+    mdl = PSFReconstructionTransformer(pupil, cfg)
+    ckpt = tmp_path / "ddp_model.pt"
+    torch.save(
+        {
+            "model": mdl.state_dict(),
+            "settings": {
+                "config": asdict(cfg),
+                "command_mode": "real",
+                "cadence_s": 0.002,
+                "command_delay_steps": 1,
+                "telemetry_features": {},
+            },
+        },
+        ckpt,
+    )
+
+    expected_base = streaming_mean_psf_baseline([tr0, tr1], field_chunk=2)
+    stale_cache = tmp_path / "ddp_stale_cache.npz"
+    np.savez_compressed(
+        stale_cache,
+        mean_psf_stamps=(expected_base / 100.0).astype(np.float64),
+        field_ids=field_ids,
+        field_xy=field_xy,
+        pupil=calibrated_amplitude(pupil).numpy(),
+        num_exposures=np.asarray(2, dtype=np.int64),
+    )
+
+    out_1r = tmp_path / "out_1r"
+    s1 = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=None,
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "out_2r"
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_ddp_eval_stale_cache_heal_worker,
+            args=(r, 2, port, str(val_csv), str(train_csv), str(ckpt), str(stale_cache), str(out_2r)),
+        )
+        for r in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=45)
+        assert not p.is_alive()
+        assert p.exitcode == 0
+
+    with np.load(stale_cache, allow_pickle=False) as healed:
+        assert int(healed["flux_normalization_version"]) == 2
+        np.testing.assert_allclose(healed["mean_psf_stamps"], expected_base, rtol=0.0, atol=1e-12)
+
+    s2 = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    for k in ("flux_abs_error", "hellinger", "radial_dex_core", "radial_dex_super_nyquist_wings"):
+        assert s2["baseline"]["psf"]["overall"][k] == pytest.approx(
+            s1["baseline"]["psf"]["overall"][k], rel=1e-6, abs=1e-7
+        )
+
+
+def test_psfr_calibrate_flux_surgical_recovery_companions_and_branch_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    import numpy as np
+
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import exposure_frames, exposure_phase_and_psf_queries, exposure_readings
+    from ultimate_project.training.psfr_runners import (
+        _FLUX_HEAD_STATE_KEYS,
+        companion_checkpoint_path,
+        run_psfr_calibrate_flux,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required to generate training checkpoints for calibrate-flux")
+
+    pupil = np.zeros((256, 256), dtype=np.float32)
+    pupil[0:16, 0:16] = 1.0  # 4 illuminated 8x8 subapertures on 32x32 grid
+    field_ids = np.array([-1, 0, 1, 2, 3, 4], dtype=np.int64)
+    field_xy = np.array(
+        [[0.0, 0.0], [-5.0, -5.0], [5.0, -5.0], [-5.0, 5.0], [5.0, 5.0], [10.0, 0.0]],
+        dtype=np.float32,
+    )
+
+    # 2 unique run_ids, 2 windows each (4 total rows) -> calibrate-flux must sample strictly 1 window/run_id = 2!
+    exps = []
+    for run_i in range(2):
+        for win_i in range(2):
+            exps.append(
+                _write_mini_step_avg_or_summed_exposure(
+                    tmp_path / f"cal_r{run_i}_w{win_i}.tar",
+                    as_tar=True,
+                    sample_key=f"r{run_i}_w{win_i}",
+                    pupil=pupil,
+                    field_ids=field_ids,
+                    field_xy=field_xy,
+                    n_frames=2,
+                    modes=702,
+                    frame_size=224,
+                    stamp_side=128,
+                    fft_size=512,
+                    run_id=f"cal_run_{run_i}",
+                    step_averaged=True,
+                    seed=100 + 10 * run_i + win_i,
+                )
+            )
+    val_exp = _write_mini_step_avg_or_summed_exposure(
+        tmp_path / "cal_val.tar",
+        as_tar=True,
+        sample_key="val0",
+        pupil=pupil,
+        field_ids=field_ids,
+        field_xy=field_xy,
+        n_frames=2,
+        modes=702,
+        frame_size=224,
+        stamp_side=128,
+        fft_size=512,
+        run_id="cal_val_run",
+        step_averaged=True,
+        seed=199,
+    )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("exposure_dir\n" + "\n".join(exps) + "\n", encoding="utf-8")
+    val_csv.write_text(f"exposure_dir\n{val_exp}\n", encoding="utf-8")
+
+    # 1. Train pixel_softmax (2-group AdamW, encoder_lr_scale=1.0), pixel_softmax (4-group, encoder_lr_scale=0.25),
+    #    and veran_otf checkpoints.
+    def _train_ckpt(ckpt_path: Path, *, psf_head: str, enc_scale: float, epochs: int = 2) -> None:
+        assert (
+            cli_main(
+                [
+                    "psfr",
+                    "train",
+                    str(train_csv),
+                    "--val-manifest",
+                    str(val_csv),
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--psf-head",
+                    psf_head,
+                    "--encoder-lr-scale",
+                    str(enc_scale),
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--frame-chunk",
+                    "4",
+                    "--val-queries",
+                    "6",
+                    "--epochs",
+                    str(epochs),
+                    "--grad-accum",
+                    "2",
+                    "--num-workers",
+                    "0",
+                    "--no-probes",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            == 0
+        )
+
+    pix2_ckpt = tmp_path / "pix2.pt"
+    pix4_ckpt = tmp_path / "pix4.pt"
+    veran_ckpt = tmp_path / "veran.pt"
+    _train_ckpt(pix2_ckpt, psf_head="pixel_softmax", enc_scale=1.0, epochs=2)
+    _train_ckpt(pix4_ckpt, psf_head="pixel_softmax", enc_scale=0.25, epochs=1)
+    _train_ckpt(veran_ckpt, psf_head="veran_otf", enc_scale=1.0, epochs=1)
+
+    pix2_best = companion_checkpoint_path(pix2_ckpt, "best")
+    pix2_stable = companion_checkpoint_path(pix2_ckpt, "stable")
+    assert pix2_ckpt.is_file() and pix2_best.is_file() and pix2_stable.is_file()
+
+    # Corrupt flux bias to -4.5 (sigmoid ~ 0.011, mimicking 1/100 double-divided training),
+    # ensuring pix2.best.pt shares bitwise-identical non-flux weights with pix2.pt while pix2.stable.pt differs!
+    sd_final = torch.load(pix2_ckpt, map_location="cpu", weights_only=True)
+    sd_final["model"]["psf_decoder.flux.bias"].fill_(-4.5)
+    sd_final["model"]["psf_decoder.flux.weight"].zero_()
+    torch.save(sd_final, pix2_ckpt)
+
+    sd_best = torch.load(pix2_best, map_location="cpu", weights_only=True)
+    sd_best["model"] = {k: v.clone() for k, v in sd_final["model"].items()}
+    torch.save(sd_best, pix2_best)
+
+    sd_stable = torch.load(pix2_stable, map_location="cpu", weights_only=True)
+    sd_stable["model"]["psf_decoder.flux.bias"].fill_(-4.5)
+    sd_stable["model"]["psf_decoder.flux.weight"].zero_()
+    # Guarantee stable non-flux differs from best (even if 2 epochs had tiny updates).
+    sd_stable["model"]["encoder.norm.weight"].add_(0.05)
+    torch.save(sd_stable, pix2_stable)
+
+    sd_pix4 = torch.load(pix4_ckpt, map_location="cpu", weights_only=True)
+    sd_pix4["model"]["psf_decoder.flux.bias"].fill_(-4.5)
+    sd_pix4["model"]["psf_decoder.flux.weight"].zero_()
+    torch.save(sd_pix4, pix4_ckpt)
+
+    # 2. veran_otf rejection with zero file mutations.
+    veran_bytes_before = veran_ckpt.read_bytes()
+    with pytest.raises(ValueError, match="pixel_softmax"):
+        run_psfr_calibrate_flux(
+            SimpleNamespace(
+                manifest=train_csv,
+                checkpoint=veran_ckpt,
+                num_fields=6,
+                chromatic_anchors=4,
+                device="cpu",
+            )
+        )
+    assert veran_ckpt.read_bytes() == veran_bytes_before
+    assert not veran_ckpt.with_suffix(".pre_fluxcal.pt").exists()
+
+    # 3. --output writes calibrated checkpoint without touching input checkpoint or creating backup.
+    pix2_bytes_before = pix2_ckpt.read_bytes()
+    out_only = tmp_path / "pix2_out_only.pt"
+    run_psfr_calibrate_flux(
+        SimpleNamespace(
+            manifest=train_csv,
+            checkpoint=pix2_ckpt,
+            output=out_only,
+            num_fields=6,
+            chromatic_anchors=6,
+            device="cpu",
+        )
+    )
+    assert out_only.is_file()
+    assert pix2_ckpt.read_bytes() == pix2_bytes_before
+    assert not pix2_ckpt.with_suffix(".pre_fluxcal.pt").exists()
+
+    # 4. In-place --include-companions with Muon unavailable + encode-call spy verifying exact q_norm reuse!
+    encode_calls = 0
+    orig_encode = PSFReconstructionTransformer.encode
+
+    def _spy_encode(self, *args, **kwargs):
+        nonlocal encode_calls
+        encode_calls += 1
+        return orig_encode(self, *args, **kwargs)
+
+    monkeypatch.setattr(PSFReconstructionTransformer, "encode", _spy_encode)
+
+    # Also test without torch.optim.Muon available (verifies Muon-free AdamW surgical state pop).
+    real_muon = getattr(torch.optim, "Muon")
+    monkeypatch.delattr(torch.optim, "Muon")
+
+    saved_before = {
+        p: torch.load(p, map_location="cpu", weights_only=True) for p in (pix2_best, pix2_ckpt, pix2_stable)
+    }
+    res = run_psfr_calibrate_flux(
+        SimpleNamespace(
+            manifest=train_csv,
+            checkpoint=pix2_best,
+            include_companions=True,
+            max_exposures=256,
+            num_fields=6,
+            chromatic_anchors=8,
+            ridge=1e-3,
+            num_workers=0,
+            frame_chunk=4,
+            device="cpu",
+            seed=0,
+        )
+    )
+
+    # 2 unique run_ids -> 2 encode calls for .best.pt, 0 (REUSED!) for .pt, 2 for .stable.pt => exactly 4!
+    assert res["num_exposures"] == 2
+    assert encode_calls == 4
+    assert res["checkpoints"][str(pix2_best.resolve())]["reused_q_norm"] is False
+    assert res["checkpoints"][str(pix2_ckpt.resolve())]["reused_q_norm"] is True
+    assert res["checkpoints"][str(pix2_stable.resolve())]["reused_q_norm"] is False
+
+    # Verify atomic .pre_fluxcal.pt backups, bitwise non-flux equality, preserved settings/schedule,
+    # >10x MAE reduction, and 2-group AdamW state pop.
+    backup_bytes: dict[Path, bytes] = {}
+    for p in (pix2_best, pix2_ckpt, pix2_stable):
+        bkp = p.with_suffix(".pre_fluxcal.pt")
+        assert bkp.is_file()
+        backup_bytes[bkp] = bkp.read_bytes()
+        after = torch.load(p, map_location="cpu", weights_only=True)
+        before = saved_before[p]
+        for k, v_old in before["model"].items():
+            if k not in _FLUX_HEAD_STATE_KEYS:
+                assert torch.equal(after["model"][k], v_old), f"Non-flux tensor {k} changed in {p.name}"
+        assert after["settings"] == before["settings"]
+        assert after["schedule"] == before["schedule"]
+        cal = after["flux_head_calibration"]
+        assert cal["pre_flux_mae"] / max(cal["post_flux_mae"], 1e-12) > 10.0
+        assert 0.0 < cal["pred_flux_min"] <= cal["pred_flux_max"] <= 1.0
+        popped = cal["popped_adamw_state_keys"]
+        assert len(popped) == 2
+        for pk in popped:
+            assert pk not in after["optimizers"]["adamw"]["state"]
+        # Non-flux AdamW entries still present.
+        assert len(after["optimizers"]["adamw"]["state"]) == len(before["optimizers"]["adamw"]["state"]) - 2
+
+    # Re-running in-place must preserve existing .pre_fluxcal.pt backups untouched!
+    run_psfr_calibrate_flux(
+        SimpleNamespace(
+            manifest=train_csv,
+            checkpoint=pix2_best,
+            include_companions=True,
+            num_fields=6,
+            chromatic_anchors=4,
+            device="cpu",
+            seed=0,
+        )
+    )
+    for bkp, orig_bytes in backup_bytes.items():
+        assert bkp.read_bytes() == orig_bytes
+
+    # 5. Verify 4-group AdamW (encoder_lr_scale=0.25) surgical state pop ALSO works without torch.optim.Muon!
+    pix4_before = torch.load(pix4_ckpt, map_location="cpu", weights_only=True)
+    assert len(pix4_before["optimizers"]["adamw"]["param_groups"]) == 4
+    run_psfr_calibrate_flux(
+        SimpleNamespace(
+            manifest=train_csv,
+            checkpoint=pix4_ckpt,
+            num_fields=6,
+            chromatic_anchors=4,
+            device="cpu",
+            seed=0,
+        )
+    )
+    pix4_after = torch.load(pix4_ckpt, map_location="cpu", weights_only=True)
+    popped4 = pix4_after["flux_head_calibration"]["popped_adamw_state_keys"]
+    assert len(popped4) == 2
+    for pk in popped4:
+        assert pk not in pix4_after["optimizers"]["adamw"]["state"]
+    assert len(pix4_after["optimizers"]["adamw"]["state"]) == len(pix4_before["optimizers"]["adamw"]["state"]) - 2
+
+    # Restore Muon and verify:
+    # (a) Parseval 0 < sum <= 1.0 across 1170..2310 nm (including unseen H-band 1650 nm) and unchanged phase & unit-flux Hellinger;
+    # (b) Shock-free psfr train --branch-from pix2.stable.pt --consistency-weight 0.1!
+    monkeypatch.setattr(torch.optim, "Muon", real_muon, raising=False)
+    monkeypatch.setattr(PSFReconstructionTransformer, "encode", orig_encode)
+
+    pre_loaded = torch.load(pix2_best.with_suffix(".pre_fluxcal.pt"), map_location="cpu", weights_only=True)
+    post_loaded = torch.load(pix2_best, map_location="cpu", weights_only=True)
+    cfg_eval = ExposureConfig(**post_loaded["settings"]["config"])
+    mdl_pre = PSFReconstructionTransformer(pupil, cfg_eval).eval()
+    mdl_post = PSFReconstructionTransformer(pupil, cfg_eval).eval()
+    mdl_pre.load_state_dict(pre_loaded["model"], strict=True)
+    mdl_post.load_state_dict(post_loaded["model"], strict=True)
+
+    frames_v = exposure_frames(val_exp, pupil, 0.002)
+    cmds_v = batch_tensor(exposure_readings(val_exp, [], 702, frames_v.shape[1], cadence_s=0.002)["dm"][0], "cpu")
+    phase_v, queries_v, stamps_v = exposure_phase_and_psf_queries(val_exp, pupil, mode="val", num_fields=6)
+    chroma_q = torch.tensor(
+        [[[0.0, 0.0, wl] for wl in (1170.0, 1250.0, 1650.0, 2200.0, 2310.0)]], dtype=torch.float32
+    )
+    with torch.no_grad():
+        out_pre = mdl_pre(frames_v, cmds_v, queries_v)
+        out_post = mdl_post(frames_v, cmds_v, queries_v)
+        chroma_psf = mdl_post(frames_v, cmds_v, chroma_q)["psf"]
+
+    chroma_sums = chroma_psf.sum(dim=(-1, -2))
+    assert bool((chroma_sums > 0.0).all()) and bool((chroma_sums <= 1.0).all())
+
+    pup_t = torch.from_numpy(pupil)
+    ph_pre, sh_pre, fl_pre = supervised_losses(out_pre, phase_v, stamps_v, pup_t)
+    ph_post, sh_post, fl_post = supervised_losses(out_post, phase_v, stamps_v, pup_t)
+    torch.testing.assert_close(ph_post, ph_pre, rtol=0.0, atol=1e-7)
+    torch.testing.assert_close(sh_post, sh_pre, rtol=0.0, atol=1e-7)
+    assert fl_post.item() < fl_pre.item() / 100.0
+
+    # Shock-free --branch-from pix2.stable.pt --consistency-weight 0.1
+    stable_before_branch = torch.load(pix2_stable, map_location="cpu", weights_only=True)
+    n_s_step = int(stable_before_branch["global_step"])
+    flux_keys = stable_before_branch["flux_head_calibration"]["popped_adamw_state_keys"]
+    branched_ckpt = tmp_path / "pix2_branched.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--branch-from",
+                str(pix2_stable),
+                "--consistency-weight",
+                "0.1",
+                "--checkpoint",
+                str(branched_ckpt),
+                "--dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "4",
+                "--val-queries",
+                "6",
+                "--max-steps",
+                str(n_s_step + 1),
+                "--grad-accum",
+                "2",
+                "--num-workers",
+                "0",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    branched_sd = torch.load(branched_ckpt, map_location="cpu", weights_only=True)
+    adamw_st = branched_sd["optimizers"]["adamw"]["state"]
+    for fk in flux_keys:
+        assert int(adamw_st[fk]["step"].item()) == 1
+    non_flux_steps = {
+        int(v["step"].item()) for k, v in adamw_st.items() if k not in set(flux_keys) and "step" in v
+    }
+    assert non_flux_steps == {n_s_step + 1}
+
+
+
 
 
 
