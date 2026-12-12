@@ -1,0 +1,40 @@
+# Self-contained CUDA 12.8 + PyTorch container for NAOJ CfCA (rb6001 sm_120 + A100 sm_80).
+# Build target: linux/amd64, pushed to GHCR and pulled as Apptainer .sif on g00.
+ARG BASE_IMAGE=pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime
+FROM ${BASE_IMAGE}
+
+LABEL org.opencontainers.image.source="https://github.com/ememarambio/sh-exps" \
+      org.opencontainers.image.description="PyTorch CUDA 12.8 runtime with ultimate_project dependencies for CfCA rb6001 (sm_120) and A100 (sm_80)"
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1
+
+# Install ultimate_project core, paper, and dev dependencies from pyproject.toml
+# without altering the base image's CUDA-matched torch / torchvision builds.
+RUN pip install --no-cache-dir \
+        scipy \
+        webdataset \
+        matplotlib \
+        tqdm \
+        tensorboard \
+        poppy \
+        astropy \
+        pillow \
+        imageio-ffmpeg \
+        pytest
+
+# Verify CUDA 12.8, Blackwell (sm_120) + Ampere (sm_80) arch support, Muon, RMSNorm AutocastCUDA, and all imports.
+RUN python -c "\
+import torch, torchvision, numpy, scipy, webdataset, matplotlib, tqdm, tensorboard, poppy, astropy, PIL, imageio_ffmpeg, pytest; \
+archs = torch.cuda.get_arch_list(); \
+rms_autocast = [l for l in torch._C._dispatch_dump_table('aten::rms_norm').splitlines() if 'AutocastCUDA:' in l]; \
+print('torch:', torch.__version__, 'cuda:', torch.version.cuda); \
+print('archs:', archs); \
+print('aten::rms_norm AutocastCUDA:', rms_autocast); \
+assert torch.version.cuda and torch.version.cuda.startswith('12.8'), f'Unexpected CUDA: {torch.version.cuda}'; \
+assert 'sm_120' in archs, f'sm_120 missing from {archs}'; \
+assert 'sm_80' in archs, f'sm_80 missing from {archs}'; \
+assert hasattr(torch.optim, 'Muon'), 'torch.optim.Muon missing'; \
+assert any('[kernel]' in l for l in rms_autocast), f'RMSNorm AutocastCUDA kernel missing: {rms_autocast}'; \
+print('Container dependency verification passed.')"

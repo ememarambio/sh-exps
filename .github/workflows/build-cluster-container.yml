@@ -1,0 +1,85 @@
+name: Build CfCA Cluster Container (cu128)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_image:
+        description: "Base PyTorch CUDA 12.8 Docker image"
+        required: true
+        default: "pytorch/pytorch:2.11.0-cuda12.8-cudnn9-runtime"
+        type: string
+      image_tag:
+        description: "GHCR tag to publish"
+        required: true
+        default: "pt2.11.0-cu128"
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space for large PyTorch image
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Set lowercase GHCR image name
+        id: meta
+        run: |
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/${OWNER}/ultimate-psfr" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: containers
+          file: containers/Dockerfile.cu128
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            BASE_IMAGE=${{ inputs.base_image }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ inputs.image_tag }}
+            ${{ steps.meta.outputs.image }}:latest-cu128
+
+      - name: Write CfCA Apptainer pull instructions
+        run: |
+          {
+            echo "### Published Image"
+            echo ""
+            echo "- \`${{ steps.meta.outputs.image }}:${{ inputs.image_tag }}\`"
+            echo "- \`${{ steps.meta.outputs.image }}:latest-cu128\`"
+            echo ""
+            echo "### Pull as \`.sif\` on \`g00.cfca.nao.ac.jp\`"
+            echo ""
+            echo '```bash'
+            echo 'export APPTAINER_TMPDIR=/cfca-work/marambiomt/.tmp'
+            echo 'export APPTAINER_CACHEDIR=/cfca-work/marambiomt/.apptainer_cache'
+            echo 'mkdir -p "$APPTAINER_TMPDIR" "$APPTAINER_CACHEDIR" /cfca-work/marambiomt/containers'
+            echo ''
+            echo '# Only needed if the GHCR package is private (use a GitHub PAT with read:packages):'
+            echo '# export APPTAINER_DOCKER_USERNAME=ememarambio'
+            echo '# export APPTAINER_DOCKER_PASSWORD=<github_pat_with_read_packages>'
+            echo ''
+            echo "apptainer pull \\"
+            echo "  /cfca-work/marambiomt/containers/ultimate-${{ inputs.image_tag }}.sif \\"
+            echo "  docker://${{ steps.meta.outputs.image }}:${{ inputs.image_tag }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
