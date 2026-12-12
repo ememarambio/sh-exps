@@ -1058,6 +1058,10 @@ class PolychromaticDLReference:
     this helper estimates the sub-pixel shift via 5x5 windowed-centroid inversion against the
     filter's own diffraction-limited pixel-phase LUT, renders the matched DL stamp via
     :func:`separable_matrix_dtft`, and returns ``(dl_peak, dl_fwhm_mas, dl_ee50_mas)``.
+    Note that on aberrated undersampled stamps the resulting referenced Strehl is the pixelated
+    peak ratio against an identically sampled diffraction-limited stamp rather than the continuous
+    optical Strehl; predicted and target stamps share the same estimator so ``strehl_abs_error``
+    remains directly comparable.
     """
 
     def __init__(

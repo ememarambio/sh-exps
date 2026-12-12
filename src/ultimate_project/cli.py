@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import torch
 from tqdm.auto import tqdm
@@ -1476,6 +1476,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     elif args.command == "psfr" and args.psfr_command == "pretrain":
         if args.eval_output_dir is not None and not args.eval_only:
             parser.error("--eval-output-dir requires --eval-only")
+        if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
+            parser.error("--cadence-s must be finite and positive")
+        if args.max_wind_mps is not None and (not math.isfinite(args.max_wind_mps) or args.max_wind_mps < 0.0):
+            parser.error("--max-wind-mps must be finite and nonnegative")
         if args.eval_only:
             if args.resume:
                 parser.error("--eval-only and --resume are mutually exclusive")
@@ -1487,12 +1491,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 parser.error(f"--eval-only requires an existing --checkpoint file: {args.checkpoint}")
             if args.frame_chunk is not None and args.frame_chunk < 1:
                 parser.error("frame-chunk must be positive")
+            if args.num_workers is not None and args.num_workers < 0:
+                parser.error("--num-workers must be nonnegative")
+            if args.max_targets < 1:
+                parser.error("--max-targets must be positive")
             if args.val_windows_per_obs is not None and args.val_windows_per_obs < 1:
                 parser.error("val-windows-per-obs must be positive")
             if args.subaperture_pitch_m is not None and (
                 not math.isfinite(args.subaperture_pitch_m) or args.subaperture_pitch_m <= 0.0
             ):
                 parser.error("subaperture-pitch-m must be positive")
+            names = sorted(args.telemetry_source)
+            if (
+                len(set(names)) != len(names)
+                or any(
+                    not name.isidentifier()
+                    or name in {"dm", "spots"}
+                    or hasattr(torch.nn.ModuleDict(), name)
+                    for name in names
+                )
+            ):
+                parser.error("Telemetry source names must be distinct identifiers available as module names")
             if args.eval_output_dir is None:
                 args.eval_output_dir = Path("psfr_pretrain_eval")
         else:
@@ -1580,6 +1599,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             except ValueError as exc:
                 parser.error(str(exc))
     elif args.command == "psfr" and args.psfr_command == "train":
+        if args.resume and args.pretrained_encoder is not None:
+            parser.error("--pretrained-encoder and --resume are mutually exclusive")
         if args.resume and args.branch_from is not None:
             parser.error("--resume and --branch-from are mutually exclusive")
         if args.branch_from is not None and args.pretrained_encoder is not None:
@@ -1729,6 +1750,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     elif args.command == "psfr" and args.psfr_command == "calibrate-flux":
         if args.output is not None and bool(args.include_companions):
             parser.error("--output and --include-companions are mutually exclusive")
+        if args.output is not None and args.output.resolve() == args.checkpoint.resolve():
+            parser.error("--output must differ from --checkpoint")
         if args.max_exposures < 1:
             parser.error("--max-exposures must be >= 1")
         if args.num_fields < 1:

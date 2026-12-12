@@ -7,8 +7,8 @@
 
 ## 2. `psfr` CLI Type Safety, Single-Source Constants & Fail-Fast Validation
 
-- [ ] 2.1 Import `Any` in `src/ultimate_project/cli.py`, deduplicate `SUBARU_DIAMETER_M` and `SUBARU_SECONDARY_M` imports from `src/ultimate_project/optics/pupil.py` into `src/ultimate_project/optics/__init__.py` and `src/ultimate_project/visualization/psfr_probes.py`, and verify `typing.get_type_hints` succeeds across all CLI actions and entrypoints in `tests/test_cli.py`
-- [ ] 2.2 Add missing post-parse guards in `src/ultimate_project/cli.py` (`psfr pretrain` finite `--cadence-s > 0`, `--max-wind-mps >= 0`, and `--eval-only` `--num-workers >= 0` / `--max-targets >= 1` / `--telemetry-source` checks; `psfr train --pretrained-encoder` vs `--resume` conflict check; `psfr calibrate-flux --output != --checkpoint` path check), and verify in `tests/test_cli.py` with a parametrized table covering every `psfr` rejection branch and asserting both `SystemExit.code == 2` and `stderr` message substrings
+- [x] 2.1 Import `Any` in `src/ultimate_project/cli.py`, deduplicate `SUBARU_DIAMETER_M` and `SUBARU_SECONDARY_M` imports from `src/ultimate_project/optics/pupil.py` into `src/ultimate_project/optics/__init__.py` and `src/ultimate_project/visualization/psfr_probes.py`, and verify `typing.get_type_hints` succeeds across all CLI actions and entrypoints in `tests/test_cli.py`
+- [x] 2.2 Add missing post-parse guards in `src/ultimate_project/cli.py` (`psfr pretrain` finite `--cadence-s > 0`, `--max-wind-mps >= 0`, and `--eval-only` `--num-workers >= 0` / `--max-targets >= 1` / `--telemetry-source` checks; `psfr train --pretrained-encoder` vs `--resume` conflict check; `psfr calibrate-flux --output != --checkpoint` path check), and verify in `tests/test_cli.py` with a parametrized table covering every `psfr` rejection branch and asserting both `SystemExit.code == 2` and `stderr` message substrings
 
 ## 3. Probes, Production Video Pacing & Strict `allow_nan=False` Companion Contracts
 

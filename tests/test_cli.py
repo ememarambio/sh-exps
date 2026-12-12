@@ -2544,3 +2544,220 @@ def test_psfr_calibrate_flux_cli_parsing_and_dependency_isolation(tmp_path: Path
     for p, prev_mtime in mtimes_before.items():
         assert p.stat().st_mtime_ns == prev_mtime
 
+def test_cli_module_type_hints_resolve_without_name_error() -> None:
+    """typing.get_type_hints resolves every annotated callable and Action method defined in ultimate_project.cli."""
+    import inspect
+    import typing
+
+    import ultimate_project.cli as cli_mod
+
+    checked = 0
+    for name, obj in vars(cli_mod).items():
+        if getattr(obj, "__module__", None) != cli_mod.__name__:
+            continue
+        if inspect.isfunction(obj):
+            typing.get_type_hints(obj)
+            checked += 1
+        elif inspect.isclass(obj):
+            typing.get_type_hints(obj)
+            for meth_name, meth in vars(obj).items():
+                if inspect.isfunction(meth):
+                    typing.get_type_hints(meth)
+                    checked += 1
+    assert checked >= 5
+    for entry in (cli_mod.main, cli_mod.parse_args, cli_mod.build_parser, cli_mod._TrackExplicitAction.__call__):
+        hints = typing.get_type_hints(entry)
+        assert "return" in hints
+
+
+_PSFR_PRE = ["psfr", "pretrain", "{tmp}/train.csv", "--checkpoint", "{tmp}/new_pre.pt", "--subaperture-pitch-m", "0.25"]
+_PSFR_PRE_EVAL = ["psfr", "pretrain", "--eval-only", "--checkpoint", "{ckpt}", "--val-manifest", "{tmp}/val.csv"]
+_PSFR_TRAIN = ["psfr", "train", "{tmp}/train.csv", "--checkpoint", "{tmp}/new_sup.pt"]
+_PSFR_LR = ["psfr", "lr-range", "{tmp}/train.csv", "--subaperture-pitch-m", "0.25"]
+_PSFR_SOBOL = ["psfr", "sobol-sweep", "{tmp}/train.csv", "--val-manifest", "{tmp}/val.csv", "--subaperture-pitch-m", "0.25"]
+_PSFR_CAL = ["psfr", "calibrate-flux", "{tmp}/val.csv", "--checkpoint", "{ckpt}"]
+_PSFR_EVAL = ["psfr", "eval", "{tmp}/val.csv", "--checkpoint", "{ckpt}"]
+
+PSFR_REJECTION_TABLE: list[tuple[list[str], str]] = [
+    # psfr index
+    (["psfr", "index", "{tmp}/obs", "--cadence-s", "0"], "--cadence-s must be positive"),
+    (["psfr", "index", "{tmp}/obs", "--cadence-s", "nan"], "--cadence-s must be positive"),
+    (["psfr", "index", "{tmp}/obs", "--command-delay-steps", "-1"], "--command-delay-steps must be nonnegative"),
+    (["psfr", "index", "{tmp}/obs", "--modes", "0"], "--modes must be positive"),
+    (["psfr", "index", "{tmp}/obs", "--num-workers", "0"], "--num-workers must be positive"),
+    # psfr pretrain (training mode)
+    ([*_PSFR_PRE, "--cadence-s", "0"], "--cadence-s must be finite and positive"),
+    ([*_PSFR_PRE, "--cadence-s", "nan"], "--cadence-s must be finite and positive"),
+    ([*_PSFR_PRE, "--max-wind-mps", "-3"], "--max-wind-mps must be finite and nonnegative"),
+    ([*_PSFR_PRE, "--max-wind-mps", "inf"], "--max-wind-mps must be finite and nonnegative"),
+    ([*_PSFR_PRE, "--eval-output-dir", "{tmp}/eo"], "--eval-output-dir requires --eval-only"),
+    (["psfr", "pretrain", "--checkpoint", "{tmp}/new_pre.pt", "--subaperture-pitch-m", "0.25"], "manifest is required unless --eval-only"),
+    (["psfr", "pretrain", "{tmp}/train.csv", "--checkpoint", "{tmp}/new_pre.pt"], "--subaperture-pitch-m is required"),
+    (["psfr", "pretrain", "{tmp}/train.csv", "--checkpoint", "{tmp}/new_pre.pt", "--subaperture-pitch-m", "0"], "--subaperture-pitch-m must be positive"),
+    ([*_PSFR_PRE, "--epochs", "0"], "epochs and max-targets must be positive"),
+    ([*_PSFR_PRE, "--max-targets", "0"], "epochs and max-targets must be positive"),
+    ([*_PSFR_PRE, "--command-delay-steps", "-1"], "command-delay-steps must be nonnegative"),
+    ([*_PSFR_PRE, "--mask-fraction", "1.0"], "Use 0 < mask-fraction < 1"),
+    ([*_PSFR_PRE, "--grad-accum", "0"], "grad-accum must be positive"),
+    ([*_PSFR_PRE, "--frame-chunk", "0"], "frame-chunk must be positive"),
+    ([*_PSFR_PRE, "--num-registers", "0"], "num-registers must be positive"),
+    ([*_PSFR_PRE, "--num-workers", "-1"], "num-workers must be nonnegative"),
+    ([*_PSFR_PRE, "--val-windows-per-obs", "0"], "val-windows-per-obs must be positive"),
+    ([*_PSFR_PRE, "--save-every-steps", "-1"], "save-every-steps must be nonnegative"),
+    ([*_PSFR_PRE, "--val-every-steps", "-1"], "val-every-steps must be nonnegative"),
+    ([*_PSFR_PRE, "--max-steps", "0"], "max-steps must be positive"),
+    ([*_PSFR_PRE, "--beta1", "1.0"], "beta1 must be in (0, 1)"),
+    ([*_PSFR_PRE, "--muon-momentum", "1.0"], "muon-momentum must be in (0, 1)"),
+    ([*_PSFR_PRE, "--weight-decay", "-1"], "weight-decay must be nonnegative"),
+    ([*_PSFR_PRE, "--clip-grad", "-1"], "clip-grad must be nonnegative"),
+    ([*_PSFR_PRE, "--telemetry-source", "dm"], "Telemetry source names must be distinct identifiers"),
+    # psfr pretrain --eval-only
+    ([*_PSFR_PRE_EVAL, "--resume"], "--eval-only and --resume are mutually exclusive"),
+    (["psfr", "pretrain", "--eval-only", "--checkpoint", "{ckpt}"], "--val-manifest is required with --eval-only"),
+    (["psfr", "pretrain", "--eval-only", "--checkpoint", "{tmp}/missing.pt", "--val-manifest", "{tmp}/val.csv"], "--eval-only requires an existing --checkpoint"),
+    ([*_PSFR_PRE_EVAL, "--frame-chunk", "0"], "frame-chunk must be positive"),
+    ([*_PSFR_PRE_EVAL, "--val-windows-per-obs", "0"], "val-windows-per-obs must be positive"),
+    ([*_PSFR_PRE_EVAL, "--subaperture-pitch-m", "0"], "subaperture-pitch-m must be positive"),
+    ([*_PSFR_PRE_EVAL, "--num-workers", "-1"], "--num-workers must be nonnegative"),
+    ([*_PSFR_PRE_EVAL, "--max-targets", "0"], "--max-targets must be positive"),
+    ([*_PSFR_PRE_EVAL, "--telemetry-source", "dm"], "Telemetry source names must be distinct identifiers"),
+    ([*_PSFR_PRE_EVAL, "--cadence-s", "-0.002"], "--cadence-s must be finite and positive"),
+    ([*_PSFR_PRE_EVAL, "--max-wind-mps", "-1"], "--max-wind-mps must be finite and nonnegative"),
+    # psfr train
+    ([*_PSFR_TRAIN, "--pretrained-encoder", "{ckpt}", "--resume"], "--pretrained-encoder and --resume are mutually exclusive"),
+    ([*_PSFR_TRAIN, "--resume", "--branch-from", "{ckpt}"], "--resume and --branch-from are mutually exclusive"),
+    ([*_PSFR_TRAIN, "--branch-from", "{ckpt}", "--pretrained-encoder", "{ckpt}"], "--branch-from and --pretrained-encoder"),
+    ([*_PSFR_TRAIN, "--epochs", "0"], "epochs must be positive"),
+    ([*_PSFR_TRAIN, "--cadence-s", "0"], "cadence-s must be positive"),
+    ([*_PSFR_TRAIN, "--command-delay-steps", "-1"], "command-delay-steps must be nonnegative"),
+    ([*_PSFR_TRAIN, "--encoder-lr-scale", "0"], "encoder-lr-scale must be positive"),
+    ([*_PSFR_TRAIN, "--freeze-encoder-epochs", "-1"], "freeze-encoder-epochs must be nonnegative"),
+    ([*_PSFR_TRAIN, "--grad-accum", "0"], "grad-accum must be positive"),
+    ([*_PSFR_TRAIN, "--frame-chunk", "0"], "frame-chunk must be positive"),
+    ([*_PSFR_TRAIN, "--num-registers", "0"], "num-registers must be positive"),
+    ([*_PSFR_TRAIN, "--query-chunk", "0"], "query-chunk must be positive"),
+    ([*_PSFR_TRAIN, "--num-workers", "-1"], "num-workers must be nonnegative"),
+    ([*_PSFR_TRAIN, "--val-windows-per-obs", "0"], "val-windows-per-obs must be positive"),
+    ([*_PSFR_TRAIN, "--save-every-steps", "-1"], "save-every-steps must be nonnegative"),
+    ([*_PSFR_TRAIN, "--val-every-steps", "-1"], "val-every-steps must be nonnegative"),
+    ([*_PSFR_TRAIN, "--max-steps", "0"], "max-steps must be positive"),
+    ([*_PSFR_TRAIN, "--beta1", "0"], "beta1 must be in (0, 1)"),
+    ([*_PSFR_TRAIN, "--muon-momentum", "0"], "muon-momentum must be in (0, 1)"),
+    ([*_PSFR_TRAIN, "--weight-decay", "-1"], "weight-decay must be nonnegative"),
+    ([*_PSFR_TRAIN, "--clip-grad", "-1"], "clip-grad must be nonnegative"),
+    (
+        [*_PSFR_TRAIN, "--phase-weight", "0", "--shape-weight", "0", "--flux-weight", "0", "--consistency-weight", "0"],
+        "Loss weights must be finite, nonnegative, and not all zero",
+    ),
+    ([*_PSFR_TRAIN, "--veran-phase-anchor-weight", "-1"], "--veran-phase-anchor-weight must be finite and nonnegative"),
+    ([*_PSFR_TRAIN, "--veran-fov-smooth-weight", "nan"], "--veran-fov-smooth-weight must be finite and nonnegative"),
+    ([*_PSFR_TRAIN, "--val-queries", "0"], "--val-queries must be a positive integer or 'all'"),
+    ([*_PSFR_TRAIN, "--val-queries", "abc"], "--val-queries must be a positive integer or 'all'"),
+    ([*_PSFR_TRAIN, "--telemetry-source", "spots"], "Telemetry source names must be distinct identifiers"),
+    (["psfr", "train", "{tmp}/train.csv", "--checkpoint", "{ckpt}", "--branch-from", "{ckpt}"], "--branch-from requires a new --checkpoint"),
+    (["psfr", "train", "{tmp}/train.csv", "--checkpoint", "{ckpt}"], "Checkpoint already exists"),
+    # psfr profile
+    (["psfr", "profile", "--cpu-smoke", "--steps", "0"], "--steps must be positive"),
+    (["psfr", "profile", "--cpu-smoke", "--profile-frames", "101"], "--profile-frames must be between 1 and 100"),
+    (["psfr", "profile", "--cpu-smoke", "--frame-chunk", "0"], "--frame-chunk must be positive"),
+    (["psfr", "profile", "--cpu-smoke", "--num-registers", "0"], "--num-registers must be positive"),
+    # psfr eval
+    (["psfr", "eval", "{tmp}/val.csv"], "psfr eval requires --checkpoint unless --check-gt-propagation"),
+    ([*_PSFR_EVAL, "--query-chunk", "0"], "--query-chunk must be positive"),
+    ([*_PSFR_EVAL, "--frame-chunk", "0"], "--frame-chunk must be positive"),
+    ([*_PSFR_EVAL, "--cadence-s", "0"], "--cadence-s must be positive"),
+    ([*_PSFR_EVAL, "--command-delay-steps", "-1"], "--command-delay-steps must be nonnegative"),
+    ([*_PSFR_EVAL, "--patch-grid", "0"], "--patch-grid must be positive"),
+    ([*_PSFR_EVAL, "--diameter-m", "0"], "--diameter-m must be positive"),
+    ([*_PSFR_EVAL, "--num-workers", "-1"], "--num-workers must be nonnegative"),
+    # psfr calibrate-flux
+    ([*_PSFR_CAL, "--output", "{tmp}/cal.pt", "--include-companions"], "--output and --include-companions are mutually exclusive"),
+    ([*_PSFR_CAL, "--max-exposures", "0"], "--max-exposures must be >= 1"),
+    ([*_PSFR_CAL, "--num-fields", "0"], "--num-fields must be >= 1"),
+    ([*_PSFR_CAL, "--chromatic-anchors", "-1"], "--chromatic-anchors must be >= 0"),
+    ([*_PSFR_CAL, "--ridge", "-1"], "--ridge must be finite and >= 0.0"),
+    ([*_PSFR_CAL, "--num-workers", "-1"], "--num-workers must be >= 0"),
+    ([*_PSFR_CAL, "--frame-chunk", "0"], "--frame-chunk must be >= 1"),
+    ([*_PSFR_CAL, "--output", "{ckpt}"], "--output must differ from --checkpoint"),
+    ([*_PSFR_CAL, "--output", "{tmp}/./ckpt.pt"], "--output must differ from --checkpoint"),
+    # psfr probes
+    (["psfr", "probes", "--checkpoint", "{ckpt}"], "psfr probes with --checkpoint requires --exposure-dir or --manifest"),
+    (["psfr", "probes", "--demo", "--frame-chunk", "0"], "--frame-chunk must be positive"),
+    (["psfr", "probes", "--demo", "--max-stack-windows", "0"], "--max-stack-windows must be positive"),
+    (["psfr", "probes", "--demo", "--diameter-m", "0"], "--diameter-m must be positive"),
+    (["psfr", "probes", "--demo", "--subaperture-pitch-m", "nan"], "--subaperture-pitch-m must be positive"),
+    (["psfr", "probes", "--demo", "--max-wind-mps", "-1"], "--max-wind-mps must be nonnegative"),
+    # psfr render-paper
+    (["psfr", "render-paper", "{tmp}/bundle", "--dpi", "50"], "--dpi must be at least 72"),
+    (["psfr", "render-paper", "{tmp}/bundle", "--fps", "0"], "--fps must be positive"),
+    (["psfr", "render-paper", "{tmp}/bundle", "--video-dpi", "50"], "--video-dpi must be at least 72"),
+    (["psfr", "render-paper", "{tmp}/bundle", "--max-video-frames", "0"], "--max-video-frames must be positive"),
+    # psfr lr-range
+    (["psfr", "lr-range", "{tmp}/train.csv", "--recompute-only"], "psfr lr-range --recompute-only cannot be combined"),
+    (["psfr", "lr-range", "--recompute-only", "--lr-beta", "1.0"], "--lr-beta must be in (0, 1)"),
+    (["psfr", "lr-range", "--subaperture-pitch-m", "0.25"], "psfr lr-range requires a training manifest CSV"),
+    ([*_PSFR_LR, "--cadence-s", "0"], "--cadence-s must be positive"),
+    ([*_PSFR_LR, "--command-delay-steps", "-1"], "--command-delay-steps must be nonnegative"),
+    (["psfr", "lr-range", "{tmp}/train.csv", "--subaperture-pitch-m", "0"], "--subaperture-pitch-m must be positive"),
+    ([*_PSFR_LR, "--mask-fraction", "0"], "Use 0 < mask-fraction < 1"),
+    ([*_PSFR_LR, "--max-targets", "0"], "--max-targets must be positive"),
+    ([*_PSFR_LR, "--grad-accum", "0"], "--grad-accum must be positive"),
+    ([*_PSFR_LR, "--frame-chunk", "0"], "--frame-chunk must be positive"),
+    ([*_PSFR_LR, "--query-chunk", "0"], "--query-chunk must be positive"),
+    ([*_PSFR_LR, "--num-workers", "-1"], "--num-workers must be nonnegative"),
+    ([*_PSFR_LR, "--val-windows-per-obs", "0"], "--val-windows-per-obs must be positive"),
+    ([*_PSFR_LR, "--clip-grad", "-1"], "--clip-grad must be nonnegative"),
+    ([*_PSFR_LR, "--encoder-lr-scale", "0"], "--encoder-lr-scale must be positive"),
+    ([*_PSFR_LR, "--freeze-encoder-epochs", "-1"], "--freeze-encoder-epochs must be nonnegative"),
+    ([*_PSFR_LR, "--muon-momentum", "1.0"], "--muon-momentum must be in (0, 1)"),
+    ([*_PSFR_LR, "--diverge-factor", "1.0"], "--diverge-factor must be > 1.0"),
+    ([*_PSFR_LR, "--val-every", "-1"], "--val-every must be nonnegative"),
+    (
+        [*_PSFR_LR, "--phase-weight", "0", "--shape-weight", "0", "--flux-weight", "0", "--consistency-weight", "0"],
+        "Loss weights must be finite, nonnegative, and not all zero",
+    ),
+    ([*_PSFR_LR, "--val-queries", "-2"], "--val-queries must be a positive integer or 'all'"),
+    ([*_PSFR_LR, "--telemetry-source", "dm"], "Telemetry source names must be distinct identifiers"),
+    # psfr sobol-sweep
+    (["psfr", "sobol-sweep", "--aggregate-only", "--trial-index", "0"], "--aggregate-only and --trial-index are mutually exclusive"),
+    (["psfr", "sobol-sweep", "{tmp}/train.csv", "--subaperture-pitch-m", "0.25"], "psfr sobol-sweep requires --val-manifest"),
+    ([*_PSFR_SOBOL, "--max-targets", "0"], "--max-targets must be positive"),
+]
+
+
+@pytest.mark.parametrize(
+    "argv_template, expected_substr",
+    PSFR_REJECTION_TABLE,
+    ids=[f"{i:03d}-{argv[1]}" for i, (argv, _msg) in enumerate(PSFR_REJECTION_TABLE)],
+)
+def test_psfr_parse_args_rejection_table_exit_code_and_stderr(
+    argv_template: list[str],
+    expected_substr: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every psfr post-parse rejection branch exits with SystemExit(2) and a descriptive stderr diagnostic."""
+    ckpt = tmp_path / "ckpt.pt"
+    ckpt.write_bytes(b"placeholder")
+    argv = [tok.replace("{tmp}", str(tmp_path)).replace("{ckpt}", str(ckpt)) for tok in argv_template]
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc_info:
+        parse_args(argv)
+    assert exc_info.value.code == 2
+    err = capsys.readouterr().err
+    assert expected_substr in err, f"argv={argv}\nstderr={err}"
+
+
+def test_subaru_pupil_constants_single_source_of_truth() -> None:
+    """SUBARU_DIAMETER_M and SUBARU_SECONDARY_M are imported from optics.pupil without numeric duplication."""
+    import ultimate_project.optics as optics_pkg
+    import ultimate_project.optics.pupil as pupil_mod
+    import ultimate_project.visualization.psfr_probes as probes_mod
+
+    assert optics_pkg.SUBARU_DIAMETER_M == pupil_mod.SUBARU_DIAMETER_M == probes_mod.SUBARU_DIAMETER_M
+    assert optics_pkg.SUBARU_SECONDARY_M == pupil_mod.SUBARU_SECONDARY_M == probes_mod.SUBARU_SECONDARY_M
+    optics_init_src = Path(optics_pkg.__file__).read_text(encoding="utf-8")
+    probes_src = Path(probes_mod.__file__).read_text(encoding="utf-8")
+    assert "7.92223" not in optics_init_src
+    assert "2.59767" not in optics_init_src
+    assert "2.59767" not in probes_src

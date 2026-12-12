@@ -76,7 +76,7 @@ from ultimate_project.optics.polychromatic import (
     uncertainty_pupil_lag_otf,
 )
 from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
-from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, generate_subaru_pupil
+from ultimate_project.optics.pupil import SUBARU_DIAMETER_M, SUBARU_SECONDARY_M, generate_subaru_pupil
 from ultimate_project.training.psfr_losses import normalize_psf_stamps
 from ultimate_project.training.psfr_runners import (
     companion_history_path,
@@ -1345,7 +1345,7 @@ def _load_or_synthesize_demo_source(
         coords = np.linspace(-1.0, 1.0, 256, dtype=np.float32)
         yy_f, xx_f = np.meshgrid(coords, coords, indexing="ij")
         rr_f = np.hypot(xx_f, yy_f)
-        pupil = ((rr_f >= (2.59767 / SUBARU_DIAMETER_M)) & (rr_f <= 1.0)).astype(np.float32)
+        pupil = ((rr_f >= (SUBARU_SECONDARY_M / SUBARU_DIAMETER_M)) & (rr_f <= 1.0)).astype(np.float32)
     t_steps = 100
     yy, xx = np.meshgrid(
         np.linspace(-1.0, 1.0, 256, dtype=np.float32),

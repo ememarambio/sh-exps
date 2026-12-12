@@ -5,13 +5,15 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-DEFAULT_PUPIL_GRID = 320
-PUPIL_SUPPORT_EPS = 1e-6
-SPIDER_ANGLE_DEG = 51.75
-SPIDER_OFFSET_M = 1.278
-SPIDER_THICK_M = 0.224
-SUBARU_DIAMETER_M = 7.92223
-SUBARU_SECONDARY_M = 2.59767
+from ultimate_project.optics.pupil import (
+    DEFAULT_PUPIL_GRID,
+    PUPIL_SUPPORT_EPS,
+    SPIDER_ANGLE_DEG,
+    SPIDER_OFFSET_M,
+    SPIDER_THICK_M,
+    SUBARU_DIAMETER_M,
+    SUBARU_SECONDARY_M,
+)
 
 _EXPORTS: dict[str, str] = {
     "SpectralFilter": "ultimate_project.optics.polychromatic",
