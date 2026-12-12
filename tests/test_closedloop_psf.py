@@ -15103,6 +15103,222 @@ def test_psfr_calibrate_flux_surgical_recovery_companions_and_branch_from(
     assert non_flux_steps == {n_s_step + 1}
 
 
+def test_spatial_2d_rope_scaling_coregistration_and_bf16_rmsnorm_warning_free() -> None:
+    """Verify 0.5*patch_grid 2D spatial RoPE scaling, relative-offset/axis invariance, 1.0 rad step, and zero bf16 RMSNorm warnings."""
+    import math
+    import warnings
+    from ultimate_project.models.densevit import ViT5Attention
+    from ultimate_project.models.psfr import CommandFrameEncoder, OnAxisPhaseDecoder
+    from ultimate_project.optics import generate_subaru_pupil
+
+    # 1. Production 32x32 grid: 0.5*patch_grid == 16.0 scaling -> adjacent subapertures differ by 1.0 rotary unit
+    cfg32 = ExposureConfig(
+        frame_size=224, patch_grid=32, modes=16, command_tokens=2, dim=144, heads=6,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=128, fft_size=512,
+    )
+    spatial = CommandFrameEncoder(cfg32)
+    coords = spatial.patch_coords  # [1024, 2]
+    # FourierPosEmbed stays on [-1, 1]^2 while rotary patch_coords scales to [-15.5, +15.5]^2
+    assert float(spatial.pos_embed.get_coords().abs().max().item()) < 1.0
+    assert float(coords.min().item()) == pytest.approx(-15.5, abs=1e-6)
+    assert float(coords.max().item()) == pytest.approx(15.5, abs=1e-6)
+    # Row-major: index 0 -> (x=-15.5, y=-15.5), index 1 -> (x=-14.5, y=-15.5), index 32 -> (x=-15.5, y=-14.5)
+    assert torch.allclose(coords[1] - coords[0], torch.tensor([1.0, 0.0]), atol=1e-6)
+    assert torch.allclose(coords[32] - coords[0], torch.tensor([0.0, 1.0]), atol=1e-6)
+
+    # 2. 2D RoPE relative-offset invariance <R(q, r1), R(k, r2)> == f(r1 - r2), independent x/y rotation, and 1.0 rad fastest pair
+    attn = ViT5Attention(dim=144, num_heads=6)
+    gen = torch.Generator(device="cpu").manual_seed(77)
+    q_vec = torch.randn((1, 6, 1, 24), generator=gen)
+    k_vec = torch.randn((1, 6, 1, 24), generator=gen)
+
+    r1 = torch.tensor([[3.5, -2.5]])
+    r2 = torch.tensor([[1.5, 4.5]])
+    shift = torch.tensor([[-7.25, 6.0]])
+    rq1 = attn._apply_2d_rope(q_vec, r1, attn.patch_rope_x, attn.patch_rope_y)
+    rk2 = attn._apply_2d_rope(k_vec, r2, attn.patch_rope_x, attn.patch_rope_y)
+    rq1_s = attn._apply_2d_rope(q_vec, r1 + shift, attn.patch_rope_x, attn.patch_rope_y)
+    rk2_s = attn._apply_2d_rope(k_vec, r2 + shift, attn.patch_rope_x, attn.patch_rope_y)
+    dot_a = (rq1 * rk2).sum(dim=-1)
+    dot_b = (rq1_s * rk2_s).sum(dim=-1)
+    torch.testing.assert_close(dot_a, dot_b, atol=1e-6, rtol=1e-6)
+
+    # Independent x vs y half-channel rotation
+    half = 12
+    rx_only = attn._apply_2d_rope(q_vec, torch.tensor([[5.0, 0.0]]), attn.patch_rope_x, attn.patch_rope_y)
+    ry_only = attn._apply_2d_rope(q_vec, torch.tensor([[0.0, 5.0]]), attn.patch_rope_x, attn.patch_rope_y)
+    torch.testing.assert_close(rx_only[..., half:], q_vec[..., half:], atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(ry_only[..., :half], q_vec[..., :half], atol=1e-6, rtol=0.0)
+    assert float((rx_only[..., :half] - q_vec[..., :half]).abs().max().item()) > 0.1
+    assert float((ry_only[..., half:] - q_vec[..., half:]).abs().max().item()) > 0.1
+
+    # Adjacent 32-grid subaperture step (|r1 - r2| == 1.0) rotates fastest pair (channels 0:2) by exactly 1.0 rad
+    unit_q = torch.zeros((1, 6, 1, 24))
+    unit_q[..., 0] = 1.0
+    rot_step = attn._apply_2d_rope(unit_q, coords[1:2] - coords[0:1], attn.patch_rope_x, attn.patch_rope_y)
+    assert float(rot_step[0, 0, 0, 0].item()) == pytest.approx(math.cos(1.0), abs=1e-6)
+    assert float(rot_step[0, 0, 0, 1].item()) == pytest.approx(math.sin(1.0), abs=1e-6)
+
+    # 3. Co-registration between CommandFrameEncoder.patch_coords and OnAxisPhaseDecoder query_coords
+    pupil_sub = generate_subaru_pupil(npix=256)
+    phase_dec = OnAxisPhaseDecoder(cfg32, pupil_sub)
+    seen_coords: list[tuple[torch.Tensor, torch.Tensor]] = []
+    orig_blk = phase_dec.blocks[0].forward
+
+    def _capture_blk(x, *args, **kwargs):
+        seen_coords.append((kwargs["coords"].detach().clone(), kwargs["memory_coords"].detach().clone()))
+        return orig_blk(x, *args, **kwargs)
+
+    phase_dec.blocks[0].forward = _capture_blk  # type: ignore[method-assign]
+    active = illuminated_subapertures(pupil_sub, 32)
+    assert int(active.numel()) == 788
+    with torch.no_grad():
+        phase_dec(torch.randn(1, active.numel(), 144), coords[active], pupil_sub)
+    q_coords_seen, m_coords_seen = seen_coords[0]
+    torch.testing.assert_close(q_coords_seen[active], m_coords_seen, atol=1e-6, rtol=0.0)
+
+    # 4. Zero RMSNorm dtype-mismatch UserWarnings under bfloat16 autocast for both pixel_softmax and veran_otf
+    for head in ("pixel_softmax", "veran_otf"):
+        cfg_bf = _mini_config(
+            frame_size=28, patch_grid=4, modes=6, command_tokens=2, dim=16, heads=2,
+            encoder_pairs=2, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=32,
+            psf_head=head,
+        )
+        adapter = TelemetryAdapter(3, cfg_bf.dim)
+        m_bf = PSFReconstructionTransformer(
+            torch.ones((16, 16)), cfg_bf, telemetry_adapters={"wind": adapter}
+        ).eval()
+        fr = torch.rand((2, 3, 28, 28))
+        cm = torch.randn((2, 3, 6))
+        tel = {"wind": (torch.randn((2, 2, 3)), torch.tensor([[0.25, 1.75], [0.5, 1.5]]))}
+        qs = torch.tensor([[[0.0, 0.0, 1250.0]]]).expand(2, -1, -1)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out_bf = m_bf(fr, cm, qs, telemetry=tel)
+        rms_warnings = [w for w in caught if "Mismatch dtype" in str(w.message) or "rms_norm" in str(w.message)]
+        assert len(rms_warnings) == 0, f"Unexpected RMSNorm warnings for {head}: {[str(w.message) for w in rms_warnings]}"
+        assert torch.isfinite(out_bf["phase_j_rad"]).all() and torch.isfinite(out_bf["psf"]).all()
+
+
+@pytest.mark.parametrize("encoder_attention", ["interleaved", "omega"])
+def test_encoder_bitwise_batch_independence_and_frame_block_isolation(encoder_attention: str) -> None:
+    """B>=2 batch independence (rtol=0, atol=0), direct apply_frame_block temporal isolation, and cross-frame propagation."""
+    from ultimate_project.models.psfr import FrameGroup, apply_frame_block, detector_spots
+
+    torch.manual_seed(314)
+    cfg = _mini_config(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=2, dim=16, heads=2,
+        encoder_pairs=2, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=8, fft_size=32,
+        encoder_attention=encoder_attention,
+    )
+    pupil = torch.ones((16, 16))
+    model = PSFReconstructionTransformer(pupil, cfg).eval()
+
+    frames = torch.rand((2, 4, 28, 28))
+    commands = torch.randn((2, 4, 6))
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [3.0, -2.0, 2200.0]]]).expand(2, -1, -1)
+
+    frames_b1 = frames.clone()
+    frames_b1[1] = frames_b1[1] + 250.0
+    commands_b1 = commands.clone()
+    commands_b1[1] = commands_b1[1] - 40.0
+
+    with torch.no_grad():
+        mem_a = model.encode(frames, commands)
+        mem_b = model.encode(frames_b1, commands_b1)
+        out_a = model(frames, commands, queries)
+        out_b = model(frames_b1, commands_b1, queries)
+
+    # Sample b=0 is bitwise unchanged when sample b=1 is perturbed
+    assert torch.equal(mem_a.subapertures[0], mem_b.subapertures[0])
+    assert torch.equal(mem_a.commands[0], mem_b.commands[0])
+    assert torch.equal(out_a["phase_j_rad"][0], out_b["phase_j_rad"][0])
+    assert torch.equal(out_a["psf"][0], out_b["psf"][0])
+    assert float((out_a["phase_j_rad"][1] - out_b["phase_j_rad"][1]).abs().max().item()) > 0.0
+
+    # Direct apply_frame_block isolates frames bitwise (perturbing t=1 leaves t=0 bitwise identical)
+    active = illuminated_subapertures(pupil, cfg.patch_grid)
+    patch_ids = active.expand(2, 4, -1)
+    rows = torch.arange(4).expand(2, -1)
+    pixels = detector_spots(frames, cfg.patch_grid, rows[:, :, None], patch_ids)
+    tokens, coords = model.encoder.spatial.embed_visible(pixels, patch_ids, commands)
+    g_a = FrameGroup(rows, tokens.clone(), coords)
+    tok_pert = tokens.clone()
+    tok_pert[:, 1] = tok_pert[:, 1] + 50.0
+    g_b = FrameGroup(rows, tok_pert, coords)
+    with torch.no_grad():
+        apply_frame_block(model.encoder.frame_blocks[0], g_a, cfg.num_registers, cfg.frame_chunk)
+        apply_frame_block(model.encoder.frame_blocks[0], g_b, cfg.num_registers, cfg.frame_chunk)
+    assert torch.equal(g_a.tokens[:, 0], g_b.tokens[:, 0])
+    assert float((g_a.tokens[:, 1] - g_b.tokens[:, 1]).abs().max().item()) > 0.0
+
+    # Full encoder propagates non-zero temporal influence from t=0 to t=T-1
+    frames_t0 = frames.clone()
+    frames_t0[:, 0] = frames_t0[:, 0] + 100.0
+    with torch.no_grad():
+        mem_t0 = model.encode(frames_t0, commands)
+    assert float((mem_t0.subapertures[:, -1] - mem_a.subapertures[:, -1]).abs().max().item()) > 0.0
+
+
+def test_dual_pupil_phase_amplitude_and_sub_1e6_dust_support() -> None:
+    """320x320 phase_pupil_amplitude + 256x256 query_pupil preserves 256-px Veran plate scale and zeros <=1e-6 dust."""
+    from ultimate_project.optics import SpectralFilter, generate_subaru_pupil
+
+    query_pupil = generate_subaru_pupil(npix=256)
+    phase_pupil = generate_subaru_pupil(npix=320)
+    # Inject sub-1e-7 dust into blocked corner of phase_pupil and query_pupil
+    phase_pupil_dust = phase_pupil.clone()
+    phase_pupil_dust[0, 0] = 2.27e-13
+    query_pupil_dust = query_pupil.clone()
+    query_pupil_dust[0, 0] = 2.27e-13
+
+    assert int(illuminated_subapertures(query_pupil_dust, 32).numel()) == int(
+        illuminated_subapertures(query_pupil, 32).numel()
+    )
+
+    cfg = ExposureConfig(
+        frame_size=224, patch_grid=32, modes=8, command_tokens=2, dim=16, heads=2,
+        encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=64, fft_size=512,
+        psf_head="veran_otf",
+    )
+    model = PSFReconstructionTransformer(
+        query_pupil_dust, cfg, phase_pupil_amplitude=phase_pupil_dust
+    ).eval()
+
+    assert model.pupil.shape == (320, 320)
+    assert model.query_pupil.shape == (256, 256)
+    assert model.psf_decoder.pupil_shape == (256, 256)
+
+    # Constant +1.5 rad phase head offset -> 1.5 rad on phase_pupil > 1e-6 and exact 0.0 on <= 1e-6 (including 2.27e-13 dust)
+    with torch.no_grad():
+        model.phase_decoder.phase_head.weight.zero_()
+        model.phase_decoder.phase_head.bias.fill_(1.5)
+        frames = torch.rand((1, 2, 224, 224))
+        cmds = torch.randn((1, 2, 8))
+        mem = model.encode(frames, cmds)
+        phase_out = model.decode_phase(mem)
+        assert phase_out.shape == (1, 2, 320, 320)
+        illum = phase_pupil_dust > 1e-6
+        torch.testing.assert_close(phase_out[:, :, illum], torch.full_like(phase_out[:, :, illum], 1.5), atol=1e-6, rtol=0.0)
+        assert torch.equal(phase_out[:, :, ~illum], torch.zeros_like(phase_out[:, :, ~illum]))
+        assert float(phase_out[:, :, 0, 0].abs().max().item()) == 0.0
+
+        # query_filter_psf passes pupil_diameter_px=256 (query_pupil) without 320/256 magnification drift
+        seen_pup_px: list[int | None] = []
+        orig_qfp = model.psf_decoder.query_filter_psf
+
+        def _spy_qfp(m, xy, sf, *, pupil_diameter_px=None):
+            seen_pup_px.append(pupil_diameter_px)
+            return orig_qfp(m, xy, sf, pupil_diameter_px=pupil_diameter_px)
+
+        model.psf_decoder.query_filter_psf = _spy_qfp  # type: ignore[method-assign]
+        psf_out = model.query_filter_psf(mem, torch.zeros((1, 1, 2)), SpectralFilter.monochromatic(1250.0, pixel_scale_mas=20.57))
+        assert seen_pup_px == [256]
+        assert psf_out.shape == (1, 1, 64, 64) and torch.isfinite(psf_out).all()
+
+
+
 
 
 

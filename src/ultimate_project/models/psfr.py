@@ -40,6 +40,7 @@ from ultimate_project.optics.propagation import (
     calibrated_amplitude,
     integrated_on_axis_psf,
 )
+from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,13 @@ class CommandFrameEncoder(ViT5encoder):
         del self.blocks, self.norm
         # Keep O(1) spatial identity across time-only exchange_global stages from step 0.
         nn.init.ones_(self.pos_embed.pos_gain)
+        # Rescale [-1, 1]^2 rotary coordinates by 0.5 * patch_grid so 1 subaperture step == 1.0 rotary unit
+        # (matching 1.0 per frame step in telemetry_times while keeping FourierPosEmbed on [-1, 1]^2).
+        self.register_buffer(
+            "patch_coords",
+            self.patch_coords * (0.5 * float(cfg.patch_grid)),
+            persistent=False,
+        )
         self.command_count = cfg.command_tokens
         self.command_proj = nn.Linear(cfg.modes, cfg.command_tokens * cfg.dim, bias=False)
         nn.init.trunc_normal_(self.command_proj.weight, std=0.02)
@@ -232,7 +240,7 @@ def illuminated_subapertures(pupil: torch.Tensor, grid: int) -> torch.Tensor:
     if height % grid or width % grid:
         raise ValueError("The registered pupil must tile the detector subaperture grid")
     tiles = pupil.reshape(grid, height // grid, grid, width // grid)
-    return (tiles > 0).any(dim=(1, 3)).flatten().nonzero().flatten()
+    return (tiles > PUPIL_SUPPORT_EPS).any(dim=(1, 3)).flatten().nonzero().flatten()
 
 
 def detector_spots(
@@ -412,13 +420,13 @@ class InterleavedExposureEncoder(nn.Module):
             patches = torch.cat([g.tokens[:, :, :count] for g in groups], 1)
             restore = torch.cat([g.frames for g in groups], 1).argsort(1)
             patches = select_rows(patches, restore)
-        patches = self.norm(patches)
+        patches = _apply_rms_norm(self.norm, patches)
         applied = groups[0].tokens[:, :, count:-registers]
         if not command_rows.shape[1]:
             applied = patches.new_empty((batch, 0, cfg.command_tokens, cfg.dim))
         else:
-            applied = self.norm(applied)
-        context = self.norm(context)
+            applied = _apply_rms_norm(self.norm, applied)
+        context = _apply_rms_norm(self.norm, context)
         return ExposureMemory(patches, applied, patch_ids, context)
 
 
@@ -512,8 +520,8 @@ class AsymmetricPhaseCrossAttention(ViT5Attention):
         k = self._reshape_heads(self.k_proj(memory))
         v = self._reshape_heads(self.v_proj(memory))
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        q = _apply_rms_norm(self.q_norm, q)
+        k = _apply_rms_norm(self.k_norm, k)
 
         k = self._apply_rope_to_token_set(
             k,
@@ -590,8 +598,8 @@ class AsymmetricPhaseCrossBlock(nn.Module):
             raise ValueError("memory must be provided for AsymmetricPhaseCrossBlock")
         if memory_hw is None and memory_coords is None:
             raise ValueError("memory_hw or memory_coords must be provided for cross-attention")
-        q = self.norm1(x)
-        m = self.norm_kv(memory)
+        q = _apply_rms_norm(self.norm1, x)
+        m = _apply_rms_norm(self.norm_kv, memory)
         attn_out = self.attn(
             x=m,
             hw=memory_hw,
@@ -603,7 +611,7 @@ class AsymmetricPhaseCrossBlock(nn.Module):
             query_coords=coords,
         )
         x = x + self.ls1(attn_out)
-        x = x + self.ls2(self.mlp(self.norm2(x)))
+        x = x + self.ls2(self.mlp(_apply_rms_norm(self.norm2, x)))
         return x
 
 
@@ -643,8 +651,8 @@ class OnAxisPhaseDecoder(nn.Module):
     ) -> torch.Tensor:
         """Decode [frames, subapertures, dim] into native pupil phase in J-band radians."""
         base_queries = self.query_embed(pupil if query_pupil is None else query_pupil)
-        query_coords = self.query_embed.position.get_coords()
         grid = self.query_embed.grid
+        query_coords = self.query_embed.position.get_coords() * (0.5 * float(grid))
         maps = []
         for frames in memory.split(self.frame_chunk):
             q = base_queries.expand(frames.shape[0], -1, -1)
@@ -657,13 +665,15 @@ class OnAxisPhaseDecoder(nn.Module):
                     memory_coords=patch_coords,
                     memory_num_registers=0,
                 )
-            tiles = self.phase_head(self.norm(q)).reshape(q.shape[0], grid, grid, self.tile_h, self.tile_w)
+            tiles = self.phase_head(_apply_rms_norm(self.norm, q)).reshape(
+                q.shape[0], grid, grid, self.tile_h, self.tile_w
+            )
             maps.append(tiles.permute(0, 1, 3, 2, 4).reshape(q.shape[0], grid * self.tile_h, grid * self.tile_w))
         phase = torch.cat(maps)
         if phase.shape[-2:] != pupil.shape:
             # A native size that is not divisible by grid needs a final sampling step.
             phase = F.interpolate(phase[:, None], size=pupil.shape, mode="bilinear", align_corners=False)[:, 0]
-        return phase.masked_fill(pupil == 0, 0)
+        return phase.masked_fill(pupil <= PUPIL_SUPPORT_EPS, 0)
 
 
 def psf_spatial_softmax(pixel_logits: torch.Tensor) -> torch.Tensor:
@@ -922,123 +932,19 @@ class FieldPSFDecoder(nn.Module):
         memory_tokens, key_pos = self._build_memory_and_key_pos(memory)
         for block in self.blocks:
             q = block(q, memory_tokens, key_pos)
-        q = self.norm(q)
+        q = _apply_rms_norm(self.norm, q)
         pixel_fractions = psf_spatial_softmax(self.image(q))
         image = pixel_fractions * self.flux(q).sigmoid()
         return image.unflatten(-1, (self.cfg.stamp, self.cfg.stamp))
-
-    def query_filter_psf(
-        self,
-        memory: ExposureMemory,
-        field_xy: torch.Tensor,
-        spectral_filter: SpectralFilter,
-        *,
-        pupil_diameter_px: int = 256,
-    ) -> torch.Tensor:
-        """Evaluate a 1D polychromatic filter query ``(field_xy [B, Q, 2], spectral_filter)`` under pixel_softmax."""
-        if not isinstance(spectral_filter, SpectralFilter):
-            raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
-        if field_xy.ndim != 3 or field_xy.shape[0] != memory.subapertures.shape[0] or field_xy.shape[-1] != 2:
-            raise ValueError("Expected field_xy shaped [B, Q, 2] in arcsec")
-        if not field_xy.isfinite().all():
-            raise ValueError("Query coordinates must be finite")
-        b_size, q_size, _ = field_xy.shape
-        if q_size == 0:
-            return memory.subapertures.new_empty((b_size, 0, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
-
-        stamp = self.cfg.stamp
-        sf = spectral_filter.to(device=field_xy.device, dtype=torch.float32)
-        gammas = sf.zoom_factors(
-            pupil_diameter_px=pupil_diameter_px,
-            fft_size=self.cfg.fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
-        wl_cpu = sf._wavelengths_nm_f64
-        px_integ = sf.pixel_integration
-        out = field_xy.new_zeros((b_size, q_size, stamp, stamp), dtype=torch.float32)
-        center_idx = float(stamp // 2)
-        base_idx = torch.arange(stamp, device=field_xy.device, dtype=torch.float32) - center_idx
-        nat_edges = torch.arange(stamp, device=field_xy.device, dtype=torch.float32)
-
-        for m in range(sf.num_wavelengths):
-            lam_m = float(wl_cpu[m].item())
-            gamma_m = float(gammas[m].item())
-            lam_col = field_xy.new_full((b_size, q_size, 1), lam_m)
-            psf_m = self.forward(memory, torch.cat((field_xy, lam_col), dim=-1)).float()
-            if not math.isclose(gamma_m, 1.0, rel_tol=0.0, abs_tol=1e-12) and stamp > 1:
-                if px_integ and gamma_m > 1.0:
-                    # Exact separable 2D box-area integration centered on native peak pixel [stamp//2, stamp//2 + 1].
-                    box_center = center_idx + 0.5
-                    lo = box_center + gamma_m * (base_idx - 0.5)
-                    hi = box_center + gamma_m * (base_idx + 0.5)
-                    w_1d = (
-                        torch.minimum(hi[:, None], nat_edges[None, :] + 1.0)
-                        - torch.maximum(lo[:, None], nat_edges[None, :])
-                    ).clamp_min(0.0)
-                    with _optical_autocast_disabled(field_xy.device):
-                        psf_m = _ieee_fp32_matmul(
-                            _ieee_fp32_matmul(w_1d, psf_m), w_1d.transpose(-2, -1)
-                        ).clamp_min(0.0)
-                else:
-                    p_nat = center_idx + gamma_m * base_idx
-                    norm = 2.0 * p_nat / float(stamp - 1) - 1.0
-                    gy, gx = torch.meshgrid(norm, norm, indexing="ij")
-                    grid = torch.stack((gx, gy), dim=-1).unsqueeze(0).expand(b_size * q_size, -1, -1, -1)
-                    psf_m = F.grid_sample(
-                        psf_m.reshape(b_size * q_size, 1, stamp, stamp),
-                        grid,
-                        mode="bilinear",
-                        padding_mode="zeros",
-                        align_corners=True,
-                    ).reshape(b_size, q_size, stamp, stamp)
-                    psf_m = (psf_m * (gamma_m * gamma_m)).clamp_min(0.0)
-            out = out + sf.weights[m] * psf_m
-        return out
-
-    def accumulate_long_exposure_psf_cube(
-        self,
-        windows: Iterable[ExposureMemory | Mapping[str, Any]],
-        field_xy: torch.Tensor,
-        spectral_filter: SpectralFilter,
-        *,
-        pupil_diameter_px: int = 256,
-    ) -> torch.Tensor:
-        """Stream consecutive ``ExposureMemory`` windows in ``O(1)`` window memory into a weighted FoV PSF cube."""
-        if not isinstance(spectral_filter, SpectralFilter):
-            raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
-        acc = _WeightedPSFCubeAccumulator(field_xy.device)
-        for item in windows:
-            if isinstance(item, ExposureMemory):
-                mem = item
-                weight = 1.0
-                sf_w = spectral_filter
-            elif isinstance(item, Mapping):
-                mem = item.get("memory")
-                if not isinstance(mem, ExposureMemory):
-                    raise TypeError("Each window dict for FieldPSFDecoder must contain an ExposureMemory under 'memory'")
-                weight = _validate_window_weight(item.get("weight", 1.0))
-                sf_w = _filter_with_window_dar(
-                    spectral_filter,
-                    item.get("zenith_angle_deg"),
-                    item.get("parallactic_angle_deg"),
-                )
-            else:
-                raise TypeError(f"Expected ExposureMemory or window dict, got {type(item).__name__}")
-            if weight == 0.0:
-                continue
-            psf_w = self.query_filter_psf(mem, field_xy, sf_w, pupil_diameter_px=pupil_diameter_px)
-            acc.add(psf_w, weight)
-        return acc.finalize()
 
 
 def _build_qr_zernike_basis(
     pupil: torch.Tensor,
     max_order: int,
 ) -> torch.Tensor:
-    """Build piston-free QR-orthonormal Zernike basis ``[N_zern, H_p, W_p]`` over ``pupil > 0`` in CPU float64."""
+    """Build piston-free QR-orthonormal Zernike basis ``[N_zern, H_p, W_p]`` over ``pupil > 1e-6`` in CPU float64."""
     h_p, w_p = int(pupil.shape[0]), int(pupil.shape[1])
-    mask = pupil.detach().to(device="cpu") > 0.0
+    mask = pupil.detach().to(device="cpu") > PUPIL_SUPPORT_EPS
     n_illum = int(mask.sum().item())
     if n_illum <= 1:
         return torch.zeros((1, h_p, w_p), dtype=torch.float32)
@@ -1118,7 +1024,7 @@ class VeranFieldPSFDecoder(nn.Module):
         )
 
         self.register_buffer("pupil", cal_pupil, persistent=False)
-        pupil_mask = (cal_pupil > 0.0).to(torch.float32)
+        pupil_mask = (cal_pupil > PUPIL_SUPPORT_EPS).to(torch.float32)
         self.register_buffer("_pupil_mask", pupil_mask, persistent=False)
         self.register_buffer("_pupil_mask_count", pupil_mask.sum().clamp_min(1.0), persistent=False)
         self.register_buffer("_pupil_energy", cal_pupil.square().sum(), persistent=False)
@@ -1869,7 +1775,7 @@ class PSFReconstructionTransformer(nn.Module):
         if cfg.psf_head == "veran_otf":
             self.psf_decoder: nn.Module = VeranFieldPSFDecoder(
                 cfg,
-                pupil,
+                query_pupil,
                 has_context=bool(telemetry_adapters),
             )
         else:
@@ -1905,12 +1811,17 @@ class PSFReconstructionTransformer(nn.Module):
         field_xy: torch.Tensor,
         spectral_filter: SpectralFilter,
     ) -> torch.Tensor:
-        """Synthesize polychromatic wide-field PSFs ``[B, Q, stamp, stamp]`` for ``spectral_filter``."""
+        """Synthesize polychromatic wide-field PSFs ``[B, Q, stamp, stamp]`` for ``spectral_filter`` (veran_otf only)."""
+        if not isinstance(self.psf_decoder, VeranFieldPSFDecoder):
+            raise ValueError(
+                "query_filter_psf requires psf_head='veran_otf'; "
+                "FieldPSFDecoder ('pixel_softmax') supports only monochromatic 3D (x, y, wavelength_nm) queries."
+            )
         return self.psf_decoder.query_filter_psf(
             memory,
             field_xy,
             spectral_filter,
-            pupil_diameter_px=max(self.pupil.shape),
+            pupil_diameter_px=max(self.query_pupil.shape),
         )
 
     def accumulate_long_exposure_psf_cube(
@@ -1919,7 +1830,12 @@ class PSFReconstructionTransformer(nn.Module):
         field_xy: torch.Tensor,
         spectral_filter: SpectralFilter,
     ) -> torch.Tensor:
-        """Stream consecutive short-exposure windows in ``O(1)`` memory into a weighted FoV PSF cube."""
+        """Stream consecutive short-exposure windows in ``O(1)`` memory into a weighted FoV PSF cube (veran_otf only)."""
+        if not isinstance(self.psf_decoder, VeranFieldPSFDecoder):
+            raise ValueError(
+                "accumulate_long_exposure_psf_cube requires psf_head='veran_otf'; "
+                "FieldPSFDecoder ('pixel_softmax') supports only monochromatic 3D (x, y, wavelength_nm) queries."
+            )
         if not isinstance(spectral_filter, SpectralFilter):
             raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
         acc = _WeightedPSFCubeAccumulator(field_xy.device)

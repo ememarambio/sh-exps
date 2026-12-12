@@ -1539,8 +1539,8 @@ def test_query_filter_psf_and_polychromatic_on_axis_consistency(
     device: torch.device,
     psf_head: str,
 ) -> None:
-    """Both veran_otf and pixel_softmax answer SpectralFilter queries with linearity, permutation symmetry, and consistency."""
-    from ultimate_project.models import ExposureConfig, ExposureMemory, PSFReconstructionTransformer
+    """veran_otf answers SpectralFilter queries with linearity/symmetry/consistency; pixel_softmax rejects them with ValueError."""
+    from ultimate_project.models import ExposureConfig, ExposureMemory, FieldPSFDecoder, PSFReconstructionTransformer
 
     torch.manual_seed(61)
     pupil = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
@@ -1553,6 +1553,30 @@ def test_query_filter_psf_and_polychromatic_on_axis_consistency(
     frames = torch.rand((2, 4, 28, 28), device=device)
     commands = torch.randn((2, 4, cfg.modes), device=device)
     field_xy = torch.tensor([[[0.0, 0.0], [5.0, -3.5]]], device=device).expand(2, -1, -1)
+
+    if psf_head == "pixel_softmax":
+        assert isinstance(model.psf_decoder, FieldPSFDecoder)
+        assert not hasattr(model.psf_decoder, "query_filter_psf")
+        assert not hasattr(model.psf_decoder, "accumulate_long_exposure_psf_cube")
+        with torch.no_grad():
+            mem = model.encode(frames, commands)
+            sf_j = SpectralFilter.monochromatic(1250.0)
+            with pytest.raises(ValueError, match="veran_otf"):
+                model.query_filter_psf(mem, field_xy, sf_j)
+            with pytest.raises(ValueError, match="veran_otf"):
+                model.accumulate_long_exposure_psf_cube([mem], field_xy, sf_j)
+            # 3D monochromatic point-query contract still works and is frame-order invariant
+            q_mono = torch.cat((field_xy, torch.full((2, 2, 1), 1250.0, device=device)), dim=-1)
+            psf_ref = model.psf_decoder(mem, q_mono)
+            perm = torch.tensor([2, 0, 3, 1], device=device)
+            mem_perm = ExposureMemory(
+                subapertures=mem.subapertures[:, perm],
+                commands=mem.commands[:, perm],
+                patch_ids=mem.patch_ids[:, perm],
+                context=mem.context,
+            )
+            torch.testing.assert_close(model.psf_decoder(mem_perm, q_mono), psf_ref, rtol=1e-5, atol=1e-6)
+        return
 
     with torch.no_grad():
         mem = model.encode(frames, commands)
@@ -2348,7 +2372,7 @@ def test_group7_1_otf_frame_chunk_kv_hoisting_checkpointing_fp32_stream_and_box_
     monkeypatch.setattr(psfr_mod, "integrated_on_axis_psf", orig_prop)
     assert grad_flags == [False, True]
 
-    # 5. FieldPSFDecoder.query_filter_psf box-area downsampling conserves flux <= 1.0 + 1e-5 at 52.77 & 100.0 mas/px
+    # 5. Pure 3D (x, y, lambda) FieldPSFDecoder contract: no SpectralFilter methods; model.query_filter_psf raises ValueError
     cfg_px = ExposureConfig(
         frame_size=28,
         patch_grid=4,
@@ -2367,24 +2391,15 @@ def test_group7_1_otf_frame_chunk_kv_hoisting_checkpointing_fp32_stream_and_box_
     )
     m_px = PSFReconstructionTransformer(pupil, cfg_px).eval()
     assert isinstance(m_px.psf_decoder, FieldPSFDecoder)
-    # Force a sharp delta-like spike at the center pixel (8, 8) with flux ~ 1.0 to stress-test coarse downsampling
+    assert not hasattr(m_px.psf_decoder, "query_filter_psf")
+    assert not hasattr(m_px.psf_decoder, "accumulate_long_exposure_psf_cube")
     with torch.no_grad():
-        m_px.psf_decoder.image.weight.zero_()
-        m_px.psf_decoder.image.bias.fill_(-30.0)
-        m_px.psf_decoder.image.bias[8 * 16 + 8] = 20.0
-        m_px.psf_decoder.flux.weight.zero_()
-        m_px.psf_decoder.flux.bias.fill_(10.0)  # sigmoid(10) ~ 0.99995
         mem_px = m_px.encode(frames, cmds)
-        for px_mas in (20.57, 52.77, 100.0):
-            sf_coarse = canonical_j_filter(5, pixel_scale_mas=px_mas)
-            assert sf_coarse.pixel_integration is True
-            psf_c = m_px.query_filter_psf(mem_px, field_xy[:, :2], sf_coarse)
-            assert torch.isfinite(psf_c).all() and (psf_c >= 0.0).all()
-            fl = psf_c.sum(dim=(-2, -1))
-            assert (fl > 0.0).all() and (fl <= 1.0 + 1e-5).all()
-            # Peak remains centered at (8, 8) without half-pixel drift!
-            peak_flat = int(psf_c[0, 0].argmax().item())
-            assert divmod(peak_flat, 16) == (8, 8)
+        with pytest.raises(ValueError, match="veran_otf"):
+            m_px.query_filter_psf(mem_px, field_xy[:, :2], canonical_j_filter(5, pixel_scale_mas=52.77))
+        q3 = torch.cat((field_xy[:, :2], torch.full((1, 2, 1), 1250.0)), dim=-1)
+        psf_3d = m_px.psf_decoder(mem_px, q3)
+        assert psf_3d.shape == (1, 2, 16, 16) and torch.isfinite(psf_3d).all() and (psf_3d >= 0.0).all()
 
 
 def test_group7_2_symmetric_fourier_pupil_pooling_log_var_t1_ood_streaming_parity_and_cube(
@@ -2670,28 +2685,15 @@ def test_group7_2_symmetric_fourier_pupil_pooling_log_var_t1_ood_streaming_parit
             kahan_acc.add(dec32.query_filter_psf(mwin["memory"], xy_in, sf_w), float(win["weight"]))
         assert torch.allclose(kahan_acc.finalize(), expected_cube, atol=1e-6)
 
-        # Also works cleanly on pixel_softmax PSFReconstructionTransformer AND FieldPSFDecoder directly
+        # pixel_softmax strictly rejects accumulate_long_exposure_psf_cube (veran_otf-only contract)
         cfg_px = ExposureConfig(
             frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=24, decoder_dim=16, heads=2,
             encoder_pairs=1, phase_depth=1, psf_depth=1, frame_chunk=2, stamp=16, fft_size=64, psf_head="pixel_softmax",
         )
         m_px = PSFReconstructionTransformer(pupil32, cfg_px).eval()
-        cube_px = m_px.accumulate_long_exposure_psf_cube((w for w in raw_windows), xy_in, sf_base)
-        px_mem_windows = [
-            {
-                "memory": m_px.encode(w["frames"], w["commands"]),
-                "weight": w["weight"],
-                "zenith_angle_deg": w["zenith_angle_deg"],
-                "parallactic_angle_deg": w["parallactic_angle_deg"],
-            }
-            for w in raw_windows
-        ]
-        cube_px_dec = m_px.psf_decoder.accumulate_long_exposure_psf_cube(
-            (w for w in px_mem_windows), xy_in, sf_base, pupil_diameter_px=32
-        )
-        assert cube_px.shape == (1, 2, 16, 16) and torch.isfinite(cube_px).all() and (cube_px >= 0.0).all()
-        assert (cube_px.sum(dim=(-2, -1)) <= 1.0 + 1e-5).all()
-        assert torch.allclose(cube_px, cube_px_dec, atol=1e-6)
+        assert not hasattr(m_px.psf_decoder, "accumulate_long_exposure_psf_cube")
+        with pytest.raises(ValueError, match="veran_otf"):
+            m_px.accumulate_long_exposure_psf_cube((w for w in raw_windows), xy_in, sf_base)
 
 
 @pytest.mark.parametrize("device", _available_devices())

@@ -3483,23 +3483,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 wing_veran8[fi] = float(ev_v["radial_dex_super_nyquist_wings"][0])
                 mtf_err_veran8[fi] = float(ev_v["mtf_rel_error"][0])
 
-            if softmax_model is not None and softmax_memory is not None:
-                p_s_full = (
-                    softmax_model.query_filter_psf(softmax_memory, on_axis_xy_t, sf)[0, 0]
-                    .float()
-                    .cpu()
-                    .numpy()
-                )
-                psf_soft_bb8[fi] = p_s_full[c8_0 : c8_0 + crop8, c8_0 : c8_0 + crop8].astype(np.float32)
-                ev_s = evaluate_psf_stamp_batch(
-                    p_s_full[None], p_true_full[None], pixel_scales_mas=px_mas_f, geometry=geom
-                )
-                rad_dex_soft8[fi] = ev_s["radial_dex"][0].astype(np.float32)
-                mtf_soft8[fi] = ev_s["mtf_pred_radial"][0].astype(np.float32)
-                hell_soft8[fi] = float(ev_s["hellinger"][0])
-                wing_soft8[fi] = float(ev_s["radial_dex_super_nyquist_wings"][0])
-                mtf_err_soft8[fi] = float(ev_s["mtf_rel_error"][0])
-
         psf_true_mono_h8 = (
             integrated_polychromatic_on_axis_psf(phase_gt_t, pupil_t_dev, mono_h_filter8, cfg)[0]
             .float()

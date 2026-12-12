@@ -14,6 +14,13 @@ def rotate_half(x):
     return out.flatten(start_dim=-2)
 
 
+def _apply_rms_norm(norm: nn.RMSNorm, x: torch.Tensor) -> torch.Tensor:
+    """Apply RMSNorm matching weight dtype to input dtype under autocast to avoid unfused fallback warnings."""
+    if norm.weight is not None and x.dtype != norm.weight.dtype:
+        return F.rms_norm(x, norm.normalized_shape, norm.weight.to(x.dtype), norm.eps)
+    return norm(x)
+
+
 def make_center_coords_2d(H, W, device=None, dtype=torch.float32):
     """
     Cell center coordinates on [-1, 1].
@@ -329,8 +336,8 @@ class ViT5Attention(nn.Module):
         k = self._reshape_heads(self.k_proj(memory))
         v = self._reshape_heads(self.v_proj(memory))
 
-        q = self.q_norm(q)
-        k = self.k_norm(k)
+        q = _apply_rms_norm(self.q_norm, q)
+        k = _apply_rms_norm(self.k_norm, k)
 
         k = self._apply_rope_to_token_set(
             k,
@@ -388,7 +395,7 @@ class ViT5Block(nn.Module):
                 memory_coords=None):
         if memory is None:
             attn_out = self.attn(
-                x=self.norm1(x),
+                x=_apply_rms_norm(self.norm1, x),
                 hw=hw,
                 num_registers=num_registers,
                 memory_coords=coords,
@@ -397,8 +404,8 @@ class ViT5Block(nn.Module):
             assert memory_hw is not None or memory_coords is not None, \
                 "memory_hw or memory_coords must be provided for cross-attention"
 
-            q = self.norm1(x)
-            m = self.norm_kv(memory)
+            q = _apply_rms_norm(self.norm1, x)
+            m = _apply_rms_norm(self.norm_kv, memory)
 
             attn_out = self.attn(
                 x=m,
@@ -412,7 +419,7 @@ class ViT5Block(nn.Module):
             )
 
         x = x + self.ls1(attn_out)
-        x = x + self.ls2(self.mlp(self.norm2(x)))
+        x = x + self.ls2(self.mlp(_apply_rms_norm(self.norm2, x)))
         return x
 
 
@@ -488,7 +495,7 @@ class ViT5encoder(nn.Module):
                 coords=self.patch_coords,
             )
 
-        x = self.norm(x)
+        x = _apply_rms_norm(self.norm, x)
         patch_tokens = x[:, :self.num_patch]
         reg_tokens = x[:, self.num_patch:] if self.num_registers > 0 else None
 
