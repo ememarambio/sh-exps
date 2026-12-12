@@ -17,4 +17,4 @@
 
 ## 4. End-to-End Integration Verification
 
-- [ ] 4.1 Run `openspec validate fix-specula-psf-stamp-normalization --strict` and the full `pytest` suite (verifying untracked/gitignored paths `dev.py`, `slurm/`, `output/`, `__marimo__/`, `.agents/`, `presentation/`, and `paper_companion/` remain unmodified) with zero failures or warnings.
+- [x] 4.1 Run `openspec validate fix-specula-psf-stamp-normalization --strict` and the full `pytest` suite (verifying untracked/gitignored paths `dev.py`, `slurm/`, `output/`, `__marimo__/`, `.agents/`, `presentation/`, and `paper_companion/` remain unmodified) with zero failures or warnings.
