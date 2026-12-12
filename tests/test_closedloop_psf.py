@@ -3859,7 +3859,11 @@ def test_psfr_eval_wing_dex_zone_hellinger_ellipticity_and_mtf_physics(
         geometry=mini_geom,
     )
     for k, val in res_mini.items():
-        if k != "geometry":
+        if k == "geometry":
+            continue
+        if k in ("ee50_pred_mas", "ee50_abs_error_mas"):
+            assert np.isnan(val).all(), k
+        else:
             assert np.isfinite(val).all(), k
     assert res_mini["wing_r2_true"][0] > 0.0
 
@@ -11511,6 +11515,12 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
             "flux_abs_error",
             "centroid_error_mas",
             "wing_ellipticity_error",
+            "strehl_pred",
+            "strehl_true",
+            "strehl_abs_error",
+            "fwhm_pred_mas",
+            "fwhm_true_mas",
+            "fwhm_abs_error_mas",
         ):
             assert summary_2r[sec_name]["psf"]["overall"][k] == pytest.approx(
                 summary_1r[sec_name]["psf"]["overall"][k], rel=1e-6, abs=1e-7
@@ -11519,20 +11529,8 @@ def test_psfr_eval_ddp_baseline_cache_and_tensorboard(
         summary_1r["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
     )
     assert summary_2r["model"]["psf_head"] == summary_1r["model"]["psf_head"] == "pixel_softmax"
-    for filt_key in ("J", "H", "Ks"):
-        for pk in (
-            "hellinger",
-            "hellinger_super_nyquist_wings",
-            "radial_dex_core",
-            "radial_dex_ao_control",
-            "radial_dex_super_nyquist_wings",
-            "mtf_rel_error",
-            "flux_abs_error",
-            "centroid_error_mas",
-        ):
-            assert summary_2r["polychromatic_on_axis"]["by_filter"][filt_key][pk] == pytest.approx(
-                summary_1r["polychromatic_on_axis"]["by_filter"][filt_key][pk], rel=1e-6, abs=1e-7
-            )
+    assert "polychromatic_on_axis" not in summary_1r and "polychromatic_on_axis" not in summary_2r
+    assert "polychromatic_on_axis" not in summary_1r["model"] and "polychromatic_on_axis" not in summary_2r["model"]
     assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
     assert not (tb_2r_root / "rank_1").exists()
 
@@ -11977,6 +11975,22 @@ def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_
             )
         )
         assert summary["model"]["psf_head"] == expected_head
+        # Both veran_otf and pixel_softmax report wide-field J/K strehl, fwhm_mas, and ee50_mas
+        for bname in ("J", "K"):
+            bsec = summary["model"]["psf"]["by_band"][bname]
+            assert math.isfinite(bsec["strehl_pred"]) and bsec["strehl_pred"] > 0.0
+            assert math.isfinite(bsec["fwhm_pred_mas"]) and bsec["fwhm_pred_mas"] > 0.0
+            assert 0.0 <= bsec["ee50_valid_fraction"] <= 1.0
+        if expected_head == "pixel_softmax":
+            assert "polychromatic_on_axis" not in summary
+            assert "polychromatic_on_axis" not in summary["model"]
+            on_disk = json.loads((eval_dir / "summary.json").read_text(encoding="utf-8"))
+            assert "polychromatic_on_axis" not in on_disk
+            with np.load(eval_dir / "metrics.npz", allow_pickle=False) as mz:
+                assert "polychromatic_filter_names" not in mz.files
+                assert "model_strehl_pred" in mz.files and "model_fwhm_pred_mas" in mz.files
+            continue
+
         poly = summary["polychromatic_on_axis"]
         assert poly == summary["model"]["polychromatic_on_axis"]
         assert poly["filters"] == ["J", "H", "Ks", "custom_yband", "custom_nb164"]
@@ -14385,13 +14399,22 @@ def test_psfr_eval_step_averaged_tar_gt_prop_polychromatic_and_stale_cache_heali
             device="cpu",
         )
         summary = psfr_eval.run_psfr_eval(eval_args)
-        poly = summary["polychromatic_on_axis"]["by_filter"]
-        for band_key in ("J", "H", "Ks"):
-            assert band_key in poly
-            assert math.isfinite(poly[band_key]["strehl"])
-            assert math.isfinite(poly[band_key]["radial_dex_core"])
-            assert math.isfinite(poly[band_key]["flux_abs_error"])
-            assert 0.0 < poly[band_key]["strehl_true"] <= 1.0 + 1e-4
+        for bname in ("J", "K"):
+            bsec = summary["model"]["psf"]["by_band"][bname]
+            assert math.isfinite(bsec["strehl_pred"]) and bsec["strehl_pred"] > 0.0
+            assert math.isfinite(bsec["fwhm_pred_mas"]) and bsec["fwhm_pred_mas"] > 0.0
+            assert 0.0 <= bsec["ee50_valid_fraction"] <= 1.0
+        if head_name == "veran_otf":
+            poly = summary["polychromatic_on_axis"]["by_filter"]
+            for band_key in ("J", "H", "Ks"):
+                assert band_key in poly
+                assert math.isfinite(poly[band_key]["strehl"])
+                assert math.isfinite(poly[band_key]["radial_dex_core"])
+                assert math.isfinite(poly[band_key]["flux_abs_error"])
+                assert 0.0 < poly[band_key]["strehl_true"] <= 1.0 + 1e-4
+        else:
+            assert "polychromatic_on_axis" not in summary
+            assert "polychromatic_on_axis" not in summary["model"]
         with np.load(eval_out / "metrics.npz", allow_pickle=False) as m_npz:
             pred_fluxes = m_npz["model_flux_pred"]
             assert bool((pred_fluxes > 0.0).all()) and bool((pred_fluxes <= 1.0 + 1e-4).all())
@@ -15572,6 +15595,291 @@ def test_group3_3_wind_tube_offset_boundary_isolation_telemetry_bounds_and_time_
     np.save(exp_no_ticks / "dm_command_time_ticks.npy", np.arange(4, dtype=np.int64) * step_ns)
     with pytest.raises(ValueError, match="time_ticks.npy"):
         validate_command_timestamps(exp_no_ticks, frames=4, cadence_s=cadence_s, delay_steps=1)
+
+
+def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
+    """Sub-pixel Airy/Gaussian/Moffat-halo Strehl, FWHM, total-starlight EE50, <0.50 NaN, >1.0 Strehl, and device parity."""
+    import numpy as np
+    from scipy.optimize import brentq
+    from scipy.special import j0, j1
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        evaluate_psf_stamp_batch,
+    )
+    from ultimate_project.optics import (
+        SUBARU_DIAMETER_M,
+        SpectralFilter,
+        integrated_polychromatic_on_axis_psf,
+    )
+
+    # Derive exact analytical Airy FWHM and EE50 directly from Bessel roots
+    v_fwhm = float(brentq(lambda v: (2.0 * j1(v) / v) ** 2 - 0.5, 0.1, 3.8))
+    airy_fwhm_ld = 2.0 * v_fwhm / math.pi  # ~1.028994 lam/D
+    v_ee50 = float(brentq(lambda v: 1.0 - j0(v) ** 2 - j1(v) ** 2 - 0.5, 0.1, 3.8))
+    airy_ee50_ld = v_ee50 / math.pi  # ~0.534832 lam/D
+
+    s_side, n_pupil, n_fft = 128, 256, 512
+    coords_p = ((torch.arange(n_pupil, dtype=torch.float64) + 0.5) - 0.5 * n_pupil) / (0.5 * n_pupil)
+    yy_p, xx_p = torch.meshgrid(coords_p, coords_p, indexing="ij")
+    circ = ((xx_p.square() + yy_p.square()) <= 1.0).to(torch.float64)
+    cfg = types.SimpleNamespace(fft_size=n_fft, stamp=s_side, frame_chunk=1, ref_nm=1250.0)
+    px_nyq = analytical_pixel_scale_mas(1250.0, pupil_diameter_px=n_pupil, fft_size=n_fft, diameter_m=SUBARU_DIAMETER_M)
+    lam_d_mas = (1250e-9 / SUBARU_DIAMETER_M) * (180.0 * 3600.0 * 1000.0 / math.pi)
+    geom_nyq = build_stamp_grid_geometry(s_side, pupil_diameter_px=n_pupil, fft_size=n_fft)
+
+    cols_p = torch.arange(n_pupil, dtype=torch.float64)
+    rows_p = torch.arange(n_pupil, dtype=torch.float64)
+    shifts = [(0.0, 0.0), (0.25, 0.0), (0.5, 0.5)]
+
+    # 1. Sub-pixel shifted Airy at Nyquist (16.27 mas/px): Strehl == 1.00 +- 0.015, FWHM & EE50 within <= 4%
+    airy_stamps = torch.stack(
+        [
+            integrated_on_axis_psf(
+                ((2.0 * math.pi / n_fft) * (sy * rows_p[:, None] + sx * cols_p[None, :]))[None, None],
+                circ,
+                torch.tensor([1250.0], dtype=torch.float64),
+                cfg,
+            )[0]
+            for sy, sx in shifts
+        ],
+        dim=0,
+    )
+    res_airy = evaluate_psf_stamp_batch(
+        airy_stamps, airy_stamps, pixel_scales_mas=px_nyq, geometry=geom_nyq, pupil=circ
+    )
+    exp_airy_fwhm = airy_fwhm_ld * lam_d_mas
+    exp_airy_ee50 = airy_ee50_ld * lam_d_mas
+    for i in range(len(shifts)):
+        assert abs(float(res_airy["strehl_pred"][i]) - 1.0) <= 0.015
+        assert abs(float(res_airy["fwhm_pred_mas"][i]) - exp_airy_fwhm) / exp_airy_fwhm <= 0.04
+        assert abs(float(res_airy["ee50_pred_mas"][i]) - exp_airy_ee50) / exp_airy_ee50 <= 0.04
+
+    # 2. Undersampled IRCS 52.77 mas/px Airy: continuous ~24..29 mas EE50 (no 0.04 mas collapse)
+    sf_ircs = SpectralFilter.monochromatic(1250.0, pixel_scale_mas=52.77, pixel_integration=True)
+    geom_ircs = build_stamp_grid_geometry(
+        s_side, pupil_diameter_px=n_pupil, fft_size=n_fft, scale_lam_d_per_px=52.77 / lam_d_mas
+    )
+    g_ratio = 52.77 / px_nyq
+    ircs_stamps = torch.stack(
+        [
+            integrated_polychromatic_on_axis_psf(
+                ((2.0 * math.pi / n_fft) * (sy * g_ratio * rows_p[:, None] + sx * g_ratio * cols_p[None, :]))[None, None],
+                circ,
+                sf_ircs,
+                cfg,
+            )[0]
+            for sy, sx in [(0.0, 0.0), (0.25, 0.0)]
+        ],
+        dim=0,
+    )
+    res_ircs = evaluate_psf_stamp_batch(
+        ircs_stamps,
+        ircs_stamps,
+        pixel_scales_mas=52.77,
+        geometry=geom_ircs,
+        dl_peaks=float(ircs_stamps[0].max().item()),
+    )
+    assert 22.0 <= float(res_ircs["ee50_pred_mas"][0]) <= 30.0
+    assert 22.0 <= float(res_ircs["ee50_pred_mas"][1]) <= 32.0
+
+    # 3. Sub-pixel shifted 2D Gaussian at Nyquist (16.27 mas/px) and IRCS (52.77 mas/px): FWHM & EE50 <= 4%
+    xs_g = torch.arange(s_side, dtype=torch.float64) - float(s_side // 2)
+    ys_g = torch.arange(s_side, dtype=torch.float64) - float(s_side // 2)
+    for px_s, sig_px, geom_use in ((px_nyq, 2.5, geom_nyq), (52.77, 1.2, geom_ircs)):
+        g_batch = torch.stack(
+            [
+                torch.exp(-0.5 * ((xs_g[None, :] - sx).square() + (ys_g[:, None] - sy).square()) / (sig_px**2))
+                / (2.0 * math.pi * (sig_px**2))
+                for sy, sx in shifts
+            ],
+            dim=0,
+        )
+        res_g = evaluate_psf_stamp_batch(g_batch, g_batch, pixel_scales_mas=px_s, geometry=geom_use)
+        exp_fw = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sig_px * px_s
+        exp_ee = math.sqrt(2.0 * math.log(2.0)) * sig_px * px_s
+        for i in range(len(shifts)):
+            assert abs(float(res_g["fwhm_pred_mas"][i]) - exp_fw) / exp_fw <= 0.04
+            assert abs(float(res_g["ee50_pred_mas"][i]) - exp_ee) / exp_ee <= 0.04
+
+    # 4. 512x512 unit-flux core + 1.0" Moffat (beta=11/6) halo cropped to 128x128 (F_crop ~ 0.70..0.76)
+    xs512 = np.arange(512, dtype=np.float64) - 256.0
+    r512_mas = np.hypot(xs512[None, :], xs512[:, None]) * px_nyq
+    beta = 11.0 / 6.0
+    alpha_m = 500.0 / math.sqrt(2.0 ** (1.0 / beta) - 1.0)
+    halo_512 = (1.0 + (r512_mas / alpha_m) ** 2) ** (-beta)
+    halo_512 /= halo_512.sum()
+    core_512 = np.exp(-0.5 * (r512_mas / 25.0) ** 2)
+    core_512 /= core_512.sum()
+    psf_512 = 0.25 * core_512 + 0.75 * halo_512
+    ord512 = np.argsort(r512_mas.reshape(-1))
+    cdf512 = np.cumsum(psf_512.reshape(-1)[ord512])
+    true_ee50_512 = float(r512_mas.reshape(-1)[ord512][int(np.searchsorted(cdf512, 0.50))])
+    c0 = (512 - s_side) // 2
+    crop_halo = psf_512[c0 : c0 + s_side, c0 : c0 + s_side]
+    assert 0.65 <= float(crop_halo.sum()) <= 0.80
+    res_halo = evaluate_psf_stamp_batch(
+        crop_halo[None], crop_halo[None], pixel_scales_mas=px_nyq, geometry=geom_nyq, pupil=circ
+    )
+    assert abs(float(res_halo["ee50_pred_mas"][0]) - true_ee50_512) / true_ee50_512 <= 0.03
+
+    # 5. Open-loop F_crop = 0.35 < 0.50 returns NaN for EE50
+    low_flux_stamp = crop_halo * (0.35 / float(crop_halo.sum()))
+    res_low = evaluate_psf_stamp_batch(
+        low_flux_stamp[None], low_flux_stamp[None], pixel_scales_mas=px_nyq, geometry=geom_nyq, pupil=circ
+    )
+    assert math.isnan(float(res_low["ee50_pred_mas"][0]))
+    assert math.isnan(float(res_low["ee50_true_mas"][0]))
+    assert math.isnan(float(res_low["ee50_abs_error_mas"][0]))
+
+    # 6. Super-diffraction pixel_softmax spike reports unclamped strehl_pred > 1.0
+    spike = np.zeros((1, s_side, s_side), dtype=np.float64)
+    spike[0, s_side // 2, s_side // 2] = 0.90  # > dl_peak (~0.196)
+    res_spike = evaluate_psf_stamp_batch(
+        spike, airy_stamps[:1].numpy(), pixel_scales_mas=px_nyq, geometry=geom_nyq, pupil=circ
+    )
+    assert float(res_spike["strehl_pred"][0]) > 4.0
+
+    # 7. Device parity across CPU, MPS (routed to CPU float64), and CUDA (when available)
+    ref_cpu = evaluate_psf_stamp_batch(
+        airy_stamps, airy_stamps, pixel_scales_mas=px_nyq, geometry=geom_nyq, pupil=circ, device="cpu"
+    )
+    for dev_name in _available_devices():
+        if dev_name == "cpu":
+            continue
+        out_dev = evaluate_psf_stamp_batch(
+            airy_stamps.float().to(dev_name),
+            airy_stamps.to(dev_name if dev_name != "mps" else "cpu"),
+            pixel_scales_mas=px_nyq,
+            geometry=geom_nyq,
+            pupil=circ,
+            device=dev_name,
+        )
+        for mk in ("strehl_pred", "strehl_true", "fwhm_pred_mas", "ee50_pred_mas", "hellinger", "mtf_rel_error"):
+            np.testing.assert_allclose(out_dev[mk], ref_cpu[mk], rtol=1e-6, atol=1e-6)
+        if dev_name == "cuda":
+            out_cuda64 = evaluate_psf_stamp_batch(
+                airy_stamps.to("cuda"),
+                airy_stamps.to("cuda"),
+                pixel_scales_mas=px_nyq,
+                geometry=geom_nyq,
+                pupil=circ,
+                device="cuda",
+            )
+            for mk in ("strehl_pred", "strehl_true", "fwhm_pred_mas", "ee50_pred_mas"):
+                np.testing.assert_allclose(out_cuda64[mk], ref_cpu[mk], rtol=1e-11, atol=1e-11)
+
+
+def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_poly(
+    tmp_path: Path,
+) -> None:
+    """psfr eval enforces validate_disjoint_exposure_splits, reports wide-field Strehl/FWHM/EE50, and restricts poly to veran_otf."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import evaluate_phase_window, run_psfr_eval
+    from ultimate_project.training.psfr_runners import run_psfr_train
+
+    # 1. evaluate_phase_window ignores <= 1e-6 dust pixels
+    p_clean = np.ones((8, 8), dtype=np.float32)
+    p_clean[0, 0] = 0.0
+    p_dust = p_clean.copy()
+    p_dust[0, 0] = 2.27e-13
+    ph_t = np.zeros((2, 8, 8), dtype=np.float32)
+    ph_p = np.zeros((2, 8, 8), dtype=np.float32)
+    ph_p[:, 0, 0] = 1e6  # huge error only on blocked dust pixel
+    res_ph = evaluate_phase_window(ph_p, ph_t, p_dust)
+    assert res_ph["phase_rms_rad"] == pytest.approx(0.0, abs=1e-12)
+
+    # 2. Overlapping --train-manifest (shared run_id) raises ValueError fail-fast in psfr eval
+    pupil = torch.zeros((256, 256), dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "tr_0", pupil, seed=8100, run_id="shared_run_99", with_probe=False
+    )
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "va_overlap", pupil, seed=8101, run_id="shared_run_99", with_probe=False
+    )
+    _write_mini_supervised_specula_exposure(
+        tmp_path / "va_clean", pupil, seed=8102, run_id="val_run_100", with_probe=False
+    )
+    tr_csv = tmp_path / "train.csv"
+    va_bad_csv = tmp_path / "val_overlap.csv"
+    va_ok_csv = tmp_path / "val_clean.csv"
+    tr_csv.write_text("exposure_dir\ntr_0\n", encoding="utf-8")
+    va_bad_csv.write_text("exposure_dir\nva_overlap\n", encoding="utf-8")
+    va_ok_csv.write_text("exposure_dir\nva_clean\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="run_id"):
+        run_psfr_eval(
+            SimpleNamespace(
+                manifest=va_bad_csv,
+                checkpoint=None,
+                output_dir=tmp_path / "eval_bad",
+                train_manifest=tr_csv,
+                baseline_cache=None,
+                check_gt_propagation=True,
+                save_predictions=False,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+
+    # 3. Disjoint eval for pixel_softmax (omits polychromatic_on_axis) vs veran_otf (includes it),
+    #    both reporting wide-field J/K strehl_pred, fwhm_pred_mas, ee50_pred_mas, ee50_valid_fraction
+    for head in ("pixel_softmax", "veran_otf"):
+        ckpt = tmp_path / f"ckpt_{head}.pt"
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=tr_csv,
+                val_manifest=None,
+                checkpoint=ckpt,
+                no_probes=True,
+                psf_head=head,
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=1,
+                max_steps=1,
+                device="cpu",
+                seed=42,
+            )
+        )
+        out_dir = tmp_path / f"eval_{head}"
+        summary = run_psfr_eval(
+            SimpleNamespace(
+                manifest=va_ok_csv,
+                checkpoint=ckpt,
+                output_dir=out_dir,
+                train_manifest=tr_csv,
+                baseline_cache=None,
+                check_gt_propagation=True,
+                save_predictions=False,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        on_disk = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+        for band in ("J", "K"):
+            bsec = on_disk["model"]["psf"]["by_band"][band]
+            for k in ("strehl_pred", "strehl_true", "strehl_abs_error", "fwhm_pred_mas", "fwhm_true_mas", "ee50_valid_fraction"):
+                assert k in bsec and math.isfinite(float(bsec[k]))
+        with np.load(out_dir / "metrics.npz", allow_pickle=False) as mz:
+            for k in ("model_strehl_pred", "model_fwhm_pred_mas", "model_ee50_pred_mas", "target_strehl", "target_fwhm_mas", "target_ee50_mas"):
+                assert k in mz.files
+        if head == "pixel_softmax":
+            assert "polychromatic_on_axis" not in on_disk
+            assert "polychromatic_on_axis" not in on_disk["model"]
+        else:
+            assert "polychromatic_on_axis" in on_disk
+            assert set(on_disk["polychromatic_on_axis"]["by_filter"].keys()) == {"J", "H", "Ks"}
+
 
 
 

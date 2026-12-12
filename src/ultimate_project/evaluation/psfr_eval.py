@@ -40,13 +40,15 @@ from ultimate_project.data.specula import (
     read_supervised_exposures,
     resolve_specula_num_workers,
     streaming_mean_psf_baseline,
+    validate_disjoint_exposure_splits,
 )
 from ultimate_project.models import (
     ExposureConfig,
     PSFReconstructionTransformer,
     TelemetryAdapter,
+    VeranFieldPSFDecoder,
 )
-from ultimate_project.optics import SUBARU_DIAMETER_M
+from ultimate_project.optics import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 from ultimate_project.optics.polychromatic import (
     SpectralFilter,
     canonical_h_filter,
@@ -372,12 +374,12 @@ def evaluate_phase_window(
     if targ_np.ndim == 4 and targ_np.shape[0] == 1:
         targ_np = targ_np[0]
 
-    if pupil_np.ndim != 2 or not (pupil_np > 0).any():
+    if pupil_np.ndim != 2 or not (pupil_np > PUPIL_SUPPORT_EPS).any():
         raise ValueError("Expected 2D pupil with illuminated pixels")
     if pred_np.ndim != 3 or pred_np.shape != targ_np.shape or pred_np.shape[1:] != pupil_np.shape or len(pred_np) < 1:
         raise ValueError("Predicted and target phase sequences must have matching [T, H, W] shapes")
 
-    illum = pupil_np > 0
+    illum = pupil_np > PUPIL_SUPPORT_EPS
     pred_i = np.asarray(pred_np[:, illum], dtype=np.float64)
     targ_i = np.asarray(targ_np[:, illum], dtype=np.float64)
     if not (np.isfinite(pred_i).all() and np.isfinite(targ_i).all()):
@@ -706,6 +708,336 @@ def _quadrupole_moments_batch_torch(
     return out
 
 
+_GL8_NODES_NP, _GL8_WEIGHTS_NP = np.polynomial.legendre.leggauss(8)
+_GL8_T_NP = np.ascontiguousarray(0.5 * (_GL8_NODES_NP + 1.0), dtype=np.float64)
+_GL8_W_NP = np.ascontiguousarray(0.5 * _GL8_WEIGHTS_NP, dtype=np.float64)
+
+
+def _circle_square_overlap_flux_torch(
+    stamps: torch.Tensor,
+    cx: torch.Tensor,
+    cy: torch.Tensor,
+    radii: torch.Tensor,
+    xs: torch.Tensor,
+    ys: torch.Tensor,
+    gl_t: torch.Tensor,
+    gl_w: torch.Tensor,
+    *,
+    cell_size: float = 1.0,
+) -> torch.Tensor:
+    """Compute exact-interval 8-point Gauss-Legendre circular-aperture flux on ``[B, H, W]`` pixel squares."""
+    dx = xs[None, None, :] - cx[:, None, None]  # [B, 1, W]
+    dy = ys[None, :, None] - cy[:, None, None]  # [B, H, 1]
+    half = 0.5 * float(cell_size)
+    u0 = dx - half
+    u1 = dx + half
+    v0 = dy - half
+    v1 = dy + half
+    r2 = (radii * radii)[:, None, None]
+
+    max_u2 = torch.maximum(u0 * u0, u1 * u1)
+    max_v2 = torch.maximum(v0 * v0, v1 * v1)
+    min_u = torch.clamp(torch.maximum(u0, -u1), min=0.0)
+    min_v = torch.clamp(torch.maximum(v0, -v1), min=0.0)
+
+    inside = (max_u2 + max_v2) <= r2
+    outside = (min_u * min_u + min_v * min_v) >= r2
+    partial = (~inside) & (~outside)
+
+    flux_in = (stamps * inside.to(dtype=torch.float64)).sum(dim=(-2, -1))
+    if not bool(partial.any().item()):
+        return flux_in
+
+    b_idx, iy, ix = partial.nonzero(as_tuple=True)
+    rb = radii[b_idx]
+    u0_p = u0[b_idx, 0, ix]
+    u1_p = u1[b_idx, 0, ix]
+    v0_p = v0[b_idx, iy, 0]
+    v1_p = v1[b_idx, iy, 0]
+
+    a = torch.maximum(u0_p, -rb)
+    b = torch.minimum(u1_p, rb)
+    span = torch.clamp(b - a, min=0.0)
+    u_q = a[:, None] + span[:, None] * gl_t[None, :]  # [N_part, 8]
+    h_q = torch.sqrt(torch.clamp(rb[:, None].square() - u_q.square(), min=0.0))
+    len_v = torch.clamp(torch.minimum(v1_p[:, None], h_q) - torch.maximum(v0_p[:, None], -h_q), min=0.0)
+    frac = (span * (len_v * gl_w[None, :]).sum(dim=-1)) / float(cell_size * cell_size)
+
+    flux_part = torch.zeros_like(flux_in)
+    flux_part.index_add_(0, b_idx, stamps[b_idx, iy, ix] * frac)
+    return flux_in + flux_part
+
+
+def _evaluate_local_fourier_grid_torch(
+    f_spec: torch.Tensor,
+    freqs: torch.Tensor,
+    nyq_mask: torch.Tensor,
+    y_pts: torch.Tensor,
+    x_pts: torch.Tensor,
+    stamp_side: int,
+) -> torch.Tensor:
+    """Evaluate real trigonometric interpolant of ``[B, S, S]`` stamps at separable ``(y_pts [B, Ny], x_pts [B, Nx])``."""
+    scale = (2.0 * math.pi) / float(stamp_side)
+    ang_y = scale * y_pts[:, :, None] * freqs[None, None, :]
+    ang_x = scale * x_pts[:, :, None] * freqs[None, None, :]
+    nyq_3d = nyq_mask[None, None, :]
+    ey = torch.complex(ang_y.cos(), torch.where(nyq_3d, torch.zeros_like(ang_y), ang_y.sin()))
+    ex = torch.complex(ang_x.cos(), torch.where(nyq_3d, torch.zeros_like(ang_x), ang_x.sin()))
+    return torch.matmul(torch.matmul(ey, f_spec), ex.transpose(-2, -1)).real / float(stamp_side * stamp_side)
+
+
+def _subpixel_strehl_fwhm_ee50_batch_torch(
+    stamps: torch.Tensor,
+    f_spec: torch.Tensor,
+    flux: torch.Tensor,
+    cx: torch.Tensor,
+    cy: torch.Tensor,
+    xs: torch.Tensor,
+    ys: torch.Tensor,
+    dl_peaks: torch.Tensor,
+    scales_mas: torch.Tensor,
+    gl_t: torch.Tensor,
+    gl_w: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute unclamped sub-pixel Fourier-peak Strehl, continuous radial FWHM (mas), and unit-Parseval EE50 (mas)."""
+    b_size, s_side, _ = stamps.shape
+    dev = stamps.device
+    center = float(s_side // 2)
+
+    freqs = torch.fft.fftfreq(s_side, device=dev, dtype=torch.float64) * float(s_side)
+    nyq_mask = (freqs == -0.5 * float(s_side)) if (s_side % 2 == 0) else torch.zeros(s_side, device=dev, dtype=torch.bool)
+
+    # 1. Unclamped sub-pixel Fourier-interpolated peak Strehl (2-stage zoom + quadratic refinement).
+    flat_idx = stamps.reshape(b_size, -1).argmax(dim=-1)
+    y_max = (flat_idx // s_side).to(dtype=torch.float64)
+    x_max = (flat_idx % s_side).to(dtype=torch.float64)
+    disc_peak = stamps.reshape(b_size, -1).amax(dim=-1)
+
+    offs1 = torch.linspace(-0.75, 0.75, 13, device=dev, dtype=torch.float64)
+    p1 = _evaluate_local_fourier_grid_torch(
+        f_spec, freqs, nyq_mask, y_max[:, None] + offs1[None, :], x_max[:, None] + offs1[None, :], s_side
+    )
+    idx1 = p1.reshape(b_size, -1).argmax(dim=-1)
+    y1 = y_max + offs1[idx1 // 13]
+    x1 = x_max + offs1[idx1 % 13]
+
+    offs2 = torch.linspace(-0.125, 0.125, 9, device=dev, dtype=torch.float64)
+    p2 = _evaluate_local_fourier_grid_torch(
+        f_spec, freqs, nyq_mask, y1[:, None] + offs2[None, :], x1[:, None] + offs2[None, :], s_side
+    )
+    idx2 = p2.reshape(b_size, -1).argmax(dim=-1)
+    iy2 = idx2 // 9
+    ix2 = idx2 % 9
+    y_sub = y1 + offs2[iy2]
+    x_sub = x1 + offs2[ix2]
+    peak_sub = p2.reshape(b_size, -1).amax(dim=-1)
+
+    step2 = 0.03125
+    iy_c = iy2.clamp(1, 7)
+    ix_c = ix2.clamp(1, 7)
+    b_ar = torch.arange(b_size, device=dev)
+    vy_m, vy_0, vy_p = p2[b_ar, iy_c - 1, ix2], p2[b_ar, iy_c, ix2], p2[b_ar, iy_c + 1, ix2]
+    vx_m, vx_0, vx_p = p2[b_ar, iy2, ix_c - 1], p2[b_ar, iy2, ix_c], p2[b_ar, iy2, ix_c + 1]
+    denom_y = vy_m - 2.0 * vy_0 + vy_p
+    denom_x = vx_m - 2.0 * vx_0 + vx_p
+    dy_ref = torch.where(
+        (iy2 > 0) & (iy2 < 8) & (denom_y < -1e-18),
+        0.5 * (vy_m - vy_p) / torch.clamp(denom_y, max=-1e-18),
+        0.0,
+    ).clamp(-0.5, 0.5)
+    dx_ref = torch.where(
+        (ix2 > 0) & (ix2 < 8) & (denom_x < -1e-18),
+        0.5 * (vx_m - vx_p) / torch.clamp(denom_x, max=-1e-18),
+        0.0,
+    ).clamp(-0.5, 0.5)
+    y_sub = y_sub + dy_ref * step2
+    x_sub = x_sub + dx_ref * step2
+    peak_ref = _evaluate_local_fourier_grid_torch(
+        f_spec, freqs, nyq_mask, y_sub[:, None], x_sub[:, None], s_side
+    )[:, 0, 0]
+    peak_final = torch.maximum(torch.maximum(peak_ref, peak_sub), disc_peak)
+    strehl = torch.where(flux > eps, peak_final / dl_peaks, 0.0)
+
+    # 2. Continuous sub-pixel radial FWHM centered on (y_sub, x_sub) (0.25 px local Fourier + outer raw shells).
+    h_sub = 0.25
+    fwhm_span = min(6.0, max(0.5, 0.5 * float(s_side) - 1.0))
+    n_fwhm_pts = int(round((2.0 * fwhm_span) / h_sub)) + 1
+    offs_f = torch.linspace(-fwhm_span, fwhm_span, n_fwhm_pts, device=dev, dtype=torch.float64)
+    patch_f = _evaluate_local_fourier_grid_torch(
+        f_spec, freqs, nyq_mask, y_sub[:, None] + offs_f[None, :], x_sub[:, None] + offs_f[None, :], s_side
+    )
+    py_g, px_g = torch.meshgrid(offs_f, offs_f, indexing="ij")
+    r_g = torch.hypot(py_g, px_g).reshape(-1)
+    r_bins = torch.round(r_g / h_sub).to(dtype=torch.long)
+    n_bins_in = int(round(fwhm_span / h_sub)) + 1
+    pf_flat = patch_f.reshape(b_size, -1)
+
+    r_grid_cols: list[torch.Tensor] = []
+    v_grid_cols: list[torch.Tensor] = []
+    for k in range(n_bins_in):
+        m = r_bins == k
+        if bool(m.any().item()):
+            r_grid_cols.append(r_g[m].mean())
+            v_grid_cols.append(pf_flat[:, m].mean(dim=-1))
+    r_grid_in = torch.stack(r_grid_cols, dim=0)  # [K_in]
+    v_grid_in = torch.stack(v_grid_cols, dim=-1)  # [B, K_in]
+    v_grid_in[:, 0] = peak_final
+
+    half_p = 0.5 * peak_final
+    below_in = v_grid_in <= half_p[:, None]
+    has_cross_in = below_in.any(dim=-1)
+    first_in = below_in.to(dtype=torch.long).argmax(dim=-1)  # [B]
+    prev_in = (first_in - 1).clamp_min(0)
+    v0_in = v_grid_in[b_ar, prev_in]
+    v1_in = v_grid_in[b_ar, first_in]
+    r0_in = r_grid_in[prev_in]
+    r1_in = r_grid_in[first_in]
+    t_in = torch.where(v0_in > v1_in, (v0_in - half_p) / torch.clamp(v0_in - v1_in, min=1e-30), 1.0)
+    r_half_in = torch.where(first_in == 0, torch.zeros_like(r1_in), r0_in + t_in * (r1_in - r0_in))
+    fwhm_px = torch.where((flux > eps) & (peak_final > eps), 2.0 * r_half_in, 0.0)
+
+    need_outer = (flux > eps) & (peak_final > eps) & (~has_cross_in)
+    if bool(need_outer.any().item()):
+        outer_indices = need_outer.nonzero(as_tuple=False).flatten().tolist()
+        last_r_in = float(r_grid_in[-1].item())
+        for b_i in outer_indices:
+            r_raw = torch.hypot(ys[:, None] - (y_sub[b_i] - center), xs[None, :] - (x_sub[b_i] - center)).reshape(-1)
+            s_flat = stamps[b_i].reshape(-1)
+            sh = torch.round(r_raw * 2.0).to(dtype=torch.long)
+            max_sh = int(sh.max().item())
+            start_sh = int(math.floor(last_r_in * 2.0)) + 1
+            r_half_val = float(r_raw.max().item())
+            prev_r = last_r_in
+            prev_v = float(v_grid_in[b_i, -1].item())
+            hp_val = float(half_p[b_i].item())
+            for k in range(start_sh, max_sh + 1):
+                mk = sh == k
+                if not bool(mk.any().item()):
+                    continue
+                rk = float(r_raw[mk].mean().item())
+                vk = float(s_flat[mk].mean().item())
+                if vk <= hp_val:
+                    r_half_val = (
+                        prev_r + (prev_v - hp_val) / (prev_v - vk) * (rk - prev_r)
+                        if prev_v > vk
+                        else rk
+                    )
+                    break
+                prev_r, prev_v = rk, vk
+            fwhm_px[b_i] = 2.0 * r_half_val
+
+    fwhm_mas = fwhm_px * scales_mas
+
+    # 3. Unit-total-Parseval-starlight continuous-aperture EE50 (raw cumsum == 0.50; NaN if flux < 0.50).
+    has_ee50 = flux >= 0.50
+    ee50_px = torch.full((b_size,), float("nan"), device=dev, dtype=torch.float64)
+    if bool(has_ee50.any().item()):
+        idx_v = has_ee50.nonzero(as_tuple=False).flatten()
+        n_v = int(idx_v.numel())
+        st_v = stamps[idx_v]
+        f_v = f_spec[idx_v]
+        cx_v = cx[idx_v]
+        cy_v = cy[idx_v]
+
+        half_span = min(6.0, max(0.5, 0.5 * float(s_side) - 1.0))
+        n_sub = max(4, int(round((2.0 * half_span) / h_sub)))
+        sub_offs = (torch.arange(n_sub, device=dev, dtype=torch.float64) + 0.5 - 0.5 * float(n_sub)) * h_sub
+        r_sub_max = max(0.5, half_span - 0.5)
+
+        core_patch = _evaluate_local_fourier_grid_torch(
+            f_v, freqs, nyq_mask, (cy_v + center)[:, None] + sub_offs[None, :], (cx_v + center)[:, None] + sub_offs[None, :], s_side
+        )
+        # Only use Fourier-upsampled core when the stamp is Nyquist-sampled without Gibbs/sinc ringing.
+        # Undersampled detectors (e.g. IRCS 52.77 mas/px) and non-bandlimited spikes fall through directly
+        # to exact 8-point Gauss-Legendre pixel-square circular aperture overlap.
+        is_bandlimited_core = core_patch.amin(dim=(-2, -1)) >= (-0.02 * core_patch.amax(dim=(-2, -1)))
+        core_cell_flux = core_patch.clamp_min(0.0) * (h_sub * h_sub)
+
+        z0 = torch.zeros(n_v, device=dev, dtype=torch.float64)
+        e_sub_max = _circle_square_overlap_flux_torch(
+            core_cell_flux,
+            z0,
+            z0,
+            torch.full((n_v,), r_sub_max, device=dev, dtype=torch.float64),
+            sub_offs,
+            sub_offs,
+            gl_t,
+            gl_w,
+            cell_size=h_sub,
+        )
+        use_core = is_bandlimited_core & (e_sub_max >= 0.50)
+        ee_v = torch.empty(n_v, device=dev, dtype=torch.float64)
+
+        if bool(use_core.any().item()):
+            ic = use_core.nonzero(as_tuple=False).flatten()
+            zc = torch.zeros(ic.numel(), device=dev, dtype=torch.float64)
+            lo = torch.zeros_like(zc)
+            hi = torch.full_like(zc, r_sub_max)
+            st_c = core_cell_flux[ic]
+            for _ in range(24):
+                mid = 0.5 * (lo + hi)
+                em = _circle_square_overlap_flux_torch(
+                    st_c, zc, zc, mid, sub_offs, sub_offs, gl_t, gl_w, cell_size=h_sub
+                )
+                lo = torch.where(em < 0.50, mid, lo)
+                hi = torch.where(em >= 0.50, mid, hi)
+            ee_v[ic] = 0.5 * (lo + hi)
+
+        use_outer = ~use_core
+        if bool(use_outer.any().item()):
+            io = use_outer.nonzero(as_tuple=False).flatten()
+            lo = torch.zeros(io.numel(), device=dev, dtype=torch.float64)
+            hi = torch.full((io.numel(),), math.hypot(float(s_side), float(s_side)), device=dev, dtype=torch.float64)
+            st_o = st_v[io]
+            cx_o = cx_v[io]
+            cy_o = cy_v[io]
+            for _ in range(28):
+                mid = 0.5 * (lo + hi)
+                em = _circle_square_overlap_flux_torch(
+                    st_o, cx_o, cy_o, mid, xs, ys, gl_t, gl_w, cell_size=1.0
+                )
+                lo = torch.where(em < 0.50, mid, lo)
+                hi = torch.where(em >= 0.50, mid, hi)
+            ee_v[io] = 0.5 * (lo + hi)
+
+        ee50_px[idx_v] = ee_v
+
+    ee50_mas = ee50_px * scales_mas
+    return strehl, fwhm_mas, ee50_mas
+
+
+def _resolve_dl_peaks_array(
+    m_total: int,
+    geom: StampGridGeometry,
+    *,
+    pupil: torch.Tensor | np.ndarray | None,
+    dl_peaks: float | Sequence[float] | np.ndarray | None,
+) -> np.ndarray:
+    """Resolve diffraction-limited reference peak intensities ``[M]`` in float64."""
+    if dl_peaks is not None:
+        arr = np.broadcast_to(np.asarray(dl_peaks, dtype=np.float64), (m_total,)).copy()
+        if not np.isfinite(arr).all() or (arr <= 0.0).any():
+            raise ValueError("dl_peaks must be finite and strictly positive")
+        return arr
+    if pupil is not None:
+        p_np = pupil.detach().cpu().numpy() if torch.is_tensor(pupil) else np.asarray(pupil)
+        p_f64 = np.asarray(p_np, dtype=np.float64)
+        if (
+            p_f64.ndim != 2
+            or not np.isfinite(p_f64).all()
+            or (p_f64 < 0.0).any()
+            or not (p_f64 > PUPIL_SUPPORT_EPS).any()
+        ):
+            raise ValueError("Supply a finite nonnegative 2D pupil amplitude with illuminated pixels")
+        dl_val = float((p_f64.sum() ** 2) / ((float(geom.fft_size) ** 2) * float(np.square(p_f64).sum())))
+        return np.full((m_total,), max(dl_val, 1e-12), dtype=np.float64)
+    # Default filled circular aperture diffraction-limited peak (pi / 4) * (scale_lam_d_per_px)^2.
+    dl_circ = (math.pi / 4.0) * (float(geom.scale_lam_d_per_px) ** 2)
+    return np.full((m_total,), max(dl_circ, 1e-12), dtype=np.float64)
+
+
 def _chunk_to_device_float64(
     src: torch.Tensor | np.ndarray,
     sl: slice,
@@ -731,6 +1063,8 @@ def evaluate_psf_stamp_batch(
     *,
     pixel_scales_mas: float | Sequence[float] | np.ndarray,
     geometry: StampGridGeometry | None = None,
+    pupil: torch.Tensor | np.ndarray | None = None,
+    dl_peaks: float | Sequence[float] | np.ndarray | None = None,
     pupil_diameter_px: int = 256,
     fft_size: int = 512,
     patch_grid: int = 32,
@@ -742,7 +1076,7 @@ def evaluate_psf_stamp_batch(
     chunk_size: int = 256,
     device: torch.device | str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate 3-regime radial dex, 2D zone Hellinger, core/wing ellipticity, and radial MTF in IEEE float64."""
+    """Evaluate 3-regime radial dex, 2D zone Hellinger, ellipticity, MTF, and sub-pixel Strehl/FWHM/EE50 in IEEE float64."""
     pred_src: torch.Tensor | np.ndarray = pred_stamps.detach() if torch.is_tensor(pred_stamps) else np.asarray(pred_stamps)
     targ_src: torch.Tensor | np.ndarray = target_stamps.detach() if torch.is_tensor(target_stamps) else np.asarray(target_stamps)
 
@@ -780,6 +1114,7 @@ def evaluate_psf_stamp_batch(
     scales_mas = np.broadcast_to(np.asarray(pixel_scales_mas, dtype=np.float64), (m_total,)).copy()
     if not np.isfinite(scales_mas).all() or (scales_mas <= 0.0).any():
         raise ValueError("pixel_scales_mas must be finite and positive")
+    dl_peaks_arr = _resolve_dl_peaks_array(m_total, geom, pupil=pupil, dl_peaks=dl_peaks)
 
     compute_device = _resolve_stamp_metric_device(pred_stamps, target_stamps, device)
     dev_geom = _get_device_stamp_geometry(geom, compute_device)
@@ -824,11 +1159,23 @@ def evaluate_psf_stamp_batch(
         "mtf_rel_error",
         "mtf_beyond_cutoff_pred",
         "mtf_beyond_cutoff_true",
+        "strehl_pred",
+        "strehl_true",
+        "strehl_abs_error",
+        "fwhm_pred_mas",
+        "fwhm_true_mas",
+        "fwhm_abs_error_mas",
+        "ee50_pred_mas",
+        "ee50_true_mas",
+        "ee50_abs_error_mas",
     )
 
     step = max(1, int(chunk_size))
     with torch.no_grad(), torch.amp.autocast(compute_device.type, enabled=False):
         scales_mas_t = torch.from_numpy(scales_mas).to(device=compute_device, dtype=torch.float64)
+        dl_peaks_t = torch.from_numpy(dl_peaks_arr).to(device=compute_device, dtype=torch.float64)
+        gl_t = torch.from_numpy(_GL8_T_NP).to(device=compute_device, dtype=torch.float64)
+        gl_w = torch.from_numpy(_GL8_W_NP).to(device=compute_device, dtype=torch.float64)
         scalars_t = {
             k: torch.empty(m_total, device=compute_device, dtype=torch.float64)
             for k in scalar_keys
@@ -956,8 +1303,18 @@ def evaluate_psf_stamp_batch(
                 ) / (qm_true[f"{prefix}_r2"] + mtf_eps)
 
             # 3. Radial MTF relative error across u in (0, D / lambda] and diffraction cutoff audit.
-            mtf_p2d = torch.fft.fftshift(torch.fft.fft2(p, dim=(-2, -1)), dim=(-2, -1)).abs()
-            mtf_q2d = torch.fft.fftshift(torch.fft.fft2(q, dim=(-2, -1)), dim=(-2, -1)).abs()
+            f_pred_spec = torch.fft.fft2(pred_c, dim=(-2, -1))
+            f_true_spec = torch.fft.fft2(targ_c, dim=(-2, -1))
+            mtf_p2d = torch.where(
+                f_pred_3d > eps,
+                torch.fft.fftshift(f_pred_spec, dim=(-2, -1)).abs() / torch.clamp(f_pred_3d, min=eps),
+                0.0,
+            )
+            mtf_q2d = torch.where(
+                f_true_3d > eps,
+                torch.fft.fftshift(f_true_spec, dim=(-2, -1)).abs() / torch.clamp(f_true_3d, min=eps),
+                0.0,
+            )
             mtf_p_rad = mtf_p2d.reshape(-1, stamp_side * stamp_side) @ dev_geom.mtf_proj
             mtf_q_rad = mtf_q2d.reshape(-1, stamp_side * stamp_side) @ dev_geom.mtf_proj
             rel_curve = torch.abs(mtf_p_rad - mtf_q_rad) / (mtf_q_rad + mtf_eps)
@@ -976,6 +1333,45 @@ def evaluate_psf_stamp_batch(
             else:
                 scalars_t["mtf_beyond_cutoff_pred"][sl] = 0.0
                 scalars_t["mtf_beyond_cutoff_true"][sl] = 0.0
+
+            # 4. Unclamped sub-pixel Fourier-peak Strehl, continuous radial FWHM (mas), and Parseval EE50 (mas).
+            sr_p, fw_p, ee_p = _subpixel_strehl_fwhm_ee50_batch_torch(
+                pred_c,
+                f_pred_spec,
+                f_pred,
+                qm_px_c,
+                qm_py_c,
+                dev_geom.xs_px,
+                dev_geom.ys_px,
+                dl_peaks_t[sl],
+                scales_mas_t[sl],
+                gl_t,
+                gl_w,
+                eps=eps,
+            )
+            sr_t, fw_t, ee_t = _subpixel_strehl_fwhm_ee50_batch_torch(
+                targ_c,
+                f_true_spec,
+                f_true,
+                qm_qx_c,
+                qm_qy_c,
+                dev_geom.xs_px,
+                dev_geom.ys_px,
+                dl_peaks_t[sl],
+                scales_mas_t[sl],
+                gl_t,
+                gl_w,
+                eps=eps,
+            )
+            scalars_t["strehl_pred"][sl] = sr_p
+            scalars_t["strehl_true"][sl] = sr_t
+            scalars_t["strehl_abs_error"][sl] = (sr_p - sr_t).abs()
+            scalars_t["fwhm_pred_mas"][sl] = fw_p
+            scalars_t["fwhm_true_mas"][sl] = fw_t
+            scalars_t["fwhm_abs_error_mas"][sl] = (fw_p - fw_t).abs()
+            scalars_t["ee50_pred_mas"][sl] = ee_p
+            scalars_t["ee50_true_mas"][sl] = ee_t
+            scalars_t["ee50_abs_error_mas"][sl] = (ee_p - ee_t).abs()
 
         radial_pred = radial_pred_t.cpu().numpy()
         radial_true = radial_true_t.cpu().numpy()
@@ -1004,6 +1400,8 @@ def compute_stamp_wing_and_mtf_metrics(
     target_stamp: torch.Tensor | np.ndarray,
     *,
     pixel_scale_mas: float = 16.27262,
+    pupil: torch.Tensor | np.ndarray | None = None,
+    dl_peak: float | None = None,
     pupil_diameter_px: int = 256,
     fft_size: int = 512,
     patch_grid: int = 32,
@@ -1019,6 +1417,8 @@ def compute_stamp_wing_and_mtf_metrics(
         pred_stamp,
         target_stamp,
         pixel_scales_mas=pixel_scale_mas,
+        pupil=pupil,
+        dl_peaks=dl_peak,
         pupil_diameter_px=pupil_diameter_px,
         fft_size=fft_size,
         patch_grid=patch_grid,
@@ -1042,6 +1442,15 @@ def _field_zone_masks(field_ids: np.ndarray, field_xy_arcsec: np.ndarray) -> dic
         "inner_field": off_axis & (radii <= 7.5),
         "outer_field": off_axis & (radii > 7.5),
     }
+
+
+def _safe_nanmean(values: np.ndarray) -> float | None:
+    """Return finite float mean over finite entries, or ``None`` if all entries are NaN/non-finite."""
+    arr = np.asarray(values, dtype=np.float64)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return None
+    return float(np.mean(finite))
 
 
 def _summarize_psf_slice(
@@ -1084,9 +1493,28 @@ def _summarize_psf_slice(
         "wing_ellipticity_error",
         "wing_r2_rel_error",
         "mtf_rel_error",
+        "strehl_pred",
+        "strehl_true",
+        "strehl_abs_error",
+        "fwhm_pred_mas",
+        "fwhm_true_mas",
+        "fwhm_abs_error_mas",
     )
     for k in mean_keys:
         summary[k] = float(np.mean(metrics_cube[k][mask_3d]))
+    summary["strehl"] = summary["strehl_pred"]
+    summary["fwhm_mas"] = summary["fwhm_pred_mas"]
+
+    ee50_pred_vals = metrics_cube["ee50_pred_mas"][mask_3d]
+    ee50_true_vals = metrics_cube["ee50_true_mas"][mask_3d]
+    ee50_err_vals = metrics_cube["ee50_abs_error_mas"][mask_3d]
+    summary["ee50_pred_mas"] = _safe_nanmean(ee50_pred_vals)
+    summary["ee50_true_mas"] = _safe_nanmean(ee50_true_vals)
+    summary["ee50_abs_error_mas"] = _safe_nanmean(ee50_err_vals)
+    summary["ee50_mas"] = summary["ee50_pred_mas"]
+    summary["ee50_valid_fraction"] = float(np.mean(np.isfinite(ee50_pred_vals)))
+    summary["ee50_true_valid_fraction"] = float(np.mean(np.isfinite(ee50_true_vals)))
+
     summary["flux_rmse"] = float(np.sqrt(np.mean(metrics_cube["flux_sq_error"][mask_3d])))
     summary["mtf_beyond_cutoff_pred"] = float(np.max(metrics_cube["mtf_beyond_cutoff_pred"][mask_3d]))
     summary["mtf_beyond_cutoff_true"] = float(np.max(metrics_cube["mtf_beyond_cutoff_true"][mask_3d]))
@@ -1421,6 +1849,10 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         )
 
     eval_records = read_supervised_exposures(manifest_path, reject_long_psf=(checkpoint_path is not None))
+    train_records: list[ExposureLike] | None = None
+    if train_manifest_path is not None:
+        train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
+        validate_disjoint_exposure_splits(train_records, eval_records)
     pupil_np = calibrated_amplitude(exposure_pupil(eval_records[0])).numpy()
     eval_ref_field_ids, eval_ref_field_xy = exposure_field_catalog(eval_records[0])
 
@@ -1526,7 +1958,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         baseline_field_ids = None
                         baseline_field_xy = None
         if baseline_stamps is None and train_manifest_path is not None:
-            train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
+            assert train_records is not None
             baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
             if not np.array_equal(baseline_field_ids, eval_ref_field_ids) or not np.allclose(
                 baseline_field_xy, eval_ref_field_xy, rtol=0.0, atol=1e-6
@@ -1673,8 +2105,9 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=diameter_m)),
             *custom_filters,
         ]
+        run_poly_on_axis = model is not None and isinstance(model.psf_decoder, VeranFieldPSFDecoder)
         poly_filter_meta: dict[str, tuple[StampGridGeometry, float, float]] = {}
-        if model is not None:
+        if run_poly_on_axis:
             pupil_px = int(pupil_np.shape[0])
             pupil_t_zero = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
             zero_phase_t = torch.zeros((1, 1, *pupil_np.shape), device=device, dtype=torch.float32)
@@ -1862,62 +2295,53 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 true_stamps_flat_t,
                                 pixel_scales_mas=scales_pair,
                                 geometry=geom,
+                                pupil=pupil_np,
                                 device=metric_device,
                             ),
                             n_fields,
                             exp_zones,
                         )
 
-                        # Zero-shot on-axis broadband polychromatic evaluation (J, H, Ks + custom --filter-curve).
-                        on_axis_xy_t = (
-                            torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])
-                            .unsqueeze(0)
-                            .to(device=device, dtype=torch.float32, non_blocking=non_blocking_dev)
-                        )
-                        phase_gt_poly_t = phase_gt_cpu.unsqueeze(0).to(
-                            device=device, dtype=torch.float32, non_blocking=non_blocking_dev
-                        )
-                        poly_exp: dict[str, dict[str, Any]] = {}
-                        for filt_name, filt in poly_filters:
-                            filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
-                            with _sdpa_backend_context(device), torch.autocast(
-                                device.type,
-                                dtype=torch.bfloat16,
-                                enabled=use_bf16,
-                            ):
-                                pred_poly_t = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0]
-                            gt_poly_t = integrated_polychromatic_on_axis_psf(
-                                phase_gt_poly_t,
-                                pupil_poly_t,
-                                filt,
-                                cfg,
-                                use_chebyshev=True,
-                            )[0].float()
-                            f_metrics = evaluate_psf_stamp_batch(
-                                pred_poly_t,
-                                gt_poly_t,
-                                pixel_scales_mas=px_mas,
-                                geometry=filt_geom,
-                                device=metric_device,
+                        # Zero-shot on-axis broadband polychromatic evaluation (veran_otf only).
+                        if run_poly_on_axis:
+                            on_axis_xy_t = (
+                                torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])
+                                .unsqueeze(0)
+                                .to(device=device, dtype=torch.float32, non_blocking=non_blocking_dev)
                             )
-                            f_metrics.pop("geometry", None)
-                            pred_poly_np = pred_poly_t.cpu().numpy()
-                            gt_poly_np = gt_poly_t.cpu().numpy()
-                            strehl_pred = float(np.max(np.maximum(pred_poly_np, 0.0))) / dl_peak
-                            strehl_true = float(np.max(np.maximum(gt_poly_np, 0.0))) / dl_peak
-                            fwhm_pred, ee50_pred = _compute_stamp_fwhm_and_ee50_mas(pred_poly_np, px_mas)
-                            fwhm_true, ee50_true = _compute_stamp_fwhm_and_ee50_mas(gt_poly_np, px_mas)
-                            f_metrics["strehl"] = strehl_pred
-                            f_metrics["strehl_true"] = strehl_true
-                            f_metrics["strehl_abs_error"] = abs(strehl_pred - strehl_true)
-                            f_metrics["fwhm_mas"] = fwhm_pred
-                            f_metrics["fwhm_true_mas"] = fwhm_true
-                            f_metrics["fwhm_abs_error_mas"] = abs(fwhm_pred - fwhm_true)
-                            f_metrics["ee50_mas"] = ee50_pred
-                            f_metrics["ee50_true_mas"] = ee50_true
-                            f_metrics["ee50_abs_error_mas"] = abs(ee50_pred - ee50_true)
-                            poly_exp[filt_name] = f_metrics
-                        item["polychromatic_on_axis"] = poly_exp
+                            phase_gt_poly_t = phase_gt_cpu.unsqueeze(0).to(
+                                device=device, dtype=torch.float32, non_blocking=non_blocking_dev
+                            )
+                            poly_exp: dict[str, dict[str, Any]] = {}
+                            for filt_name, filt in poly_filters:
+                                filt_geom, dl_peak, px_mas = poly_filter_meta[filt_name]
+                                with _sdpa_backend_context(device), torch.autocast(
+                                    device.type,
+                                    dtype=torch.bfloat16,
+                                    enabled=use_bf16,
+                                ):
+                                    pred_poly_t = model.query_filter_psf(memory, on_axis_xy_t, filt).float()[0, 0]
+                                gt_poly_t = integrated_polychromatic_on_axis_psf(
+                                    phase_gt_poly_t,
+                                    pupil_poly_t,
+                                    filt,
+                                    cfg,
+                                    use_chebyshev=True,
+                                )[0].float()
+                                f_metrics = evaluate_psf_stamp_batch(
+                                    pred_poly_t,
+                                    gt_poly_t,
+                                    pixel_scales_mas=px_mas,
+                                    geometry=filt_geom,
+                                    dl_peaks=dl_peak,
+                                    device=metric_device,
+                                )
+                                f_metrics.pop("geometry", None)
+                                f_metrics["strehl"] = f_metrics["strehl_pred"]
+                                f_metrics["fwhm_mas"] = f_metrics["fwhm_pred_mas"]
+                                f_metrics["ee50_mas"] = f_metrics["ee50_pred_mas"]
+                                poly_exp[filt_name] = f_metrics
+                            item["polychromatic_on_axis"] = poly_exp
 
                     if baseline_stamps is not None:
                         assert (
@@ -1940,6 +2364,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 true_stamps_flat_t,
                                 pixel_scales_mas=scales_pair,
                                 geometry=geom,
+                                pupil=pupil_np,
                                 device=metric_device,
                             ),
                             n_fields,
@@ -1970,6 +2395,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             true_on_axis_pair_t,
                             pixel_scales_mas=np.array([j_mas, k_mas], dtype=np.float64),
                             geometry=geom,
+                            pupil=pupil_np,
                             device=metric_device,
                         )
                         gt_batch.pop("geometry", None)
@@ -2086,6 +2512,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             "wing_ellipticity_error",
             "mtf_rel_error",
             "mtf_beyond_cutoff_pred",
+            "strehl_pred",
+            "strehl_abs_error",
+            "fwhm_pred_mas",
+            "fwhm_abs_error_mas",
+            "ee50_pred_mas",
+            "ee50_abs_error_mas",
         )
         target_export_source: dict[str, np.ndarray] | None = None
 
@@ -2104,18 +2536,19 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             )
             model_report["command_mode"] = command_mode
             model_report["psf_head"] = cfg.psf_head
-            poly_report, poly_arrays = _summarize_polychromatic_on_axis(
-                ordered,
-                poly_filters,
-                campaigns=campaigns,
-                pupil_diameter_px=int(pupil_np.shape[0]),
-                fft_size=cfg.fft_size,
-            )
-            model_report["polychromatic_on_axis"] = poly_report
-            summary["polychromatic_on_axis"] = poly_report
+            if run_poly_on_axis:
+                poly_report, poly_arrays = _summarize_polychromatic_on_axis(
+                    ordered,
+                    poly_filters,
+                    campaigns=campaigns,
+                    pupil_diameter_px=int(pupil_np.shape[0]),
+                    fft_size=cfg.fft_size,
+                )
+                model_report["polychromatic_on_axis"] = poly_report
+                summary["polychromatic_on_axis"] = poly_report
+                npz_payload.update(poly_arrays)
             summary["model"] = model_report
             summary["by_campaign"] = model_report["by_campaign"]
-            npz_payload.update(poly_arrays)
 
             npz_payload["phase_rms_rad"] = np.array([p["phase_rms_rad"] for p in phase_list], dtype=np.float64)
             npz_payload["signed_piston_rad"] = np.array([p["signed_piston_rad"] for p in phase_list], dtype=np.float64)
@@ -2144,19 +2577,20 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 npz_payload[f"baseline_{k}"] = arr
 
         if target_export_source is not None:
-            for tk in (
-                "flux_true",
-                "core_e1_true",
-                "core_e2_true",
-                "core_r2_true",
-                "wing_e1_true",
-                "wing_e2_true",
-                "wing_r2_true",
-                "mtf_beyond_cutoff_true",
+            for tk, out_name in (
+                ("flux_true", "target_flux"),
+                ("core_e1_true", "target_core_e1"),
+                ("core_e2_true", "target_core_e2"),
+                ("core_r2_true", "target_core_r2"),
+                ("wing_e1_true", "target_wing_e1"),
+                ("wing_e2_true", "target_wing_e2"),
+                ("wing_r2_true", "target_wing_r2"),
+                ("mtf_beyond_cutoff_true", "target_mtf_beyond_cutoff"),
+                ("strehl_true", "target_strehl"),
+                ("fwhm_true_mas", "target_fwhm_mas"),
+                ("ee50_true_mas", "target_ee50_mas"),
             ):
-                npz_payload[f"target_{tk[:-5] if tk.endswith('_true') else tk}"] = (
-                    target_export_source[tk].astype(np.float32)
-                )
+                npz_payload[out_name] = target_export_source[tk].astype(np.float32)
 
         if check_gt_prop:
             gt_report, gt_arrays = _summarize_gt_propagation(ordered, exp_dirs)
@@ -2430,76 +2864,14 @@ def _compute_stamp_fwhm_and_ee50_mas(
     stamp: np.ndarray,
     pixel_scale_mas: float,
 ) -> tuple[float, float]:
-    """Compute physical PSF FWHM and 50%-flux radius in milliarcseconds on a 2D stamp."""
+    """Compute physical PSF FWHM and unit-Parseval 50%-flux radius in milliarcseconds on a 2D stamp."""
     arr = np.maximum(np.asarray(stamp, dtype=np.float64), 0.0)
     if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
         raise ValueError(f"Expected 2D PSF stamp with side >= 2, got shape {arr.shape}")
-    total = float(arr.sum())
-    peak = float(arr.max())
-    if total <= 1e-12 or peak <= 1e-12:
-        return 0.0, 0.0
-
-    h, w = arr.shape
-    yy, xx = np.indices((h, w), dtype=np.float64)
-
-    # 1. Sub-pixel radial shell half-maximum interpolation around the peak pixel.
-    peak_idx = int(np.argmax(arr))
-    py_max, px_max = divmod(peak_idx, w)
-    r_peak = np.hypot(yy - float(py_max), xx - float(px_max)).reshape(-1)
-    arr_flat = arr.reshape(-1)
-    shell_idx = np.rint(r_peak * 2.0).astype(np.int64)
-    counts = np.bincount(shell_idx)
-    valid_shells = counts > 0
-    r_shell = np.bincount(shell_idx, weights=r_peak)[valid_shells] / counts[valid_shells]
-    v_shell = np.bincount(shell_idx, weights=arr_flat)[valid_shells] / counts[valid_shells]
-    half_peak = 0.5 * peak
-    below = np.flatnonzero(v_shell <= half_peak)
-    if below.size == 0:
-        r_half = float(r_shell[-1])
-    else:
-        i = int(below[0])
-        if i == 0:
-            r_half = float(r_shell[0])
-        else:
-            v0, v1 = float(v_shell[i - 1]), float(v_shell[i])
-            r0, r1 = float(r_shell[i - 1]), float(r_shell[i])
-            if v0 > v1:
-                t = (v0 - half_peak) / (v0 - v1)
-                r_half = r0 + t * (r1 - r0)
-            else:
-                r_half = r1
-    fwhm_mas = float(2.0 * r_half * float(pixel_scale_mas))
-
-    # 2. Unit-normalized cumulative radial flux interpolation around centroid (50% flux radius).
-    p = arr / total
-    cy = float((p * yy).sum())
-    cx = float((p * xx).sum())
-    r_cent = np.hypot(yy - cy, xx - cx).reshape(-1)
-    p_flat = p.reshape(-1)
-    order = np.argsort(r_cent, kind="mergesort")
-    r_sorted = r_cent[order]
-    cdf = np.cumsum(p_flat[order])
-    idx = int(np.searchsorted(cdf, 0.5, side="left"))
-    if idx >= cdf.size:
-        r_ee50 = float(r_sorted[-1])
-    elif idx == 0:
-        c0 = float(cdf[0])
-        r0 = float(r_sorted[0])
-        if r0 > 1e-12 and c0 > 0.0:
-            r_ee50 = r0 * (0.5 / c0)
-        else:
-            # Central pixel itself holds >= 50% flux (undersampled detector): area-equivalent sub-pixel radius.
-            r_ee50 = math.sqrt(0.5 / (math.pi * max(c0, 0.5)))
-    else:
-        c0, c1 = float(cdf[idx - 1]), float(cdf[idx])
-        r0, r1 = float(r_sorted[idx - 1]), float(r_sorted[idx])
-        if c1 > c0:
-            t = (0.5 - c0) / (c1 - c0)
-            r_ee50 = r0 + t * (r1 - r0)
-        else:
-            r_ee50 = r1
-    ee50_mas = float(r_ee50 * float(pixel_scale_mas))
-    return fwhm_mas, ee50_mas
+    if arr.shape[0] != arr.shape[1]:
+        raise ValueError(f"Expected square 2D PSF stamp, got shape {arr.shape}")
+    res = evaluate_psf_stamp_batch(arr, arr, pixel_scales_mas=float(pixel_scale_mas), flux_atol=max(1e-4, float(arr.sum())))
+    return float(res["fwhm_pred_mas"]), float(res["ee50_pred_mas"])
 
 
 def _pad_and_stack_1d(arrays: list[np.ndarray]) -> np.ndarray:
@@ -2582,13 +2954,19 @@ def _summarize_polychromatic_on_axis(
             np.mean([entry["polychromatic_on_axis"][fname]["mtf_true_radial"] for entry in ordered], axis=0)
         )
 
-    def _agg(mask: np.ndarray) -> dict[str, float | int]:
+    def _agg(mask: np.ndarray) -> dict[str, float | int | None]:
         count = int(mask.sum())
         if count == 0:
             return {"count": 0}
-        out: dict[str, float | int] = {"count": count}
+        out: dict[str, float | int | None] = {"count": count}
+        ee50_keys = {"ee50_mas", "ee50_true_mas", "ee50_abs_error_mas"}
         for k in mean_keys:
-            out[k] = float(np.mean(stacked[k][mask]))
+            if k in ee50_keys:
+                out[k] = _safe_nanmean(stacked[k][mask])
+            else:
+                out[k] = float(np.mean(stacked[k][mask]))
+        out["ee50_valid_fraction"] = float(np.mean(np.isfinite(stacked["ee50_mas"][mask])))
+        out["ee50_true_valid_fraction"] = float(np.mean(np.isfinite(stacked["ee50_true_mas"][mask])))
         out["flux_rmse"] = float(np.sqrt(np.mean(stacked["flux_sq_error"][mask])))
         out["mtf_beyond_cutoff_pred"] = float(np.max(stacked["mtf_beyond_cutoff_pred"][mask]))
         out["mtf_beyond_cutoff_true"] = float(np.max(stacked["mtf_beyond_cutoff_true"][mask]))

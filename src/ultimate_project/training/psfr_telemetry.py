@@ -453,8 +453,10 @@ def _capture_supervised_probe(
             dex_wings_arr = np.asarray(batch_metrics["radial_dex_super_nyquist_wings"]).reshape(len(sel_indices), 2)
             mtf_err_arr = np.asarray(batch_metrics["mtf_rel_error"]).reshape(len(sel_indices), 2)
 
+            from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS
+
             t_mid = phase_pred_np.shape[0] // 2
-            illum = pupil > 0
+            illum = pupil > PUPIL_SUPPORT_EPS
             p_mid = phase_pred_np[t_mid].copy()
             t_mid_arr = phase_true_np[t_mid].copy()
             p_mid[illum] = p_mid[illum] - float(np.mean(p_mid[illum]))
