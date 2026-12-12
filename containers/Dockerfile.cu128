@@ -12,7 +12,7 @@ ENV PIP_NO_CACHE_DIR=1 \
 
 # Install ultimate_project core, paper, and dev dependencies from pyproject.toml
 # without altering the base image's CUDA-matched torch / torchvision builds.
-RUN pip install --no-cache-dir \
+RUN python -m pip install --break-system-packages --no-cache-dir \
         scipy \
         webdataset \
         matplotlib \
