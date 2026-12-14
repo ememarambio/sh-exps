@@ -1038,6 +1038,18 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
             default="hellinger",
             help="Unit-flux PSF shape loss objective: hellinger (default), mse, sg_chi2, or poisson_kl.",
         )
+        sp.add_argument(
+            "--veran-phase-anchor-weight",
+            type=float,
+            default=0.0,
+            help="Optional zero-extra-pass Stage-2 Veran on-axis coherent phase anchor weight (default: 0.0).",
+        )
+        sp.add_argument(
+            "--veran-fov-smooth-weight",
+            type=float,
+            default=0.0,
+            help="Optional zero-extra-pass Stage-2 Veran Parseval FoV smoothness weight (default: 0.0).",
+        )
         sp.add_argument("--consistency-weight", type=float, default=0.0, help="Optical consistency weight (default: 0.0).")
         sp.add_argument("--val-queries", type=str, default="64", help="Validation field count or 'all' (default: 64).")
         sp.add_argument("--query-chunk", type=int, default=256, help="Validation query chunk size (default: 256).")
@@ -1459,12 +1471,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments and enforce subcommand validation rules."""
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
-
-    if args.command == "psfr" and args.psfr_command == "index":
+def _validate_psfr_parsed_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Enforce post-parse validation rules for ``ultimate-project psfr`` subcommands."""
+    if args.psfr_command == "index":
         if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
             parser.error("--cadence-s must be positive")
         if args.command_delay_steps < 0:
@@ -1473,7 +1482,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--modes must be positive")
         if args.num_workers < 1:
             parser.error("--num-workers must be positive")
-    elif args.command == "psfr" and args.psfr_command == "pretrain":
+    elif args.psfr_command == "pretrain":
         if args.eval_output_dir is not None and not args.eval_only:
             parser.error("--eval-output-dir requires --eval-only")
         if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
@@ -1598,7 +1607,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 )
             except ValueError as exc:
                 parser.error(str(exc))
-    elif args.command == "psfr" and args.psfr_command == "train":
+    elif args.psfr_command == "train":
         if args.resume and args.pretrained_encoder is not None:
             parser.error("--pretrained-encoder and --resume are mutually exclusive")
         if args.resume and args.branch_from is not None:
@@ -1704,7 +1713,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--branch-from requires a new --checkpoint path distinct from the source checkpoint")
         if args.checkpoint.exists() and not args.resume:
             parser.error("Checkpoint already exists. Choose a new path or use --resume.")
-    elif args.command == "psfr" and args.psfr_command == "profile":
+    elif args.psfr_command == "profile":
         if args.steps < 1:
             parser.error("--steps must be positive")
         if args.profile_frames is None:
@@ -1730,7 +1739,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             )
         except ValueError as exc:
             parser.error(str(exc))
-    elif args.command == "psfr" and args.psfr_command == "eval":
+    elif args.psfr_command == "eval":
         if args.checkpoint is None and not args.check_gt_propagation:
             parser.error("psfr eval requires --checkpoint unless --check-gt-propagation is specified")
         if args.query_chunk < 1:
@@ -1747,7 +1756,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--diameter-m must be positive")
         if args.num_workers is not None and args.num_workers < 0:
             parser.error("--num-workers must be nonnegative")
-    elif args.command == "psfr" and args.psfr_command == "calibrate-flux":
+    elif args.psfr_command == "calibrate-flux":
         if args.output is not None and bool(args.include_companions):
             parser.error("--output and --include-companions are mutually exclusive")
         if args.output is not None and args.output.resolve() == args.checkpoint.resolve():
@@ -1764,7 +1773,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--num-workers must be >= 0")
         if args.frame_chunk < 1:
             parser.error("--frame-chunk must be >= 1")
-    elif args.command == "psfr" and args.psfr_command == "probes":
+    elif args.psfr_command == "probes":
         if not args.demo and args.exposure_dir is None and args.manifest is None:
             parser.error("psfr probes with --checkpoint requires --exposure-dir or --manifest")
         if args.frame_chunk is not None and args.frame_chunk < 1:
@@ -1777,7 +1786,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--subaperture-pitch-m must be positive")
         if not math.isfinite(args.max_wind_mps) or args.max_wind_mps < 0.0:
             parser.error("--max-wind-mps must be nonnegative")
-    elif args.command == "psfr" and args.psfr_command == "render-paper":
+    elif args.psfr_command == "render-paper":
         if args.dpi < 72:
             parser.error("--dpi must be at least 72")
         if args.fps < 1:
@@ -1786,11 +1795,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
             parser.error("--video-dpi must be at least 72")
         if args.max_video_frames is not None and args.max_video_frames < 1:
             parser.error("--max-video-frames must be positive")
-    elif args.command == "psfr" and args.psfr_command in ("lr-range", "sobol-sweep"):
+    elif args.psfr_command in ("lr-range", "sobol-sweep"):
         is_agg = args.psfr_command == "sobol-sweep" and bool(args.aggregate_only)
         is_recompute = args.psfr_command == "lr-range" and bool(args.recompute_only)
         if is_agg and args.trial_index is not None:
             parser.error("--aggregate-only and --trial-index are mutually exclusive")
+        for opt_name, opt_val in (
+            ("--veran-phase-anchor-weight", args.veran_phase_anchor_weight),
+            ("--veran-fov-smooth-weight", args.veran_fov_smooth_weight),
+        ):
+            if not math.isfinite(opt_val) or opt_val < 0.0:
+                parser.error(f"{opt_name} must be finite and nonnegative")
         if is_recompute:
             if args.manifest is not None:
                 parser.error("psfr lr-range --recompute-only cannot be combined with a training manifest")
@@ -1916,6 +1931,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                 except ValueError as exc:
                     parser.error(str(exc))
 
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments and enforce subcommand validation rules."""
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.command == "psfr":
+        _validate_psfr_parsed_args(parser, args)
     return args
 
 

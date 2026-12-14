@@ -15960,6 +15960,588 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
         )
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_psfr_lr_range_vref_invariance_and_sobol_sweep_veran_parity(
+    tmp_path: Path,
+    device: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify canonical V_ref bitwise lr-range invariance and zero-extra-pass Veran parity sobol-sweep across devices."""
+    import csv
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    import ultimate_project.training.psfr_sweep as psfr_sweep
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.models.psfr import VeranFieldPSFDecoder
+    from ultimate_project.training.psfr_runners import _evaluate_supervised_validation
+    from ultimate_project.training.psfr_sweep import run_psfr_lr_range, run_psfr_sobol_sweep
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop sweep tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    exp_root = tmp_path / f"vsw_{device}"
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            exp_root / f"tr_{i}",
+            pupil,
+            seed=9300 + i,
+            run_id=f"vsw_tr_{i}",
+            t_steps=2,
+            n_fields=18,
+            with_probe=False,
+        )
+    _write_mini_supervised_specula_exposure(
+        exp_root / "va_0",
+        pupil,
+        seed=9400,
+        run_id="vsw_va_0",
+        t_steps=2,
+        n_fields=18,
+        with_probe=False,
+    )
+    train_csv = exp_root / "train.csv"
+    val_csv = exp_root / "val.csv"
+    train_csv.write_text("exposure_dir\ntr_0\ntr_1\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nva_0\n", encoding="utf-8")
+
+    # 1. Fail-fast ValueError validation runs BEFORE canonical_vref_only override!
+    if device == "cpu":
+        for bad_kwargs, err_match in (
+            ({"veran_phase_anchor_weight": -0.01}, "veran-phase-anchor-weight"),
+            ({"veran_phase_anchor_weight": float("nan")}, "veran-phase-anchor-weight"),
+            ({"veran_phase_anchor_weight": True}, "loss weights"),
+            ({"veran_fov_smooth_weight": -0.02}, "veran-fov-smooth-weight"),
+            ({"veran_fov_smooth_weight": float("inf")}, "veran-fov-smooth-weight"),
+            ({"veran_fov_smooth_weight": False}, "loss weights"),
+            (
+                {
+                    "phase_weight": 0.0,
+                    "shape_weight": 0.0,
+                    "flux_weight": 0.0,
+                    "consistency_weight": 0.0,
+                    "veran_phase_anchor_weight": 0.05,
+                },
+                "not all zero",
+            ),
+            ({"psf_shape_loss": "l1"}, "Unsupported psf-shape-loss"),
+        ):
+            base_ns = dict(
+                manifest=train_csv,
+                val_manifest=val_csv,
+                objective="supervised",
+                psf_head="veran_otf",
+                outdir=tmp_path / "bad_lrr",
+                device="cpu",
+            )
+            base_ns.update(bad_kwargs)
+            with pytest.raises(ValueError, match=err_match):
+                run_psfr_lr_range(SimpleNamespace(**base_ns))
+            sobol_ns = {
+                **base_ns,
+                "outdir": tmp_path / "bad_sob",
+                "qr_lr_min": 1e-4,
+                "qr_lr_max": 5e-4,
+            }
+            with pytest.raises(ValueError, match=err_match):
+                run_psfr_sobol_sweep(SimpleNamespace(**sobol_ns))
+
+    # 2. Bitwise lr-range invariance (rtol=0, atol=0) on veran_otf across --shape-loss sg_chi2 + custom weights vs hellinger!
+    common_lrr = [
+        "psfr",
+        "lr-range",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--objective",
+        "supervised",
+        "--psf-head",
+        "veran_otf",
+        "--dim",
+        "16",
+        "--decoder-dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--frame-chunk",
+        "2",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "1",
+        "--lr-min",
+        "5e-5",
+        "--lr-max",
+        "5e-3",
+        "--lr-test-steps",
+        "3",
+        "--val-every",
+        "2",
+        "--seed",
+        "73",
+        "--device",
+        device,
+    ]
+    out_hel = run_psfr_lr_range(
+        parse_args(
+            common_lrr
+            + [
+                "--shape-loss",
+                "hellinger",
+                "--outdir",
+                str(tmp_path / f"lrr_hel_{device}"),
+            ]
+        )
+    )
+    out_chi2 = run_psfr_lr_range(
+        parse_args(
+            common_lrr
+            + [
+                "--shape-loss",
+                "sg_chi2",
+                "--phase-weight",
+                "2.5",
+                "--shape-weight",
+                "0.3",
+                "--flux-weight",
+                "4.0",
+                "--consistency-weight",
+                "0.25",
+                "--veran-phase-anchor-weight",
+                "0.05",
+                "--veran-fov-smooth-weight",
+                "0.01",
+                "--outdir",
+                str(tmp_path / f"lrr_chi2_{device}"),
+            ]
+        )
+    )
+
+    expected_lrr_cols = [
+        "step",
+        "lr",
+        "train_loss",
+        "smooth_train_loss",
+        "phase_loss",
+        "shape_loss",
+        "flux_loss",
+        "muon_grad_norm",
+        "adamw_grad_norm",
+        "val_loss",
+    ]
+    for lrr_dir in (tmp_path / f"lrr_hel_{device}", tmp_path / f"lrr_chi2_{device}"):
+        with (lrr_dir / "psfr_lr_range.csv").open("r", newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            assert reader.fieldnames == expected_lrr_cols
+
+    assert len(out_hel["records"]) == len(out_chi2["records"]) == 3
+    for idx_s, (r_hel, r_chi2) in enumerate(zip(out_hel["records"], out_chi2["records"], strict=True)):
+        for k_num in (
+            "lr",
+            "train_loss",
+            "smooth_train_loss",
+            "phase_loss",
+            "shape_loss",
+            "flux_loss",
+            "muon_grad_norm",
+            "adamw_grad_norm",
+        ):
+            np.testing.assert_allclose(
+                float(r_chi2[k_num]),
+                float(r_hel[k_num]),
+                rtol=0.0,
+                atol=0.0,
+                err_msg=f"step {idx_s} {k_num} differed under --shape-loss sg_chi2 on {device}",
+            )
+        if r_hel["val_loss"] is None:
+            assert r_chi2["val_loss"] is None
+        else:
+            np.testing.assert_allclose(
+                float(r_chi2["val_loss"]),
+                float(r_hel["val_loss"]),
+                rtol=0.0,
+                atol=0.0,
+            )
+        # Active step objective is canonical unweighted V_ref = L_phase + L_hellinger + L_flux
+        assert float(r_hel["train_loss"]) == pytest.approx(
+            float(r_hel["phase_loss"]) + float(r_hel["shape_loss"]) + float(r_hel["flux_loss"]),
+            rel=1e-6,
+            abs=1e-7,
+        )
+
+    for s_key in ("lr_low", "lr_high", "anchor_lr"):
+        np.testing.assert_allclose(
+            float(out_chi2["suggestion"][s_key]),
+            float(out_hel["suggestion"][s_key]),
+            rtol=0.0,
+            atol=0.0,
+        )
+    np.testing.assert_allclose(
+        np.asarray(out_chi2["suggestion"]["test_lrs"], dtype=np.float64),
+        np.asarray(out_hel["suggestion"]["test_lrs"], dtype=np.float64),
+        rtol=0.0,
+        atol=0.0,
+    )
+    assert (tmp_path / f"lrr_chi2_{device}" / "psfr_lr_range.csv").read_text(encoding="utf-8") == (
+        tmp_path / f"lrr_hel_{device}" / "psfr_lr_range.csv"
+    ).read_text(encoding="utf-8")
+
+    # 3. psfr sobol-sweep with Veran parity regularizers: 0 extra decoder passes, IEEE float32 outside autocast,
+    #    weighted stepping, trace CSV columns, V_ref validation, and sweep/loss_* TensorBoard scalars!
+    decode_calls = 0
+    forward_calls = 0
+    parity_reg_checks: list[tuple[bool, torch.dtype, torch.dtype]] = []
+    orig_decode = VeranFieldPSFDecoder.decode_field_latents
+    orig_fwd = VeranFieldPSFDecoder.forward
+    orig_parity_reg = psfr_sweep.veran_parity_regularizers
+
+    def _spy_decode(self: VeranFieldPSFDecoder, *a: object, **kw: object) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_decode(self, *a, **kw)  # type: ignore[arg-type]
+
+    def _spy_fwd(self: VeranFieldPSFDecoder, *a: object, **kw: object) -> object:
+        nonlocal forward_calls
+        forward_calls += 1
+        return orig_fwd(self, *a, **kw)  # type: ignore[arg-type]
+
+    def _spy_parity_reg(*a: object, **kw: object):  # type: ignore[no-untyped-def]
+        dev_type = device.split(":")[0]
+        ac_enabled = bool(torch.is_autocast_enabled(dev_type))
+        l_anc, l_fov = orig_parity_reg(*a, **kw)
+        parity_reg_checks.append((ac_enabled, l_anc.dtype, l_fov.dtype))
+        return l_anc, l_fov
+
+    common_sobol_veran = [
+        "psfr",
+        "sobol-sweep",
+        str(train_csv),
+        "--val-manifest",
+        str(val_csv),
+        "--objective",
+        "supervised",
+        "--psf-head",
+        "veran_otf",
+        "--shape-loss",
+        "sg_chi2",
+        "--dim",
+        "16",
+        "--decoder-dim",
+        "16",
+        "--heads",
+        "2",
+        "--encoder-pairs",
+        "1",
+        "--phase-depth",
+        "1",
+        "--psf-depth",
+        "1",
+        "--frame-chunk",
+        "2",
+        "--val-queries",
+        "4",
+        "--grad-accum",
+        "1",
+        "--qr-draws",
+        "4",
+        "--sweep-steps",
+        "2",
+        "--qr-lr-min",
+        "5e-4",
+        "--qr-lr-max",
+        "3e-3",
+        "--seed",
+        "61",
+        "--device",
+        device,
+    ]
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_decode)
+        mp_ctx.setattr(VeranFieldPSFDecoder, "forward", _spy_fwd)
+        mp_ctx.setattr(psfr_sweep, "veran_parity_regularizers", _spy_parity_reg)
+
+        no_par_dir = tmp_path / f"sob_nopar_{device}"
+        run_psfr_sobol_sweep(
+            parse_args(
+                common_sobol_veran
+                + [
+                    "--trial-index",
+                    "2",
+                    "--veran-phase-anchor-weight",
+                    "0.0",
+                    "--veran-fov-smooth-weight",
+                    "0.0",
+                    "--outdir",
+                    str(no_par_dir),
+                ]
+            )
+        )
+        base_fwd_calls = forward_calls
+        base_dec_calls = decode_calls
+        assert parity_reg_checks == []
+
+        decode_calls = 0
+        forward_calls = 0
+        par_dir = tmp_path / f"sob_par_{device}"
+        par_tb = tmp_path / f"sob_par_tb_{device}"
+        par_summaries = run_psfr_sobol_sweep(
+            parse_args(
+                common_sobol_veran
+                + [
+                    "--trial-index",
+                    "2",
+                    "--veran-phase-anchor-weight",
+                    "0.05",
+                    "--veran-fov-smooth-weight",
+                    "0.01",
+                    "--outdir",
+                    str(par_dir),
+                    "--tb-logdir",
+                    str(par_tb),
+                ]
+            )
+        )
+        assert forward_calls == base_fwd_calls
+        assert decode_calls == base_dec_calls
+        assert len(parity_reg_checks) == 2
+        for ac_flag, dt_anc, dt_fov in parity_reg_checks:
+            assert ac_flag is False
+            assert dt_anc == torch.float32
+            assert dt_fov == torch.float32
+
+    assert len(par_summaries) == 1 and par_summaries[0]["trial"] == 2
+    assert [p.name for p in sorted((par_dir / "trials").glob("*.json"))] == ["trial_0002.json"]
+    assert [p.name for p in sorted((par_dir / "traces").glob("*.csv"))] == ["trial_0002.csv"]
+
+    with (no_par_dir / "traces" / "trial_0002.csv").open("r", newline="", encoding="utf-8") as fh:
+        nopar_reader = csv.DictReader(fh)
+        nopar_cols = list(nopar_reader.fieldnames or [])
+        nopar_rows = list(nopar_reader)
+    assert "veran_phase_anchor_loss" not in nopar_cols
+    assert "veran_fov_smooth_loss" not in nopar_cols
+
+    with (par_dir / "traces" / "trial_0002.csv").open("r", newline="", encoding="utf-8") as fh:
+        par_reader = csv.DictReader(fh)
+        par_cols = list(par_reader.fieldnames or [])
+        par_rows = list(par_reader)
+    assert "veran_phase_anchor_loss" in par_cols
+    assert "veran_fov_smooth_loss" in par_cols
+    assert len(par_rows) == 2
+    for row in par_rows:
+        lp = float(row["phase_loss"])
+        ls = float(row["shape_loss"])
+        lf = float(row["flux_loss"])
+        la = float(row["veran_phase_anchor_loss"])
+        lv = float(row["veran_fov_smooth_loss"])
+        assert math.isfinite(la) and la > 0.0
+        assert math.isfinite(lv) and lv >= 0.0
+        assert float(row["train_loss"]) == pytest.approx(
+            lp + ls + lf + 0.05 * la + 0.01 * lv,
+            rel=1e-5,
+            abs=1e-6,
+        )
+    assert float(par_rows[0]["train_loss"]) > float(nopar_rows[0]["train_loss"])
+
+    # Verify TensorBoard trial_0002 logs sweep/loss_* including Veran parity scalars + HParams
+    ea_par = EventAccumulator(str(par_tb / "trial_0002"), size_guidance={"scalars": 0, "tensors": 0})
+    ea_par.Reload()
+    assert ea_par.Tags()["histograms"] == []
+    tb_scalars = set(ea_par.Tags()["scalars"])
+    for tag_name, csv_col in (
+        ("sweep/loss_phase", "phase_loss"),
+        ("sweep/loss_shape", "shape_loss"),
+        ("sweep/loss_flux", "flux_loss"),
+        ("sweep/loss_veran_phase_anchor", "veran_phase_anchor_loss"),
+        ("sweep/loss_veran_fov_smooth", "veran_fov_smooth_loss"),
+    ):
+        assert tag_name in tb_scalars, f"Missing {tag_name} on {device}"
+        evs = ea_par.Scalars(tag_name)
+        assert [e.step for e in evs] == [0, 1]
+        for s_i, ev in enumerate(evs):
+            assert math.isfinite(ev.value)
+            assert ev.value == pytest.approx(float(par_rows[s_i][csv_col]), rel=1e-6, abs=1e-6)
+
+    if device != "cpu":
+        return
+
+    # 4. CPU checks: partial parity columns, pixel_softmax suppression, full-sweep vs --trial-index parity, and V_ref ranking!
+    anc_only_dir = tmp_path / "sob_anc_only"
+    anc_only_tb = tmp_path / "sob_anc_only_tb"
+    run_psfr_sobol_sweep(
+        parse_args(
+            common_sobol_veran
+            + [
+                "--trial-index",
+                "0",
+                "--veran-phase-anchor-weight",
+                "0.05",
+                "--veran-fov-smooth-weight",
+                "0.0",
+                "--outdir",
+                str(anc_only_dir),
+                "--tb-logdir",
+                str(anc_only_tb),
+            ]
+        )
+    )
+    with (anc_only_dir / "traces" / "trial_0000.csv").open("r", newline="", encoding="utf-8") as fh:
+        anc_cols = list(csv.DictReader(fh).fieldnames or [])
+    assert "veran_phase_anchor_loss" in anc_cols
+    assert "veran_fov_smooth_loss" not in anc_cols
+    ea_anc = EventAccumulator(str(anc_only_tb / "trial_0000"), size_guidance={"scalars": 0})
+    ea_anc.Reload()
+    assert "sweep/loss_veran_phase_anchor" in ea_anc.Tags()["scalars"]
+    assert "sweep/loss_veran_fov_smooth" not in ea_anc.Tags()["scalars"]
+
+    pix_dir = tmp_path / "sob_pix_ignore_par"
+    pix_tb = tmp_path / "sob_pix_ignore_par_tb"
+    pix_args = [tok if tok != "veran_otf" else "pixel_softmax" for tok in common_sobol_veran]
+    run_psfr_sobol_sweep(
+        parse_args(
+            pix_args
+            + [
+                "--trial-index",
+                "0",
+                "--veran-phase-anchor-weight",
+                "0.05",
+                "--veran-fov-smooth-weight",
+                "0.01",
+                "--outdir",
+                str(pix_dir),
+                "--tb-logdir",
+                str(pix_tb),
+            ]
+        )
+    )
+    with (pix_dir / "traces" / "trial_0000.csv").open("r", newline="", encoding="utf-8") as fh:
+        pix_cols = list(csv.DictReader(fh).fieldnames or [])
+    assert "veran_phase_anchor_loss" not in pix_cols
+    assert "veran_fov_smooth_loss" not in pix_cols
+    ea_pix = EventAccumulator(str(pix_tb / "trial_0000"), size_guidance={"scalars": 0})
+    ea_pix.Reload()
+    assert "sweep/loss_veran_phase_anchor" not in ea_pix.Tags()["scalars"]
+    assert "sweep/loss_veran_fov_smooth" not in ea_pix.Tags()["scalars"]
+
+    # Complete remaining sibling array indices (0, 1, 3) in par_dir, aggregate, and compare against full 4-trial sweep!
+    for sib_idx in (0, 1, 3):
+        assert (
+            cli_main(
+                common_sobol_veran
+                + [
+                    "--trial-index",
+                    str(sib_idx),
+                    "--veran-phase-anchor-weight",
+                    "0.05",
+                    "--veran-fov-smooth-weight",
+                    "0.01",
+                    "--outdir",
+                    str(par_dir),
+                ]
+            )
+            == 0
+        )
+    assert cli_main(["psfr", "sobol-sweep", "--aggregate-only", "--outdir", str(par_dir)]) == 0
+
+    full_par_dir = tmp_path / "sob_par_full_cpu"
+    ranked_full = run_psfr_sobol_sweep(
+        parse_args(
+            common_sobol_veran
+            + [
+                "--veran-phase-anchor-weight",
+                "0.05",
+                "--veran-fov-smooth-weight",
+                "0.01",
+                "--outdir",
+                str(full_par_dir),
+            ]
+        )
+    )
+    for k in range(4):
+        assert json.loads((par_dir / "trials" / f"trial_{k:04d}.json").read_text(encoding="utf-8")) == json.loads(
+            (full_par_dir / "trials" / f"trial_{k:04d}.json").read_text(encoding="utf-8")
+        )
+        assert (par_dir / "traces" / f"trial_{k:04d}.csv").read_text(encoding="utf-8") == (
+            full_par_dir / "traces" / f"trial_{k:04d}.csv"
+        ).read_text(encoding="utf-8")
+    assert (par_dir / "psfr_sobol_summary.csv").read_text(encoding="utf-8") == (
+        full_par_dir / "psfr_sobol_summary.csv"
+    ).read_text(encoding="utf-8")
+
+    # Verify trials are ranked strictly by unweighted held-out V_ref = L_phase + L_hellinger + L_flux
+    non_div_vals = [float(r["val_loss"]) for r in ranked_full if not r["diverged"]]
+    assert len(non_div_vals) == 4
+    assert non_div_vals == sorted(non_div_vals)
+
+    ctx_check = psfr_sweep._prepare_closedloop_context(
+        parse_args(
+            common_sobol_veran
+            + [
+                "--veran-phase-anchor-weight",
+                "0.05",
+                "--veran-fov-smooth-weight",
+                "0.01",
+                "--outdir",
+                str(tmp_path / "ctx_chk"),
+            ]
+        ),
+        "supervised",
+        require_val=True,
+        canonical_vref_only=False,
+    )
+    mdl_chk, _, _, _ = psfr_sweep._instantiate_sweep_model_and_optimizers(
+        ctx_check,
+        seed=123,
+        lr=1e-3,
+        beta1=0.9,
+        muon_momentum=0.95,
+        weight_decay=0.05,
+        device=torch.device("cpu"),
+        distributed=False,
+        local_rank=0,
+    )
+    sweep_v = psfr_sweep._evaluate_sweep_validation(
+        ctx_check,
+        mdl_chk,
+        seed=123,
+        use_bf16=False,
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=1,
+        distributed=False,
+    )
+    _, direct_vref = _evaluate_supervised_validation(
+        mdl_chk,  # type: ignore[arg-type]
+        ctx_check["val_records"],
+        ctx_check["pupil"],
+        ctx_check["names"],
+        ctx_check["cfg"].modes,
+        cadence_s=ctx_check["cadence_s"],
+        command_delay_steps=ctx_check["command_delay_steps"],
+        command_mode=ctx_check["command_mode"],
+        phase_rms=ctx_check["phase_rms"],
+        val_queries=ctx_check["val_queries"],
+        query_chunk=ctx_check["query_chunk"],
+        device=torch.device("cpu"),
+        use_bf16=False,
+        rank=0,
+        world_size=1,
+        distributed=False,
+    )
+    assert sweep_v is not None
+    np.testing.assert_allclose(float(sweep_v), float(direct_vref), rtol=0.0, atol=0.0)
+
+
+
 
 
 

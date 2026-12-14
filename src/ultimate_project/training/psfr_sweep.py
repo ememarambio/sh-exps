@@ -53,7 +53,11 @@ from ultimate_project.training.optimizers import (
     set_all_lrs,
     zero_optimizers,
 )
-from ultimate_project.training.psfr_losses import PSF_SHAPE_LOSS_CHOICES, supervised_losses
+from ultimate_project.training.psfr_losses import (
+    PSF_SHAPE_LOSS_CHOICES,
+    supervised_losses,
+    veran_parity_regularizers,
+)
 from ultimate_project.training.psfr_telemetry import (
     create_psfr_summary_writer,
     ensure_tensorboard_available,
@@ -301,7 +305,13 @@ def _resolve_psfr_sobol_lr_bounds(args: Any, outdir: Path) -> tuple[float, float
     return float(inferred["lr_low"]), float(inferred["lr_high"])
 
 
-def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool) -> dict[str, Any]:
+def _prepare_closedloop_context(
+    args: Any,
+    objective: str,
+    *,
+    require_val: bool,
+    canonical_vref_only: bool = False,
+) -> dict[str, Any]:
     manifest_raw = getattr(args, "manifest", None)
     if manifest_raw is None:
         raise ValueError("Training manifest CSV is required")
@@ -412,15 +422,55 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
     psf_shape_loss = str(getattr(args, "psf_shape_loss", "hellinger")).strip().lower()
     if psf_shape_loss not in PSF_SHAPE_LOSS_CHOICES:
         raise ValueError(f"Unsupported psf-shape-loss {psf_shape_loss!r}")
-    phase_weight = float(getattr(args, "phase_weight", 1.0))
-    shape_weight = float(getattr(args, "shape_weight", 1.0))
-    flux_weight = float(getattr(args, "flux_weight", 1.0))
-    consistency_weight = float(getattr(args, "consistency_weight", 0.0))
+    raw_phase_weight = getattr(args, "phase_weight", 1.0)
+    raw_shape_weight = getattr(args, "shape_weight", 1.0)
+    raw_flux_weight = getattr(args, "flux_weight", 1.0)
+    raw_consistency_weight = getattr(args, "consistency_weight", 0.0)
+    raw_veran_anchor = getattr(args, "veran_phase_anchor_weight", 0.0)
+    raw_veran_fov = getattr(args, "veran_fov_smooth_weight", 0.0)
+    if any(
+        isinstance(v, bool)
+        for v in (
+            raw_phase_weight,
+            raw_shape_weight,
+            raw_flux_weight,
+            raw_consistency_weight,
+            raw_veran_anchor,
+            raw_veran_fov,
+        )
+    ):
+        raise ValueError("Supervised loss weights must be finite, nonnegative, and not all zero")
+    phase_weight = float(raw_phase_weight)
+    shape_weight = float(raw_shape_weight)
+    flux_weight = float(raw_flux_weight)
+    consistency_weight = float(raw_consistency_weight)
+    veran_phase_anchor_weight = float(raw_veran_anchor)
+    veran_fov_smooth_weight = float(raw_veran_fov)
     if (
         any(not math.isfinite(w) or w < 0.0 for w in (phase_weight, shape_weight, flux_weight, consistency_weight))
         or phase_weight + shape_weight + flux_weight + consistency_weight <= 0.0
     ):
         raise ValueError("Supervised loss weights must be finite, nonnegative, and not all zero")
+    if not math.isfinite(veran_phase_anchor_weight) or veran_phase_anchor_weight < 0.0:
+        raise ValueError("veran-phase-anchor-weight must be finite and nonnegative")
+    if not math.isfinite(veran_fov_smooth_weight) or veran_fov_smooth_weight < 0.0:
+        raise ValueError("veran-fov-smooth-weight must be finite and nonnegative")
+
+    if canonical_vref_only:
+        psf_shape_loss = "hellinger"
+        phase_weight = 1.0
+        shape_weight = 1.0
+        flux_weight = 1.0
+        consistency_weight = 0.0
+        veran_phase_anchor_weight = 0.0
+        veran_fov_smooth_weight = 0.0
+        veran_parity_active = False
+    else:
+        veran_parity_active = (
+            cfg.psf_head == "veran_otf"
+            and phase_weight > 0.0
+            and (veran_phase_anchor_weight > 0.0 or veran_fov_smooth_weight > 0.0)
+        )
 
     encoder_lr_scale = float(getattr(args, "encoder_lr_scale", 1.0))
     if not math.isfinite(encoder_lr_scale) or encoder_lr_scale <= 0.0:
@@ -512,7 +562,16 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
             delay_steps=command_delay_steps,
         )
     phase_rms = training_phase_rms(train_records_sup, pupil)
-    term_keys_sup = ["phase", "shape", "flux"] + (["consistency"] if consistency_weight > 0.0 else [])
+    if canonical_vref_only:
+        term_keys_sup = ["phase", "shape", "flux"]
+    else:
+        term_keys_sup = ["phase", "shape", "flux"]
+        if consistency_weight > 0.0:
+            term_keys_sup.append("consistency")
+        if veran_parity_active and veran_phase_anchor_weight > 0.0:
+            term_keys_sup.append("veran_phase_anchor")
+        if veran_parity_active and veran_fov_smooth_weight > 0.0:
+            term_keys_sup.append("veran_fov_smooth")
 
     return {
         "objective": "supervised",
@@ -535,6 +594,9 @@ def _prepare_closedloop_context(args: Any, objective: str, *, require_val: bool)
         "shape_weight": shape_weight,
         "flux_weight": flux_weight,
         "consistency_weight": consistency_weight,
+        "veran_phase_anchor_weight": veran_phase_anchor_weight,
+        "veran_fov_smooth_weight": veran_fov_smooth_weight,
+        "veran_parity_active": veran_parity_active,
         "encoder_lr_scale": encoder_lr_scale,
         "freeze_encoder_epochs": freeze_encoder_epochs,
         "val_queries": val_queries,
@@ -801,10 +863,20 @@ def _run_accumulated_step(
                 target_phase = batch_item["target_phase"].to(device, non_blocking=nb)
                 queries = batch_item["queries"].to(device, non_blocking=nb)
                 target_stamps = batch_item["target_stamps"].to(device, non_blocking=nb)
+                veran_parity_active = bool(ctx.get("veran_parity_active", False))
                 with _sdpa_backend_context(device), torch.autocast(
                     device.type, dtype=torch.bfloat16, enabled=use_bf16
                 ):
-                    outputs = forward_model(frames, commands, queries, telemetry=telemetry)
+                    if veran_parity_active:
+                        outputs = forward_model(
+                            frames,
+                            commands,
+                            queries,
+                            telemetry=telemetry,
+                            return_veran_parity_aux=True,
+                        )
+                    else:
+                        outputs = forward_model(frames, commands, queries, telemetry=telemetry)
                 assert isinstance(base_model, PSFReconstructionTransformer)
                 l_phase, l_shape, l_flux = supervised_losses(
                     outputs,
@@ -826,6 +898,31 @@ def _run_accumulated_step(
                         term_counts[k_name] += 1
                     else:
                         local_nonfinite = True
+                if veran_parity_active:
+                    l_anchor, l_fov_smooth = veran_parity_regularizers(
+                        outputs.get("veran_parity_aux"),
+                        target_phase,
+                        base_model.pupil,
+                        phase_rms=ctx["phase_rms"],
+                    )
+                    anchor_w = float(ctx.get("veran_phase_anchor_weight", 0.0))
+                    fov_w = float(ctx.get("veran_fov_smooth_weight", 0.0))
+                    if anchor_w > 0.0:
+                        micro_loss = micro_loss + anchor_w * l_anchor
+                        af = float(l_anchor.detach().float().item())
+                        if math.isfinite(af):
+                            term_totals["veran_phase_anchor"] += af
+                            term_counts["veran_phase_anchor"] += 1
+                        else:
+                            local_nonfinite = True
+                    if fov_w > 0.0:
+                        micro_loss = micro_loss + fov_w * l_fov_smooth
+                        ff = float(l_fov_smooth.detach().float().item())
+                        if math.isfinite(ff):
+                            term_totals["veran_fov_smooth"] += ff
+                            term_counts["veran_fov_smooth"] += 1
+                        else:
+                            local_nonfinite = True
                 if ctx["consistency_weight"] > 0.0:
                     l_cons = base_model.on_axis_consistency(
                         outputs,
@@ -1148,7 +1245,7 @@ def run_psfr_lr_range(args: Any) -> dict[str, Any]:
     if raw_grad_accum is not None and (isinstance(raw_grad_accum, bool) or int(raw_grad_accum) < 1):
         raise ValueError("grad-accum must be positive")
 
-    ctx = _prepare_closedloop_context(args, objective, require_val=False)
+    ctx = _prepare_closedloop_context(args, objective, require_val=False, canonical_vref_only=True)
     outdir = Path(getattr(args, "outdir", "psfr_sweep"))
     csv_name = str(getattr(args, "lr_log_csv", "psfr_lr_range.csv"))
     json_name = str(getattr(args, "lr_suggestion_json", "psfr_lr_suggestion.json"))
@@ -1659,6 +1756,11 @@ def run_psfr_sobol_sweep(args: Any) -> list[dict[str, Any]]:
                                 trial_writer.add_scalar("sweep/train_loss", float(raw_loss), global_step=step)
                             if _is_tb_finite_f32(smooth):
                                 trial_writer.add_scalar("sweep/smooth_train_loss", float(smooth), global_step=step)
+                            for k_term in ctx["term_keys"]:
+                                term_v = step_out["term_losses"].get(k_term)
+                                if _is_tb_finite_f32(term_v):
+                                    assert term_v is not None
+                                    trial_writer.add_scalar(f"sweep/loss_{k_term}", float(term_v), global_step=step)
                             if _is_tb_finite_f32(step_out["muon_grad_norm"]):
                                 trial_writer.add_scalar(
                                     "sweep/muon_grad_norm",

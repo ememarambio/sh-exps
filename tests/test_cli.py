@@ -1873,6 +1873,22 @@ sys.exit(0)
 
     tb_logs_dir = tmp_path / "tb_logs"
     base_env = os.environ.copy()
+    for scrub_key in (
+        "COMMAND_MODE",
+        "OBJECTIVE",
+        "PSF_HEAD",
+        "SHAPE_LOSS",
+        "VERAN_PHASE_ANCHOR_WEIGHT",
+        "VERAN_FOV_SMOOTH_WEIGHT",
+        "FORCE_SWEEP",
+        "EVAL_ONLY",
+        "SOBOL_SUMMARY",
+        "LR",
+        "BETA1",
+        "WEIGHT_DECAY",
+        "BRANCH_FROM",
+    ):
+        base_env.pop(scrub_key, None)
     base_env.update(
         {
             "TB_VENV": str(mock_venv),
@@ -2217,6 +2233,60 @@ def test_psfr_shape_loss_and_veran_parity_cli_flags(capsys: pytest.CaptureFixtur
     ns_def = parse_args(["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt"])
     assert ns_def.veran_phase_anchor_weight == 0.0
     assert ns_def.veran_fov_smooth_weight == 0.0
+
+    ns_lr_def = parse_args(["psfr", "lr-range", "train.csv"])
+    assert ns_lr_def.veran_phase_anchor_weight == 0.0
+    assert ns_lr_def.veran_fov_smooth_weight == 0.0
+
+    ns_lr_veran = parse_args(
+        [
+            "psfr",
+            "lr-range",
+            "train.csv",
+            "--psf-head",
+            "veran_otf",
+            "--veran-phase-anchor-weight",
+            "0.05",
+            "--veran-fov-smooth-weight",
+            "0.01",
+        ]
+    )
+    assert ns_lr_veran.veran_phase_anchor_weight == pytest.approx(0.05)
+    assert ns_lr_veran.veran_fov_smooth_weight == pytest.approx(0.01)
+
+    ns_sb_def = parse_args(["psfr", "sobol-sweep", "train.csv", "--val-manifest", "val.csv"])
+    assert ns_sb_def.veran_phase_anchor_weight == 0.0
+    assert ns_sb_def.veran_fov_smooth_weight == 0.0
+
+    ns_sb_veran = parse_args(
+        [
+            "psfr",
+            "sobol-sweep",
+            "train.csv",
+            "--val-manifest",
+            "val.csv",
+            "--psf-head",
+            "veran_otf",
+            "--shape-loss",
+            "sg_chi2",
+            "--veran-phase-anchor-weight",
+            "0.05",
+            "--veran-fov-smooth-weight",
+            "0.01",
+        ]
+    )
+    assert ns_sb_veran.veran_phase_anchor_weight == pytest.approx(0.05)
+    assert ns_sb_veran.veran_fov_smooth_weight == pytest.approx(0.01)
+
+    for forbidden_parity_argv in (
+        ["psfr", "pretrain", "train.csv", "--subaperture-pitch-m", "0.25", "--checkpoint", "p.pt", "--veran-phase-anchor-weight", "0.05"],
+        ["psfr", "profile", "--cpu-smoke", "--veran-phase-anchor-weight", "0.05"],
+        ["psfr", "eval", "val.csv", "--check-gt-propagation", "--veran-fov-smooth-weight", "0.01"],
+        ["psfr", "probes", "--demo", "--veran-phase-anchor-weight", "0.05"],
+    ):
+        with pytest.raises(SystemExit) as exc_forb_p:
+            parse_args(forbidden_parity_argv)
+        assert exc_forb_p.value.code == 2
 
     for bad_parity_argv in (
         ["psfr", "train", "train.csv", "--checkpoint", "ckpt.pt", "--veran-phase-anchor-weight", "-0.01"],
@@ -2726,9 +2796,17 @@ PSFR_REJECTION_TABLE: list[tuple[list[str], str]] = [
     ([*_PSFR_LR, "--lr-beta", "1.0"], "--lr-beta must be in (0, 1)"),
     ([*_PSFR_LR, "--beta1", "1.0"], "--beta1 must be in (0, 1)"),
     ([*_PSFR_LR, "--weight-decay", "-1"], "--weight-decay must be nonnegative"),
+    ([*_PSFR_LR, "--veran-phase-anchor-weight", "-0.01"], "--veran-phase-anchor-weight must be finite and nonnegative"),
+    ([*_PSFR_LR, "--veran-phase-anchor-weight", "nan"], "--veran-phase-anchor-weight must be finite and nonnegative"),
+    ([*_PSFR_LR, "--veran-fov-smooth-weight", "-1"], "--veran-fov-smooth-weight must be finite and nonnegative"),
+    ([*_PSFR_LR, "--veran-fov-smooth-weight", "inf"], "--veran-fov-smooth-weight must be finite and nonnegative"),
     # psfr sobol-sweep
     (["psfr", "sobol-sweep", "--aggregate-only", "--trial-index", "0"], "--aggregate-only and --trial-index are mutually exclusive"),
     (["psfr", "sobol-sweep", "{tmp}/train.csv", "--subaperture-pitch-m", "0.25"], "psfr sobol-sweep requires --val-manifest"),
+    ([*_PSFR_SOBOL, "--veran-phase-anchor-weight", "-0.05"], "--veran-phase-anchor-weight must be finite and nonnegative"),
+    ([*_PSFR_SOBOL, "--veran-phase-anchor-weight", "inf"], "--veran-phase-anchor-weight must be finite and nonnegative"),
+    ([*_PSFR_SOBOL, "--veran-fov-smooth-weight", "-0.01"], "--veran-fov-smooth-weight must be finite and nonnegative"),
+    ([*_PSFR_SOBOL, "--veran-fov-smooth-weight", "nan"], "--veran-fov-smooth-weight must be finite and nonnegative"),
     ([*_PSFR_SOBOL, "--max-targets", "0"], "--max-targets must be positive"),
     ([*_PSFR_SOBOL, "--qr-draws", "0"], "--qr-draws must be positive"),
     ([*_PSFR_SOBOL, "--sweep-steps", "0"], "--sweep-steps must be positive"),
@@ -2780,3 +2858,209 @@ def test_subaru_pupil_constants_single_source_of_truth() -> None:
     assert "7.92223" not in optics_init_src
     assert "2.59767" not in optics_init_src
     assert "2.59767" not in probes_src
+
+
+def test_psfr_lr_range_and_sobol_sweep_veran_parity_slurm_scripts(tmp_path: Path) -> None:
+    """Verify Slurm 02_lr_range, 03_sobol_sweep, and 05_train inline Sobol forwarding for Veran OTF."""
+    import json
+    import stat
+
+    repo_root = Path(__file__).resolve().parents[1]
+    slurm_dir = repo_root / "slurm"
+    if not slurm_dir.is_dir():
+        pytest.skip("gitignored slurm/ directory not present")
+
+    mtimes_before = {p: p.stat().st_mtime_ns for p in sorted(slurm_dir.glob("*.slurm"))}
+
+    lr_script = slurm_dir / "02_lr_range.slurm"
+    sobol_script = slurm_dir / "03_sobol_sweep.slurm"
+    train_script = slurm_dir / "05_train.slurm"
+
+    lr_body = lr_script.read_text(encoding="utf-8")
+    assert 'PSF_HEAD="${PSF_HEAD:-pixel_softmax}"' in lr_body
+    assert 'SHAPE_LOSS="${SHAPE_LOSS:-hellinger}"' in lr_body
+    assert '--psf-head "${PSF_HEAD}"' in lr_body
+    assert '--shape-loss "${SHAPE_LOSS}"' in lr_body
+    assert "sg_chi2" not in lr_body
+
+    sobol_body = sobol_script.read_text(encoding="utf-8")
+    assert 'VERAN_PHASE_ANCHOR_WEIGHT="0.05"' in sobol_body
+    assert 'VERAN_PHASE_ANCHOR_WEIGHT="0.0"' in sobol_body
+    assert 'VERAN_FOV_SMOOTH_WEIGHT="0.01"' in sobol_body
+    assert 'VERAN_FOV_SMOOTH_WEIGHT="0.0"' in sobol_body
+    assert '--veran-phase-anchor-weight "${VERAN_PHASE_ANCHOR_WEIGHT}"' in sobol_body
+    assert '--veran-fov-smooth-weight "${VERAN_FOV_SMOOTH_WEIGHT}"' in sobol_body
+
+    train_body = train_script.read_text(encoding="utf-8")
+    assert train_body.count('--veran-phase-anchor-weight "${VERAN_PHASE_ANCHOR_WEIGHT}"') == 2
+    assert train_body.count('--veran-fov-smooth-weight "${VERAN_FOV_SMOOTH_WEIGHT}"') == 2
+
+    for sf in (lr_script, sobol_script, train_script):
+        chk = subprocess.run(["bash", "-n", str(sf)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
+
+    # Execute 02_lr_range.slurm, 03_sobol_sweep.slurm, and 05_train.slurm against a mock apptainer
+    # inside tmp_path (never touching repo_root/slurm) and validate emitted CLI tokens via parse_args!
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    sif_file = tmp_path / "dummy.sif"
+    sif_file.write_bytes(b"sif")
+    data_root = tmp_path / "data"
+    (data_root / "manifests" / "specula_600obs").mkdir(parents=True)
+    record_jsonl = tmp_path / "apptainer_calls.jsonl"
+
+    mock_apptainer = mock_bin / "apptainer"
+    mock_apptainer.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+rec_path = Path(os.environ["MOCK_APPTAINER_JSONL"])
+with rec_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+
+if "-m" in argv:
+    m_idx = argv.index("-m")
+    cli_tail = argv[m_idx + 2 :]
+    if len(cli_tail) >= 2 and cli_tail[0] == "psfr" and cli_tail[1] == "sobol-sweep":
+        outdir = Path(cli_tail[cli_tail.index("--outdir") + 1])
+        if "--aggregate-only" in cli_tail:
+            (outdir / "psfr_sobol_summary.csv").write_text("trial,val_loss\\n0,0.5\\n", encoding="utf-8")
+        elif "--trial-index" in cli_tail:
+            t_idx = int(cli_tail[cli_tail.index("--trial-index") + 1])
+            (outdir / "trials").mkdir(parents=True, exist_ok=True)
+            (outdir / "trials" / f"trial_{{t_idx:04d}}.json").write_text('{{"trial": 0}}', encoding="utf-8")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_apptainer.chmod(mock_apptainer.stat().st_mode | stat.S_IXUSR)
+
+    def _extract_psfr_argv(apptainer_argv: list[str]) -> list[str]:
+        m_idx = apptainer_argv.index("-m")
+        assert apptainer_argv[m_idx + 1] == "ultimate_project"
+        return apptainer_argv[m_idx + 2 :]
+
+    base_env = os.environ.copy()
+    for scrub_key in (
+        "COMMAND_MODE",
+        "OBJECTIVE",
+        "PSF_HEAD",
+        "SHAPE_LOSS",
+        "VERAN_PHASE_ANCHOR_WEIGHT",
+        "VERAN_FOV_SMOOTH_WEIGHT",
+        "FORCE_SWEEP",
+        "EVAL_ONLY",
+        "SOBOL_SUMMARY",
+        "LR",
+        "BETA1",
+        "WEIGHT_DECAY",
+        "BRANCH_FROM",
+    ):
+        base_env.pop(scrub_key, None)
+    base_env.update(
+        {
+            "PATH": f"{mock_bin}{os.pathsep}{base_env.get('PATH', '')}",
+            "SIF": str(sif_file),
+            "DATA_ROOT": str(data_root),
+            "SLURM_SUBMIT_DIR": str(tmp_path),
+            "MOCK_APPTAINER_JSONL": str(record_jsonl),
+            "PRETRAINED_ENCODER": "none",
+            "SOBOL_PRETRAINED_ENCODER": "none",
+        }
+    )
+
+    def _run_slurm_script(script_path: Path, env: dict[str, str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+        # macOS /bin/bash is Bash 3.2, which treats empty "${ARR[@]}" as unbound under `set -u`
+        # (fixed in Bash >= 4.4 on CfCA Linux); strip `-u` from `set -euo pipefail` via shell wrapper.
+        runner = (
+            'set() { local a=(); local x; for x in "$@"; do '
+            'if [[ "$x" == "-euo" ]]; then a+=("-eo"); else a+=("$x"); fi; '
+            'done; builtin set "${a[@]}"; }; source "$1"'
+        )
+        return subprocess.run(
+            ["bash", "-c", runner, "_", str(script_path)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    # 1. 02_lr_range.slurm with PSF_HEAD=veran_otf defaults SHAPE_LOSS to hellinger
+    record_jsonl.write_text("", encoding="utf-8")
+    env_lr = {**base_env, "OBJECTIVE": "supervised", "PSF_HEAD": "veran_otf"}
+    res_lr = _run_slurm_script(lr_script, env_lr, timeout=15)
+    assert res_lr.returncode == 0, res_lr.stderr
+    calls_lr = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_lr) == 1
+    ns_lr = parse_args(_extract_psfr_argv(calls_lr[0]))
+    assert ns_lr.psfr_command == "lr-range"
+    assert ns_lr.psf_head == "veran_otf"
+    assert ns_lr.psf_shape_loss == "hellinger"
+
+    # 2. 03_sobol_sweep.slurm on veran_otf vs pixel_softmax
+    for head_name, exp_loss, exp_anc, exp_fov in (
+        ("veran_otf", "sg_chi2", 0.05, 0.01),
+        ("pixel_softmax", "hellinger", 0.0, 0.0),
+    ):
+        record_jsonl.write_text("", encoding="utf-8")
+        env_sb = {
+            **base_env,
+            "OBJECTIVE": "supervised",
+            "PSF_HEAD": head_name,
+            "SLURM_ARRAY_TASK_ID": "0",
+            "FORCE_SWEEP": "1",
+        }
+        res_sb = _run_slurm_script(sobol_script, env_sb, timeout=15)
+        assert res_sb.returncode == 0, res_sb.stderr
+        calls_sb = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(calls_sb) == 1
+        ns_sb = parse_args(_extract_psfr_argv(calls_sb[0]))
+        assert ns_sb.psfr_command == "sobol-sweep"
+        assert ns_sb.psf_head == head_name
+        assert ns_sb.psf_shape_loss == exp_loss
+        assert ns_sb.veran_phase_anchor_weight == pytest.approx(exp_anc)
+        assert ns_sb.veran_fov_smooth_weight == pytest.approx(exp_fov)
+
+    # 3. 05_train.slurm inline Sobol worker + psfr train launch on veran_otf
+    sweep_veran_dir = data_root / "runs" / "sweeps" / "supervised_interleaved_veran_otf"
+    sweep_veran_dir.mkdir(parents=True, exist_ok=True)
+    (sweep_veran_dir / "trials" / "trial_0000.json").unlink(missing_ok=True)
+    (sweep_veran_dir / "psfr_lr_suggestion.json").write_text(
+        '{"lr_low": 0.001, "lr_high": 0.005}\n', encoding="utf-8"
+    )
+    record_jsonl.write_text("", encoding="utf-8")
+    env_tr = {
+        **base_env,
+        "PSF_HEAD": "veran_otf",
+        "NPROC": "1",
+        "GRAD_ACCUM": "16",
+        "QR_DRAWS": "1",
+        "EVAL_AFTER_TRAIN": "0",
+    }
+    res_tr = _run_slurm_script(train_script, env_tr, timeout=20)
+    assert res_tr.returncode == 0, res_tr.stderr
+    calls_tr = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_tr) == 3  # trial 0 sobol-sweep, --aggregate-only sobol-sweep, and psfr train
+    ns_inline_sobol = parse_args(_extract_psfr_argv(calls_tr[0]))
+    assert ns_inline_sobol.psfr_command == "sobol-sweep"
+    assert ns_inline_sobol.psf_head == "veran_otf"
+    assert ns_inline_sobol.psf_shape_loss == "sg_chi2"
+    assert ns_inline_sobol.veran_phase_anchor_weight == pytest.approx(0.05)
+    assert ns_inline_sobol.veran_fov_smooth_weight == pytest.approx(0.01)
+
+    ns_agg = parse_args(_extract_psfr_argv(calls_tr[1]))
+    assert ns_agg.psfr_command == "sobol-sweep" and ns_agg.aggregate_only is True
+
+    ns_final_train = parse_args(_extract_psfr_argv(calls_tr[2]))
+    assert ns_final_train.psfr_command == "train"
+    assert ns_final_train.psf_head == "veran_otf"
+    assert ns_final_train.psf_shape_loss == "sg_chi2"
+    assert ns_final_train.veran_phase_anchor_weight == pytest.approx(0.05)
+    assert ns_final_train.veran_fov_smooth_weight == pytest.approx(0.01)
+
+    for p, prev_mtime in mtimes_before.items():
+        assert p.stat().st_mtime_ns == prev_mtime
