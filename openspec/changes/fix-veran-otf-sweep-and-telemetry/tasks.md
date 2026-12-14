@@ -12,7 +12,7 @@
 
 ## 3. End-to-End Integration Verification
 
-- [ ] 3.1 Run the full `pytest` suite (`.venv/bin/pytest`) and `openspec validate "fix-veran-otf-sweep-and-telemetry" --strict` to confirm all unit, physical-invariant, CLI, and OpenSpec schema checks pass with zero regressions.
+- [x] 3.1 Run the full `pytest` suite (`.venv/bin/pytest`) and `openspec validate "fix-veran-otf-sweep-and-telemetry" --strict` to confirm all unit, physical-invariant, CLI, and OpenSpec schema checks pass with zero regressions.
 
 ## Workflow follow-up
 
