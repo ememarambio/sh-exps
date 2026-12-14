@@ -359,7 +359,7 @@ def _log_supervised_step_tb(
     train_losses = dict(update_rec.get("train_losses", {}))
     if math.isfinite(loss_total):
         tb_writer.add_scalar("train/loss_total", float(loss_total), global_step=step_s)
-    for key in ("phase", "shape", "flux"):
+    for key in ("phase", "shape", "flux", "veran_phase_anchor", "veran_fov_smooth"):
         if key in train_losses and math.isfinite(float(train_losses[key])):
             tb_writer.add_scalar(f"train/loss_{key}", float(train_losses[key]), global_step=step_s)
     cons_val = float(train_losses.get("consistency", 0.0))

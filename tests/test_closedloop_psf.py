@@ -16541,6 +16541,599 @@ def test_psfr_lr_range_vref_invariance_and_sobol_sweep_veran_parity(
     np.testing.assert_allclose(float(sweep_v), float(direct_vref), rtol=0.0, atol=0.0)
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_veran_coherent_phase_probe_piston_invariance_tensorboard_and_resume(
+    tmp_path: Path,
+    device: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify zero-pass Veran R_coh probe RMS piston invariance (atol=1e-6), TB tags, suptitle, and resume/branch."""
+    import hashlib
+    import json
+    import os
+    import signal
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from torch.utils.tensorboard import SummaryWriter
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.models.psfr import VeranFieldPSFDecoder
+    import ultimate_project.training.psfr_runners as psfr_runners
+    import ultimate_project.training.psfr_telemetry as psfr_telemetry
+    from ultimate_project.training.psfr_telemetry import (
+        MAX_PROBES_DIR_BYTES,
+        MAX_PROBE_SNAPSHOT_BYTES,
+        SUPERVISED_PROBE_FIGURE_TAG,
+        _atomic_save_probe_npz,
+        _capture_supervised_probe,
+        companion_history_path,
+        companion_probes_dir,
+        extract_supervised_probe_scalars,
+        render_supervised_probe_figure,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for closed-loop Veran telemetry tests")
+
+    # Pupil includes sub-1e-6 dust outside illuminated aperture to verify strict `pupil > 1e-6` support masking!
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    pupil[20:24, 20:24] = 5e-7
+    pupil_np = pupil.numpy()
+    illum_mask = pupil_np > 1e-6
+    dust_mask = (pupil_np > 0.0) & (~illum_mask)
+
+    probe_exp = tmp_path / f"veran_probe_exp_{device}"
+    _write_mini_supervised_specula_exposure(
+        probe_exp,
+        pupil,
+        seed=9501,
+        run_id=f"veran_probe_run_{device}",
+        t_steps=3,
+        n_fields=8,
+        with_probe=False,
+    )
+
+    cfg_veran = ExposureConfig(
+        dim=16,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=3,
+        psf_head="veran_otf",
+    )
+    cfg_pix = ExposureConfig(
+        dim=16,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        phase_depth=1,
+        psf_depth=1,
+        frame_chunk=3,
+        psf_head="pixel_softmax",
+    )
+    dev = torch.device(device)
+    torch.manual_seed(2026)
+    veran_model = PSFReconstructionTransformer(pupil, cfg_veran).to(dev)
+    pix_model = PSFReconstructionTransformer(pupil, cfg_pix).to(dev)
+
+    # 1. Zero extra forward/decode passes across chunked queries + closed-form float64 RMS + piston invariance (atol=1e-6)
+    fwd_parity_flags: list[bool] = []
+    decode_calls = 0
+    captured_oa_phases: list[np.ndarray] = []
+    orig_veran_fwd = VeranFieldPSFDecoder.forward
+    orig_veran_dec = VeranFieldPSFDecoder.decode_field_latents
+
+    def _spy_veran_fwd(self: VeranFieldPSFDecoder, memory, queries, *, return_parity_aux: bool = False):  # type: ignore[no-untyped-def]
+        fwd_parity_flags.append(bool(return_parity_aux))
+        out = orig_veran_fwd(self, memory, queries, return_parity_aux=return_parity_aux)
+        if return_parity_aux:
+            _, aux = out  # type: ignore[misc]
+            oa = aux.get("on_axis_phase")
+            if oa is not None and oa.numel() > 0:
+                captured_oa_phases.append(oa[0].detach().float().cpu().numpy())
+        return out
+
+    def _spy_veran_dec(self: VeranFieldPSFDecoder, *a: object, **kw: object) -> object:
+        nonlocal decode_calls
+        decode_calls += 1
+        return orig_veran_dec(self, *a, **kw)  # type: ignore[arg-type]
+
+    # Baseline decode call count when calling psf_decoder without return_parity_aux across 16 queries with query_chunk=4 (4 chunks)
+    with torch.inference_mode():
+        fr_b, cmd_b, tel_b = psfr_telemetry._load_exposure_inputs(
+            probe_exp, pupil_np, [], cfg_veran.modes, 0.002, 1, dev
+        )
+        _, q_b, _ = psfr_telemetry.exposure_phase_and_psf_queries(
+            probe_exp, pupil_np, mode="val", num_fields=8, device=dev, frames_expected=fr_b.shape[1]
+        )
+        veran_model.eval()
+        mem_b = veran_model.encode(fr_b, cmd_b, telemetry=tel_b)
+        with monkeypatch.context() as mp_ctx:
+            mp_ctx.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_veran_dec)
+            decode_calls = 0
+            for qc in q_b.split(4, dim=1):
+                _ = veran_model.psf_decoder(mem_b, qc)
+            baseline_chunk_decodes = decode_calls
+        veran_model.train()
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(VeranFieldPSFDecoder, "forward", _spy_veran_fwd)
+        mp_ctx.setattr(VeranFieldPSFDecoder, "decode_field_latents", _spy_veran_dec)
+        decode_calls = 0
+        fwd_parity_flags.clear()
+        captured_oa_phases.clear()
+        veran_probe = _capture_supervised_probe(
+            veran_model,
+            probe_exp,
+            pupil_np,
+            [],
+            cfg_veran.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=4,
+            epoch_one_based=1,
+            lr=1.2e-3,
+            schedule_phase="stable",
+            device=dev,
+            query_chunk=4,
+        )
+    # 8 fields * 2 bands = 16 queries -> 4 chunks of 4; chunk 0 has (0, 0), so chunks 1..3 run with return_parity_aux=False!
+    assert fwd_parity_flags == [True, False, False, False]
+    assert decode_calls == baseline_chunk_decodes  # 0 extra decode_field_latents calls!
+    assert veran_model.training is True
+    assert "veran_phase_rms_rad" in veran_probe
+    assert veran_probe["veran_phase_rms_rad"].dtype == np.float32
+    assert len(captured_oa_phases) == 1
+
+    # Closed-form float64 piston-removed RMS over `pupil > 1e-6` in 1250 nm rad
+    true_phase_disk = np.load(probe_exp / "residual_phase.npy").astype(np.float64)
+    oa_np = captured_oa_phases[0].astype(np.float64)
+    pred_illum = oa_np[:, illum_mask]
+    targ_illum = true_phase_disk[:, illum_mask]
+    pred_zero = pred_illum - np.mean(pred_illum, axis=-1, keepdims=True)
+    targ_zero = targ_illum - np.mean(targ_illum, axis=-1, keepdims=True)
+    closed_form_rms = float(np.mean(np.sqrt(np.mean((pred_zero - targ_zero) ** 2, axis=-1))))
+    assert float(veran_probe["veran_phase_rms_rad"]) == pytest.approx(closed_form_rms, rel=0.0, abs=1e-6)
+
+    # Save snapshot via _atomic_save_probe_npz and verify <= 1 MB budget & round-trip scalar extraction
+    saved_npz = _atomic_save_probe_npz(tmp_path / f"unit_probes_{device}", 4, veran_probe)
+    assert saved_npz.stat().st_size <= MAX_PROBE_SNAPSHOT_BYTES
+    with np.load(saved_npz, allow_pickle=False) as loaded_veran_npz:
+        assert "veran_phase_rms_rad" in loaded_veran_npz.files
+        assert loaded_veran_npz["veran_phase_rms_rad"].dtype == np.float32
+        sc_veran = extract_supervised_probe_scalars(loaded_veran_npz)
+        assert "probe/veran_phase_rms_rad" in sc_veran
+        assert sc_veran["probe/veran_phase_rms_rad"] == pytest.approx(closed_form_rms, rel=0.0, abs=1e-6)
+        fignums_before = list(plt.get_fignums())
+        fig_v = render_supervised_probe_figure(loaded_veran_npz)
+        try:
+            assert len(fig_v.axes) == 10  # 2x3 main subplots (6) + 4 colorbars, unchanged geometry!
+            assert "PSFR Pred Phase (1250 nm, rad)" == fig_v.axes[1].get_title()
+            st_v = fig_v._suptitle.get_text()
+            assert f" | R_coh RMS={closed_form_rms:.3f} rad" in st_v
+        finally:
+            plt.close(fig_v)
+        assert list(plt.get_fignums()) == fignums_before
+
+    # Piston invariance (atol=1e-6): add arbitrary per-frame spatial piston offsets on pupil > 1e-6
+    # PLUS +500 rad garbage on sub-1e-6 dust pixels to BOTH target residual_phase.npy AND predicted coherent phase!
+    probe_exp_piston = tmp_path / f"veran_probe_piston_{device}"
+    _write_mini_supervised_specula_exposure(
+        probe_exp_piston,
+        pupil,
+        seed=9501,
+        run_id=f"veran_probe_piston_run_{device}",
+        t_steps=3,
+        n_fields=8,
+        with_probe=False,
+    )
+    targ_piston_offsets = np.array([-14.25, 6.75, 29.5], dtype=np.float32)[:, None, None]
+    shifted_target = (
+        np.load(probe_exp / "residual_phase.npy").astype(np.float32)
+        + targ_piston_offsets * illum_mask.astype(np.float32)
+        + np.float32(500.0) * dust_mask.astype(np.float32)
+    )
+    np.save(probe_exp_piston / "residual_phase.npy", shifted_target)
+
+    orig_predict_coh = VeranFieldPSFDecoder.predict_coherent_phase
+
+    def _piston_shifted_predict_coh(self: VeranFieldPSFDecoder, spatial_t: torch.Tensor, *, return_modes: bool = False):  # type: ignore[no-untyped-def]
+        res = orig_predict_coh(self, spatial_t, return_modes=return_modes)
+        phase_out = res[0] if return_modes else res
+        assert isinstance(phase_out, torch.Tensor)
+        t_len = phase_out.shape[-3]
+        pred_offsets = torch.linspace(7.5, -18.25, t_len, device=phase_out.device, dtype=phase_out.dtype).view(
+            *([1] * (phase_out.ndim - 3)), t_len, 1, 1
+        )
+        illum_t = torch.as_tensor(illum_mask, device=phase_out.device)
+        dust_t = torch.as_tensor(dust_mask, device=phase_out.device)
+        shifted = (
+            phase_out
+            + pred_offsets * illum_t.to(dtype=phase_out.dtype)
+            - 250.0 * dust_t.to(dtype=phase_out.dtype)
+        )
+        if return_modes:
+            return shifted, res[1], res[2]  # type: ignore[index]
+        return shifted
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(VeranFieldPSFDecoder, "predict_coherent_phase", _piston_shifted_predict_coh)
+        veran_probe_piston = _capture_supervised_probe(
+            veran_model,
+            probe_exp_piston,
+            pupil_np,
+            [],
+            cfg_veran.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=4,
+            epoch_one_based=1,
+            lr=1.2e-3,
+            schedule_phase="stable",
+            device=dev,
+            query_chunk=4,
+        )
+    assert float(veran_probe_piston["veran_phase_rms_rad"]) == pytest.approx(
+        float(veran_probe["veran_phase_rms_rad"]),
+        rel=0.0,
+        abs=1e-6,
+    )
+
+    # Analytical known-error check: delta = +0.375 rad on top half of illuminated pupil, -0.375 rad on bottom half
+    # (exact zero spatial mean over 16x16 illuminated square -> exact RMS == 0.375 rad!) + arbitrary piston!
+    delta_map = np.zeros((256, 256), dtype=np.float32)
+    delta_map[0:8, 0:16] = 0.375
+    delta_map[8:16, 0:16] = -0.375
+    analytic_pred_np = shifted_target + delta_map[None, :, :] - np.float32(11.0) * illum_mask.astype(np.float32)
+
+    def _analytic_predict_coh(self: VeranFieldPSFDecoder, spatial_t: torch.Tensor, *, return_modes: bool = False):  # type: ignore[no-untyped-def]
+        res = orig_predict_coh(self, spatial_t, return_modes=return_modes)
+        phase_template = res[0] if return_modes else res
+        assert isinstance(phase_template, torch.Tensor)
+        analytic_t = torch.as_tensor(analytic_pred_np, device=phase_template.device, dtype=torch.float32)
+        expanded = analytic_t.view(*([1] * (phase_template.ndim - 3)), *analytic_t.shape).expand_as(phase_template)
+        if return_modes:
+            return expanded, res[1], res[2]  # type: ignore[index]
+        return expanded
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(VeranFieldPSFDecoder, "predict_coherent_phase", _analytic_predict_coh)
+        analytic_probe = _capture_supervised_probe(
+            veran_model,
+            probe_exp_piston,
+            pupil_np,
+            [],
+            cfg_veran.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=4,
+            epoch_one_based=1,
+            lr=1.2e-3,
+            schedule_phase="stable",
+            device=dev,
+            query_chunk=4,
+        )
+    assert float(analytic_probe["veran_phase_rms_rad"]) == pytest.approx(0.375, rel=0.0, abs=1e-6)
+
+    # 2. Clean omission when psf_head == "pixel_softmax" OR when no (0, 0) on-axis query exists in probe!
+    pix_probe = _capture_supervised_probe(
+        pix_model,
+        probe_exp,
+        pupil_np,
+        [],
+        cfg_pix.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        step_idx=4,
+        epoch_one_based=1,
+        lr=1.2e-3,
+        schedule_phase="stable",
+        device=dev,
+        query_chunk=4,
+    )
+    assert "veran_phase_rms_rad" not in pix_probe
+    assert "probe/veran_phase_rms_rad" not in extract_supervised_probe_scalars(pix_probe)
+    fig_pix = render_supervised_probe_figure(pix_probe)
+    try:
+        assert "R_coh RMS" not in fig_pix._suptitle.get_text()
+    finally:
+        plt.close(fig_pix)
+
+    orig_epq = psfr_telemetry.exposure_phase_and_psf_queries
+
+    def _offaxis_only_epq(*a: object, **kw: object):  # type: ignore[no-untyped-def]
+        tp, q, ts = orig_epq(*a, **kw)
+        q_off = q.clone()
+        q_off[..., 0] = torch.where(q_off[..., 0].abs() <= 1e-6, torch.full_like(q_off[..., 0], 2.5), q_off[..., 0])
+        q_off[..., 1] = torch.where(q_off[..., 1].abs() <= 1e-6, torch.full_like(q_off[..., 1], -1.5), q_off[..., 1])
+        return tp, q_off, ts
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_telemetry, "exposure_phase_and_psf_queries", _offaxis_only_epq)
+        mp_ctx.setattr(VeranFieldPSFDecoder, "forward", _spy_veran_fwd)
+        fwd_parity_flags.clear()
+        offaxis_probe = _capture_supervised_probe(
+            veran_model,
+            probe_exp,
+            pupil_np,
+            [],
+            cfg_veran.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=4,
+            epoch_one_based=1,
+            lr=1.2e-3,
+            schedule_phase="stable",
+            device=dev,
+            query_chunk=4,
+        )
+    assert fwd_parity_flags == [True, True, True, True]  # 0 extra passes across all 4 chunks
+    assert "veran_phase_rms_rad" not in offaxis_probe
+    assert "probe/veran_phase_rms_rad" not in extract_supervised_probe_scalars(offaxis_probe)
+    fig_off = render_supervised_probe_figure({**offaxis_probe, "veran_phase_rms_rad": np.float32(np.nan)})
+    try:
+        assert "R_coh RMS" not in fig_off._suptitle.get_text()
+    finally:
+        plt.close(fig_off)
+
+    if device != "cpu":
+        return
+
+    # 3. End-to-end psfr train on veran_otf vs pixel_softmax with --tb-logdir, WSD probes, mid-epoch --resume, and --branch-from!
+    train_root = tmp_path / "veran_tb_e2e"
+    for idx in range(4):
+        _write_mini_supervised_specula_exposure(
+            train_root / f"tr_{idx}",
+            pupil,
+            seed=9600 + idx,
+            run_id=f"vtb_tr_{idx}",
+            t_steps=2,
+            n_fields=18,
+            with_probe=False,
+        )
+    for v_idx in range(2):
+        _write_mini_supervised_specula_exposure(
+            train_root / f"va_{v_idx}",
+            pupil,
+            seed=9700 + v_idx,
+            run_id=f"vtb_va_{v_idx}",
+            t_steps=2,
+            n_fields=18,
+            with_probe=False,
+        )
+    train_csv = train_root / "train.csv"
+    val_csv = train_root / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir"] + [f"tr_{i}" for i in range(4)]) + "\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nva_0\nva_1\n", encoding="utf-8")
+
+    def _reload_ea(logdir: Path) -> EventAccumulator:
+        ea = EventAccumulator(str(logdir), size_guidance={"images": 0, "scalars": 0})
+        ea.Reload()
+        return ea
+
+    def _dir_sha256(directory: Path) -> dict[str, str]:
+        return {
+            p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(directory.rglob("*"))
+            if p.is_file()
+        }
+
+    def _veran_train_cli(
+        ckpt: Path,
+        tb_dir: Path,
+        *,
+        psf_head: str = "veran_otf",
+        anc_w: float = 0.05,
+        fov_w: float = 0.01,
+        cons_w: float = 0.0,
+    ) -> list[str]:
+        return [
+            "psfr",
+            "train",
+            str(train_csv),
+            "--val-manifest",
+            str(val_csv),
+            "--psf-head",
+            psf_head,
+            "--shape-loss",
+            "sg_chi2" if psf_head == "veran_otf" else "hellinger",
+            "--veran-phase-anchor-weight",
+            str(anc_w),
+            "--veran-fov-smooth-weight",
+            str(fov_w),
+            "--consistency-weight",
+            str(cons_w),
+            "--dim",
+            "16",
+            "--decoder-dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--phase-depth",
+            "1",
+            "--psf-depth",
+            "1",
+            "--frame-chunk",
+            "2",
+            "--val-queries",
+            "4",
+            "--grad-accum",
+            "2",
+            "--epochs",
+            "2",
+            "--warmup-fraction",
+            "0.25",
+            "--cooldown-fraction",
+            "0.5",
+            "--seed",
+            "53",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+            "--tb-logdir",
+            str(tb_dir),
+        ]
+
+    # 3a. Full veran_otf WSD run -> verify train/loss_veran_*, probe/veran_phase_rms_rad, <=1 MB .npz, zero histograms!
+    veran_ckpt = tmp_path / "sup_veran.pt"
+    veran_tb = tmp_path / "tb_sup_veran"
+    assert cli_main(_veran_train_cli(veran_ckpt, veran_tb)) == 0
+
+    ea_v = _reload_ea(veran_tb)
+    assert ea_v.Tags()["histograms"] == []
+    for cat_vals in ea_v.Tags().values():
+        if isinstance(cat_vals, list):
+            for tag_n in cat_vals:
+                assert not str(tag_n).startswith(("params/", "grads/"))
+    v_scalars = set(ea_v.Tags()["scalars"])
+    for req_tag in (
+        "train/loss_veran_phase_anchor",
+        "train/loss_veran_fov_smooth",
+        "probe/phase_rms_rad",
+        "probe/veran_phase_rms_rad",
+    ):
+        assert req_tag in v_scalars, f"Missing {req_tag}"
+        assert all(math.isfinite(e.value) for e in ea_v.Scalars(req_tag))
+    assert SUPERVISED_PROBE_FIGURE_TAG in ea_v.Tags()["images"]
+
+    v_hist = [
+        json.loads(line)
+        for line in companion_history_path(veran_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in v_hist] == [0, 1, 2, 3]
+    for tag_k, loss_k in (
+        ("train/loss_veran_phase_anchor", "veran_phase_anchor"),
+        ("train/loss_veran_fov_smooth", "veran_fov_smooth"),
+    ):
+        evs = ea_v.Scalars(tag_k)
+        assert [e.step for e in evs] == [0, 1, 2, 3]
+        for ev, rec in zip(evs, v_hist, strict=True):
+            assert ev.value == pytest.approx(float(rec["train_losses"][loss_k]), rel=1e-6, abs=1e-7)
+
+    v_probes_dir = companion_probes_dir(veran_ckpt)
+    v_probe_files = sorted(v_probes_dir.glob("step_*.npz"))
+    assert len(v_probe_files) >= 2
+    total_probe_bytes = sum(p.stat().st_size for p in v_probe_files)
+    assert total_probe_bytes < MAX_PROBES_DIR_BYTES
+    tb_veran_probe_by_step = {e.step: e.value for e in ea_v.Scalars("probe/veran_phase_rms_rad")}
+    for p_file in v_probe_files:
+        assert p_file.stat().st_size <= MAX_PROBE_SNAPSHOT_BYTES
+        with np.load(p_file, allow_pickle=False) as pz:
+            assert "veran_phase_rms_rad" in pz.files
+            v_rms_npz = float(pz["veran_phase_rms_rad"].item())
+            assert math.isfinite(v_rms_npz) and v_rms_npz > 0.0
+            p_step = int(pz["global_step"].item())
+            assert tb_veran_probe_by_step[p_step] == pytest.approx(v_rms_npz, rel=1e-6, abs=1e-7)
+
+    # 3b. Contrast: pixel_softmax run (even if parity weights passed on CLI) omits train/loss_veran_* & probe/veran_phase_rms_rad!
+    pix_ckpt = tmp_path / "sup_pix_contrast.pt"
+    pix_tb = tmp_path / "tb_sup_pix_contrast"
+    assert cli_main(_veran_train_cli(pix_ckpt, pix_tb, psf_head="pixel_softmax", anc_w=0.05, fov_w=0.01)) == 0
+    ea_p = _reload_ea(pix_tb)
+    p_scalars = set(ea_p.Tags()["scalars"])
+    assert "train/loss_veran_phase_anchor" not in p_scalars
+    assert "train/loss_veran_fov_smooth" not in p_scalars
+    assert "probe/veran_phase_rms_rad" not in p_scalars
+    assert "probe/phase_rms_rad" in p_scalars
+    for p_file in sorted(companion_probes_dir(pix_ckpt).glob("step_*.npz")):
+        with np.load(p_file, allow_pickle=False) as pz:
+            assert "veran_phase_rms_rad" not in pz.files
+
+    # 3c. --branch-from <stem>.stable.pt on veran_otf preserves parent .history.jsonl, .probes/, and --tb-logdir!
+    parent_tb_snap = _dir_sha256(veran_tb)
+    parent_probes_snap = _dir_sha256(v_probes_dir)
+    parent_hist_bytes = companion_history_path(veran_ckpt).read_bytes()
+    stable_veran = companion_checkpoint_path(veran_ckpt, "stable")
+    assert stable_veran.is_file()
+
+    branch_ckpt = tmp_path / "sup_veran_branch.pt"
+    branch_tb = tmp_path / "tb_sup_veran_branch"
+    assert (
+        cli_main(
+            _veran_train_cli(branch_ckpt, branch_tb, cons_w=0.1)
+            + ["--branch-from", str(stable_veran)]
+        )
+        == 0
+    )
+    assert _dir_sha256(veran_tb) == parent_tb_snap
+    assert _dir_sha256(v_probes_dir) == parent_probes_snap
+    assert companion_history_path(veran_ckpt).read_bytes() == parent_hist_bytes
+
+    ea_br = _reload_ea(branch_tb)
+    assert [e.step for e in ea_br.Scalars("train/loss_veran_phase_anchor")] == [2, 3]
+    assert [e.step for e in ea_br.Scalars("train/loss_veran_fov_smooth")] == [2, 3]
+    assert all(e.step >= 2 for tag in ea_br.Tags()["scalars"] for e in ea_br.Scalars(tag))
+    assert "probe/veran_phase_rms_rad" in ea_br.Tags()["scalars"]
+    br_hist = [
+        json.loads(line)
+        for line in companion_history_path(branch_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in br_hist] == [0, 1, 2, 3]
+    br_probes = sorted(companion_probes_dir(branch_ckpt).glob("step_*.npz"))
+    assert sum(p.stat().st_size for p in br_probes) < MAX_PROBES_DIR_BYTES
+    assert all(p.stat().st_size <= MAX_PROBE_SNAPSHOT_BYTES for p in br_probes)
+
+    # 3d. SIGUSR1 mid-epoch preemption + --resume (omitting --psf-head to verify seamless checkpoint inheritance!)
+    res_ckpt = tmp_path / "sup_veran_resume.pt"
+    res_tb = tmp_path / "tb_sup_veran_resume"
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    clip_calls = [0]
+
+    def _preempt_after_step0(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        clip_calls[0] += 1
+        if clip_calls[0] == 1:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_runners, "clip_psfr_grad_norms", _preempt_after_step0)
+        assert cli_main(_veran_train_cli(res_ckpt, res_tb)) == 0
+
+    mid_state = torch.load(res_ckpt, map_location="cpu", weights_only=True)
+    assert mid_state["global_step"] == 1
+    assert set(mid_state.keys()) == set(torch.load(veran_ckpt, map_location="cpu", weights_only=True).keys())
+
+    # Inject stale post-step-1 scalar events to prove --resume sets purge_step=1
+    stale_w = SummaryWriter(log_dir=str(res_tb))
+    stale_w.add_scalar("train/loss_veran_phase_anchor", 999.0, global_step=1)
+    stale_w.add_scalar("train/loss_veran_phase_anchor", 999.0, global_step=2)
+    stale_w.flush()
+    stale_w.close()
+
+    resume_cli = _veran_train_cli(res_ckpt, res_tb) + ["--resume"]
+    psf_head_idx = resume_cli.index("--psf-head")
+    del resume_cli[psf_head_idx : psf_head_idx + 2]  # Verify implicit psf_head="veran_otf" inheritance on --resume
+    assert cli_main(resume_cli) == 0
+
+    res_hist = [
+        json.loads(line)
+        for line in companion_history_path(res_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in res_hist] == [0, 1, 2, 3]
+    ea_res = _reload_ea(res_tb)
+    anc_events = ea_res.Scalars("train/loss_veran_phase_anchor")
+    assert [e.step for e in anc_events] == [0, 1, 2, 3]
+    for ev, rec in zip(anc_events, res_hist, strict=True):
+        assert ev.value < 100.0
+        assert ev.value == pytest.approx(float(rec["train_losses"]["veran_phase_anchor"]), rel=1e-6, abs=1e-7)
+    assert "probe/veran_phase_rms_rad" in ea_res.Tags()["scalars"]
+
+
+
 
 
 

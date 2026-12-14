@@ -34,7 +34,7 @@ from ultimate_project.evaluation.psfr_eval import (
 )
 from ultimate_project.models import PSFReconstructionTransformer, TubeMaskPretrainer
 from ultimate_project.models.densevit import LayerScale
-from ultimate_project.models.psfr import illuminated_subapertures, select_rows
+from ultimate_project.models.psfr import VeranFieldPSFDecoder, illuminated_subapertures, select_rows
 from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
 
 LAYERSCALE_LOG_INTERVAL: int = 50
@@ -49,6 +49,7 @@ EVAL_WIDEFIELD_FIGURE_TAG: str = "eval/widefield_wing_and_mtf"
 
 _SUPERVISED_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
     ("probe/phase_rms_rad", "phase_rms_rad"),
+    ("probe/veran_phase_rms_rad", "veran_phase_rms_rad"),
     ("probe/signed_piston_rad", "signed_piston_rad"),
     ("probe/hellinger_j", "hellinger_j"),
     ("probe/hellinger_k", "hellinger_k"),
@@ -394,6 +395,8 @@ def _capture_supervised_probe(
                 frames_expected=frames.shape[1],
             )
             sel_indices = select_stratified_field_indices(field_ids, field_xy, n_panel)
+            is_veran_decoder = isinstance(base_model.psf_decoder, VeranFieldPSFDecoder)
+            oa_phase: torch.Tensor | None = None
             with _sdpa_backend_context(device), torch.autocast(
                 device.type,
                 dtype=torch.bfloat16,
@@ -401,10 +404,22 @@ def _capture_supervised_probe(
             ):
                 memory = base_model.encode(frames, commands, telemetry=telemetry)
                 phase_pred = base_model.decode_phase(memory).float()
-                psf_parts = [
-                    base_model.psf_decoder(memory, q_chunk).float()
-                    for q_chunk in queries.split(query_chunk, dim=1)
-                ]
+                psf_parts: list[torch.Tensor] = []
+                for q_chunk in queries.split(query_chunk, dim=1):
+                    if is_veran_decoder and oa_phase is None:
+                        psf_chunk, parity_aux = base_model.psf_decoder(
+                            memory, q_chunk, return_parity_aux=True
+                        )
+                        psf_parts.append(psf_chunk.float())
+                        cand_oa = (
+                            parity_aux.get("on_axis_phase")
+                            if isinstance(parity_aux, Mapping)
+                            else None
+                        )
+                        if cand_oa is not None and cand_oa.numel() > 0:
+                            oa_phase = cand_oa.float()
+                    else:
+                        psf_parts.append(base_model.psf_decoder(memory, q_chunk).float())
             psf_pred = torch.cat(psf_parts, dim=1).float()
             phase_pred = phase_pred.float()
 
@@ -414,6 +429,20 @@ def _capture_supervised_probe(
             phase_pred_np = phase_pred[0].cpu().numpy()
             phase_true_np = target_phase[0].cpu().numpy()
             phase_stats = evaluate_phase_window(phase_pred_np, phase_true_np, pupil)
+            veran_phase_rms_rad: float | None = None
+            if oa_phase is not None and oa_phase.numel() > 0:
+                oa_eval = oa_phase.float()
+                if tuple(oa_eval.shape[-2:]) != tuple(pupil.shape):
+                    oa_eval = F.interpolate(
+                        oa_eval, size=tuple(pupil.shape), mode="bilinear", align_corners=False
+                    )
+                veran_rms_val = float(
+                    evaluate_phase_window(oa_eval[0].float().cpu().numpy(), phase_true_np, pupil)[
+                        "phase_rms_rad"
+                    ]
+                )
+                if math.isfinite(veran_rms_val):
+                    veran_phase_rms_rad = veran_rms_val
 
             psf_pred_np = psf_pred[0].cpu().numpy().reshape(len(sel_indices), 2, cfg.stamp, cfg.stamp)
             psf_true_np = target_stamps[0].cpu().numpy().reshape(len(sel_indices), 2, cfg.stamp, cfg.stamp)
@@ -467,7 +496,7 @@ def _capture_supervised_probe(
 
             outer_slot = len(sel_indices) - 1
             panel_slots = [0, outer_slot] if len(sel_indices) > 1 else [0]
-            return {
+            payload: dict[str, Any] = {
                 "probe_kind": np.asarray("supervised"),
                 "global_step": np.int64(step_idx),
                 "epoch": np.int64(epoch_one_based),
@@ -501,6 +530,9 @@ def _capture_supervised_probe(
                 "psf_pred_panel": psf_pred_np[panel_slots].astype(np.float32),
                 "psf_true_panel": psf_true_np[panel_slots].astype(np.float32),
             }
+            if veran_phase_rms_rad is not None:
+                payload["veran_phase_rms_rad"] = np.float32(veran_phase_rms_rad)
+            return payload
     finally:
         if was_training:
             base_model.train()
@@ -857,6 +889,11 @@ def render_supervised_probe_figure(
     lr_val = _scalar_float_or_none(probe.get("lr", 0.0)) or 0.0
     sched_phase = str(np.asarray(probe.get("schedule_phase", "wsd")).item())
     phase_rms = _scalar_float_or_none(probe.get("phase_rms_rad", 0.0)) or 0.0
+    veran_rms = (
+        _scalar_float_or_none(probe["veran_phase_rms_rad"])
+        if "veran_phase_rms_rad" in probe
+        else None
+    )
     hell_j = _scalar_float_or_none(probe.get("hellinger_j", 0.0)) or 0.0
     hell_k = _scalar_float_or_none(probe.get("hellinger_k", 0.0)) or 0.0
     mtf_err_j = _scalar_float_or_none(probe.get("mtf_rel_error_passband_j", 0.0)) or 0.0
@@ -1023,10 +1060,15 @@ def render_supervised_probe_figure(
             axes[1, 2].grid(True, alpha=0.25, linewidth=0.5)
             axes[1, 2].legend(loc="upper right", frameon=False)
 
-            fig.suptitle(
+            suptitle = (
                 "PSF-Reconstruction Transformer WSD Probe | "
                 f"step {step_idx} (epoch {epoch}, {sched_phase}, lr={lr_val:.2e}) | "
-                f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f}",
+                f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f}"
+            )
+            if veran_rms is not None:
+                suptitle += f" | R_coh RMS={veran_rms:.3f} rad"
+            fig.suptitle(
+                suptitle,
                 fontsize=9.0,
                 fontweight="bold",
             )
