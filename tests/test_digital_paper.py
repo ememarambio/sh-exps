@@ -2210,3 +2210,418 @@ def test_render_paper_default_uncapped_pacing_and_gif_fallback(
     assert not list(out_dir.glob("*.webp"))
     with Image.open(gif_path) as gif_img:
         assert getattr(gif_img, "n_frames", 1) == 5
+
+
+@pytest.mark.parametrize("device_name", _available_devices())
+def test_unified_otf_psf_and_phase_query_sliced_attention_parity(
+    device_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify exact float32 query-sliced PSF and (0, 0) spatial phase patch parity on unified_otf."""
+    from ultimate_project.models.psfr import UnifiedVeranFieldPSFDecoder, _apply_rms_norm
+
+    torch.manual_seed(43)
+    device = torch.device(device_name)
+    pupil = torch.zeros(32, 32, dtype=torch.float32)
+    pupil[4:28, 4:28] = 1.0
+    cfg = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=12,
+        command_tokens=4,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=2,
+        phase_depth=1,
+        psf_depth=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="unified_otf",
+        coherent_fourier_max_cycles=8,
+        uncert_polar_rings=5,
+    )
+    adapters = {"aux": TelemetryAdapter(3, cfg.dim)}
+    model = PSFReconstructionTransformer(pupil, cfg, telemetry_adapters=adapters).to(device).eval()
+    assert model.phase_decoder is None
+    assert isinstance(model.psf_decoder, UnifiedVeranFieldPSFDecoder)
+
+    # Set non-trivial LayerScale (gamma=1.0) so 2D RoPE cannot hide behind 1e-4 init scaling.
+    with torch.no_grad():
+        for blk in model.psf_decoder.blocks:
+            blk.ls1.gamma.fill_(1.0)
+            blk.ls2.gamma.fill_(1.0)
+
+    frames = torch.rand(1, 3, 28, 28, device=device) * 40.0
+    commands = torch.randn(1, 3, 12, device=device)
+    aux_vals = torch.randn(1, 2, 3, device=device)
+    aux_times = torch.tensor([[0.5, 2.0]], device=device)
+    memory = model.encode(frames, commands, telemetry={"aux": (aux_vals, aux_times)})
+    n_all = int(memory.subapertures.shape[1] * (memory.subapertures.shape[2] + cfg.command_tokens) + 2)
+
+    # 1. UnifiedVeranFieldPSFDecoder PSF query-sliced parity, coordinate deduplication, and zero forward() calls.
+    all_queries = torch.tensor(
+        [
+            [
+                [0.0, 0.0, 1250.0],
+                [0.0, 0.0, 2200.0],
+                [5.0, -3.5, 1635.0],
+                [-8.0, 6.5, 2200.0],
+                [10.5, 10.5, 1250.0],
+            ]
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    forward_calls = 0
+    orig_forward = model.psf_decoder.forward
+    orig_softmax = torch.softmax
+    softmax_shapes: list[tuple[int, ...]] = []
+
+    def _forbid_forward(*args: object, **kwargs: object) -> object:
+        nonlocal forward_calls
+        forward_calls += 1
+        return orig_forward(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_softmax(inp: torch.Tensor, dim: int, *args: object, **kwargs: object) -> torch.Tensor:
+        softmax_shapes.append(tuple(inp.shape))
+        return orig_softmax(inp, dim, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(model.psf_decoder, "forward", _forbid_forward)
+    monkeypatch.setattr(torch, "softmax", _spy_softmax)
+    full_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries)
+    sel_idx = [0, 2, 4]
+    sliced_res = extract_psf_query_sliced_attention(model.psf_decoder, memory, all_queries[:, sel_idx])
+    monkeypatch.setattr(model.psf_decoder, "forward", orig_forward)
+    monkeypatch.setattr(torch, "softmax", orig_softmax)
+
+    assert forward_calls == 0
+    assert not any(sh[-2:] == (n_all, n_all) for sh in softmax_shapes)
+
+    with torch.inference_mode():
+        ref_psf = model.psf_decoder(memory, all_queries[:, sel_idx]).float()
+        ref_on_phase = model.decode_phase(memory).float()
+
+    assert sliced_res["weights"].dtype == torch.float32
+    assert sliced_res["weights"].shape[:4] == (1, 3, cfg.heads, len(sel_idx))
+    torch.testing.assert_close(
+        sliced_res["weights"].sum(dim=-1),
+        torch.ones_like(sliced_res["weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        sliced_res["weights"],
+        full_res["weights"][:, :, :, sel_idx, :],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    # Paired (0, 0, 1250) and (0, 0, 2200) share identical field cross-attention weights.
+    torch.testing.assert_close(
+        full_res["weights"][:, :, :, 0, :],
+        full_res["weights"][:, :, :, 1, :],
+        rtol=0.0,
+        atol=0.0,
+    )
+    torch.testing.assert_close(sliced_res["psf"], ref_psf, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(sliced_res["coherent_phase"][:, 0].float(), ref_on_phase, rtol=1e-5, atol=1e-6)
+    gauge_sum = sliced_res["spot_fraction"] + sliced_res["dm_fraction"] + sliced_res["context_fraction"]
+    torch.testing.assert_close(gauge_sum, torch.ones_like(gauge_sum), rtol=0.0, atol=1e-6)
+    assert (sliced_res["d_sigma2"] >= 0.0).all()
+
+    # 2. (0, 0) spatial pupil query-sliced phase attention when phase_decoder is None (N_sel <= 8).
+    tiles_chosen = [0, 3, 5, 10, 12, 15]
+    phase_softmax_shapes: list[tuple[int, ...]] = []
+
+    def _spy_phase_softmax(inp: torch.Tensor, dim: int, *args: object, **kwargs: object) -> torch.Tensor:
+        phase_softmax_shapes.append(tuple(inp.shape))
+        return orig_softmax(inp, dim, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(torch, "softmax", _spy_phase_softmax)
+    ph_sliced = extract_phase_query_sliced_attention(
+        model.phase_decoder,
+        memory,
+        tile_indices=tiles_chosen,
+        psf_decoder=model.psf_decoder,
+    )
+    monkeypatch.setattr(torch, "softmax", orig_softmax)
+
+    assert not any(sh[-2:] == (n_all, n_all) for sh in phase_softmax_shapes)
+    assert all(sh[-2] == len(tiles_chosen) for sh in phase_softmax_shapes)
+    assert ph_sliced["weights"].dtype == torch.float32
+    assert ph_sliced["subaperture_weights"].dtype == torch.float32
+    torch.testing.assert_close(
+        ph_sliced["weights"].sum(dim=-1),
+        torch.ones_like(ph_sliced["weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        ph_sliced["subaperture_weights"].sum(dim=-1),
+        torch.ones_like(ph_sliced["subaperture_weights"].sum(dim=-1)),
+        rtol=0.0,
+        atol=1e-6,
+    )
+
+    # Dense reference across all G_q^2 + 1 on-axis tokens for exact row & latent parity.
+    u_dec = model.psf_decoder
+    zero_xy = torch.zeros((1, 1, 2), dtype=torch.float32, device=device)
+    with torch.inference_mode():
+        q_all = (
+            u_dec._build_field_query_tokens(zero_xy, memory.subapertures.dtype)
+            .float()
+            .unsqueeze(1)
+            .expand(1, 3, 1, u_dec.tokens_per_field, -1)
+            .reshape(3, u_dec.tokens_per_field, -1)
+        )
+        q_coords_all = u_dec._query_rope_coords(1, device)
+        b_kv = u_dec._project_block_kv(memory)
+        for blk, (kr, vh) in zip(u_dec.blocks[:-1], b_kv[:-1], strict=True):
+            q_all = blk.forward_with_kv(q_all, kr, vh, q_coords_all)
+        lb = u_dec.blocks[-1]
+        kr_l, _vh_l = b_kv[-1]
+        qn = _apply_rms_norm(lb.norm_q, q_all)
+        qp = _apply_rms_norm(lb.cross.q_norm, lb.cross._reshape_heads(lb.cross.q_proj(qn)))
+        qr = lb.cross._apply_2d_rope(qp, q_coords_all).float()
+        dense_weights = torch.softmax(
+            torch.matmul(qr, kr_l.float().transpose(-2, -1)) / math.sqrt(float(lb.cross.head_dim)),
+            dim=-1,
+        )
+        ref_spatial, _ = u_dec.decode_field_latents(memory, zero_xy)
+        ref_patches = u_dec.patch_head(ref_spatial[0, :, 0]).float().reshape(
+            3, u_dec.num_spatial_tokens, u_dec.patch_h, u_dec.patch_w
+        )
+
+    torch.testing.assert_close(
+        ph_sliced["weights"],
+        dense_weights[:, :, tiles_chosen, :],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        ph_sliced["spatial_tokens"],
+        ref_spatial[0, :, 0, tiles_chosen, :].float(),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        ph_sliced["tile_phase"],
+        ref_patches[:, tiles_chosen],
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    with pytest.raises(ValueError, match="N_sel"):
+        extract_phase_query_sliced_attention(
+            model.phase_decoder,
+            memory,
+            tile_indices=list(range(9)),  # 9 > 8
+            psf_decoder=model.psf_decoder,
+        )
+
+
+def test_psfr_probes_unified_otf_primary_and_secondary_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify psfr probes with unified_otf as --checkpoint and --veran-otf-checkpoint plus bidirectional key parity."""
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)
+
+    pupil = np.zeros((32, 32), dtype=np.float32)
+    pupil[4:28, 4:28] = 1.0
+    exp_w0 = _write_mini_exposure(tmp_path / "exp_u_w0", pupil, seed=301, run_id="r_u", window_index=0)
+    exp_w1 = _write_mini_exposure(tmp_path / "exp_u_w1", pupil, seed=302, run_id="r_u", window_index=1)
+    del exp_w1
+    val_csv = tmp_path / "val_u.csv"
+    val_csv.write_text("exposure_dir\nexp_u_w0\nexp_u_w1\n", encoding="utf-8")
+
+    common_cfg = {
+        "frame_size": 28,
+        "patch_grid": 4,
+        "modes": 16,
+        "command_tokens": 2,
+        "dim": 16,
+        "decoder_dim": 16,
+        "heads": 2,
+        "encoder_pairs": 2,
+        "phase_depth": 1,
+        "frame_chunk": 2,
+        "stamp": 32,
+        "fft_size": 128,
+        "ref_nm": 1250.0,
+        "field_radius_arcsec": 10.5,
+        "encoder_attention": "interleaved",
+        "psf_depth": 1,
+        "psf_use_commands": True,
+    }
+    soft_cfg_dict = dict(common_cfg, psf_head="pixel_softmax")
+    soft_mod = PSFReconstructionTransformer(pupil, ExposureConfig(**soft_cfg_dict))
+    ckpt_soft = tmp_path / "soft.pt"
+    torch.save(
+        {
+            "epoch": 1,
+            "global_step": 2,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 2},
+            "settings": {
+                "objective": "supervised-v1",
+                "config": soft_cfg_dict,
+                "psf_head": "pixel_softmax",
+                "cadence_s": 0.002,
+                "command_delay_steps": 1,
+                "command_mode": "real",
+                "telemetry_features": {},
+            },
+            "model": soft_mod.state_dict(),
+        },
+        ckpt_soft,
+    )
+
+    uni_cfg_dict = dict(
+        common_cfg,
+        psf_head="unified_otf",
+        coherent_fourier_max_cycles=8,
+        uncert_polar_rings=5,
+    )
+    uni_mod = PSFReconstructionTransformer(pupil, ExposureConfig(**uni_cfg_dict))
+    assert uni_mod.phase_decoder is None
+    ckpt_uni = tmp_path / "unified_otf.pt"
+    torch.save(
+        {
+            "epoch": 1,
+            "global_step": 2,
+            "schedule": {"mode": "wsd", "lr": 2e-4, "warmup_fraction": 0.25, "cooldown_fraction": 0.25, "total_updates": 2},
+            "settings": {
+                "objective": "supervised-v1",
+                "config": uni_cfg_dict,
+                "psf_head": "unified_otf",
+                "cadence_s": 0.002,
+                "command_delay_steps": 1,
+                "command_mode": "real",
+                "telemetry_features": {},
+            },
+            "model": uni_mod.state_dict(),
+        },
+        ckpt_uni,
+    )
+
+    # 1. unified_otf as primary --checkpoint (phase_decoder is None, zero redundant decode_phase pass).
+    decode_phase_calls = 0
+    orig_decode_phase = PSFReconstructionTransformer.decode_phase
+
+    def _spy_decode_phase(self: PSFReconstructionTransformer, *args: object, **kwargs: object) -> torch.Tensor:
+        nonlocal decode_phase_calls
+        decode_phase_calls += 1
+        return orig_decode_phase(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(PSFReconstructionTransformer, "decode_phase", _spy_decode_phase)
+    uni_bundle = tmp_path / "uni_primary_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_uni),
+                "--manifest",
+                str(val_csv),
+                "--output-dir",
+                str(uni_bundle),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    monkeypatch.setattr(PSFReconstructionTransformer, "decode_phase", orig_decode_phase)
+    assert decode_phase_calls == 0
+
+    m_uni = json.loads((uni_bundle / "bundle_manifest.json").read_text(encoding="utf-8"))
+    assert m_uni["total_bytes"] < MAX_PROBE_BUNDLE_BYTES
+    assert m_uni["available_ablations"]["veran_otf_checkpoint"] is True
+
+    with np.load(uni_bundle / "fig01_exposure.npz", allow_pickle=False) as f01:
+        assert f01["stack_psf_true_on_axis_j"].dtype == np.float32
+        assert f01["stack_psf_pred_on_axis_j"].dtype == np.float32
+        assert f01["phase_query_sliced_attn"].dtype == np.float32
+        q_tiles = f01["phase_query_tile_indices"]
+        p_ids = set(f01["phase_patch_ids"].tolist())
+        assert 1 <= len(q_tiles) <= 8
+        assert set(q_tiles.tolist()) <= p_ids
+        np.testing.assert_allclose(f01["phase_query_sliced_attn"].astype(np.float64).sum(axis=-1), 1.0, atol=1e-5)
+
+    with np.load(uni_bundle / "fig04_query_raycast.npz", allow_pickle=False) as f04:
+        assert f04["walk_psf_pred"].dtype == np.float32
+        assert f04["grid_psf_crop64"].dtype == np.float32
+        walk_q = f04["walk_queries"]
+        n_fov = int(f04["walk_fov_count"])
+        chroma_j_idx = next(
+            i
+            for i in range(n_fov, len(walk_q))
+            if abs(float(walk_q[i, 0])) <= 1e-5
+            and abs(float(walk_q[i, 1])) <= 1e-5
+            and abs(float(walk_q[i, 2]) - 1250.0) <= 5.0
+        )
+        np.testing.assert_allclose(f04["walk_psf_pred"][0], f04["walk_psf_pred"][chroma_j_idx], rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(f04["walk_psf_true"][0], f04["walk_psf_true"][chroma_j_idx], rtol=1e-4, atol=1e-5)
+
+    with np.load(uni_bundle / "fig08_polychromatic.npz", allow_pickle=False) as f08:
+        assert str(f08["primary_psf_head"]) == "unified_otf"
+        assert bool(f08["has_veran_otf"]) is True
+        assert bool(f08["has_head_comparison"]) is False
+        assert np.isfinite(f08["psf_veran_bb"]).all()
+        assert np.isfinite(f08["otf_rcoh_mag"]).all()
+        assert np.isfinite(f08["otf_runcert"]).all()
+        assert (f08["lag_d_sigma2_radial"] >= 0.0).all()
+
+    with pytest.MonkeyPatch.context() as spy_mp:
+        exp_u, hard_u, soft_u = _render_with_npz_key_spy(
+            uni_bundle, tmp_path / "uni_figs", tmp_path / "uni_comp", spy_mp
+        )
+    _assert_bidirectional_npz_key_parity(uni_bundle, exp_u, hard_u, soft_u)
+    _assert_strict_companion_json(tmp_path / "uni_comp")
+
+    # 2. pixel_softmax primary + unified_otf as --veran-otf-checkpoint succeeds; unified_otf + pixel_softmax rejects.
+    cmp_bundle = tmp_path / "soft_plus_uni_bundle"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_soft),
+                "--exposure-dir",
+                str(exp_w0),
+                "--veran-otf-checkpoint",
+                str(ckpt_uni),
+                "--output-dir",
+                str(cmp_bundle),
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+    with np.load(cmp_bundle / "fig08_polychromatic.npz", allow_pickle=False) as f08_cmp:
+        assert str(f08_cmp["primary_psf_head"]) == "pixel_softmax"
+        assert bool(f08_cmp["has_veran_otf"]) is True
+        assert bool(f08_cmp["has_head_comparison"]) is True
+        assert np.isfinite(f08_cmp["psf_veran_bb"]).all()
+        assert np.isfinite(f08_cmp["otf_rcoh_mag"]).all()
+
+    with pytest.raises(ValueError, match="must use psf_head='veran_otf' or 'unified_otf'"):
+        cli_main(
+            [
+                "psfr",
+                "probes",
+                "--checkpoint",
+                str(ckpt_uni),
+                "--exposure-dir",
+                str(exp_w0),
+                "--veran-otf-checkpoint",
+                str(ckpt_soft),
+                "--output-dir",
+                str(tmp_path / "bad_veran_out"),
+                "--device",
+                "cpu",
+            ]
+        )

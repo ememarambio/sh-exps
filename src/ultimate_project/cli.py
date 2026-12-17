@@ -1323,7 +1323,7 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         "--veran-otf-checkpoint",
         type=Path,
         default=None,
-        help="Optional Bayesian OTF + Matrix DTFT (veran_otf) supervised checkpoint for Fig 8 polychromatic comparison.",
+        help="Optional Bayesian OTF + Matrix DTFT (veran_otf or unified_otf) supervised checkpoint for Fig 8 polychromatic comparison.",
     )
     probes.add_argument(
         "--zero-dm-checkpoint",

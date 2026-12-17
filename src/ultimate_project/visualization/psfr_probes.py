@@ -53,6 +53,7 @@ from ultimate_project.models import (
 from ultimate_project.models.densevit import LayerScale
 from ultimate_project.models.psfr import (
     FrameGroup,
+    UnifiedVeranFieldPSFDecoder,
     VeranFieldPSFDecoder,
     apply_frame_block,
     detector_spots,
@@ -93,6 +94,7 @@ SIMULATOR_DISPLAY_NAME: str = "SPECULA"
 DEFAULT_SPECULA_INSETS_PATH: Path = (
     Path(__file__).resolve().parents[3] / "presentation" / "data" / "specula_insets.npz"
 )
+_OTF_DECODER_TYPES = (VeranFieldPSFDecoder, UnifiedVeranFieldPSFDecoder)
 
 
 def _atomic_write_json(payload: Mapping[str, Any], path: Path) -> None:
@@ -134,6 +136,201 @@ def extract_psf_query_sliced_attention(
         raise ValueError("Query coordinates must be finite and wavelengths positive")
 
     cfg = psf_decoder.cfg
+    if isinstance(psf_decoder, UnifiedVeranFieldPSFDecoder):
+        batch = int(memory.subapertures.shape[0])
+        t_frames = int(memory.subapertures.shape[1])
+        a_spots = int(memory.subapertures.shape[2])
+        tpf = int(psf_decoder.tokens_per_field)
+        n_spatial = int(psf_decoder.num_spatial_tokens)
+
+        from ultimate_project.models.psfr import _apply_rms_norm
+
+        xy = queries[..., :2]
+        eq = (xy[:, :, None, :] == xy[:, None, :, :]).all(dim=(0, 3))
+        first_match = eq.to(torch.int64).argmax(dim=1)
+        rep_indices = (first_match == torch.arange(n_sel, device=queries.device)).nonzero(as_tuple=False).flatten()
+        pos_in_rep = torch.empty((n_sel,), dtype=torch.long, device=queries.device)
+        pos_in_rep[rep_indices] = torch.arange(rep_indices.numel(), device=queries.device)
+        inv_idx = pos_in_rep[first_match]
+        n_unique = int(rep_indices.numel())
+        unique_xy = xy[:, rep_indices, :]
+        n_q_tokens = n_unique * tpf
+
+        res_dtype = (
+            torch.float64
+            if (memory.subapertures.dtype == torch.float64 and memory.subapertures.device.type != "mps")
+            else torch.float32
+        )
+        q_base = psf_decoder._build_field_query_tokens(
+            unique_xy,
+            memory.subapertures.dtype,
+        )  # [B, Q_u, TPF, dec_dim]
+        q = (
+            q_base.to(dtype=res_dtype)
+            .unsqueeze(1)
+            .expand(batch, t_frames, n_unique, tpf, -1)
+            .reshape(batch * t_frames, n_q_tokens, -1)
+        )
+        query_coords = psf_decoder._query_rope_coords(n_unique, queries.device)
+        block_kv = psf_decoder._project_block_kv(memory)
+
+        for block, (k_rot, v_heads) in zip(psf_decoder.blocks[:-1], block_kv[:-1], strict=True):
+            q = block.forward_with_kv(q, k_rot, v_heads, query_coords)
+
+        last_block = psf_decoder.blocks[-1]
+        k_rot_last, v_last = block_kv[-1]
+        cross = last_block.cross
+        q_normed = _apply_rms_norm(last_block.norm_q, q)
+        q_proj = _apply_rms_norm(cross.q_norm, cross._reshape_heads(cross.q_proj(q_normed)))
+        q_rot_raw = cross._apply_2d_rope(q_proj, query_coords)
+        q_h = q_rot_raw.float()   # [B*T, H, Q_u*TPF, d_h]
+        k_h = k_rot_last.float()  # [B*T, H, K_t, d_h]
+        v_h = v_last.float()      # [B*T, H, K_t, d_h]
+
+        k_t = int(k_h.shape[2])
+        scale = 1.0 / math.sqrt(float(cross.head_dim))
+        bt_total = batch * t_frames
+        max_elems = 16 * 1024 * 1024
+        per_field = max(1, cross.num_heads * tpf * k_t)
+        f_step = max(1, min(n_unique, max_elems // per_field))
+        bt_step = max(1, min(32, max_elems // (per_field * f_step)))
+
+        attn_field_chunks: list[torch.Tensor] = []
+        mean_chunks: list[torch.Tensor] = []
+        use_f64_out = res_dtype == torch.float64
+        for s_i in range(0, bt_total, bt_step):
+            e_i = min(s_i + bt_step, bt_total)
+            bc = e_i - s_i
+            k_ct = k_h[s_i:e_i].transpose(-2, -1)
+            v_c = v_last[s_i:e_i] if use_f64_out else v_h[s_i:e_i]
+            k_ct_out = k_rot_last[s_i:e_i].transpose(-2, -1) if use_f64_out else k_ct
+            if f_step >= n_unique:
+                q_c = q_h[s_i:e_i]
+                logits_c = torch.matmul(q_c, k_ct) * scale
+                attn_c = torch.softmax(logits_c, dim=-1)
+                if use_f64_out:
+                    attn_out_c = torch.softmax(
+                        torch.matmul(q_rot_raw[s_i:e_i].to(torch.float64), k_ct_out.to(torch.float64)) * scale,
+                        dim=-1,
+                    )
+                    mean_c = torch.matmul(attn_out_c, v_c.to(torch.float64))
+                else:
+                    mean_c = torch.matmul(attn_c, v_c)
+                attn_field_c = attn_c.reshape(bc, cross.num_heads, n_unique, tpf, k_t).mean(dim=-2)
+                attn_field_chunks.append(attn_field_c)
+                mean_chunks.append(mean_c)
+            else:
+                f_attn_parts: list[torch.Tensor] = []
+                f_mean_parts: list[torch.Tensor] = []
+                for f_start in range(0, n_unique, f_step):
+                    f_stop = min(f_start + f_step, n_unique)
+                    fc = f_stop - f_start
+                    q_c = q_h[s_i:e_i, :, f_start * tpf : f_stop * tpf]
+                    logits_c = torch.matmul(q_c, k_ct) * scale
+                    attn_c = torch.softmax(logits_c, dim=-1)
+                    if use_f64_out:
+                        q_out_c = q_rot_raw[s_i:e_i, :, f_start * tpf : f_stop * tpf].to(torch.float64)
+                        attn_out_c = torch.softmax(torch.matmul(q_out_c, k_ct_out.to(torch.float64)) * scale, dim=-1)
+                        mean_c = torch.matmul(attn_out_c, v_c.to(torch.float64))
+                    else:
+                        mean_c = torch.matmul(attn_c, v_c)
+                    f_attn_parts.append(attn_c.reshape(bc, cross.num_heads, fc, tpf, k_t).mean(dim=-2))
+                    f_mean_parts.append(mean_c)
+                attn_field_chunks.append(torch.cat(f_attn_parts, dim=2))
+                mean_chunks.append(torch.cat(f_mean_parts, dim=2))
+
+        attn_unique = torch.cat(attn_field_chunks, dim=0).reshape(batch, t_frames, cross.num_heads, n_unique, k_t)
+        mean_full = torch.cat(mean_chunks, dim=0).transpose(1, 2).reshape(bt_total, n_q_tokens, q.shape[-1])
+
+        merged = cross.proj(mean_full.to(cross.proj.weight.dtype)).to(q.dtype)
+        q_final = q + last_block.ls1(merged)
+        q_final = q_final + last_block.ls2(last_block.mlp(_apply_rms_norm(last_block.norm2, q_final)))
+        q_out = _apply_rms_norm(psf_decoder.norm, q_final).reshape(batch, t_frames, n_unique, tpf, -1)
+        spatial_u = q_out[:, :, :, :n_spatial, :]
+        summary_u = q_out[:, :, :, n_spatial, :]
+        d_sigma2_u = psf_decoder.predict_uncertainty_structure_function(summary_u, unique_xy)
+        phase_u = psf_decoder.predict_coherent_phase(spatial_u.transpose(1, 2))
+        assert torch.is_tensor(phase_u)
+
+        attn_per_frame = attn_unique[:, :, :, inv_idx, :]
+        spatial_t = spatial_u[:, :, inv_idx, :, :]
+        summary_t = summary_u[:, :, inv_idx, :]
+        d_sigma2 = d_sigma2_u[:, inv_idx]
+        phase_bqt = phase_u[:, inv_idx]
+
+        lam_cpu = queries[..., 2].detach().to(device="cpu", dtype=torch.float64)
+        psf_rows: list[torch.Tensor] = []
+        for b_idx in range(batch):
+            lam_groups: dict[float, list[int]] = {}
+            for q_idx in range(n_sel):
+                lam_val = float(lam_cpu[b_idx, q_idx].item())
+                lam_groups.setdefault(lam_val, []).append(q_idx)
+            row_slots: list[torch.Tensor | None] = [None] * n_sel
+            for lam_val, q_indices in lam_groups.items():
+                idx_t = torch.tensor(q_indices, device=queries.device, dtype=torch.long)
+                r_coh = coherent_pupil_lag_otf(
+                    phase_bqt[b_idx : b_idx + 1, idx_t],
+                    psf_decoder.pupil,
+                    lam_val,
+                    ref_nm=cfg.ref_nm,
+                    n_fft=psf_decoder.n_fft_otf,
+                    frame_chunk=cfg.otf_frame_chunk,
+                    validate_pupil=False,
+                )
+                r_unc = uncertainty_pupil_lag_otf(
+                    d_sigma2[b_idx : b_idx + 1, idx_t],
+                    lam_val,
+                    ref_nm=cfg.ref_nm,
+                    max_exponent=40.0,
+                )
+                psf_sub = psf_decoder._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False)[0].float()
+                for pos, q_idx in enumerate(q_indices):
+                    row_slots[q_idx] = psf_sub[pos]
+            psf_rows.append(torch.stack([slot for slot in row_slots if slot is not None], dim=0))
+        psf = torch.stack(psf_rows, dim=0)
+
+        has_cmd_keys = psf_decoder.command_key_ids is not None and memory.commands.shape[1] > 0
+        if has_cmd_keys:
+            cmd_t = int(memory.commands.shape[1])
+            n_cmd_t = int(memory.commands.shape[2]) if cmd_t == t_frames else int(cmd_t * memory.commands.shape[2])
+        else:
+            n_cmd_t = 0
+
+        head_mean = attn_per_frame.mean(dim=2)  # [B, T, N_sel, K_t]
+        spot_slice = head_mean[..., :a_spots]
+        cmd_slice = head_mean[..., a_spots : a_spots + n_cmd_t]
+        ctx_slice = head_mean[..., a_spots + n_cmd_t :]
+
+        spot_fraction = spot_slice.sum(dim=-1).mean(dim=1)
+        dm_fraction = cmd_slice.sum(dim=-1).mean(dim=1) if n_cmd_t > 0 else torch.zeros_like(spot_fraction)
+        context_fraction = (
+            ctx_slice.sum(dim=-1).mean(dim=1) if ctx_slice.shape[-1] > 0 else torch.zeros_like(spot_fraction)
+        )
+
+        spot_by_subap = spot_slice.mean(dim=1)  # [B, N_sel, A]
+        pupil_grid = torch.zeros(
+            (batch, n_sel, cfg.patch_grid * cfg.patch_grid),
+            dtype=torch.float32,
+            device=queries.device,
+        )
+        for b_idx in range(batch):
+            ids_b = memory.patch_ids[b_idx, 0].long()
+            pupil_grid[b_idx].index_add_(1, ids_b, spot_by_subap[b_idx])
+        pupil_attn = pupil_grid.reshape(batch, n_sel, cfg.patch_grid, cfg.patch_grid)
+
+        return {
+            "weights": attn_per_frame,
+            "pupil_attn": pupil_attn,
+            "spot_fraction": spot_fraction,
+            "dm_fraction": dm_fraction,
+            "context_fraction": context_fraction,
+            "psf": psf,
+            "spatial_tokens": spatial_t,
+            "summary_tokens": summary_t,
+            "d_sigma2": d_sigma2,
+            "coherent_phase": phase_bqt,
+        }
+
     if isinstance(psf_decoder, VeranFieldPSFDecoder):
         batch = int(memory.subapertures.shape[0])
         t_frames = int(memory.subapertures.shape[1])
@@ -288,6 +485,7 @@ def extract_psf_query_sliced_attention(
             "spatial_tokens": spatial_t,
             "summary_tokens": summary_t,
             "d_sigma2": d_sigma2,
+            "coherent_phase": phase_bqt,
         }
 
     field = queries[..., :2] / cfg.field_radius_arcsec
@@ -361,21 +559,144 @@ def extract_psf_query_sliced_attention(
 @torch.no_grad()
 def extract_phase_query_sliced_attention(
     phase_decoder: Any,
-    memory_subapertures: torch.Tensor,
-    patch_coords: torch.Tensor,
-    pupil: torch.Tensor,
+    memory_subapertures: torch.Tensor | ExposureMemory,
+    patch_coords: torch.Tensor | None = None,
+    pupil: torch.Tensor | None = None,
     *,
     tile_indices: Sequence[int],
     query_pupil: torch.Tensor | None = None,
     max_tiles: int = MAX_PHASE_SLICED_TILES,
+    psf_decoder: UnifiedVeranFieldPSFDecoder | None = None,
+    memory: ExposureMemory | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Compute exact float32 2D-RoPE cross-attention strictly for ``N_sel <= 8`` pupil tiles."""
+    """Compute exact float32 2D-RoPE cross-attention strictly for ``N_sel <= 8`` pupil tiles or ``(0, 0)`` spatial query patches."""
     if max_tiles < 1 or max_tiles > MAX_PHASE_SLICED_TILES:
         raise ValueError(f"max_tiles must be in [1, {MAX_PHASE_SLICED_TILES}]")
     tiles = [int(i) for i in tile_indices]
     n_sel = len(tiles)
     if n_sel < 1 or n_sel > max_tiles:
         raise ValueError(f"Tile count N_sel={n_sel} must lie in [1, {max_tiles}]")
+
+    if phase_decoder is None or isinstance(phase_decoder, UnifiedVeranFieldPSFDecoder):
+        u_dec = phase_decoder if isinstance(phase_decoder, UnifiedVeranFieldPSFDecoder) else psf_decoder
+        if not isinstance(u_dec, UnifiedVeranFieldPSFDecoder):
+            raise ValueError(
+                "psf_decoder must be a UnifiedVeranFieldPSFDecoder when phase_decoder is None"
+            )
+        if memory is not None:
+            sub_mem = memory
+        elif isinstance(memory_subapertures, ExposureMemory):
+            sub_mem = memory_subapertures
+        else:
+            if memory_subapertures.ndim == 4:
+                if memory_subapertures.shape[0] != 1:
+                    raise ValueError("Pass single-exposure [1, F, A, dim] or [F, A, dim] subaperture memory")
+                subaps_4d = memory_subapertures
+            elif memory_subapertures.ndim == 3:
+                subaps_4d = memory_subapertures.unsqueeze(0)
+            else:
+                raise ValueError("Expected [F, A, dim] or [1, F, A, dim] subaperture memory")
+            if patch_coords is None:
+                raise ValueError("patch_coords is required when passing raw subaperture tensors without ExposureMemory")
+            ref_subap_coords = u_dec._subap_patch_coords.to(device=subaps_4d.device, dtype=torch.float32)
+            pids_1d = torch.cdist(
+                patch_coords.to(device=subaps_4d.device, dtype=torch.float32),
+                ref_subap_coords,
+            ).argmin(dim=-1).to(torch.long)
+            sub_mem = ExposureMemory(
+                subapertures=subaps_4d,
+                commands=subaps_4d.new_empty((1, 0, 0, subaps_4d.shape[-1])),
+                patch_ids=pids_1d.view(1, 1, -1).expand(1, subaps_4d.shape[1], -1),
+                context=None,
+            )
+
+        if int(sub_mem.subapertures.shape[0]) != 1:
+            raise ValueError("Pass single-exposure [1, F, A, dim] ExposureMemory")
+
+        total_tiles = int(u_dec.num_spatial_tokens)
+        if any(t < 0 or t >= total_tiles for t in tiles):
+            raise ValueError(f"tile_indices must lie in [0, {total_tiles - 1}]")
+
+        from ultimate_project.models.psfr import _apply_rms_norm
+
+        f_cnt = int(sub_mem.subapertures.shape[1])
+        a_spots = int(sub_mem.subapertures.shape[2])
+        dev = sub_mem.subapertures.device
+        idx_t = torch.tensor(tiles, dtype=torch.long, device=dev)
+
+        xy_dtype = (
+            torch.float64
+            if (sub_mem.subapertures.dtype == torch.float64 and dev.type != "mps")
+            else torch.float32
+        )
+        res_dtype = xy_dtype
+        zero_xy = sub_mem.subapertures.new_zeros((1, 1, 2), dtype=xy_dtype)
+        q_pupil_override = query_pupil if query_pupil is not None else pupil
+        custom_pupil: torch.Tensor | None = None
+        if q_pupil_override is not None:
+            cal_override = calibrated_amplitude(q_pupil_override).to(device=u_dec.pupil.device, dtype=u_dec.pupil.dtype)
+            if cal_override.shape == u_dec.pupil.shape and not torch.allclose(cal_override, u_dec.pupil, rtol=1e-6, atol=1e-6):
+                custom_pupil = cal_override.to(device=dev)
+
+        q_field_all = u_dec._build_field_query_tokens(
+            zero_xy,
+            sub_mem.subapertures.dtype,
+            pupil=custom_pupil,
+        )  # [1, 1, G_q^2 + 1, dec_dim]
+        q_sel = q_field_all[:, 0, idx_t, :].to(dtype=res_dtype).expand(f_cnt, -1, -1).contiguous()
+        query_coords_sel = u_dec._spatial_patch_rope_coords.to(device=dev)[idx_t]
+        block_kv = u_dec._project_block_kv(sub_mem)
+
+        for block, (k_rot, v_heads) in zip(u_dec.blocks[:-1], block_kv[:-1], strict=True):
+            q_sel = block.forward_with_kv(q_sel, k_rot, v_heads, query_coords_sel)
+
+        last_block = u_dec.blocks[-1]
+        k_rot_last, v_last = block_kv[-1]
+        cross = last_block.cross
+        q_normed = _apply_rms_norm(last_block.norm_q, q_sel)
+        q_proj = _apply_rms_norm(cross.q_norm, cross._reshape_heads(cross.q_proj(q_normed)))
+        q_rot_raw = cross._apply_2d_rope(q_proj, query_coords_sel)
+
+        scale = 1.0 / math.sqrt(float(cross.head_dim))
+        logits = torch.matmul(q_rot_raw.float(), k_rot_last.float().transpose(-2, -1)) * scale  # [F, H, N_sel, K_t]
+        weights = torch.softmax(logits, dim=-1)
+
+        if res_dtype == torch.float64:
+            attn_for_out = torch.softmax(
+                torch.matmul(q_rot_raw.to(torch.float64), k_rot_last.to(torch.float64).transpose(-2, -1)) * scale,
+                dim=-1,
+            )
+            out_h = torch.matmul(attn_for_out, v_last.to(torch.float64))
+        else:
+            out_h = torch.matmul(weights, v_last.float())
+        merged = cross.proj(out_h.transpose(1, 2).reshape(f_cnt, n_sel, q_sel.shape[-1]).to(cross.proj.weight.dtype)).to(q_sel.dtype)
+        q_after = q_sel + last_block.ls1(merged)
+        q_after = q_after + last_block.ls2(last_block.mlp(_apply_rms_norm(last_block.norm2, q_after)))
+        spatial_sel = _apply_rms_norm(u_dec.norm, q_after)
+        tile_phase = u_dec.patch_head(spatial_sel.to(dtype=u_dec.patch_head.weight.dtype)).float().reshape(
+            f_cnt, n_sel, u_dec.patch_h, u_dec.patch_w
+        )
+
+        spot_raw = weights[..., :a_spots]
+        subap_weights = spot_raw / spot_raw.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        active_patch_ids = sub_mem.patch_ids[0, 0].long()
+        active_subap_coords = u_dec._subap_patch_coords.to(device=dev)[active_patch_ids]
+        nearest_active = torch.cdist(query_coords_sel.float(), active_subap_coords.float()).argmin(dim=-1)
+        pupil_grid_tile_indices = active_patch_ids[nearest_active]
+
+        return {
+            "weights": weights,
+            "subaperture_weights": subap_weights,
+            "tile_indices": idx_t,
+            "pupil_grid_tile_indices": pupil_grid_tile_indices,
+            "spatial_tokens": spatial_sel.float(),
+            "tile_phase": tile_phase,
+        }
+
+    if isinstance(memory_subapertures, ExposureMemory):
+        memory_subapertures = memory_subapertures.subapertures
+    if patch_coords is None or pupil is None:
+        raise ValueError("patch_coords and pupil are required for OnAxisPhaseDecoder query-sliced attention")
 
     if memory_subapertures.ndim == 4:
         if memory_subapertures.shape[0] != 1:
@@ -1250,6 +1571,70 @@ def _select_representative_pupil_tiles(
     return np.asarray(chosen, dtype=np.int64)
 
 
+def _select_unified_spatial_query_patches(
+    decoder: UnifiedVeranFieldPSFDecoder,
+    active_ids: np.ndarray,
+    max_tiles: int = MAX_PHASE_SLICED_TILES,
+) -> np.ndarray:
+    """Pick ``<= max_tiles`` diverse illuminated ``(0.0, 0.0)`` spatial pupil query patches on ``decoder``."""
+    spatial_coords = decoder._spatial_patch_rope_coords.detach().cpu().numpy().astype(np.float64)
+    m1 = decoder._pupil_patch_moments[:, 0].detach().cpu().numpy().astype(np.float64)
+    cand_ids = np.flatnonzero(m1 > 1e-6).astype(np.int64)
+    if len(cand_ids) == 0:
+        cand_ids = np.arange(len(m1), dtype=np.int64)
+    if len(cand_ids) <= max_tiles:
+        return cand_ids.copy()
+
+    subap_coords = decoder._subap_patch_coords.detach().cpu().numpy().astype(np.float64)
+    active_np = np.asarray(active_ids, dtype=np.int64)
+    active_coords = subap_coords[active_np]
+    nearest_pupil_tile = np.array(
+        [
+            int(active_np[int(np.argmin(np.sum((active_coords - spatial_coords[int(s)]) ** 2, axis=-1)))])
+            for s in cand_ids
+        ],
+        dtype=np.int64,
+    )
+
+    half = max(0.5 * float(decoder.cfg.patch_grid), 1e-6)
+    xn = spatial_coords[cand_ids, 0] / half
+    yn = spatial_coords[cand_ids, 1] / half
+    targets = [
+        (0.00, 0.36),
+        (0.48, 0.00),
+        (0.00, -0.48),
+        (-0.48, 0.00),
+        (0.56, 0.56),
+        (-0.56, 0.56),
+        (-0.56, -0.56),
+        (0.84, -0.22),
+    ][:max_tiles]
+    chosen: list[int] = []
+    used_spatial: set[int] = set()
+    used_pupil: set[int] = set()
+    for tx, ty in targets:
+        d2 = (xn - tx) ** 2 + (yn - ty) ** 2
+        order = np.argsort(d2).tolist()
+        picked = False
+        for cand_pos in order:
+            sid = int(cand_ids[int(cand_pos)])
+            ptid = int(nearest_pupil_tile[int(cand_pos)])
+            if sid not in used_spatial and ptid not in used_pupil:
+                used_spatial.add(sid)
+                used_pupil.add(ptid)
+                chosen.append(sid)
+                picked = True
+                break
+        if not picked:
+            for cand_pos in order:
+                sid = int(cand_ids[int(cand_pos)])
+                if sid not in used_spatial:
+                    used_spatial.add(sid)
+                    chosen.append(sid)
+                    break
+    return np.asarray(chosen, dtype=np.int64)
+
+
 def _demo_phase_query_sliced_attn(
     active_ids: np.ndarray,
     tile_indices: np.ndarray,
@@ -1492,7 +1877,7 @@ def _fig08_canonical_filters(
 
 @torch.no_grad()
 def _extract_veran_otf_fov_decomposition(
-    decoder: VeranFieldPSFDecoder,
+    decoder: VeranFieldPSFDecoder | UnifiedVeranFieldPSFDecoder,
     memory: ExposureMemory,
     fov_xy: np.ndarray,
     *,
@@ -2486,9 +2871,10 @@ def _load_supervised_ckpt_model(
     cfg_dict = dict(settings["config"])
     cfg_dict.setdefault("num_registers", 4)
     cfg_dict.setdefault("psf_head", "pixel_softmax")
-    cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+    is_unified_head = str(cfg_dict["psf_head"]) == "unified_otf"
+    cfg_dict.setdefault("coherent_fourier_max_cycles", 64 if is_unified_head else 32)
     cfg_dict.setdefault("zernike_max_order", 6)
-    cfg_dict.setdefault("uncert_polar_rings", 6)
+    cfg_dict.setdefault("uncert_polar_rings", 9 if is_unified_head else 6)
     cfg_dict.setdefault("otf_frame_chunk", 4)
     cfg = ExposureConfig(**cfg_dict)
     if frame_chunk_override is not None:
@@ -2734,8 +3120,19 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         omega_available = True
         del omega_model
 
+    field_ids, field_xy_raw = exposure_field_catalog(primary_exp)
+    field_xy = field_xy_raw.astype(np.float32)
+    on_axis_idx = int(np.flatnonzero(field_ids == -1)[0])
+    bands_nm = exposure_bands_nm(primary_exp)
+    q_on_j = torch.tensor([[[0.0, 0.0, float(bands_nm[0])]]], dtype=torch.float32, device=device)
     with torch.inference_mode():
-        phase_pred = model.decode_phase(memory).float()[0].cpu().numpy()
+        on_j_sliced = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_on_j)
+        psf_pred_on_j = on_j_sliced["psf"][0, 0].cpu().numpy()
+        if model.phase_decoder is None:
+            phase_pred = on_j_sliced["coherent_phase"].float()[0, 0].cpu().numpy()
+        else:
+            phase_pred = model.decode_phase(memory).float()[0].cpu().numpy()
+    del on_j_sliced
     phase_gt_raw = exposure_residual_phase(primary_exp, dtype=np.float32)
     for t_i in range(t_full):
         phase_gt_raw[t_i, illum] = phase_gt_raw[t_i, illum] - float(np.mean(phase_gt_raw[t_i, illum]))
@@ -2743,10 +3140,6 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         phase_pred[t_i, illum] = phase_pred[t_i, illum] - float(np.mean(phase_pred[t_i, illum]))
         phase_pred[t_i, ~illum] = 0.0
 
-    field_ids, field_xy_raw = exposure_field_catalog(primary_exp)
-    field_xy = field_xy_raw.astype(np.float32)
-    on_axis_idx = int(np.flatnonzero(field_ids == -1)[0])
-    bands_nm = exposure_bands_nm(primary_exp)
     diameter_m = float(getattr(args, "diameter_m", SUBARU_DIAMETER_M))
     j_mas, k_mas = resolve_exposure_pixel_scales_mas(
         primary_exp,
@@ -2775,21 +3168,48 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     # Fig 1: Micro-window (0.2 s) cinema; macro stacking across run_id windows runs alongside Fig 5 below!
     vis_idx = np.unique(np.linspace(0, t_full - 1, num=min(20, t_full), dtype=np.int64))
     time_ms_full = (np.arange(t_full, dtype=np.float32) + 1.0) * float(cadence_s * 1000.0)
-    q_on_j = torch.tensor([[[0.0, 0.0, float(bands_nm[0])]]], dtype=torch.float32, device=device)
-    psf_pred_on_j = extract_psf_query_sliced_attention(model.psf_decoder, memory, q_on_j)["psf"][0, 0].cpu().numpy()
     psf_true_on_j = psf_j_true_all[on_axis_idx]
     m_vis = min(cfg.modes, 16)
 
     active_ids_np = active_ids.cpu().numpy().astype(np.int64)
-    sample_tiles = _select_representative_pupil_tiles(active_ids_np, cfg.patch_grid).tolist()
-    phase_sliced = extract_phase_query_sliced_attention(
-        model.phase_decoder,
-        memory.subapertures[:, : min(4, t_full)],
-        model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]],
-        model.pupil,
-        tile_indices=sample_tiles,
-        query_pupil=model.query_pupil,
-    )
+    f_phase_sel = min(4, t_full)
+    if model.phase_decoder is None:
+        assert isinstance(model.psf_decoder, UnifiedVeranFieldPSFDecoder)
+        sample_spatial = _select_unified_spatial_query_patches(
+            model.psf_decoder,
+            active_ids_np,
+            max_tiles=MAX_PHASE_SLICED_TILES,
+        ).tolist()
+        sub_mem_phase = ExposureMemory(
+            subapertures=memory.subapertures[:, :f_phase_sel],
+            commands=(
+                memory.commands[:, :f_phase_sel]
+                if memory.commands.shape[1] == t_full
+                else memory.commands
+            ),
+            patch_ids=memory.patch_ids[:, :f_phase_sel],
+            context=memory.context,
+        )
+        phase_sliced = extract_phase_query_sliced_attention(
+            None,
+            sub_mem_phase,
+            tile_indices=sample_spatial,
+            psf_decoder=model.psf_decoder,
+        )
+        fig01_phase_tile_indices = phase_sliced["pupil_grid_tile_indices"].cpu().numpy().astype(np.int64)
+        fig01_phase_sliced_attn = phase_sliced["subaperture_weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32)
+    else:
+        sample_tiles = _select_representative_pupil_tiles(active_ids_np, cfg.patch_grid).tolist()
+        phase_sliced = extract_phase_query_sliced_attention(
+            model.phase_decoder,
+            memory.subapertures[:, :f_phase_sel],
+            model.encoder.spatial.patch_coords[memory.patch_ids[0, 0]],
+            model.pupil,
+            tile_indices=sample_tiles,
+            query_pupil=model.query_pupil,
+        )
+        fig01_phase_tile_indices = phase_sliced["tile_indices"].cpu().numpy().astype(np.int64)
+        fig01_phase_sliced_attn = phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32)
 
     # Fig 2: Whisker weather from --eval-metrics if supplied, else directly decoded across manifest_records!
     eval_metrics_arg = getattr(args, "eval_metrics", None)
@@ -3204,8 +3624,8 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         "stack_hellinger_transformer": stack_hell_tr,
         "phase_patch_grid": np.int64(cfg.patch_grid),
         "phase_patch_ids": active_ids_np,
-        "phase_query_tile_indices": phase_sliced["tile_indices"].cpu().numpy().astype(np.int64),
-        "phase_query_sliced_attn": phase_sliced["weights"].mean(dim=(0, 1)).cpu().numpy().astype(np.float32),
+        "phase_query_tile_indices": fig01_phase_tile_indices,
+        "phase_query_sliced_attn": fig01_phase_sliced_attn,
     }
 
     fig05_payload = _simulate_science_crowded_field_stack(
@@ -3392,7 +3812,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
         with torch.inference_mode():
             return sec_model.encode(frames, sec_cmds, telemetry=sec_tel)
 
-    if isinstance(model.psf_decoder, VeranFieldPSFDecoder):
+    if isinstance(model.psf_decoder, _OTF_DECODER_TYPES):
         veran_model, veran_memory = model, memory
         if veran_otf_arg is not None and Path(veran_otf_arg).resolve() != ckpt_path:
             sec_m, sec_s, _sec_raw = _load_supervised_ckpt_model(
@@ -3400,9 +3820,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 device,
                 frame_chunk_override=frame_chunk_override,
             )
-            if not isinstance(sec_m.psf_decoder, VeranFieldPSFDecoder):
+            if not isinstance(sec_m.psf_decoder, _OTF_DECODER_TYPES):
                 raise ValueError(
-                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf', "
+                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf' or 'unified_otf', "
                     f"got '{sec_m.cfg.psf_head}'"
                 )
             extra_loaded_model = sec_m
@@ -3416,9 +3836,9 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
                 device,
                 frame_chunk_override=frame_chunk_override,
             )
-            if not isinstance(sec_m.psf_decoder, VeranFieldPSFDecoder):
+            if not isinstance(sec_m.psf_decoder, _OTF_DECODER_TYPES):
                 raise ValueError(
-                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf', "
+                    f"--veran-otf-checkpoint {veran_otf_arg} must use psf_head='veran_otf' or 'unified_otf', "
                     f"got '{sec_m.cfg.psf_head}'"
                 )
             extra_loaded_model = sec_m
@@ -3542,7 +3962,7 @@ def _export_checkpoint_probe_bundle(args: Any, output_dir: Path, device: torch.d
     )
     otf_grid8 = 65
     n_lag8 = 24
-    if veran_model is not None and veran_memory is not None and isinstance(veran_model.psf_decoder, VeranFieldPSFDecoder):
+    if veran_model is not None and veran_memory is not None and isinstance(veran_model.psf_decoder, _OTF_DECODER_TYPES):
         otf_decomp8 = _extract_veran_otf_fov_decomposition(
             veran_model.psf_decoder,
             veran_memory,

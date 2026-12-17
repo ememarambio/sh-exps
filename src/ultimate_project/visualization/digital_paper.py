@@ -1565,7 +1565,12 @@ def _render_fig08_frame(
     fov_label = fov_labels[fvi]
     fov_xy = data["fov_xy_arcsec"][fvi]
     primary_head = str(data["primary_psf_head"])
-    head_display = "Veran OTF" if primary_head == "veran_otf" else "Softmax"
+    if primary_head == "unified_otf":
+        head_display = "Unified OTF"
+    elif primary_head == "veran_otf":
+        head_display = "Veran OTF"
+    else:
+        head_display = "Softmax"
     has_veran = bool(data["has_veran_otf"])
     has_cmp = bool(data["has_head_comparison"])
     grid_side = int(data["otf_grid_side"])

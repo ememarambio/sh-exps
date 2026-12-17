@@ -3089,3 +3089,346 @@ sys.exit(0)
 
     for p, prev_mtime in mtimes_before.items():
         assert p.stat().st_mtime_ns == prev_mtime
+
+
+def test_psfr_unified_otf_slurm_scripts_and_standalone_launcher(tmp_path: Path) -> None:
+    """Verify PSF_HEAD=unified_otf across Slurm 01..06 scripts and standalone submit_unified_otf.sh."""
+    import json
+    import stat
+
+    repo_root = Path(__file__).resolve().parents[1]
+    slurm_dir = repo_root / "slurm"
+    launcher = slurm_dir / "submit_unified_otf.sh"
+    if not slurm_dir.is_dir() or not launcher.is_file():
+        pytest.skip("gitignored slurm/ directory or submit_unified_otf.sh not present")
+
+    tracked_slurm = sorted([*slurm_dir.glob("*.slurm"), launcher, slurm_dir / "submit_campaign.sh"])
+    mtimes_before = {p: p.stat().st_mtime_ns for p in tracked_slurm if p.is_file()}
+
+    assert os.access(launcher, os.X_OK), "slurm/submit_unified_otf.sh must be executable"
+    campaign_script = slurm_dir / "submit_campaign.sh"
+    if campaign_script.is_file():
+        assert "unified_otf" not in campaign_script.read_text(encoding="utf-8")
+
+    profile_script = slurm_dir / "01_profile.slurm"
+    lr_script = slurm_dir / "02_lr_range.slurm"
+    sobol_script = slurm_dir / "03_sobol_sweep.slurm"
+    train_script = slurm_dir / "05_train.slurm"
+    eval_script = slurm_dir / "06_eval.slurm"
+
+    for sf in (profile_script, lr_script, sobol_script, train_script, eval_script, launcher):
+        chk = subprocess.run(["bash", "-n", str(sf)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"{sf.name}: {chk.stderr}"
+
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    sif_file = tmp_path / "dummy.sif"
+    sif_file.write_bytes(b"sif")
+    data_root = tmp_path / "data"
+    runs_root = data_root / "runs"
+    manifest_dir = data_root / "manifests" / "specula_600obs"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "val.csv").write_text("obs_id,exposure_dir\n0,obs_000.tar\n", encoding="utf-8")
+    (manifest_dir / "train.csv").write_text("obs_id,exposure_dir\n1,obs_001.tar\n", encoding="utf-8")
+    record_jsonl = tmp_path / "apptainer_calls.jsonl"
+
+    mock_apptainer = mock_bin / "apptainer"
+    mock_apptainer.write_text(
+        f"""#!{sys.executable}
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+rec_path = Path(os.environ["MOCK_APPTAINER_JSONL"])
+with rec_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(argv) + "\\n")
+
+if "-m" in argv:
+    m_idx = argv.index("-m")
+    cli_tail = argv[m_idx + 2 :]
+    if len(cli_tail) >= 2 and cli_tail[0] == "psfr" and cli_tail[1] == "sobol-sweep":
+        outdir = Path(cli_tail[cli_tail.index("--outdir") + 1])
+        if "--aggregate-only" in cli_tail:
+            (outdir / "psfr_sobol_summary.csv").write_text("trial,val_loss\\n0,0.4\\n", encoding="utf-8")
+        elif "--trial-index" in cli_tail:
+            t_idx = int(cli_tail[cli_tail.index("--trial-index") + 1])
+            (outdir / "trials").mkdir(parents=True, exist_ok=True)
+            (outdir / "trials" / f"trial_{{t_idx:04d}}.json").write_text('{{"trial": 0}}', encoding="utf-8")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_apptainer.chmod(mock_apptainer.stat().st_mode | stat.S_IXUSR)
+
+    def _extract_psfr_argv(apptainer_argv: list[str]) -> list[str]:
+        m_idx = apptainer_argv.index("-m")
+        assert apptainer_argv[m_idx + 1] == "ultimate_project"
+        return apptainer_argv[m_idx + 2 :]
+
+    base_env = os.environ.copy()
+    for scrub_key in (
+        "ATTN_MODE",
+        "COMMAND_MODE",
+        "OBJECTIVE",
+        "PSF_HEAD",
+        "PROFILE_BOTH_HEADS",
+        "PROFILE_ALL_HEADS",
+        "SHAPE_LOSS",
+        "VERAN_PHASE_ANCHOR_WEIGHT",
+        "VERAN_FOV_SMOOTH_WEIGHT",
+        "FORCE_SWEEP",
+        "EVAL_ONLY",
+        "SOBOL_SUMMARY",
+        "LR",
+        "BETA1",
+        "WEIGHT_DECAY",
+        "BRANCH_FROM",
+        "CKPT",
+        "OMEGA_CKPT",
+        "VERAN_OTF_CKPT",
+        "PRETRAINER_CKPT",
+    ):
+        base_env.pop(scrub_key, None)
+    base_env.update(
+        {
+            "PATH": f"{mock_bin}{os.pathsep}{base_env.get('PATH', '')}",
+            "CFCA_USER": "testuser",
+            "SIF": str(sif_file),
+            "DATA_ROOT": str(data_root),
+            "RUNS_ROOT": str(runs_root),
+            "MANIFEST_DIR": str(manifest_dir),
+            "SLURM_SUBMIT_DIR": str(tmp_path),
+            "MOCK_APPTAINER_JSONL": str(record_jsonl),
+            "PRETRAINED_ENCODER": "none",
+            "SOBOL_PRETRAINED_ENCODER": "none",
+        }
+    )
+
+    def _run_slurm_script(script_path: Path, env: dict[str, str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+        runner = (
+            'set() { local a=(); local x; for x in "$@"; do '
+            'if [[ "$x" == "-euo" ]]; then a+=("-eo"); else a+=("$x"); fi; '
+            'done; builtin set "${a[@]}"; }; source "$1"'
+        )
+        return subprocess.run(
+            ["bash", "-c", runner, "_", str(script_path)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+    # 1. 01_profile.slurm on PSF_HEAD=unified_otf profiles unified_otf with sg_chi2; invalid PSF_HEAD exits 2.
+    record_jsonl.write_text("", encoding="utf-8")
+    res_prof = _run_slurm_script(profile_script, {**base_env, "PSF_HEAD": "unified_otf"}, timeout=15)
+    assert res_prof.returncode == 0, res_prof.stderr
+    calls_prof = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_prof) == 4  # {interleaved, omega} x {50, 100}
+    for call_p in calls_prof:
+        ns_p = parse_args(_extract_psfr_argv(call_p))
+        assert ns_p.psfr_command == "profile"
+        assert ns_p.psf_head == "unified_otf"
+        assert ns_p.psf_shape_loss == "sg_chi2"
+
+    res_bad = _run_slurm_script(profile_script, {**base_env, "PSF_HEAD": "bogus_head"}, timeout=10)
+    assert res_bad.returncode == 2
+
+    # 2. 02_lr_range.slurm on PSF_HEAD=unified_otf routes to supervised_interleaved_unified_otf.
+    record_jsonl.write_text("", encoding="utf-8")
+    res_lr = _run_slurm_script(
+        lr_script,
+        {**base_env, "OBJECTIVE": "supervised", "PSF_HEAD": "unified_otf"},
+        timeout=15,
+    )
+    assert res_lr.returncode == 0, res_lr.stderr
+    calls_lr = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_lr) == 1
+    ns_lr = parse_args(_extract_psfr_argv(calls_lr[0]))
+    assert ns_lr.psfr_command == "lr-range"
+    assert ns_lr.psf_head == "unified_otf"
+    assert ns_lr.psf_shape_loss == "hellinger"
+    assert Path(ns_lr.outdir).name == "supervised_interleaved_unified_otf"
+
+    # 3. 03_sobol_sweep.slurm on PSF_HEAD=unified_otf defaults to sg_chi2 + 0.0 anchor/fov_smooth and honors overrides.
+    record_jsonl.write_text("", encoding="utf-8")
+    res_sb = _run_slurm_script(
+        sobol_script,
+        {
+            **base_env,
+            "OBJECTIVE": "supervised",
+            "PSF_HEAD": "unified_otf",
+            "SLURM_ARRAY_TASK_ID": "0",
+            "FORCE_SWEEP": "1",
+        },
+        timeout=15,
+    )
+    assert res_sb.returncode == 0, res_sb.stderr
+    ns_sb = parse_args(_extract_psfr_argv(json.loads(record_jsonl.read_text(encoding="utf-8").splitlines()[0])))
+    assert ns_sb.psfr_command == "sobol-sweep"
+    assert ns_sb.psf_head == "unified_otf"
+    assert ns_sb.psf_shape_loss == "sg_chi2"
+    assert ns_sb.veran_phase_anchor_weight == pytest.approx(0.0)
+    assert ns_sb.veran_fov_smooth_weight == pytest.approx(0.0)
+
+    record_jsonl.write_text("", encoding="utf-8")
+    res_sb_ov = _run_slurm_script(
+        sobol_script,
+        {
+            **base_env,
+            "OBJECTIVE": "supervised",
+            "PSF_HEAD": "unified_otf",
+            "SHAPE_LOSS": "hellinger",
+            "VERAN_FOV_SMOOTH_WEIGHT": "0.02",
+            "SLURM_ARRAY_TASK_ID": "0",
+            "FORCE_SWEEP": "1",
+        },
+        timeout=15,
+    )
+    assert res_sb_ov.returncode == 0, res_sb_ov.stderr
+    ns_sb_ov = parse_args(_extract_psfr_argv(json.loads(record_jsonl.read_text(encoding="utf-8").splitlines()[0])))
+    assert ns_sb_ov.psf_shape_loss == "hellinger"
+    assert ns_sb_ov.veran_fov_smooth_weight == pytest.approx(0.02)
+
+    # 4. 05_train.slurm inline Sobol + DDP psfr train on PSF_HEAD=unified_otf.
+    sweep_uni_dir = runs_root / "sweeps" / "supervised_interleaved_unified_otf"
+    sweep_uni_dir.mkdir(parents=True, exist_ok=True)
+    (sweep_uni_dir / "trials" / "trial_0000.json").unlink(missing_ok=True)
+    (sweep_uni_dir / "psfr_lr_suggestion.json").write_text('{"lr_low": 0.001, "lr_high": 0.005}\n', encoding="utf-8")
+    record_jsonl.write_text("", encoding="utf-8")
+    res_tr = _run_slurm_script(
+        train_script,
+        {
+            **base_env,
+            "PSF_HEAD": "unified_otf",
+            "NPROC": "1",
+            "GRAD_ACCUM": "16",
+            "QR_DRAWS": "1",
+            "EVAL_AFTER_TRAIN": "0",
+        },
+        timeout=20,
+    )
+    assert res_tr.returncode == 0, res_tr.stderr
+    calls_tr = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_tr) == 3
+    for idx_call, expected_cmd in ((0, "sobol-sweep"), (2, "train")):
+        ns_c = parse_args(_extract_psfr_argv(calls_tr[idx_call]))
+        assert ns_c.psfr_command == expected_cmd
+        assert ns_c.psf_head == "unified_otf"
+        assert ns_c.psf_shape_loss == "sg_chi2"
+        assert ns_c.veran_phase_anchor_weight == pytest.approx(0.0)
+        assert ns_c.veran_fov_smooth_weight == pytest.approx(0.0)
+    ns_tr_final = parse_args(_extract_psfr_argv(calls_tr[2]))
+    assert Path(ns_tr_final.checkpoint).name == "supervised_interleaved_real_unified_otf.pt"
+
+    # 5. 06_eval.slurm on PSF_HEAD=unified_otf resolves unified_otf primary + omega checkpoints without self-veran dup.
+    (runs_root / "supervised_interleaved_real_unified_otf.best.pt").write_bytes(b"ckpt")
+    (runs_root / "supervised_omega_real_unified_otf.best.pt").write_bytes(b"ckpt")
+    (runs_root / "pretrain_interleaved.best.pt").write_bytes(b"ckpt")
+    record_jsonl.write_text("", encoding="utf-8")
+    res_ev = _run_slurm_script(
+        eval_script,
+        {**base_env, "PSF_HEAD": "unified_otf", "ATTN_MODE": "interleaved", "NPROC": "2"},
+        timeout=15,
+    )
+    assert res_ev.returncode == 0, res_ev.stderr
+    calls_ev = [json.loads(line) for line in record_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls_ev) == 2
+    ns_eval = parse_args(_extract_psfr_argv(calls_ev[0]))
+    assert ns_eval.psfr_command == "eval"
+    assert Path(ns_eval.checkpoint).name == "supervised_interleaved_real_unified_otf.best.pt"
+    ns_probes = parse_args(_extract_psfr_argv(calls_ev[1]))
+    assert ns_probes.psfr_command == "probes"
+    assert Path(ns_probes.checkpoint).name == "supervised_interleaved_real_unified_otf.best.pt"
+    assert Path(ns_probes.omega_checkpoint).name == "supervised_omega_real_unified_otf.best.pt"
+    assert Path(ns_probes.pretrainer_checkpoint).name == "pretrain_interleaved.best.pt"
+    assert ns_probes.veran_otf_checkpoint is None
+
+    # 6. Standalone submit_unified_otf.sh --dry-run, --status, and missing Stage-1 encoder guard.
+    launcher_env = {**base_env}
+    launcher_env.pop("PRETRAINED_ENCODER", None)
+    dry_proc = subprocess.run(
+        [str(launcher), "--dry-run", "--with-profile"],
+        cwd=repo_root,
+        env=launcher_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert dry_proc.returncode == 0, dry_proc.stderr
+    dry_out = dry_proc.stderr + dry_proc.stdout
+    for expected_frag in (
+        "slurm/01_profile.slurm",
+        "slurm/02_lr_range.slurm",
+        "slurm/03_sobol_sweep.slurm",
+        "slurm/03b_sobol_summary.slurm",
+        "slurm/05_train.slurm",
+        "slurm/06_eval.slurm",
+        "PSF_HEAD=unified_otf",
+        "ATTN_MODE=interleaved",
+        "ATTN_MODE=omega",
+        "supervised_interleaved_real_unified_otf.best.pt",
+        "supervised_omega_real_unified_otf.best.pt",
+    ):
+        assert expected_frag in dry_out, f"Missing {expected_frag!r} in dry-run output"
+
+    status_proc = subprocess.run(
+        [str(launcher), "--status"],
+        cwd=repo_root,
+        env=launcher_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert status_proc.returncode == 0
+    assert "CfCA Partition & Node State" in status_proc.stdout
+
+    # Missing Stage-1 pretrain_omega.best.pt fails fast in live mode without invoking sbatch.
+    missing_stage1_proc = subprocess.run(
+        [str(launcher), "--attn", "omega"],
+        cwd=repo_root,
+        env=launcher_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert missing_stage1_proc.returncode == 1
+    assert "Stage-1 pretrained encoder not found" in missing_stage1_proc.stderr
+
+    for p, prev_mtime in mtimes_before.items():
+        assert p.stat().st_mtime_ns == prev_mtime
+
+
+def test_ltao_glao_roadmap_links_and_unified_otf_todo_checklist() -> None:
+    """Verify docs/ltao-glao-roadmap/*.md relative links resolve on disk and record unified_otf + LTAO/GLAO todos."""
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    roadmap_dir = repo_root / "docs" / "ltao-glao-roadmap"
+    md_files = sorted(roadmap_dir.glob("*.md"))
+    assert len(md_files) >= 5
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    checked_links = 0
+    for md_path in md_files:
+        txt = md_path.read_text(encoding="utf-8")
+        for raw_target in link_re.findall(txt):
+            target = raw_target.split("#", 1)[0].strip()
+            if not target or "://" in target:
+                continue
+            resolved = (md_path.parent / target).resolve()
+            assert resolved.exists(), f"Broken relative link in {md_path.name}: {raw_target} -> {resolved}"
+            checked_links += 1
+    assert checked_links >= 12
+
+    readme_txt = (roadmap_dir / "README.md").read_text(encoding="utf-8")
+    doc02_txt = (roadmap_dir / "02-tomographic-parallax-rope-and-query-attention.md").read_text(encoding="utf-8")
+    doc03_txt = (roadmap_dir / "03-nonstationary-uncertainty-and-glao-optics.md").read_text(encoding="utf-8")
+    for required_term in ("unified_otf", "k_max = 64", "+alpha_h * theta_xy", "s^2 + s^4", "- [ ]"):
+        assert required_term in readme_txt
+    assert "+alpha_h * theta_xy" in doc02_txt and "- [ ]" in doc02_txt
+    assert "R_total" in doc03_txt and "- [ ]" in doc03_txt
