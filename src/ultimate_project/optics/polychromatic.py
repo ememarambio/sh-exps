@@ -1684,6 +1684,195 @@ def uncertainty_structure_function_from_logits(
     return d_tt + d_hann
 
 
+def build_dyadic_octave_hann_psd_templates(
+    n_fft: int,
+    num_rings: int = 9,
+    *,
+    device: str | torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct ``R`` scale-invariant ``1/k^2`` dyadic-octave log-Hann radial PSD templates and ``4`` even harmonics.
+
+    Places log-frequency ring centers at ``linspace(0, ln(n_fft / 2), num_rings)`` (``Delta = ln(2)`` at
+    ``n_fft = 512, num_rings = 9``, spanning exact dyadic octaves ``{0.5, 1, 2, 4, 8, 16, 32, 64, 128}``
+    ``cycles/D`` for ``D = n_fft / 2 = 256 px``), weights each compact raised-cosine log-Hann window by
+    ``|kappa|^(-2)`` (constant variance per octave ``2*pi*kappa d(kappa) * kappa^(-2) = 2*pi d(ln kappa)``),
+    applies exact DFT reflection symmetrization ``(-k) mod n_fft`` with ``DC == 0.0``, and normalizes each
+    ring so ``2.0 * radial_templates[r].mean() == 1.0``.
+    """
+    n = _validate_positive_int(n_fft, "n_fft")
+    if n < 2:
+        raise ValueError(f"n_fft must be >= 2, got {n}")
+    rings = _validate_positive_int(num_rings, "num_rings")
+    target_device = torch.device("cpu") if device is None else torch.device(device)
+    if target_device.type == "mps" and dtype == torch.float64:
+        raise ValueError("MPS devices do not support float64 tensors")
+    if dtype not in (torch.float32, torch.float64):
+        raise ValueError(f"Expected float32 or float64 dtype, got {dtype}")
+
+    freqs = torch.fft.fftfreq(n, dtype=torch.float64) * float(n)
+    ky, kx = torch.meshgrid(freqs, freqs, indexing="ij")
+    kr = torch.hypot(ky, kx)
+    active = (kr > 0.0) & (kr <= 0.5 * float(n))
+    phi = torch.atan2(ky, kx)
+
+    inv_k2 = torch.zeros_like(kr)
+    inv_k2[active] = kr[active].pow(-2.0)
+
+    max_log_k = math.log(max(0.5 * float(n), 1.0))
+    log_k = torch.zeros_like(kr)
+    log_k[active] = torch.log(kr[active])
+    idx = (-torch.arange(n, dtype=torch.long)) % n
+
+    if rings == 1 or max_log_k <= 0.0:
+        w_all = active.to(torch.float64).unsqueeze(0).expand(rings, n, n)
+        diff = torch.zeros((rings, n, n), dtype=torch.float64)
+    else:
+        centers = torch.linspace(0.0, max_log_k, rings, dtype=torch.float64)[:, None, None]
+        delta = max_log_k / float(rings - 1)
+        diff = log_k.unsqueeze(0) - centers
+        in_band = active.unsqueeze(0) & (diff.abs() <= delta)
+        w_all = torch.where(
+            in_band,
+            0.5 * (1.0 + torch.cos(math.pi * diff / delta)),
+            torch.zeros_like(diff),
+        )
+
+    radial_templates = w_all * inv_k2.unsqueeze(0)
+    empty_rings = radial_templates.sum(dim=(-2, -1)) <= 0.0
+    if bool(empty_rings.any().item()):
+        # Fallback only for degenerate num_rings >> n_fft where no integer lattice point lands inside (c_r +/- delta).
+        dist_act = torch.where(
+            active.unsqueeze(0),
+            diff[empty_rings].abs(),
+            torch.full_like(diff[empty_rings], float("inf")),
+        )
+        min_dist = dist_act.amin(dim=(-2, -1), keepdim=True)
+        radial_templates = radial_templates.clone()
+        radial_templates[empty_rings] = (dist_act <= min_dist + 1e-12).to(torch.float64) * inv_k2.unsqueeze(0)
+
+    radial_templates = 0.5 * (radial_templates + radial_templates[:, idx[:, None], idx[None, :]])
+    radial_templates[:, 0, 0] = 0.0
+    radial_templates = radial_templates / (2.0 * radial_templates.mean(dim=(-2, -1), keepdim=True))
+
+    mask_f = active.to(torch.float64)
+    harmonics = torch.stack(
+        [
+            torch.cos(2.0 * phi) * mask_f,
+            torch.sin(2.0 * phi) * mask_f,
+            torch.cos(4.0 * phi) * mask_f,
+            torch.sin(4.0 * phi) * mask_f,
+        ],
+        dim=0,
+    )
+    harmonics = 0.5 * (harmonics + harmonics[:, idx[:, None], idx[None, :]])
+    harmonics[:, 0, 0] = 0.0
+
+    return (
+        radial_templates.to(dtype=dtype).to(device=target_device),
+        harmonics.to(dtype=dtype).to(device=target_device),
+    )
+
+
+def _all_anisotropic_hann_ring_logit_dim(num_rings: int) -> int:
+    """Return all-anisotropic log-Hann ring logit count: ``5 * R`` (all ``4`` even harmonics on every ring)."""
+    rings = _validate_positive_int(num_rings, "num_rings")
+    return 5 * rings
+
+
+def all_anisotropic_uncertainty_logit_dim(num_rings: int = 9) -> int:
+    """Return total all-anisotropic uncertainty logit count: ``3 + 5 * R`` (``48`` at ``R = 9``)."""
+    return 3 + _all_anisotropic_hann_ring_logit_dim(num_rings)
+
+
+def all_anisotropic_hann_psd_from_logits(
+    ring_logits: torch.Tensor,
+    radial_templates: torch.Tensor,
+    angular_harmonics: torch.Tensor,
+    *,
+    softplus_bias: float = -3.0,
+) -> torch.Tensor:
+    """Map all-anisotropic ``5 * R`` log-Hann ring logits onto nonnegative DFT-even PSD ``Phi[..., N, N]``.
+
+    Expects canonical shape ``[..., 5 * R]`` where every ring ``r = 0..R-1`` (including the outer ring
+    ``r = R - 1``) carries 1 radial amplitude logit ``a_{r,0}`` and 4 angular modulation logits
+    ``a_{r,1..4}`` over ``{cos 2phi, sin 2phi, cos 4phi, sin 4phi}``, weighted by
+    ``amp_r = softplus(a_{r,0} + softplus_bias) / R`` and ``softplus(sum_{m=1}^4 a_{r,m} H_m) / ln(2) >= 0``.
+    """
+    if radial_templates.ndim != 3 or radial_templates.shape[0] < 1:
+        raise ValueError(
+            f"Expected radial_templates with shape [R >= 1, N, N], got {tuple(radial_templates.shape)}"
+        )
+    r_rings, n_y, n_x = radial_templates.shape
+    if angular_harmonics.shape != (4, n_y, n_x):
+        raise ValueError(
+            f"Expected angular_harmonics with shape {(4, n_y, n_x)}, got {tuple(angular_harmonics.shape)}"
+        )
+    bias_val = _validate_finite_float(softplus_bias, "softplus_bias")
+    canon_dim = _all_anisotropic_hann_ring_logit_dim(r_rings)
+
+    if ring_logits.ndim < 1 or ring_logits.shape[-1] != canon_dim:
+        raise ValueError(
+            f"Expected ring_logits with canonical shape [..., {canon_dim}] for {r_rings} all-anisotropic Hann rings, "
+            f"got {tuple(ring_logits.shape)}"
+        )
+    batch_shape = ring_logits.shape[:-1]
+    flat_in = ring_logits.reshape(-1, r_rings, 5)
+    s_total = int(flat_in.shape[0])
+
+    with _optical_autocast_disabled(ring_logits.device):
+        real_dtype = (
+            torch.float64
+            if (ring_logits.dtype == torch.float64 and ring_logits.device.type != "mps")
+            else torch.float32
+        )
+        n_pix = n_y * n_x
+        radial_flat = radial_templates.to(dtype=real_dtype).to(device=ring_logits.device).reshape(r_rings, n_pix)
+        harm_flat = angular_harmonics.to(dtype=real_dtype).to(device=ring_logits.device).reshape(4, n_pix)
+
+        inv_r = 1.0 / float(r_rings)
+        inv_ln2 = 1.0 / math.log(2.0)
+
+        logits_fp = flat_in.to(dtype=real_dtype)
+        amp = F.softplus(logits_fp[:, :, 0] + bias_val) * inv_r
+        ang_field = _ieee_fp32_matmul(logits_fp[:, :, 1:].reshape(s_total * r_rings, 4), harm_flat)
+        ang_mod = (F.softplus(ang_field) * inv_ln2).reshape(s_total, r_rings, n_pix)
+        mod_templates = ang_mod * radial_flat.unsqueeze(0)
+        psd_flat = _ieee_fp32_matmul(amp.unsqueeze(1), mod_templates).squeeze(1)
+        return psd_flat.reshape(*batch_shape, n_y, n_x)
+
+
+def all_anisotropic_uncertainty_structure_function_from_logits(
+    logits: torch.Tensor,
+    pupil_shape: tuple[int, int],
+    radial_templates: torch.Tensor,
+    angular_harmonics: torch.Tensor,
+    *,
+    softplus_bias: float = -3.0,
+) -> torch.Tensor:
+    """Combine 3-parameter Cholesky tip-tilt jitter and all-anisotropic ``5 * R`` log-Hann PSD logits into ``D_sigma2``."""
+    if radial_templates.ndim != 3 or radial_templates.shape[0] < 1:
+        raise ValueError(
+            f"Expected radial_templates with shape [R >= 1, N, N], got {tuple(radial_templates.shape)}"
+        )
+    r_rings = int(radial_templates.shape[0])
+    canon_dim = all_anisotropic_uncertainty_logit_dim(r_rings)
+    if logits.ndim < 1 or logits.shape[-1] != canon_dim:
+        raise ValueError(
+            f"Expected logits with canonical shape [..., {canon_dim}] for {r_rings} all-anisotropic Hann rings, "
+            f"got {tuple(logits.shape)}"
+        )
+    d_tt = cholesky_tip_tilt_structure_function(logits[..., :3], pupil_shape, softplus_bias=softplus_bias)
+    psd_hann = all_anisotropic_hann_psd_from_logits(
+        logits[..., 3:],
+        radial_templates,
+        angular_harmonics,
+        softplus_bias=softplus_bias,
+    )
+    d_hann = psd_to_structure_function(psd_hann, pupil_shape, validate=False)
+    return d_tt + d_hann
+
+
 def psd_to_structure_function(
     psd: torch.Tensor,
     pupil_shape: tuple[int, int],
@@ -2177,9 +2366,13 @@ def integrated_polychromatic_on_axis_psf(
 
 __all__ = [
     "SpectralFilter",
+    "all_anisotropic_hann_psd_from_logits",
+    "all_anisotropic_uncertainty_logit_dim",
+    "all_anisotropic_uncertainty_structure_function_from_logits",
     "analytical_pixel_scale_mas",
     "build_compact_hann_psd_templates",
     "build_dtft_matrices",
+    "build_dyadic_octave_hann_psd_templates",
     "canonical_h_filter",
     "canonical_j_filter",
     "canonical_ks_filter",

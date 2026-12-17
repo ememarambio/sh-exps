@@ -16,9 +16,13 @@ from ultimate_project.evaluation.psfr_eval import (
 from ultimate_project.optics import (
     SUBARU_DIAMETER_M,
     SpectralFilter,
+    all_anisotropic_hann_psd_from_logits,
+    all_anisotropic_uncertainty_logit_dim,
+    all_anisotropic_uncertainty_structure_function_from_logits,
     analytical_pixel_scale_mas,
     build_compact_hann_psd_templates,
     build_dtft_matrices,
+    build_dyadic_octave_hann_psd_templates,
     canonical_h_filter,
     canonical_j_filter,
     canonical_ks_filter,
@@ -2971,6 +2975,516 @@ def test_chebyshev_extreme_windshake_24px_static_node_limitation() -> None:
     psf_cheb = integrated_polychromatic_on_axis_psf(phase[:1], pupil, h_filter, cfg, use_chebyshev=True)
     psf_exact = integrated_polychromatic_on_axis_psf(phase[:1], pupil, h_filter, cfg, use_chebyshev=False)
     assert float((psf_cheb - psf_exact).abs().max().item()) <= 1e-5
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_dyadic_octave_hann_partition_of_unity_medians_and_v1_invariance(
+    device: torch.device,
+) -> None:
+    """Task 1.2 (a, b): 9-ring 1/k^2 dyadic-octave templates satisfy log-Hann partition of unity, 2*mean==1, DC==0, DFT symmetry, and 0.5*2^r medians."""
+    # Input validation guards
+    for bad_n in (0, 1, -4, True):
+        with pytest.raises(ValueError):
+            build_dyadic_octave_hann_psd_templates(bad_n, num_rings=9)  # type: ignore[arg-type]
+    for bad_r in (0, -1, True):
+        with pytest.raises(ValueError):
+            build_dyadic_octave_hann_psd_templates(64, num_rings=bad_r)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            all_anisotropic_uncertainty_logit_dim(bad_r)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="dtype"):
+        build_dyadic_octave_hann_psd_templates(64, num_rings=9, dtype=torch.float16)
+    if device.type == "mps":
+        with pytest.raises(ValueError, match="MPS"):
+            build_dyadic_octave_hann_psd_templates(64, num_rings=9, device=device, dtype=torch.float64)
+
+    assert all_anisotropic_uncertainty_logit_dim() == 48
+    assert all_anisotropic_uncertainty_logit_dim(9) == 48
+    assert all_anisotropic_uncertainty_logit_dim(1) == 8
+    # v1 logit dim and 6-ring k^(-11/3) Ring-4 (< 32 cycles/D) median remain untouched
+    assert uncertainty_logit_dim(6) == 29
+
+    n_fft, num_rings = 512, 9
+    dtypes = [torch.float32] if device.type == "mps" else [torch.float32, torch.float64]
+    for dtype in dtypes:
+        radial_templates, angular_harmonics = build_dyadic_octave_hann_psd_templates(
+            n_fft, num_rings=num_rings, device=device, dtype=dtype
+        )
+        assert radial_templates.shape == (num_rings, n_fft, n_fft)
+        assert angular_harmonics.shape == (4, n_fft, n_fft)
+        assert radial_templates.device.type == device.type and radial_templates.dtype == dtype
+        assert angular_harmonics.device.type == device.type and angular_harmonics.dtype == dtype
+
+        # DC == 0.0 identically and nonnegative radial PSD templates
+        assert torch.equal(radial_templates[:, 0, 0], torch.zeros(num_rings, device=device, dtype=dtype))
+        assert torch.equal(angular_harmonics[:, 0, 0], torch.zeros(4, device=device, dtype=dtype))
+        assert bool((radial_templates >= 0.0).all().item())
+
+        # Unit asymptotic variance: 2.0 * template[r].mean() == 1.0 (atol=1e-6)
+        unit_var = 2.0 * radial_templates.mean(dim=(-2, -1))
+        assert torch.allclose(unit_var, torch.ones(num_rings, device=device, dtype=dtype), atol=1e-6)
+
+        # Exact DFT reflection symmetry (-k) mod n_fft -> purely real ifft2 autocorrelation
+        idx = (-torch.arange(n_fft, device=device)) % n_fft
+        assert torch.allclose(radial_templates, radial_templates[:, idx[:, None], idx[None, :]], atol=1e-7)
+        assert torch.allclose(angular_harmonics, angular_harmonics[:, idx[:, None], idx[None, :]], atol=1e-7)
+        assert float(torch.fft.ifft2(radial_templates).imag.abs().max().item()) < 1e-7
+
+        # Reconstruct unnormalized radial log-Hann windows w_r directly from radial_templates using ONLY
+        # the dyadic ring peaks k_r = 2^r (f_r = 0.5 * 2^r cycles/D at row=0, col=2^r) and |k|^(-2) scaling.
+        freqs_cpu = torch.fft.fftfreq(n_fft, dtype=torch.float64) * float(n_fft)
+        ky_cpu, kx_cpu = torch.meshgrid(freqs_cpu, freqs_cpu, indexing="ij")
+        kr_cpu = torch.hypot(ky_cpu, kx_cpu)
+        f_cyc_cpu = kr_cpu / 2.0  # physical cycles/D for D = n_fft / 2 = 256 px
+        active_cpu = (f_cyc_cpu >= 0.5) & (f_cyc_cpu <= 128.0)
+        assert torch.equal(active_cpu, (kr_cpu > 0.0) & (kr_cpu <= 0.5 * float(n_fft)))
+
+        rad_cpu = radial_templates.detach().to(device="cpu", dtype=torch.float64)
+        peak_cols = [2**r for r in range(num_rings)]  # cols 1, 2, 4, 8, 16, 32, 64, 128, 256 (|kx| == 2^r)
+        peaks = torch.stack([rad_cpu[r, 0, peak_cols[r]] for r in range(num_rings)], dim=0)
+        assert bool((peaks > 0.0).all().item())
+        k_centers = (2.0 ** torch.arange(num_rings, dtype=torch.float64))[:, None, None]
+        unnorm_windows = (rad_cpu / peaks[:, None, None]) * (kr_cpu.unsqueeze(0) / k_centers).square()
+
+        assert float(unnorm_windows.min().item()) >= -1e-7
+        assert float(unnorm_windows.max().item()) <= 1.0 + 1e-6
+        assert torch.equal(unnorm_windows[:, ~active_cpu], torch.zeros_like(unnorm_windows[:, ~active_cpu]))
+        window_sum_active = unnorm_windows.sum(dim=0)[active_cpu]
+        assert torch.allclose(window_sum_active, torch.ones_like(window_sum_active), atol=1e-6)
+
+        # Centered radial variance medians within 20% of 0.5 * 2^r cycles/D for r = 0..7
+        f_flat = f_cyc_cpu.reshape(-1)
+        order = torch.argsort(f_flat)
+        f_sorted = f_flat[order]
+        for r in range(8):
+            weights_r = (rad_cpu[r] / rad_cpu[r].sum()).reshape(-1)[order]
+            cdf_r = torch.cumsum(weights_r, dim=0)
+            med_idx = int(torch.searchsorted(cdf_r, torch.tensor(0.5, dtype=torch.float64)).item())
+            f_med = float(f_sorted[med_idx].item())
+            f_target = 0.5 * (2.0**r)
+            assert abs(f_med - f_target) / f_target <= 0.20, (
+                f"Ring {r} variance median {f_med:.3f} cycles/D exceeds 20% of {f_target:.3f} cycles/D"
+            )
+        # Outer ring r = 8 is half-sided inside f <= 128 cycles/D (median ~106.5 cycles/D)
+        weights_8 = (rad_cpu[8] / rad_cpu[8].sum()).reshape(-1)[order]
+        med_8_idx = int(torch.searchsorted(torch.cumsum(weights_8, dim=0), torch.tensor(0.5, dtype=torch.float64)).item())
+        f_med_8 = float(f_sorted[med_8_idx].item())
+        assert 96.0 < f_med_8 < 128.0
+
+    # Confirm v1 compact_hann_psd_templates Ring 4 still has median ~31.63 < 32.0 cycles/D (100% unchanged)
+    v1_rad, _ = build_compact_hann_psd_templates(n_fft, num_rings=6, dtype=torch.float64)
+    v1_f_flat = (torch.hypot(*torch.meshgrid(
+        torch.fft.fftfreq(n_fft, dtype=torch.float64) * float(n_fft),
+        torch.fft.fftfreq(n_fft, dtype=torch.float64) * float(n_fft),
+        indexing="ij",
+    )) / 2.0).reshape(-1)
+    v1_order = torch.argsort(v1_f_flat)
+    v1_w4 = (v1_rad[4] / v1_rad[4].sum()).reshape(-1)[v1_order]
+    v1_med4 = float(v1_f_flat[v1_order[int(torch.searchsorted(torch.cumsum(v1_w4, dim=0), torch.tensor(0.5, dtype=torch.float64)).item())]].item())
+    assert math.isclose(v1_med4, 31.63, abs_tol=0.05)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_all_anisotropic_outer_ring_cos4phi_sin4phi_bochner_and_autograd(
+    device: torch.device,
+) -> None:
+    """Task 1.2 (c): Outer ring r=8 responds to {cos 4phi, sin 4phi}, preserves Bochner D_sigma2>=0 & unclamped DTFT>=-1e-6, and flows finite gradients across float32/float64."""
+    pupil_side, n_fft, stamp, num_rings = 64, 128, 32, 9
+    n_logits = all_anisotropic_uncertainty_logit_dim(num_rings)
+    assert n_logits == 48
+
+    # Reject wrong logit shapes strictly (e.g. v1 isotropic-outer-ring dim 3 + 5*8 + 1 = 44 or v1 R=6 dim 29)
+    rad32, ang32 = build_dyadic_octave_hann_psd_templates(n_fft, num_rings=num_rings, device=device, dtype=torch.float32)
+    for bad_dim in (29, 44, 47, 49):
+        with pytest.raises(ValueError, match="canonical shape"):
+            all_anisotropic_uncertainty_structure_function_from_logits(
+                torch.zeros((1, bad_dim), device=device, dtype=torch.float32),
+                (pupil_side, pupil_side),
+                rad32,
+                ang32,
+            )
+    with pytest.raises(ValueError, match="canonical shape"):
+        all_anisotropic_hann_psd_from_logits(
+            torch.zeros((1, 41), device=device, dtype=torch.float32),
+            rad32,
+            ang32,
+        )
+
+    # Verify outer ring r = 8 {cos 4phi, sin 4phi} response on full N_fft = 512 grid as well
+    rad512, ang512 = build_dyadic_octave_hann_psd_templates(512, num_rings=9, device=device, dtype=torch.float32)
+    ring_base_512 = torch.zeros((1, 45), device=device, dtype=torch.float32)
+    ring_cos4_512 = ring_base_512.clone()
+    ring_cos4_512[:, 8 * 5 + 3] = 2.0  # r = 8, cos(4*phi)
+    ring_sin4_512 = ring_base_512.clone()
+    ring_sin4_512[:, 8 * 5 + 4] = 2.0  # r = 8, sin(4*phi)
+    psd_base_512 = all_anisotropic_hann_psd_from_logits(ring_base_512, rad512, ang512)
+    psd_cos4_512 = all_anisotropic_hann_psd_from_logits(ring_cos4_512, rad512, ang512)
+    psd_sin4_512 = all_anisotropic_hann_psd_from_logits(ring_sin4_512, rad512, ang512)
+    assert float((psd_cos4_512 - psd_base_512).abs().max().item()) > 0.0
+    assert float((psd_sin4_512 - psd_base_512).abs().max().item()) > 0.0
+    # +cos(4*phi) boosts cardinal axis (0, 256) (phi = pi -> cos 4phi = +1) over 45-deg diagonal (181, 181) (cos 4phi = -1)
+    assert float(psd_cos4_512[0, 0, 256].item()) > float(psd_base_512[0, 0, 256].item())
+    assert float(psd_cos4_512[0, 181, 181].item()) < float(psd_base_512[0, 181, 181].item())
+
+    dtypes = [torch.float32] if device.type == "mps" else [torch.float32, torch.float64]
+    for dtype in dtypes:
+        pupil = _circular_pupil(pupil_side, device=device, dtype=dtype)
+        radial_templates, angular_harmonics = build_dyadic_octave_hann_psd_templates(
+            n_fft, num_rings=num_rings, device=device, dtype=dtype
+        )
+
+        # 1. Step-0 anti-shielding at zero logits (R = 9)
+        zero_logits = torch.zeros((1, n_logits), device=device, dtype=dtype)
+        d_zero = all_anisotropic_uncertainty_structure_function_from_logits(
+            zero_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
+        assert d_zero.dtype == dtype
+        assert bool((d_zero >= 0.0).all().item())
+        assert float(d_zero[0, pupil_side - 1, pupil_side - 1].item()) == 0.0
+        r_unc_zero = uncertainty_pupil_lag_otf(d_zero, 1250.0, ref_nm=1250.0)
+        assert float(r_unc_zero[0, pupil_side - 1, pupil_side - 1].item()) == 1.0
+        assert float(r_unc_zero[0, pupil_side - 1, pupil_side - 1 + pupil_side // 2].item()) > 0.90
+
+        # 2. Outer-ring r = 8 {cos 4phi, sin 4phi} non-trivial end-to-end D_sigma2 and PSF response
+        flat_phase = torch.zeros((1, 2, pupil_side, pupil_side), device=device, dtype=dtype)
+        r_coh_flat = coherent_pupil_lag_otf(flat_phase, pupil, 1250.0, ref_nm=1250.0, n_fft=n_fft)
+        base_logits = torch.zeros((1, n_logits), device=device, dtype=dtype)
+        base_logits[:, 3 + 8 * 5 + 0] = 3.5  # activate outer ring r = 8 amplitude
+        cos4_logits = base_logits.clone()
+        cos4_logits[:, 3 + 8 * 5 + 3] = 2.5  # outer ring r = 8 cos(4*phi)
+        sin4_logits = base_logits.clone()
+        sin4_logits[:, 3 + 8 * 5 + 4] = -2.5  # outer ring r = 8 sin(4*phi)
+
+        d_base = all_anisotropic_uncertainty_structure_function_from_logits(
+            base_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics
+        )
+        d_cos4 = all_anisotropic_uncertainty_structure_function_from_logits(
+            cos4_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics
+        )
+        d_sin4 = all_anisotropic_uncertainty_structure_function_from_logits(
+            sin4_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics
+        )
+        assert float((d_cos4 - d_base).abs().max().item()) > 0.0
+        assert float((d_sin4 - d_base).abs().max().item()) > 0.0
+        assert float((d_cos4 - d_sin4).abs().max().item()) > 0.0
+
+        psf_base = separable_matrix_dtft(r_coh_flat * uncertainty_pupil_lag_otf(d_base, 1250.0), stamp, n_fft)
+        psf_cos4 = separable_matrix_dtft(r_coh_flat * uncertainty_pupil_lag_otf(d_cos4, 1250.0), stamp, n_fft)
+        psf_sin4 = separable_matrix_dtft(r_coh_flat * uncertainty_pupil_lag_otf(d_sin4, 1250.0), stamp, n_fft)
+        assert float((psf_cos4 - psf_base).abs().max().item()) > 0.0
+        assert float((psf_sin4 - psf_base).abs().max().item()) > 0.0
+
+        # 3. Arbitrary random logits: Bochner D_sigma2 >= 0, |R_uncert| <= 1 + 1e-6, and UNCLAMPED DTFT >= -1e-6
+        gen = torch.Generator(device="cpu").manual_seed(2028)
+        phase = (0.65 * torch.randn((2, 4, pupil_side, pupil_side), generator=gen, dtype=dtype)).to(device)
+        rand_logits = (4.0 * torch.randn((2, n_logits), generator=gen, dtype=dtype)).to(device)
+
+        d_tt = cholesky_tip_tilt_structure_function(rand_logits[..., :3], (pupil_side, pupil_side), softplus_bias=-3.0)
+        psd_hann = all_anisotropic_hann_psd_from_logits(
+            rand_logits[..., 3:], radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
+        assert bool((psd_hann >= 0.0).all().item())
+        b_full = torch.fft.fftshift(torch.fft.ifft2(psd_hann).real, dim=(-2, -1))
+        c_mid = n_fft // 2
+        b_crop = b_full[
+            ...,
+            c_mid - (pupil_side - 1) : c_mid + pupil_side,
+            c_mid - (pupil_side - 1) : c_mid + pupil_side,
+        ]
+        b_center = b_crop[..., pupil_side - 1 : pupil_side, pupil_side - 1 : pupil_side]
+        d_unclamped = d_tt + 2.0 * (b_center - b_crop)
+        assert float(d_unclamped.min().item()) >= -1e-6
+
+        d_sigma2 = all_anisotropic_uncertainty_structure_function_from_logits(
+            rand_logits, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
+        center = pupil_side - 1
+        assert d_sigma2.dtype == dtype
+        assert bool((d_sigma2 >= 0.0).all().item())
+        assert torch.equal(d_sigma2[:, center, center], torch.zeros(2, device=device, dtype=dtype))
+
+        lag_len = 2 * pupil_side - 1
+        for lam_nm in (900.0, 1250.0, 1650.0, 2200.0):
+            r_coh = coherent_pupil_lag_otf(phase, pupil, lam_nm, ref_nm=1250.0, n_fft=n_fft, frame_chunk=2)
+            r_unc = uncertainty_pupil_lag_otf(d_sigma2, lam_nm, ref_nm=1250.0)
+            r_total = r_coh * r_unc
+            assert bool((r_unc > 0.0).all().item())
+            assert float(r_unc.abs().max().item()) <= 1.0 + 1e-6
+            assert torch.allclose(r_unc[:, center, center], torch.ones(2, device=device, dtype=dtype), atol=1e-6)
+            assert float(r_total.abs().max().item()) <= 1.0 + 1e-6
+            assert torch.allclose(torch.flip(r_total, dims=(-2, -1)), r_total.conj(), atol=1e-6)
+
+            for gamma_val, px_int in ((1.0, False), (1.35, True)):
+                c_mat, s_mat = build_dtft_matrices(
+                    lag_len, stamp, n_fft, gamma=gamma_val, pixel_integration=px_int, device=device, dtype=dtype
+                )
+                a_mat = r_total.real
+                b_mat = r_total.imag
+                re_y = _ieee_fp32_matmul(c_mat, a_mat) + _ieee_fp32_matmul(s_mat, b_mat)
+                im_y = _ieee_fp32_matmul(c_mat, b_mat) - _ieee_fp32_matmul(s_mat, a_mat)
+                raw_dtft = ((gamma_val * gamma_val) / float(n_fft * n_fft)) * (
+                    _ieee_fp32_matmul(re_y, c_mat.T) + _ieee_fp32_matmul(im_y, s_mat.T)
+                )
+                assert float(raw_dtft.min().item()) >= -1e-6
+
+        # Exact equivalence with compact_hann_psd_from_logits when outer-ring angular logits are zero
+        zero_outer_ang = rand_logits[..., 3:].clone()
+        zero_outer_ang[..., -4:] = 0.0
+        v1_equiv_ring_logits = torch.cat((zero_outer_ang[..., :-5], zero_outer_ang[..., -5:-4]), dim=-1)
+        psd_all_zero_outer = all_anisotropic_hann_psd_from_logits(
+            zero_outer_ang, radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
+        psd_v1_equiv = compact_hann_psd_from_logits(
+            v1_equiv_ring_logits, radial_templates, angular_harmonics, softplus_bias=-3.0
+        )
+        assert torch.allclose(psd_all_zero_outer, psd_v1_equiv, rtol=1e-6, atol=1e-7)
+
+        # 4. Autograd gradient check across all 48 logits (including outer ring r = 8 cos 4phi / sin 4phi)
+        phase_g = phase.clone().detach().requires_grad_(True)
+        logits_g = (0.3 * torch.randn((2, n_logits), generator=gen, dtype=dtype)).to(device).requires_grad_(True)
+        coords = torch.linspace(-1.0, 1.0, pupil_side, device=device, dtype=dtype)
+        yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+        aniso_target_phase = (1.2 * (xx.square() - 0.5 * yy.square() + 0.4 * (xx.pow(4) - 6.0 * xx.square() * yy.square() + yy.pow(4))))[
+            None, None
+        ].expand(2, 4, -1, -1)
+        with torch.no_grad():
+            target_psf = separable_matrix_dtft(
+                coherent_pupil_lag_otf(aniso_target_phase, pupil, 1250.0, ref_nm=1250.0, n_fft=n_fft),
+                stamp,
+                n_fft,
+                gamma=1.0,
+            )
+
+        use_amp = dtype == torch.float32 and device.type in ("cpu", "cuda")
+        amp_dev = device.type if device.type in ("cpu", "cuda") else "cpu"
+        with torch.amp.autocast(amp_dev, dtype=torch.bfloat16, enabled=use_amp):
+            d_g = all_anisotropic_uncertainty_structure_function_from_logits(
+                logits_g, (pupil_side, pupil_side), radial_templates, angular_harmonics, softplus_bias=-3.0
+            )
+            r_c_g = coherent_pupil_lag_otf(phase_g, pupil, 1250.0, ref_nm=1250.0, n_fft=n_fft, frame_chunk=2)
+            r_u_g = uncertainty_pupil_lag_otf(d_g, 1250.0, ref_nm=1250.0)
+            psf_g = separable_matrix_dtft(r_c_g * r_u_g, stamp, n_fft, gamma=1.0)
+            loss = (torch.sqrt(psf_g + 1e-12) - torch.sqrt(target_psf + 1e-12)).square().mean()
+        loss.backward()
+        assert phase_g.grad is not None and torch.isfinite(phase_g.grad).all()
+        assert logits_g.grad is not None and torch.isfinite(logits_g.grad).all()
+        assert float(phase_g.grad.abs().max().item()) > 0.0
+        assert float(logits_g.grad.abs().max().item()) > 0.0
+        # Specifically verify outer ring r = 8 {cos 4phi, sin 4phi} receive non-zero gradients
+        assert float(logits_g.grad[:, 3 + 8 * 5 + 3].abs().max().item()) > 0.0
+        assert float(logits_g.grad[:, 3 + 8 * 5 + 4].abs().max().item()) > 0.0
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_dyadic_octave_unified_otf_eliminates_32_36_lambda_d_wing_notch(
+    device: torch.device,
+) -> None:
+    """Task 1.2 (d): Best-fit k_max=64 + 9-octave 1/k^2 unified_otf cuts 32..36 lambda/D J/K wing dex error by >3x and <=0.020 dex vs v1."""
+    import torch.nn.functional as F
+
+    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry, evaluate_psf_stamp_batch
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+    from ultimate_project.training.psfr_losses import psf_hellinger_flux_losses
+
+    pupil = generate_subaru_pupil(npix=256, device=device, dtype=torch.float32)
+    mask = pupil > 1e-6
+
+    # Synthesize closed-loop [T=64, 256, 256] residual phase (1250 nm rad) cropped from 512x512 non-wrapping screens
+    # with AO rejection inside 16 cycles/D and smooth Kolmogorov f^(-11/3) anisotropic wing power across 16..45+ cycles/D.
+    gen = torch.Generator(device="cpu").manual_seed(2026)
+    t_frames = 64
+    n_screen = 512
+    freqs = torch.fft.fftfreq(n_screen, dtype=torch.float64) * float(n_screen)
+    ky, kx = torch.meshgrid(freqs, freqs, indexing="ij")
+    f_cyc = torch.hypot(ky, kx) / 2.0  # physical cycles/D on D = 256 px
+    phi_ang = torch.atan2(ky, kx)
+
+    f_ao = 16.0
+    psd_closed_loop = torch.where(
+        f_cyc > 0.0,
+        (f_cyc.square() / (f_cyc.square() + f_ao * f_ao)).square()
+        * (f_cyc.square() + 1.5 * 1.5).pow(-11.0 / 6.0),
+        torch.zeros_like(f_cyc),
+    ) * (1.0 + 0.25 * torch.cos(2.0 * phi_ang) + 0.25 * torch.cos(4.0 * phi_ang))
+    amp_cl = psd_closed_loop.sqrt().to(torch.float32)
+
+    coh_frac = (0.94 / (1.0 + (f_cyc / 52.0).pow(4.0))).to(torch.float32)
+    unobs_frac = (1.0 - coh_frac.square()).clamp_min(0.0).sqrt()
+
+    z_coh = torch.randn((t_frames, n_screen, n_screen), generator=gen, dtype=torch.float32)
+    z_unobs = torch.randn((t_frames, n_screen, n_screen), generator=gen, dtype=torch.float32)
+    scr_coh = torch.fft.ifft2(torch.fft.fft2(z_coh) * (amp_cl * coh_frac)).real[:, 128:384, 128:384].to(device)
+    scr_tot = scr_coh + torch.fft.ifft2(torch.fft.fft2(z_unobs) * (amp_cl * unobs_frac)).real[:, 128:384, 128:384].to(
+        device
+    )
+
+    def _demean_on_pupil(ph: torch.Tensor) -> torch.Tensor:
+        mean_p = (ph * mask).sum(dim=(-2, -1), keepdim=True) / mask.sum()
+        return (ph - mean_p) * mask
+
+    scr_tot = _demean_on_pupil(scr_tot)
+    scr_coh = _demean_on_pupil(scr_coh)
+    rms_scale = 0.48 / (((scr_tot.square() * mask).sum(dim=(-2, -1)) / mask.sum()).sqrt().mean())
+    phase_true = scr_tot * rms_scale
+    phase_obs = scr_coh * rms_scale
+
+    # Confirm smooth positive wing power across 16..45 cycles/D on the [256, 256] aperture
+    f256 = torch.fft.fftfreq(256, device=device, dtype=torch.float32) * 256.0
+    ky256, kx256 = torch.meshgrid(f256, f256, indexing="ij")
+    kr256 = torch.hypot(ky256, kx256)
+    emp_psd256 = torch.fft.fft2(phase_true).abs().square().mean(dim=0)
+    for f_lo, f_hi in ((16.0, 24.0), (24.0, 32.0), (32.0, 45.0)):
+        band = (kr256 >= f_lo) & (kr256 < f_hi)
+        assert float(emp_psd256[band].mean().item()) > 0.0
+
+    def _project_125d_coherent(ph: torch.Tensor, k_max: int) -> torch.Tensor:
+        h_p, w_p, h_pad, w_pad, pad = 256, 256, 320, 320, 32
+        ky_i = torch.fft.fftfreq(h_pad, dtype=torch.float64) * float(h_pad)
+        kx_i = torch.fft.rfftfreq(w_pad, dtype=torch.float64) * float(w_pad)
+        ky_g, kx_g = torch.meshgrid(ky_i, kx_i, indexing="ij")
+        kr_phys = torch.hypot(ky_g * (float(h_p) / float(h_pad)), kx_g * (float(w_p) / float(w_pad)))
+        coarse_half = 40.0 if k_max <= 32 else 80.0
+        keep = ((kr_phys <= float(k_max)) & (kr_phys > 0.0) & (ky_g.abs() < coarse_half) & (kx_g < coarse_half)).to(
+            device=ph.device, dtype=torch.float32
+        )
+        ph_pad = F.pad(ph.unsqueeze(1), (pad, pad, pad, pad), mode="reflect").squeeze(1)
+        out = torch.fft.irfft2(torch.fft.rfft2(ph_pad) * keep, s=(h_pad, w_pad))[:, pad : pad + h_p, pad : pad + w_p]
+        return _demean_on_pupil(out)
+
+    c_mat, s_mat = build_dtft_matrices(511, 128, 512, gamma=1.0, device=device, dtype=torch.float32)
+    r_true_j = coherent_pupil_lag_otf(phase_true.unsqueeze(0), pupil, 1250.0, ref_nm=1250.0, n_fft=512, frame_chunk=32)
+    r_true_k = coherent_pupil_lag_otf(phase_true.unsqueeze(0), pupil, 2200.0, ref_nm=1250.0, n_fft=512, frame_chunk=32)
+    psf_true_j = separable_matrix_dtft(
+        r_true_j, 128, 512, gamma=1.0, cos_y=c_mat, sin_y=s_mat, cos_x=c_mat, sin_x=s_mat
+    )
+    psf_true_k = separable_matrix_dtft(
+        r_true_k, 128, 512, gamma=1.0, cos_y=c_mat, sin_y=s_mat, cos_x=c_mat, sin_x=s_mat
+    )
+
+    geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    assert geom.radial_centers_lam_d.shape == (47,)
+    win_32_36 = (geom.radial_centers_lam_d >= 32.0) & (geom.radial_centers_lam_d <= 36.0)
+    win_22_42 = (geom.radial_centers_lam_d >= 22.0) & (geom.radial_centers_lam_d <= 42.0)
+    assert int(win_32_36.sum()) >= 2
+
+    def _fit_and_eval_wing_dex(
+        *,
+        k_max: int,
+        all_anisotropic_dyadic: bool,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        ph_coh = _project_125d_coherent(phase_obs, k_max)
+        rc_j = coherent_pupil_lag_otf(
+            ph_coh.unsqueeze(0), pupil, 1250.0, ref_nm=1250.0, n_fft=512, frame_chunk=32
+        ).detach()
+        rc_k = coherent_pupil_lag_otf(
+            ph_coh.unsqueeze(0), pupil, 2200.0, ref_nm=1250.0, n_fft=512, frame_chunk=32
+        ).detach()
+        if all_anisotropic_dyadic:
+            rad_t, ang_h = build_dyadic_octave_hann_psd_templates(512, num_rings=9, device=device, dtype=torch.float32)
+            logits = torch.zeros(
+                (1, all_anisotropic_uncertainty_logit_dim(9)),
+                device=device,
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            sf_fn = all_anisotropic_uncertainty_structure_function_from_logits
+        else:
+            rad_t, ang_h = build_compact_hann_psd_templates(512, num_rings=6, device=device, dtype=torch.float32)
+            logits = torch.zeros(
+                (1, uncertainty_logit_dim(6)),
+                device=device,
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            sf_fn = uncertainty_structure_function_from_logits
+
+        opt = torch.optim.Adam([logits], lr=0.2)
+        for _ in range(120):
+            opt.zero_grad()
+            d_s2 = sf_fn(logits, (256, 256), rad_t, ang_h)
+            pred_j = separable_matrix_dtft(
+                rc_j * uncertainty_pupil_lag_otf(d_s2, 1250.0),
+                128,
+                512,
+                gamma=1.0,
+                cos_y=c_mat,
+                sin_y=s_mat,
+                cos_x=c_mat,
+                sin_x=s_mat,
+            )
+            pred_k = separable_matrix_dtft(
+                rc_k * uncertainty_pupil_lag_otf(d_s2, 2200.0),
+                128,
+                512,
+                gamma=1.0,
+                cos_y=c_mat,
+                sin_y=s_mat,
+                cos_x=c_mat,
+                sin_x=s_mat,
+            )
+            hj, fj = psf_hellinger_flux_losses(pred_j, psf_true_j, shape_loss="sg_chi2")
+            hk, fk = psf_hellinger_flux_losses(pred_k, psf_true_k, shape_loss="sg_chi2")
+            (hj + hk + 0.5 * (fj + fk)).backward()
+            opt.step()
+
+        with torch.no_grad():
+            d_s2 = sf_fn(logits, (256, 256), rad_t, ang_h)
+            assert bool((d_s2 >= 0.0).all().item())
+            assert float(d_s2.max().item()) > 0.05
+            pred_j = separable_matrix_dtft(
+                rc_j * uncertainty_pupil_lag_otf(d_s2, 1250.0),
+                128,
+                512,
+                gamma=1.0,
+                cos_y=c_mat,
+                sin_y=s_mat,
+                cos_x=c_mat,
+                sin_x=s_mat,
+            )
+            pred_k = separable_matrix_dtft(
+                rc_k * uncertainty_pupil_lag_otf(d_s2, 2200.0),
+                128,
+                512,
+                gamma=1.0,
+                cos_y=c_mat,
+                sin_y=s_mat,
+                cos_x=c_mat,
+                sin_x=s_mat,
+            )
+            metrics_j = evaluate_psf_stamp_batch(
+                pred_j[0],
+                psf_true_j[0],
+                pixel_scales_mas=analytical_pixel_scale_mas(1250.0),
+                geometry=geom,
+                pupil=pupil,
+            )
+            metrics_k = evaluate_psf_stamp_batch(
+                pred_k[0],
+                psf_true_k[0],
+                pixel_scales_mas=analytical_pixel_scale_mas(2200.0),
+                geometry=geom,
+                pupil=pupil,
+            )
+            return metrics_j["radial_dex"], metrics_k["radial_dex"]
+
+    dex_j_v1, dex_k_v1 = _fit_and_eval_wing_dex(k_max=32, all_anisotropic_dyadic=False)
+    dex_j_unified, dex_k_unified = _fit_and_eval_wing_dex(k_max=64, all_anisotropic_dyadic=True)
+
+    peak_j_v1 = float(dex_j_v1[win_32_36].max())
+    peak_k_v1 = float(dex_k_v1[win_32_36].max())
+    peak_j_unified = float(dex_j_unified[win_32_36].max())
+    peak_k_unified = float(dex_k_unified[win_32_36].max())
+
+    assert peak_j_unified <= 0.020, f"unified_otf J 32..36 lambda/D peak dex={peak_j_unified:.4f} > 0.020"
+    assert peak_k_unified <= 0.020, f"unified_otf K 32..36 lambda/D peak dex={peak_k_unified:.4f} > 0.020"
+    assert peak_j_v1 > 3.0 * peak_j_unified, (
+        f"Expected >3x J wing reduction across 32..36 lambda/D, got v1={peak_j_v1:.4f} vs unified={peak_j_unified:.4f}"
+    )
+    assert peak_k_v1 > 3.0 * peak_k_unified, (
+        f"Expected >3x K wing reduction across 32..36 lambda/D, got v1={peak_k_v1:.4f} vs unified={peak_k_unified:.4f}"
+    )
+    # Also verify smooth outer-wing continuity across the full 22..42 lambda/D annulus
+    assert float(dex_j_unified[win_22_42].max()) <= 0.020
+    assert float(dex_k_unified[win_22_42].max()) <= 0.020
 
 
 
