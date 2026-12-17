@@ -24,7 +24,7 @@
 
 ## 5. Cross-Head End-to-End Verification
 
-- [ ] 5.1 Run the full test suite (`HOME=/tmp .venv/bin/pytest`) across `pixel_softmax`, `veran_otf`, and `unified_otf` with `ultimate_project` `UserWarning`-as-error filtering enabled, confirm `git diff slurm/submit_campaign.sh` is empty, and verify `openspec validate unified-phase-otf-psf-decoder --strict` exits `0`.
+- [x] 5.1 Run the full test suite (`HOME=/tmp .venv/bin/pytest`) across `pixel_softmax`, `veran_otf`, and `unified_otf` with `ultimate_project` `UserWarning`-as-error filtering enabled, confirm `git diff slurm/submit_campaign.sh` is empty, and verify `openspec validate unified-phase-otf-psf-decoder --strict` exits `0`.
 
 ## Workflow follow-up
 
