@@ -16,7 +16,7 @@ import signal
 import statistics
 import threading
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import torch
@@ -49,6 +49,7 @@ from ultimate_project.models import (
     PSFReconstructionTransformer,
     TelemetryAdapter,
     TubeMaskPretrainer,
+    UnifiedVeranFieldPSFDecoder,
 )
 from ultimate_project.optics.propagation import (
     calibrated_amplitude,
@@ -104,6 +105,21 @@ from ultimate_project.training.schedules import (
 )
 
 COMMAND_MODE_CHOICES: tuple[str, str] = ("real", "zero")
+PSF_HEAD_CHOICES: tuple[str, str, str] = ("pixel_softmax", "veran_otf", "unified_otf")
+
+
+def _normalize_checkpoint_config_dict(raw_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Backfill legacy ExposureConfig fields with head-aware optical defaults."""
+    cfg_dict = dict(raw_cfg)
+    cfg_dict.setdefault("num_registers", 4)
+    head = str(cfg_dict.setdefault("psf_head", "pixel_softmax"))
+    if cfg_dict.get("coherent_fourier_max_cycles") is None:
+        cfg_dict["coherent_fourier_max_cycles"] = 64 if head == "unified_otf" else 32
+    cfg_dict.setdefault("zernike_max_order", 6)
+    if cfg_dict.get("uncert_polar_rings") is None:
+        cfg_dict["uncert_polar_rings"] = 9 if head == "unified_otf" else 6
+    cfg_dict.setdefault("otf_frame_chunk", 4)
+    return cfg_dict
 
 
 def encoder_training_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -1652,13 +1668,7 @@ def run_psfr_pretrain_eval(
         raise ValueError(f"Checkpoint {checkpoint_path} is not a valid TubeMaskPretrainer checkpoint")
 
     saved_settings = dict(saved["settings"])
-    cfg_dict = dict(saved_settings["config"])
-    cfg_dict.setdefault("num_registers", 4)
-    cfg_dict.setdefault("psf_head", "pixel_softmax")
-    cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
-    cfg_dict.setdefault("zernike_max_order", 6)
-    cfg_dict.setdefault("uncert_polar_rings", 6)
-    cfg_dict.setdefault("otf_frame_chunk", 4)
+    cfg_dict = _normalize_checkpoint_config_dict(saved_settings["config"])
     if raw_frame_chunk is not None:
         cfg_dict["frame_chunk"] = int(raw_frame_chunk)
     cfg = ExposureConfig(**cfg_dict)
@@ -1942,8 +1952,8 @@ def _resolve_psf_use_commands(args: Any) -> bool:
 
 def _resolve_psf_head(args: Any) -> str:
     val = getattr(args, "psf_head", "pixel_softmax")
-    if type(val) is not str or val not in ("pixel_softmax", "veran_otf"):
-        raise ValueError("psf_head must be 'pixel_softmax' or 'veran_otf'")
+    if type(val) is not str or val not in PSF_HEAD_CHOICES:
+        raise ValueError("psf_head must be 'pixel_softmax', 'veran_otf', or 'unified_otf'")
     return val
 
 
@@ -2000,13 +2010,7 @@ def _shared_encoder_contract(settings: dict[str, Any]) -> dict[str, Any]:
 def _branch_compatible_settings(settings: dict[str, Any]) -> dict[str, Any]:
     """Strip lineage, loss-weight, freeze-warmup, and chunking fields allowed to change under --branch-from."""
     comparable = dict(settings)
-    cfg_copy = dict(comparable["config"])
-    cfg_copy.setdefault("num_registers", 4)
-    cfg_copy.setdefault("psf_head", "pixel_softmax")
-    cfg_copy.setdefault("coherent_fourier_max_cycles", 32)
-    cfg_copy.setdefault("zernike_max_order", 6)
-    cfg_copy.setdefault("uncert_polar_rings", 6)
-    cfg_copy.setdefault("otf_frame_chunk", 4)
+    cfg_copy = _normalize_checkpoint_config_dict(comparable["config"])
     cfg_copy.pop("frame_chunk", None)
     cfg_copy.pop("otf_frame_chunk", None)
     comparable["config"] = cfg_copy
@@ -2091,17 +2095,36 @@ def _evaluate_supervised_validation(
                 device=device,
                 frames_expected=frames.shape[1],
             )
+            is_unified_val = isinstance(base_model.psf_decoder, UnifiedVeranFieldPSFDecoder)
             with _sdpa_backend_context(device), torch.autocast(
                 device.type,
                 dtype=torch.bfloat16,
                 enabled=use_bf16,
             ):
                 memory = base_model.encode(frames, commands, telemetry=telemetry)
-                phase_pred = base_model.decode_phase(memory).float()
-                psf_parts = [
-                    base_model.psf_decoder(memory, q_chunk).float()
-                    for q_chunk in queries.split(query_chunk, dim=1)
-                ]
+                if is_unified_val:
+                    phase_opt: torch.Tensor | None = None
+                    psf_parts: list[torch.Tensor] = []
+                    for q_chunk in queries.split(query_chunk, dim=1):
+                        if phase_opt is None and bool(
+                            (q_chunk[..., :2].detach().abs() <= 1e-6).all(dim=-1).any(dim=1).all()
+                        ):
+                            psf_c, oa_c = base_model.psf_decoder(
+                                memory, q_chunk, return_on_axis_phase=True
+                            )
+                            psf_parts.append(psf_c.float())
+                            phase_opt = oa_c.float()
+                        else:
+                            psf_parts.append(base_model.psf_decoder(memory, q_chunk).float())
+                    phase_pred = (
+                        base_model.decode_phase(memory).float() if phase_opt is None else phase_opt
+                    )
+                else:
+                    phase_pred = base_model.decode_phase(memory).float()
+                    psf_parts = [
+                        base_model.psf_decoder(memory, q_chunk).float()
+                        for q_chunk in queries.split(query_chunk, dim=1)
+                    ]
             psf_pred = torch.cat(psf_parts, dim=1).float()
             phase_pred = phase_pred.float()
             l_phase, l_hellinger, l_flux = supervised_losses(
@@ -2360,7 +2383,13 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
             psf_head = str(saved_cfg.get("psf_head", "pixel_softmax"))
         else:
             psf_head = _resolve_psf_head(args)
-        for veran_key in ("zernike_max_order", "coherent_fourier_max_cycles", "uncert_polar_rings", "otf_frame_chunk"):
+        for veran_key in (
+            "num_registers",
+            "zernike_max_order",
+            "coherent_fourier_max_cycles",
+            "uncert_polar_rings",
+            "otf_frame_chunk",
+        ):
             if veran_key not in overrides and saved_cfg.get(veran_key) is not None:
                 overrides[veran_key] = int(saved_cfg[veran_key])
     else:
@@ -2633,20 +2662,8 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
                     cmp_saved.setdefault("veran_phase_anchor_weight", 0.0)
                     cmp_saved.setdefault("veran_fov_smooth_weight", 0.0)
                     cmp_curr = dict(settings)
-                    cmp_saved_cfg = dict(cmp_saved.get("config", {}))
-                    cmp_curr_cfg = dict(cmp_curr.get("config", {}))
-                    cmp_saved_cfg.setdefault("num_registers", 4)
-                    cmp_curr_cfg.setdefault("num_registers", 4)
-                    cmp_saved_cfg.setdefault("psf_head", "pixel_softmax")
-                    cmp_curr_cfg.setdefault("psf_head", "pixel_softmax")
-                    cmp_saved_cfg.setdefault("coherent_fourier_max_cycles", 32)
-                    cmp_curr_cfg.setdefault("coherent_fourier_max_cycles", 32)
-                    cmp_saved_cfg.setdefault("zernike_max_order", 6)
-                    cmp_curr_cfg.setdefault("zernike_max_order", 6)
-                    cmp_saved_cfg.setdefault("uncert_polar_rings", 6)
-                    cmp_curr_cfg.setdefault("uncert_polar_rings", 6)
-                    cmp_saved_cfg.setdefault("otf_frame_chunk", 4)
-                    cmp_curr_cfg.setdefault("otf_frame_chunk", 4)
+                    cmp_saved_cfg = _normalize_checkpoint_config_dict(cmp_saved.get("config", {}))
+                    cmp_curr_cfg = _normalize_checkpoint_config_dict(cmp_curr.get("config", {}))
                     cmp_saved_cfg.pop("frame_chunk", None)
                     cmp_curr_cfg.pop("frame_chunk", None)
                     cmp_saved_cfg.pop("otf_frame_chunk", None)
@@ -2863,7 +2880,7 @@ def run_psfr_train(args: Any) -> dict[str, Any]:
 
             last_state: dict[str, Any] = _make_state(start_epoch, start_window_cursor)
             veran_parity_active = (
-                cfg.psf_head == "veran_otf"
+                cfg.psf_head in ("veran_otf", "unified_otf")
                 and phase_weight > 0.0
                 and (veran_phase_anchor_weight > 0.0 or veran_fov_smooth_weight > 0.0)
             )
@@ -3388,7 +3405,21 @@ def run_psfr_profile(args: Any) -> dict[str, Any]:
     overrides = {
         k: v
         for k, v in vars(args).items()
-        if k in ("dim", "decoder_dim", "heads", "encoder_pairs", "phase_depth", "psf_depth", "frame_chunk", "num_registers")
+        if k
+        in (
+            "dim",
+            "decoder_dim",
+            "heads",
+            "encoder_pairs",
+            "phase_depth",
+            "psf_depth",
+            "frame_chunk",
+            "otf_frame_chunk",
+            "num_registers",
+            "coherent_fourier_max_cycles",
+            "zernike_max_order",
+            "uncert_polar_rings",
+        )
         and v is not None
     }
     psf_use_commands = _resolve_psf_use_commands(args)
@@ -3787,13 +3818,7 @@ def run_psfr_calibrate_flux(args: Any) -> dict[str, Any]:
         saved_settings = dict(saved["settings"])
         if "config" not in saved_settings:
             raise ValueError(f"Checkpoint {t_path} is missing settings['config']")
-        ckpt_cfg_dict = dict(saved_settings["config"])
-        ckpt_cfg_dict.setdefault("num_registers", 4)
-        ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax")
-        ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
-        ckpt_cfg_dict.setdefault("zernike_max_order", 6)
-        ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
-        ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
+        ckpt_cfg_dict = _normalize_checkpoint_config_dict(saved_settings["config"])
         psf_head = str(ckpt_cfg_dict["psf_head"])
         if psf_head != "pixel_softmax":
             raise ValueError(

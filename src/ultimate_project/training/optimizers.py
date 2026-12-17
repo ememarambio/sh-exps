@@ -251,9 +251,10 @@ def partition_exposure_parameters(
 ) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
     """Split exposure model parameters into Muon block matrices, AdamW decay weights, and AdamW zero-decay parameters."""
     base = unwrap_model(model)
+    phase_blocks = [] if base.phase_decoder is None else list(base.phase_decoder.blocks)
     blocks = (
         [block for _, block in base.encoder.attention_schedule()]
-        + list(base.phase_decoder.blocks)
+        + phase_blocks
         + list(base.psf_decoder.blocks)
     )
     return _partition_psfr_parameters(base, blocks)

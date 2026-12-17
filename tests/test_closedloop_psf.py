@@ -17454,6 +17454,1320 @@ def test_unified_otf_permutation_symmetry_command_conditioning_and_bf16_gradient
         assert param.grad is not None and torch.isfinite(param.grad).all(), f"Bad T=1 grad on {p_name}"
 
 
+@pytest.mark.parametrize("device", _available_devices())
+def test_unified_otf_optimizer_partitioning_asymmetric_no_commands_and_freeze(device: str) -> None:
+    """Verify disjoint/complete Muon + 2/4-group AdamW partitioning, psf_use_commands=False, and encoder freeze on unified_otf."""
+    from ultimate_project.models import (
+        ExposureConfig,
+        PSFReconstructionTransformer,
+        TelemetryAdapter,
+        UnifiedVeranFieldPSFDecoder,
+    )
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+    from ultimate_project.training.optimizers import (
+        build_exposure_optimizers,
+        clip_psfr_grad_norms,
+        freeze_encoder_for_step,
+        partition_exposure_encoder_decoder_parameters,
+        partition_exposure_parameters,
+        set_all_lrs,
+        zero_optimizers,
+    )
+
+    dev = torch.device(device)
+    pupil32 = generate_subaru_pupil(32, dtype=torch.float32)
+
+    for use_cmds in (True, False):
+        cfg = ExposureConfig(
+            frame_size=28,
+            patch_grid=4,
+            modes=6,
+            command_tokens=3,
+            dim=24,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=2,
+            frame_chunk=2,
+            otf_frame_chunk=2,
+            stamp=16,
+            fft_size=64,
+            psf_head="unified_otf",
+            psf_use_commands=use_cmds,
+        )
+        model = PSFReconstructionTransformer(
+            pupil32,
+            cfg,
+            telemetry_adapters={"wind": TelemetryAdapter(2, cfg.dim)},
+        ).to(dev)
+        assert model.phase_decoder is None
+        assert isinstance(model.psf_decoder, UnifiedVeranFieldPSFDecoder)
+
+        all_trainable = {id(p): name for name, p in model.named_parameters() if p.requires_grad}
+        muon_p, decay_p, nodecay_p = partition_exposure_parameters(model)
+        muon_ids = {id(p) for p in muon_p}
+        decay_ids = {id(p) for p in decay_p}
+        nodecay_ids = {id(p) for p in nodecay_p}
+
+        assert len(muon_ids) == len(muon_p)
+        assert len(decay_ids) == len(decay_p)
+        assert len(nodecay_ids) == len(nodecay_p)
+        assert muon_ids.isdisjoint(decay_ids)
+        assert muon_ids.isdisjoint(nodecay_ids)
+        assert decay_ids.isdisjoint(nodecay_ids)
+        assert (muon_ids | decay_ids | nodecay_ids) == set(all_trainable)
+
+        # Every psf_decoder.blocks[i] 2D matrix (including asymmetric [16, 24] k_proj/v_proj) routes to Muon
+        dec = model.psf_decoder
+        for blk in dec.blocks:
+            for mat in (
+                blk.cross.q_proj.weight,
+                blk.cross.k_proj.weight,
+                blk.cross.v_proj.weight,
+                blk.cross.proj.weight,
+                blk.mlp.fc1.weight,
+                blk.mlp.fc2.weight,
+            ):
+                assert mat.ndim == 2
+                assert id(mat) in muon_ids
+            assert tuple(blk.cross.k_proj.weight.shape) == (16, 24)
+            assert tuple(blk.cross.v_proj.weight.shape) == (16, 24)
+
+        # Non-block 2D optical/embedding Linear weights route strictly to AdamW decay
+        for lin_w in (
+            dec.field_embed[0].weight,
+            dec.field_embed[2].weight,
+            dec.pupil_query_pos.proj.weight,
+            dec.pupil_moment_proj.weight,
+            dec.spot_pos_embed.proj.weight,
+            dec.modal_bottleneck.weight,
+            dec.zernike_head.weight,
+            dec.patch_head.weight,
+            dec.uncert_head.weight,
+        ):
+            assert lin_w.ndim == 2
+            assert id(lin_w) in decay_ids
+
+        # Norms, biases, LayerScale, pos_gain, and query/slot/type tokens route strictly to AdamW no-decay
+        expected_nodecay = [
+            dec.norm.weight,
+            dec.uncert_mean_norm.weight,
+            dec.uncert_std_norm.weight,
+            dec.pupil_query_pos.pos_gain,
+            dec.spot_pos_embed.pos_gain,
+            dec.spatial_query_token,
+            dec.summary_query_token,
+            dec.spot_type,
+            dec.zernike_head.bias,
+            dec.patch_head.bias,
+            dec.uncert_head.bias,
+        ]
+        if use_cmds:
+            assert dec.command_key_ids is not None
+            expected_nodecay.append(dec.command_key_ids)
+        else:
+            assert dec.command_key_ids is None
+        assert dec.context_type is not None
+        expected_nodecay.append(dec.context_type)
+        for nd_p in expected_nodecay:
+            assert id(nd_p) in nodecay_ids
+
+        # Encoder/decoder 6-way split for encoder_lr_scale != 1.0
+        split = partition_exposure_encoder_decoder_parameters(model)
+        split_sets = [set(map(id, split[k])) for k in ("enc_muon", "dec_muon", "enc_decay", "dec_decay", "enc_no_decay", "dec_no_decay")]
+        for i, s_i in enumerate(split_sets):
+            for s_j in split_sets[i + 1 :]:
+                assert s_i.isdisjoint(s_j)
+        assert set().union(*split_sets) == set(all_trainable)
+        assert (split_sets[0] | split_sets[1]) == muon_ids
+        assert (split_sets[2] | split_sets[3]) == decay_ids
+        assert (split_sets[4] | split_sets[5]) == nodecay_ids
+
+    if not hasattr(torch.optim, "Muon"):
+        return
+
+    # Verify 2-group (encoder_lr_scale=1.0) and 4-group (encoder_lr_scale=0.25) optimizer construction + freeze_encoder_for_step
+    cfg_opt = ExposureConfig(
+        frame_size=28,
+        patch_grid=4,
+        modes=6,
+        command_tokens=3,
+        dim=24,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        psf_depth=2,
+        frame_chunk=2,
+        otf_frame_chunk=2,
+        stamp=16,
+        fft_size=64,
+        psf_head="unified_otf",
+    )
+    m_1 = PSFReconstructionTransformer(pupil32, cfg_opt).to(dev).train()
+    muon_1, adamw_1 = build_exposure_optimizers(m_1, lr=4e-4, weight_decay=0.05, encoder_lr_scale=1.0)
+    assert len(muon_1.param_groups) == 1
+    assert len(adamw_1.param_groups) == 2
+    assert [g["weight_decay"] for g in adamw_1.param_groups] == [0.05, 0.0]
+
+    m_s = PSFReconstructionTransformer(pupil32, cfg_opt).to(dev).train()
+    muon_s, adamw_s = build_exposure_optimizers(m_s, lr=4e-4, weight_decay=0.05, encoder_lr_scale=0.25)
+    assert len(muon_s.param_groups) == 2
+    assert len(adamw_s.param_groups) == 4
+    assert [g["lr"] for g in muon_s.param_groups] == [pytest.approx(1e-4), pytest.approx(4e-4)]
+    assert [g["lr"] for g in adamw_s.param_groups] == [
+        pytest.approx(1e-4),
+        pytest.approx(1e-4),
+        pytest.approx(4e-4),
+        pytest.approx(4e-4),
+    ]
+    set_all_lrs(2e-4, muon_s, adamw_s)
+    assert [g["lr"] for g in muon_s.param_groups] == [pytest.approx(5e-5), pytest.approx(2e-4)]
+
+    # Step 1 with encoder frozen -> encoder parameters remain bitwise identical while psf_decoder updates!
+    gen = torch.Generator(device="cpu").manual_seed(3101)
+    frames = (40.0 * torch.rand((1, 2, 28, 28), generator=gen, dtype=torch.float32)).to(dev)
+    cmds = torch.randn((1, 2, 6), generator=gen, dtype=torch.float32).to(dev)
+    queries = torch.tensor([[[0.0, 0.0, 1250.0], [4.0, -3.0, 2200.0]]], device=dev, dtype=torch.float32)
+
+    enc_before = {k: v.detach().clone() for k, v in m_s.encoder.state_dict().items()}
+    dec_before = {k: v.detach().clone() for k, v in m_s.psf_decoder.state_dict().items()}
+    zero_optimizers(muon_s, adamw_s)
+    out = m_s(frames, cmds, queries)
+    (out["phase_j_rad"].square().mean() + out["psf"].square().mean()).backward()
+    freeze_encoder_for_step(m_s)
+    mn_norm, aw_norm = clip_psfr_grad_norms(muon_s, adamw_s, max_norm=1.0)
+    assert mn_norm > 0.0 and aw_norm > 0.0
+    muon_s.step()
+    adamw_s.step()
+
+    for k, v_after in m_s.encoder.state_dict().items():
+        assert torch.equal(v_after, enc_before[k]), f"Frozen encoder param {k} changed!"
+    dec_diffs = [
+        float((v_after - dec_before[k]).abs().max().item())
+        for k, v_after in m_s.psf_decoder.state_dict().items()
+        if v_after.is_floating_point() and not k.startswith("_")
+    ]
+    assert max(dec_diffs) > 0.0
+
+
+def test_unified_otf_pretrain_transfer_wsd_probes_resume_branch_and_flux_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Stage-1 interleaved/omega transfer, zero-extra-pass WSD probes, layerscale_rms, resume/branch, and calibrate-flux rejection on unified_otf."""
+    import hashlib
+    import json
+    import os
+    import signal
+    from types import SimpleNamespace
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.models.psfr import UnifiedVeranFieldPSFDecoder
+    import ultimate_project.training.psfr_runners as psfr_runners
+    import ultimate_project.training.psfr_telemetry as psfr_telemetry
+    from ultimate_project.training.psfr_runners import (
+        companion_checkpoint_path,
+        run_psfr_calibrate_flux,
+        run_psfr_pretrain,
+        run_psfr_train,
+    )
+    from ultimate_project.training.psfr_telemetry import (
+        MAX_PROBES_DIR_BYTES,
+        MAX_PROBE_SNAPSHOT_BYTES,
+        SUPERVISED_PROBE_FIGURE_TAG,
+        _capture_supervised_probe,
+        companion_history_path,
+        companion_probes_dir,
+        compute_layerscale_rms,
+        extract_supervised_probe_scalars,
+        render_supervised_probe_figure,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for unified_otf training and transfer tests")
+
+    # Pupil with sub-1e-6 dust pixels to verify strict `pupil > 1e-6` support masking
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    pupil[20:24, 20:24] = 5e-7
+    pupil_np = pupil.numpy()
+    illum_mask = pupil_np > 1e-6
+    dust_mask = (pupil_np > 0.0) & (~illum_mask)
+
+    data_root = tmp_path / "u_data"
+    for idx in range(4):
+        _write_mini_supervised_specula_exposure(
+            data_root / f"tr_{idx}",
+            pupil,
+            seed=9810 + idx,
+            run_id=f"u_tr_{idx}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+    for v_idx in range(2):
+        _write_mini_supervised_specula_exposure(
+            data_root / f"va_{v_idx}",
+            pupil,
+            seed=9910 + v_idx,
+            run_id=f"u_va_{v_idx}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+    pre_csv = data_root / "pretrain.csv"
+    pre_csv.write_text(
+        "\n".join(["exposure_dir,max_wind_mps"] + [f"tr_{i},12.0" for i in range(4)]) + "\n",
+        encoding="utf-8",
+    )
+    train_csv = data_root / "train.csv"
+    val_csv = data_root / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir"] + [f"tr_{i}" for i in range(4)]) + "\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nva_0\nva_1\n", encoding="utf-8")
+
+    # 1. Zero-extra-pass _capture_supervised_probe spy check + piston invariance + compute_layerscale_rms check
+    cfg_u = ExposureConfig(
+        dim=16,
+        decoder_dim=16,
+        heads=2,
+        encoder_pairs=1,
+        psf_depth=2,
+        frame_chunk=2,
+        otf_frame_chunk=2,
+        num_registers=16,
+        coherent_fourier_max_cycles=16,
+        uncert_polar_rings=5,
+        psf_head="unified_otf",
+    )
+    u_model = PSFReconstructionTransformer(pupil, cfg_u)
+    ls_rms = compute_layerscale_rms(u_model)
+    assert set(ls_rms) == {"all", "encoder", "psf_decoder"}
+    assert "phase_decoder" not in ls_rms
+
+    on_axis_flags: list[bool] = []
+    decode_latents_calls = 0
+    decode_oa_calls = 0
+    orig_u_fwd = UnifiedVeranFieldPSFDecoder.forward
+    orig_u_lat = UnifiedVeranFieldPSFDecoder.decode_field_latents
+    orig_u_oa = UnifiedVeranFieldPSFDecoder.decode_on_axis_phase
+
+    def _spy_u_fwd(
+        self: UnifiedVeranFieldPSFDecoder,
+        memory,
+        queries,
+        *,
+        return_parity_aux: bool = False,
+        return_on_axis_phase: bool = False,
+    ):  # type: ignore[no-untyped-def]
+        on_axis_flags.append(bool(return_on_axis_phase))
+        return orig_u_fwd(
+            self,
+            memory,
+            queries,
+            return_parity_aux=return_parity_aux,
+            return_on_axis_phase=return_on_axis_phase,
+        )
+
+    def _spy_u_lat(self: UnifiedVeranFieldPSFDecoder, *a: object, **kw: object):  # type: ignore[no-untyped-def]
+        nonlocal decode_latents_calls
+        decode_latents_calls += 1
+        return orig_u_lat(self, *a, **kw)  # type: ignore[arg-type]
+
+    def _spy_u_oa(self: UnifiedVeranFieldPSFDecoder, *a: object, **kw: object):  # type: ignore[no-untyped-def]
+        nonlocal decode_oa_calls
+        decode_oa_calls += 1
+        return orig_u_oa(self, *a, **kw)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "forward", _spy_u_fwd)
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "decode_field_latents", _spy_u_lat)
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "decode_on_axis_phase", _spy_u_oa)
+        u_probe = _capture_supervised_probe(
+            u_model,
+            data_root / "va_0",
+            pupil_np,
+            [],
+            cfg_u.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=2,
+            epoch_one_based=1,
+            lr=1e-3,
+            schedule_phase="stable",
+            device=torch.device("cpu"),
+            query_chunk=4,
+        )
+    # 8 fields * 2 bands = 16 queries -> 4 chunks of 4; chunk 0 has (0, 0), so decode_on_axis_phase runs 0 times!
+    assert on_axis_flags == [True, False, False, False]
+    assert decode_latents_calls == 4
+    assert decode_oa_calls == 0
+    assert "veran_phase_rms_rad" in u_probe
+    assert float(u_probe["veran_phase_rms_rad"]) == pytest.approx(
+        float(u_probe["phase_rms_rad"]), rel=0.0, abs=1e-6
+    )
+
+    # Off-axis-only probe queries fallback: 0 chunks have (0, 0), so decode_on_axis_phase runs strictly once!
+    orig_epq_u = psfr_telemetry.exposure_phase_and_psf_queries
+
+    def _offaxis_only_epq_u(*a: object, **kw: object):  # type: ignore[no-untyped-def]
+        tp, q, ts = orig_epq_u(*a, **kw)
+        q_off = q.clone()
+        q_off[..., 0] = torch.where(q_off[..., 0].abs() <= 1e-6, torch.full_like(q_off[..., 0], 3.0), q_off[..., 0])
+        q_off[..., 1] = torch.where(q_off[..., 1].abs() <= 1e-6, torch.full_like(q_off[..., 1], -2.0), q_off[..., 1])
+        return tp, q_off, ts
+
+    on_axis_flags.clear()
+    decode_latents_calls = 0
+    decode_oa_calls = 0
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_telemetry, "exposure_phase_and_psf_queries", _offaxis_only_epq_u)
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "forward", _spy_u_fwd)
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "decode_field_latents", _spy_u_lat)
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "decode_on_axis_phase", _spy_u_oa)
+        u_probe_off = _capture_supervised_probe(
+            u_model,
+            data_root / "va_0",
+            pupil_np,
+            [],
+            cfg_u.modes,
+            cadence_s=0.002,
+            command_delay_steps=1,
+            command_mode="real",
+            step_idx=2,
+            epoch_one_based=1,
+            lr=1e-3,
+            schedule_phase="stable",
+            device=torch.device("cpu"),
+            query_chunk=4,
+        )
+    assert on_axis_flags == [False, False, False, False]
+    assert decode_oa_calls == 1
+    assert decode_latents_calls == 5
+    assert float(u_probe_off["veran_phase_rms_rad"]) == pytest.approx(
+        float(u_probe_off["phase_rms_rad"]), rel=0.0, abs=1e-6
+    )
+    sc_u = extract_supervised_probe_scalars(u_probe)
+    assert sc_u["probe/veran_phase_rms_rad"] == pytest.approx(sc_u["probe/phase_rms_rad"], rel=0.0, abs=1e-6)
+    fig_u = render_supervised_probe_figure(u_probe)
+    try:
+        assert "R_coh RMS=" in fig_u._suptitle.get_text()
+    finally:
+        plt.close(fig_u)
+
+    # Piston & sub-1e-6 dust invariance on unified_otf probe
+    piston_exp = tmp_path / "u_probe_piston"
+    _write_mini_supervised_specula_exposure(
+        piston_exp,
+        pupil,
+        seed=9910,
+        run_id="u_va_piston",
+        t_steps=2,
+        n_fields=8,
+        with_probe=False,
+    )
+    shifted_targ = (
+        np.load(data_root / "va_0" / "residual_phase.npy").astype(np.float32)
+        + np.array([-9.5, 17.25], dtype=np.float32)[:, None, None] * illum_mask.astype(np.float32)
+        + np.float32(400.0) * dust_mask.astype(np.float32)
+    )
+    np.save(piston_exp / "residual_phase.npy", shifted_targ)
+    u_probe_piston = _capture_supervised_probe(
+        u_model,
+        piston_exp,
+        pupil_np,
+        [],
+        cfg_u.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        step_idx=2,
+        epoch_one_based=1,
+        lr=1e-3,
+        schedule_phase="stable",
+        device=torch.device("cpu"),
+        query_chunk=4,
+    )
+    assert float(u_probe_piston["veran_phase_rms_rad"]) == pytest.approx(
+        float(u_probe["veran_phase_rms_rad"]), rel=0.0, abs=1e-6
+    )
+    assert float(u_probe_piston["veran_phase_rms_rad"]) == pytest.approx(
+        float(u_probe_piston["phase_rms_rad"]), rel=0.0, abs=1e-6
+    )
+
+    # 2. strict=True Stage-1 psfr pretrain (BOTH interleaved and omega, num_registers=16) -> psfr train --psf-head unified_otf
+    pre_ckpts: dict[str, Path] = {}
+    for attn_mode in ("interleaved", "omega"):
+        p_ckpt = tmp_path / f"pre_{attn_mode}.pt"
+        run_psfr_pretrain(
+            parse_args(
+                [
+                    "psfr",
+                    "pretrain",
+                    str(pre_csv),
+                    "--checkpoint",
+                    str(p_ckpt),
+                    "--subaperture-pitch-m",
+                    "0.24757",
+                    "--encoder-attention",
+                    attn_mode,
+                    "--num-registers",
+                    "16",
+                    "--dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "3" if attn_mode == "omega" else "1",
+                    "--max-targets",
+                    "4",
+                    "--grad-accum",
+                    "2",
+                    "--max-steps",
+                    "1",
+                    "--no-probes",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+        assert p_ckpt.is_file()
+        pre_ckpts[attn_mode] = p_ckpt
+
+    # Verify omega Stage-1 -> unified_otf Stage-2 with --freeze-encoder-epochs 1 keeps encoder bitwise equal to pretrain after 1 epoch!
+    omega_sup_ckpt = tmp_path / "sup_unified_from_omega.pt"
+    omega_state = run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(omega_sup_ckpt),
+                "--pretrained-encoder",
+                str(pre_ckpts["omega"]),
+                "--psf-head",
+                "unified_otf",
+                "--encoder-attention",
+                "omega",
+                "--num-registers",
+                "16",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "3",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--freeze-encoder-epochs",
+                "1",
+                "--grad-accum",
+                "4",
+                "--epochs",
+                "1",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    pre_omega_saved = torch.load(pre_ckpts["omega"], map_location="cpu", weights_only=True)
+    for k_enc, t_pre in pre_omega_saved["encoder"].items():
+        torch.testing.assert_close(omega_state["encoder"][k_enc].cpu(), t_pre.cpu(), rtol=0.0, atol=0.0)
+
+    # 3. Full WSD interleaved Stage-1 -> unified_otf Stage-2 with --tb-logdir, WSD probes, .stable.pt, --branch-from, and --resume!
+    def _reload_ea(logdir: Path) -> EventAccumulator:
+        ea = EventAccumulator(str(logdir), size_guidance={"images": 0, "scalars": 0})
+        ea.Reload()
+        return ea
+
+    def _dir_sha256(directory: Path) -> dict[str, str]:
+        return {
+            p.relative_to(directory).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(directory.rglob("*"))
+            if p.is_file()
+        }
+
+    def _unified_train_args(
+        ckpt: Path,
+        tb_dir: Path,
+        *,
+        include_head_and_regs: bool = True,
+        pretrained: Path | None = None,
+        cons_w: float = 0.0,
+    ) -> list[str]:
+        argv = [
+            "psfr",
+            "train",
+            str(train_csv),
+            "--val-manifest",
+            str(val_csv),
+            "--shape-loss",
+            "sg_chi2",
+            "--consistency-weight",
+            str(cons_w),
+            "--dim",
+            "16",
+            "--decoder-dim",
+            "16",
+            "--heads",
+            "2",
+            "--encoder-pairs",
+            "1",
+            "--psf-depth",
+            "1",
+            "--frame-chunk",
+            "2",
+            "--val-queries",
+            "4",
+            "--grad-accum",
+            "2",
+            "--epochs",
+            "2",
+            "--warmup-fraction",
+            "0.25",
+            "--cooldown-fraction",
+            "0.5",
+            "--seed",
+            "61",
+            "--device",
+            "cpu",
+            "--checkpoint",
+            str(ckpt),
+            "--tb-logdir",
+            str(tb_dir),
+        ]
+        if include_head_and_regs:
+            argv.extend(["--psf-head", "unified_otf", "--num-registers", "16"])
+        if pretrained is not None:
+            argv.extend(["--pretrained-encoder", str(pretrained)])
+        return argv
+
+    u_ckpt = tmp_path / "sup_unified.pt"
+    u_tb = tmp_path / "tb_sup_unified"
+    assert cli_main(_unified_train_args(u_ckpt, u_tb, pretrained=pre_ckpts["interleaved"])) == 0
+
+    u_saved = torch.load(u_ckpt, map_location="cpu", weights_only=True)
+    assert u_saved["settings"]["config"]["psf_head"] == "unified_otf"
+    assert u_saved["settings"]["config"]["coherent_fourier_max_cycles"] == 64
+    assert u_saved["settings"]["config"]["uncert_polar_rings"] == 9
+    assert u_saved["settings"]["config"]["num_registers"] == 16
+    assert not any(k.startswith("phase_decoder.") for k in u_saved["model"])
+
+    u_hist = [
+        json.loads(line)
+        for line in companion_history_path(u_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in u_hist] == [0, 1, 2, 3]
+    for rec in u_hist:
+        assert "veran_phase_anchor" not in rec["train_losses"]
+        assert "veran_fov_smooth" not in rec["train_losses"]
+        if "layerscale_rms" in rec:
+            assert "phase_decoder" not in rec["layerscale_rms"]
+            assert {"all", "encoder", "psf_decoder"} <= set(rec["layerscale_rms"])
+
+    ea_u = _reload_ea(u_tb)
+    assert ea_u.Tags()["histograms"] == []
+    u_scalars = set(ea_u.Tags()["scalars"])
+    assert "probe/phase_rms_rad" in u_scalars
+    assert "probe/veran_phase_rms_rad" in u_scalars
+    assert "model/layerscale_rms_encoder" in u_scalars
+    assert "model/layerscale_rms_psf_decoder" in u_scalars
+    assert "model/layerscale_rms_phase_decoder" not in u_scalars
+    assert "train/loss_veran_phase_anchor" not in u_scalars
+    assert "train/loss_veran_fov_smooth" not in u_scalars
+    assert SUPERVISED_PROBE_FIGURE_TAG in ea_u.Tags()["images"]
+
+    u_probes_dir = companion_probes_dir(u_ckpt)
+    u_probe_files = sorted(u_probes_dir.glob("step_*.npz"))
+    assert len(u_probe_files) >= 2
+    assert sum(p.stat().st_size for p in u_probe_files) < MAX_PROBES_DIR_BYTES
+    tb_p_rms = {e.step: e.value for e in ea_u.Scalars("probe/phase_rms_rad")}
+    tb_v_rms = {e.step: e.value for e in ea_u.Scalars("probe/veran_phase_rms_rad")}
+    for p_file in u_probe_files:
+        assert p_file.stat().st_size <= MAX_PROBE_SNAPSHOT_BYTES
+        with np.load(p_file, allow_pickle=False) as pz:
+            p_step = int(pz["global_step"].item())
+            v_rms = float(pz["veran_phase_rms_rad"].item())
+            p_rms = float(pz["phase_rms_rad"].item())
+            assert v_rms == pytest.approx(p_rms, rel=0.0, abs=1e-6)
+            assert tb_v_rms[p_step] == pytest.approx(tb_p_rms[p_step], rel=0.0, abs=1e-6)
+
+    # 3b. --branch-from <stem>.stable.pt OMITTING --psf-head and --num-registers inherits unified_otf & num_registers=16 cleanly
+    #     without mutating parent history, probes, or TensorBoard directory!
+    parent_tb_snap = _dir_sha256(u_tb)
+    parent_probes_snap = _dir_sha256(u_probes_dir)
+    parent_hist_bytes = companion_history_path(u_ckpt).read_bytes()
+    u_stable = companion_checkpoint_path(u_ckpt, "stable")
+    assert u_stable.is_file()
+
+    br_ckpt = tmp_path / "sup_unified_branch.pt"
+    br_tb = tmp_path / "tb_sup_unified_branch"
+    assert (
+        cli_main(
+            _unified_train_args(br_ckpt, br_tb, include_head_and_regs=False, cons_w=0.1)
+            + ["--branch-from", str(u_stable)]
+        )
+        == 0
+    )
+    assert _dir_sha256(u_tb) == parent_tb_snap
+    assert _dir_sha256(u_probes_dir) == parent_probes_snap
+    assert companion_history_path(u_ckpt).read_bytes() == parent_hist_bytes
+
+    br_saved = torch.load(br_ckpt, map_location="cpu", weights_only=True)
+    assert br_saved["settings"]["config"]["psf_head"] == "unified_otf"
+    assert br_saved["settings"]["config"]["num_registers"] == 16
+    br_hist = [
+        json.loads(line)
+        for line in companion_history_path(br_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in br_hist] == [0, 1, 2, 3]
+
+    # Conflicting explicit --psf-head or --num-registers on --branch-from raises ValueError
+    for bad_extra in (["--psf-head", "pixel_softmax"], ["--psf-head", "veran_otf"], ["--num-registers", "4"]):
+        with pytest.raises(ValueError, match="differ"):
+            run_psfr_train(
+                parse_args(
+                    _unified_train_args(
+                        tmp_path / "bad_branch.pt",
+                        tmp_path / "tb_bad_branch",
+                        include_head_and_regs=False,
+                    )
+                    + ["--branch-from", str(u_stable), *bad_extra]
+                )
+            )
+
+    # 3c. Mid-epoch SIGUSR1 preemption + --resume (omitting --psf-head and --num-registers on CLI)
+    res_ckpt = tmp_path / "sup_unified_resume.pt"
+    res_tb = tmp_path / "tb_sup_unified_resume"
+    orig_clip = psfr_runners.clip_psfr_grad_norms
+    clip_calls = [0]
+
+    def _preempt_after_step0(*c_args, **c_kwargs):  # type: ignore[no-untyped-def]
+        clip_calls[0] += 1
+        if clip_calls[0] == 1:
+            os.kill(os.getpid(), signal.SIGUSR1)
+        return orig_clip(*c_args, **c_kwargs)
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(psfr_runners, "clip_psfr_grad_norms", _preempt_after_step0)
+        assert cli_main(_unified_train_args(res_ckpt, res_tb, pretrained=pre_ckpts["interleaved"])) == 0
+
+    mid_saved = torch.load(res_ckpt, map_location="cpu", weights_only=True)
+    assert mid_saved["global_step"] == 1
+    assert (
+        cli_main(
+            _unified_train_args(res_ckpt, res_tb, include_head_and_regs=False) + ["--resume"]
+        )
+        == 0
+    )
+    res_saved = torch.load(res_ckpt, map_location="cpu", weights_only=True)
+    assert res_saved["global_step"] == 4
+    assert res_saved["settings"]["config"]["psf_head"] == "unified_otf"
+    res_hist = [
+        json.loads(line)
+        for line in companion_history_path(res_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["global_step"] for r in res_hist] == [0, 1, 2, 3]
+    for k_param, t_unint in u_saved["model"].items():
+        torch.testing.assert_close(res_saved["model"][k_param], t_unint, rtol=0.0, atol=0.0)
+
+    # 4. psfr calibrate-flux rejects unified_otf checkpoints (in-place, --include-companions, and --output) without mutating files!
+    u_bytes_before = u_ckpt.read_bytes()
+    u_stable_bytes_before = u_stable.read_bytes()
+    cal_out = tmp_path / "should_not_exist_cal.pt"
+    for cal_kwargs in (
+        {"output": None, "include_companions": False},
+        {"output": None, "include_companions": True},
+        {"output": cal_out, "include_companions": False},
+    ):
+        with pytest.raises(ValueError, match="pixel_softmax"):
+            run_psfr_calibrate_flux(
+                SimpleNamespace(
+                    manifest=train_csv,
+                    checkpoint=u_ckpt,
+                    num_fields=4,
+                    chromatic_anchors=2,
+                    device="cpu",
+                    **cal_kwargs,
+                )
+            )
+    assert u_ckpt.read_bytes() == u_bytes_before
+    assert u_stable.read_bytes() == u_stable_bytes_before
+    assert not u_ckpt.with_suffix(".pre_fluxcal.pt").exists()
+    assert not u_stable.with_suffix(".pre_fluxcal.pt").exists()
+    assert not cal_out.exists()
+
+    # 5. Custom optical config inheritance (coherent_fourier_max_cycles, zernike_max_order, uncert_polar_rings, otf_frame_chunk)
+    #    on --resume / --branch-from, explicit veran_fov_smooth_weight > 0 parity execution, and legacy pixel_softmax guard!
+    custom_u_ckpt = tmp_path / "sup_unified_custom_opt.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=custom_u_ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=12,
+            zernike_max_order=4,
+            uncert_polar_rings=5,
+            otf_frame_chunk=2,
+            num_registers=16,
+            veran_fov_smooth_weight=0.02,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=2,
+            max_steps=1,
+            device="cpu",
+            seed=71,
+        )
+    )
+    custom_hist = [
+        json.loads(line)
+        for line in companion_history_path(custom_u_ckpt).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert "veran_fov_smooth" in custom_hist[0]["train_losses"]
+    assert math.isfinite(float(custom_hist[0]["train_losses"]["veran_fov_smooth"]))
+
+    # --branch-from via CLI omitting --psf-head, --num-registers, and custom optical kwargs inherits all 5 fields cleanly!
+    custom_br_ckpt = tmp_path / "sup_unified_custom_opt_branch.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--branch-from",
+                str(custom_u_ckpt),
+                "--checkpoint",
+                str(custom_br_ckpt),
+                "--no-probes",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "2",
+                "--max-steps",
+                "2",
+                "--seed",
+                "71",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    custom_br_cfg = torch.load(custom_br_ckpt, map_location="cpu", weights_only=True)["settings"]["config"]
+    assert custom_br_cfg["psf_head"] == "unified_otf"
+    assert custom_br_cfg["coherent_fourier_max_cycles"] == 12
+    assert custom_br_cfg["zernike_max_order"] == 4
+    assert custom_br_cfg["uncert_polar_rings"] == 5
+    assert custom_br_cfg["otf_frame_chunk"] == 2
+    assert custom_br_cfg["num_registers"] == 16
+
+    # Legacy pixel_softmax checkpoint omitting "psf_head" restores as "pixel_softmax" and rejects --psf-head unified_otf
+    leg_pix_ckpt = tmp_path / "sup_legacy_pix.pt"
+    run_psfr_train(
+        parse_args(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(leg_pix_ckpt),
+                "--no-probes",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--phase-depth",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "2",
+                "--max-steps",
+                "1",
+                "--seed",
+                "73",
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    leg_sd = torch.load(leg_pix_ckpt, map_location="cpu", weights_only=True)
+    for k_drop in ("psf_head", "coherent_fourier_max_cycles", "zernike_max_order", "uncert_polar_rings", "num_registers"):
+        leg_sd["settings"]["config"].pop(k_drop, None)
+    torch.save(leg_sd, leg_pix_ckpt)
+
+    with pytest.raises(ValueError, match="differ"):
+        run_psfr_train(
+            parse_args(
+                [
+                    "psfr",
+                    "train",
+                    str(train_csv),
+                    "--branch-from",
+                    str(leg_pix_ckpt),
+                    "--checkpoint",
+                    str(tmp_path / "leg_reject_unified.pt"),
+                    "--psf-head",
+                    "unified_otf",
+                    "--no-probes",
+                    "--dim",
+                    "16",
+                    "--decoder-dim",
+                    "16",
+                    "--heads",
+                    "2",
+                    "--encoder-pairs",
+                    "1",
+                    "--phase-depth",
+                    "1",
+                    "--psf-depth",
+                    "1",
+                    "--frame-chunk",
+                    "2",
+                    "--grad-accum",
+                    "2",
+                    "--max-steps",
+                    "2",
+                    "--seed",
+                    "73",
+                    "--device",
+                    "cpu",
+                ]
+            )
+        )
+
+
+def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify psfr lr-range, psfr sobol-sweep, and 47-bin + polychromatic_on_axis (52.77 mas/px IRCS) psfr eval on unified_otf."""
+    import csv
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.cli import main as cli_main, parse_args
+    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry, run_psfr_eval
+    from ultimate_project.models.psfr import UnifiedVeranFieldPSFDecoder
+    from ultimate_project.training.psfr_runners import run_psfr_train
+    from ultimate_project.training.psfr_sweep import run_psfr_lr_range, run_psfr_sobol_sweep
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for unified_otf sweep and eval tests")
+
+    # 47-bin radial geometry invariant check
+    geom128 = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    assert geom128.radial_centers_lam_d.shape == (47,)
+    assert geom128.radial_edges_lam_d.shape == (47, 2)
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ue_tr_{i}",
+            pupil,
+            seed=4100 + i,
+            run_id=f"ue_tr_run_{i}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ue_va_{i}",
+            pupil,
+            seed=4200 + i,
+            run_id=f"ue_va_run_{i}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("exposure_dir\nue_tr_0\nue_tr_1\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nue_va_0\nue_va_1\n", encoding="utf-8")
+
+    # 1. psfr lr-range --psf-head unified_otf
+    lrr_dir = tmp_path / "u_lrr"
+    lrr_tb = tmp_path / "u_lrr_tb"
+    lrr_res = run_psfr_lr_range(
+        parse_args(
+            [
+                "psfr",
+                "lr-range",
+                str(train_csv),
+                "--objective",
+                "supervised",
+                "--psf-head",
+                "unified_otf",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--lr-min",
+                "1e-5",
+                "--lr-max",
+                "1e-3",
+                "--lr-test-steps",
+                "3",
+                "--outdir",
+                str(lrr_dir),
+                "--tb-logdir",
+                str(lrr_tb),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert len(lrr_res["records"]) == 3
+    assert 0.0 < lrr_res["suggestion"]["lr_low"] <= lrr_res["suggestion"]["lr_high"]
+    assert all(float(r["muon_grad_norm"]) > 0.0 and float(r["adamw_grad_norm"]) > 0.0 for r in lrr_res["records"])
+
+    # 2. psfr sobol-sweep --psf-head unified_otf --shape-loss sg_chi2 (default 0.0 parity weights -> zero parity columns)
+    sobol_dir = tmp_path / "u_sobol"
+    sobol_tb = tmp_path / "u_sobol_tb"
+    ranked = run_psfr_sobol_sweep(
+        parse_args(
+            [
+                "psfr",
+                "sobol-sweep",
+                str(train_csv),
+                "--val-manifest",
+                str(val_csv),
+                "--objective",
+                "supervised",
+                "--psf-head",
+                "unified_otf",
+                "--shape-loss",
+                "sg_chi2",
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--val-queries",
+                "4",
+                "--grad-accum",
+                "1",
+                "--qr-draws",
+                "2",
+                "--sweep-steps",
+                "2",
+                "--qr-lr-min",
+                "1e-4",
+                "--qr-lr-max",
+                "1e-3",
+                "--outdir",
+                str(sobol_dir),
+                "--tb-logdir",
+                str(sobol_tb),
+                "--device",
+                "cpu",
+            ]
+        )
+    )
+    assert len(ranked) == 2
+    assert all(not r["diverged"] and math.isfinite(float(r["val_loss"])) for r in ranked)
+    with (sobol_dir / "traces" / "trial_0000.csv").open("r", newline="", encoding="utf-8") as fh:
+        sob_cols = list(csv.DictReader(fh).fieldnames or [])
+    assert "veran_phase_anchor_loss" not in sob_cols
+    assert "veran_fov_smooth_loss" not in sob_cols
+
+    # 3. Train unified_otf checkpoint via --sobol-summary and run psfr eval with 52.77 mas/px IRCS --filter-curve + baseline cache!
+    u_eval_ckpt = tmp_path / "unified_for_eval.pt"
+    assert (
+        cli_main(
+            [
+                "psfr",
+                "train",
+                str(train_csv),
+                "--checkpoint",
+                str(u_eval_ckpt),
+                "--psf-head",
+                "unified_otf",
+                "--shape-loss",
+                "sg_chi2",
+                "--sobol-summary",
+                str(sobol_dir / "psfr_sobol_summary.csv"),
+                "--dim",
+                "16",
+                "--decoder-dim",
+                "16",
+                "--heads",
+                "2",
+                "--encoder-pairs",
+                "1",
+                "--psf-depth",
+                "1",
+                "--frame-chunk",
+                "2",
+                "--grad-accum",
+                "1",
+                "--max-steps",
+                "1",
+                "--no-probes",
+                "--device",
+                "cpu",
+            ]
+        )
+        == 0
+    )
+
+    ircs_npz = tmp_path / "ircs_52p77.npz"
+    np.savez(
+        ircs_npz,
+        wavelengths_nm=np.array([1170.0, 1210.0, 1250.0, 1290.0, 1330.0], dtype=np.float64),
+        throughput=np.array([0.2, 0.8, 1.0, 0.8, 0.2], dtype=np.float64),
+        pixel_scale_mas=np.float64(52.77),
+        pixel_integration=np.bool_(True),
+        name=np.asarray("ircs_j_52p77"),
+    )
+
+    eval_out = tmp_path / "eval_unified_1r"
+    eval_tb = tmp_path / "tb_eval_unified_1r"
+    base_cache = tmp_path / "mean_psf_cache.npz"
+
+    oa_calls_eval = 0
+    orig_u_oa = UnifiedVeranFieldPSFDecoder.decode_on_axis_phase
+
+    def _spy_eval_oa(self: UnifiedVeranFieldPSFDecoder, *a: object, **kw: object):  # type: ignore[no-untyped-def]
+        nonlocal oa_calls_eval
+        oa_calls_eval += 1
+        return orig_u_oa(self, *a, **kw)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(UnifiedVeranFieldPSFDecoder, "decode_on_axis_phase", _spy_eval_oa)
+        summary = run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=u_eval_ckpt,
+                output_dir=eval_out,
+                train_manifest=train_csv,
+                baseline_cache=base_cache,
+                tb_logdir=eval_tb,
+                filter_curve=[ircs_npz],
+                check_gt_propagation=True,
+                save_predictions=True,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+    # Zero extra decode_on_axis_phase pass during run_psfr_eval because (0, 0) is in chunk 0!
+    assert oa_calls_eval == 0
+    assert base_cache.is_file()
+    assert summary["model"]["psf_head"] == "unified_otf"
+    assert "polychromatic_on_axis" in summary
+    poly_by_filt = summary["polychromatic_on_axis"]["by_filter"]
+    assert set(poly_by_filt) == {"J", "H", "Ks", "ircs_j_52p77"}
+    assert poly_by_filt["ircs_j_52p77"]["pixel_scale_mas"] == pytest.approx(52.77)
+    assert poly_by_filt["ircs_j_52p77"]["undersampled"] is True
+    for filt_name, f_rep in poly_by_filt.items():
+        for k_m in ("hellinger", "mtf_rel_error", "flux_abs_error", "strehl", "fwhm_mas"):
+            assert math.isfinite(float(f_rep[k_m])), f"Non-finite {k_m} on {filt_name}"
+
+    with np.load(eval_out / "metrics.npz", allow_pickle=False) as m_npz:
+        assert m_npz["radial_bin_centers_lam_d"].shape == (47,)
+        assert m_npz["model_radial_dex_by_band_zone"].shape[-1] == 47
+        assert list(m_npz["polychromatic_filter_names"].tolist()) == ["J", "H", "Ks", "ircs_j_52p77"]
+
+    ea_ev = EventAccumulator(str(eval_tb), size_guidance={"images": 0, "scalars": 0})
+    ea_ev.Reload()
+    ev_scalars = set(ea_ev.Tags()["scalars"])
+    assert "eval/polychromatic/overall/hellinger" in ev_scalars
+    assert "eval/polychromatic/ircs_j_52p77/hellinger" in ev_scalars
+
+
+@pytest.mark.ddp
+def test_psfr_eval_polychromatic_unified_otf_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
+    """1-rank vs 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for unified_otf wide-field + 52.77 mas/px polychromatic eval."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.evaluation import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for unified_otf DDP eval parity test")
+
+    port = _require_loopback_tcp_port()
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    for i in range(2):
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ud_tr_{i}",
+            pupil,
+            seed=4500 + i,
+            run_id=f"ud_tr_run_{i}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+        _write_mini_supervised_specula_exposure(
+            tmp_path / f"ud_va_{i}",
+            pupil,
+            seed=4600 + i,
+            run_id=f"ud_va_run_{i}",
+            t_steps=2,
+            n_fields=8,
+            with_probe=False,
+        )
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("exposure_dir\nud_tr_0\nud_tr_1\n", encoding="utf-8")
+    val_csv.write_text("exposure_dir\nud_va_0\nud_va_1\n", encoding="utf-8")
+
+    ckpt = tmp_path / "unified_ddp.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=37,
+        )
+    )
+    ircs_npz = tmp_path / "ddp_ircs_52p77.npz"
+    np.savez(
+        ircs_npz,
+        wavelengths_nm=np.array([1180.0, 1250.0, 1320.0], dtype=np.float64),
+        throughput=np.array([0.4, 1.0, 0.4], dtype=np.float64),
+        pixel_scale_mas=np.float64(52.77),
+        pixel_integration=np.bool_(True),
+        name=np.asarray("ddp_ircs_52p77"),
+    )
+
+    out_1r = tmp_path / "eval_unified_1r"
+    tb_1r = tmp_path / "tb_unified_1r"
+    cache_1r = tmp_path / "cache_1r.npz"
+    summary_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=cache_1r,
+            tb_logdir=tb_1r,
+            filter_curve=[ircs_npz],
+            check_gt_propagation=False,
+            save_predictions=False,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "eval_unified_2r"
+    tb_2r_root = tmp_path / "tb_unified_2r"
+    cache_2r = tmp_path / "cache_2r.npz"
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=train_csv,
+        baseline_cache=cache_2r,
+        filter_curve=[ircs_npz],
+        check_gt_propagation=False,
+        save_predictions=False,
+        query_chunk=8,
+        frame_chunk=2,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r_root), nprocs=2, join=True)
+
+    summary_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    assert summary_2r["model"]["psf_head"] == "unified_otf"
+    assert summary_2r["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+        summary_1r["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
+    )
+    assert summary_2r["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+        summary_1r["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+    )
+    assert summary_2r["baseline"]["psf"]["overall"]["hellinger"] == pytest.approx(
+        summary_1r["baseline"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+    )
+    for fname in ("J", "H", "Ks", "ddp_ircs_52p77"):
+        for pk in (
+            "hellinger",
+            "hellinger_super_nyquist_wings",
+            "radial_dex_core",
+            "radial_dex_ao_control",
+            "radial_dex_super_nyquist_wings",
+            "mtf_rel_error",
+            "flux_abs_error",
+            "centroid_error_mas",
+        ):
+            assert summary_2r["polychromatic_on_axis"]["by_filter"][fname][pk] == pytest.approx(
+                summary_1r["polychromatic_on_axis"]["by_filter"][fname][pk], rel=1e-6, abs=1e-7
+            )
+    assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
+    assert not (tb_2r_root / "rank_1").exists()
+
+
 
 
 

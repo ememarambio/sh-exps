@@ -34,7 +34,12 @@ from ultimate_project.evaluation.psfr_eval import (
 )
 from ultimate_project.models import PSFReconstructionTransformer, TubeMaskPretrainer
 from ultimate_project.models.densevit import LayerScale
-from ultimate_project.models.psfr import VeranFieldPSFDecoder, illuminated_subapertures, select_rows
+from ultimate_project.models.psfr import (
+    UnifiedVeranFieldPSFDecoder,
+    VeranFieldPSFDecoder,
+    illuminated_subapertures,
+    select_rows,
+)
 from ultimate_project.optics.pupil import SUBARU_DIAMETER_M
 
 LAYERSCALE_LOG_INTERVAL: int = 50
@@ -396,6 +401,7 @@ def _capture_supervised_probe(
             )
             sel_indices = select_stratified_field_indices(field_ids, field_xy, n_panel)
             is_veran_decoder = isinstance(base_model.psf_decoder, VeranFieldPSFDecoder)
+            is_unified_decoder = isinstance(base_model.psf_decoder, UnifiedVeranFieldPSFDecoder)
             oa_phase: torch.Tensor | None = None
             with _sdpa_backend_context(device), torch.autocast(
                 device.type,
@@ -403,23 +409,42 @@ def _capture_supervised_probe(
                 enabled=use_bf16,
             ):
                 memory = base_model.encode(frames, commands, telemetry=telemetry)
-                phase_pred = base_model.decode_phase(memory).float()
                 psf_parts: list[torch.Tensor] = []
-                for q_chunk in queries.split(query_chunk, dim=1):
-                    if is_veran_decoder and oa_phase is None:
-                        psf_chunk, parity_aux = base_model.psf_decoder(
-                            memory, q_chunk, return_parity_aux=True
-                        )
-                        psf_parts.append(psf_chunk.float())
-                        cand_oa = (
-                            parity_aux.get("on_axis_phase")
-                            if isinstance(parity_aux, Mapping)
-                            else None
-                        )
-                        if cand_oa is not None and cand_oa.numel() > 0:
-                            oa_phase = cand_oa.float()
-                    else:
-                        psf_parts.append(base_model.psf_decoder(memory, q_chunk).float())
+                if is_unified_decoder:
+                    phase_pred_opt: torch.Tensor | None = None
+                    for q_chunk in queries.split(query_chunk, dim=1):
+                        if phase_pred_opt is None and bool(
+                            (q_chunk[..., :2].detach().abs() <= 1e-6).all(dim=-1).any(dim=1).all()
+                        ):
+                            psf_chunk, oa_chunk = base_model.psf_decoder(
+                                memory, q_chunk, return_on_axis_phase=True
+                            )
+                            psf_parts.append(psf_chunk.float())
+                            phase_pred_opt = oa_chunk.float()
+                        else:
+                            psf_parts.append(base_model.psf_decoder(memory, q_chunk).float())
+                    phase_pred = (
+                        base_model.decode_phase(memory).float()
+                        if phase_pred_opt is None
+                        else phase_pred_opt
+                    )
+                else:
+                    phase_pred = base_model.decode_phase(memory).float()
+                    for q_chunk in queries.split(query_chunk, dim=1):
+                        if is_veran_decoder and oa_phase is None:
+                            psf_chunk, parity_aux = base_model.psf_decoder(
+                                memory, q_chunk, return_parity_aux=True
+                            )
+                            psf_parts.append(psf_chunk.float())
+                            cand_oa = (
+                                parity_aux.get("on_axis_phase")
+                                if isinstance(parity_aux, Mapping)
+                                else None
+                            )
+                            if cand_oa is not None and cand_oa.numel() > 0:
+                                oa_phase = cand_oa.float()
+                        else:
+                            psf_parts.append(base_model.psf_decoder(memory, q_chunk).float())
             psf_pred = torch.cat(psf_parts, dim=1).float()
             phase_pred = phase_pred.float()
 
@@ -430,7 +455,11 @@ def _capture_supervised_probe(
             phase_true_np = target_phase[0].cpu().numpy()
             phase_stats = evaluate_phase_window(phase_pred_np, phase_true_np, pupil)
             veran_phase_rms_rad: float | None = None
-            if oa_phase is not None and oa_phase.numel() > 0:
+            if is_unified_decoder:
+                unified_rms_val = float(phase_stats["phase_rms_rad"])
+                if math.isfinite(unified_rms_val):
+                    veran_phase_rms_rad = unified_rms_val
+            elif oa_phase is not None and oa_phase.numel() > 0:
                 oa_eval = oa_phase.float()
                 if tuple(oa_eval.shape[-2:]) != tuple(pupil.shape):
                     oa_eval = F.interpolate(

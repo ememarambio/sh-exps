@@ -353,11 +353,23 @@ def _prepare_closedloop_context(
             "frame_chunk",
             "otf_frame_chunk",
             "num_registers",
+            "coherent_fourier_max_cycles",
+            "zernike_max_order",
+            "uncert_polar_rings",
         )
         and v is not None
     }
     if objective == "pretrain":
-        for dec_only in ("decoder_dim", "phase_depth", "psf_depth", "psf_head", "otf_frame_chunk"):
+        for dec_only in (
+            "decoder_dim",
+            "phase_depth",
+            "psf_depth",
+            "psf_head",
+            "otf_frame_chunk",
+            "coherent_fourier_max_cycles",
+            "zernike_max_order",
+            "uncert_polar_rings",
+        ):
             overrides.pop(dec_only, None)
         cfg = ExposureConfig(
             **overrides,
@@ -467,7 +479,7 @@ def _prepare_closedloop_context(
         veran_parity_active = False
     else:
         veran_parity_active = (
-            cfg.psf_head == "veran_otf"
+            cfg.psf_head in ("veran_otf", "unified_otf")
             and phase_weight > 0.0
             and (veran_phase_anchor_weight > 0.0 or veran_fov_smooth_weight > 0.0)
         )

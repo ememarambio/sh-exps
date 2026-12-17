@@ -47,6 +47,7 @@ from ultimate_project.models import (
     ExposureConfig,
     PSFReconstructionTransformer,
     TelemetryAdapter,
+    UnifiedVeranFieldPSFDecoder,
     VeranFieldPSFDecoder,
 )
 from ultimate_project.optics import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
@@ -2270,10 +2271,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             saved_settings = dict(saved["settings"])
             ckpt_cfg_dict = dict(saved_settings["config"])
             ckpt_cfg_dict.setdefault("num_registers", 4)
-            ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax")
-            ckpt_cfg_dict.setdefault("coherent_fourier_max_cycles", 32)
+            saved_head = str(ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax"))
+            if ckpt_cfg_dict.get("coherent_fourier_max_cycles") is None:
+                ckpt_cfg_dict["coherent_fourier_max_cycles"] = 64 if saved_head == "unified_otf" else 32
             ckpt_cfg_dict.setdefault("zernike_max_order", 6)
-            ckpt_cfg_dict.setdefault("uncert_polar_rings", 6)
+            if ckpt_cfg_dict.get("uncert_polar_rings") is None:
+                ckpt_cfg_dict["uncert_polar_rings"] = 9 if saved_head == "unified_otf" else 6
             ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
             cfg = ExposureConfig(**ckpt_cfg_dict)
             if frame_chunk_override is not None:
@@ -2337,7 +2340,9 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=diameter_m)),
             *custom_filters,
         ]
-        run_poly_on_axis = model is not None and isinstance(model.psf_decoder, VeranFieldPSFDecoder)
+        run_poly_on_axis = model is not None and isinstance(
+            model.psf_decoder, (VeranFieldPSFDecoder, UnifiedVeranFieldPSFDecoder)
+        )
         poly_filter_meta: dict[str, tuple[StampGridGeometry, PolychromaticDLReference, float]] = {}
         if run_poly_on_axis:
             pupil_px = int(pupil_np.shape[0])
@@ -2511,19 +2516,39 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             device=device, non_blocking=non_blocking_dev
                         )
 
-                        # Encode once, decode phase once, and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
+                        # Encode once, decode phase once (reusing on-axis coherent phase with zero extra pass on unified_otf),
+                        # and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
                         # upcasting decoded phase and PSF stamps immediately to float32 before float64 metric reductions.
+                        is_unified_eval = isinstance(model.psf_decoder, UnifiedVeranFieldPSFDecoder)
                         with _sdpa_backend_context(device), torch.autocast(
                             device.type,
                             dtype=torch.bfloat16,
                             enabled=use_bf16,
                         ):
                             memory = model.encode(frames, commands, telemetry=telemetry)
-                            phase_pred_t = model.decode_phase(memory).float()
-                            psf_chunks = [
-                                model.psf_decoder(memory, q_chunk).float()
-                                for q_chunk in queries_t.split(query_chunk, dim=1)
-                            ]
+                            if is_unified_eval:
+                                phase_opt: torch.Tensor | None = None
+                                psf_chunks: list[torch.Tensor] = []
+                                for q_chunk in queries_t.split(query_chunk, dim=1):
+                                    if phase_opt is None and bool(
+                                        (q_chunk[..., :2].detach().abs() <= 1e-6).all(dim=-1).any(dim=1).all()
+                                    ):
+                                        psf_c, oa_c = model.psf_decoder(
+                                            memory, q_chunk, return_on_axis_phase=True
+                                        )
+                                        psf_chunks.append(psf_c.float())
+                                        phase_opt = oa_c.float()
+                                    else:
+                                        psf_chunks.append(model.psf_decoder(memory, q_chunk).float())
+                                phase_pred_t = (
+                                    model.decode_phase(memory).float() if phase_opt is None else phase_opt
+                                )
+                            else:
+                                phase_pred_t = model.decode_phase(memory).float()
+                                psf_chunks = [
+                                    model.psf_decoder(memory, q_chunk).float()
+                                    for q_chunk in queries_t.split(query_chunk, dim=1)
+                                ]
                         psf_pred_flat_t = torch.cat(psf_chunks, dim=1)[0].float()
                         phase_pred_np = phase_pred_t[0].float().cpu().numpy()
 
@@ -2558,7 +2583,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             exp_zones,
                         )
 
-                        # Zero-shot on-axis broadband polychromatic evaluation (veran_otf only).
+                        # Zero-shot on-axis broadband polychromatic evaluation (veran_otf and unified_otf).
                         if run_poly_on_axis:
                             on_axis_xy_t = (
                                 torch.from_numpy(field_xy[on_axis_idx : on_axis_idx + 1])

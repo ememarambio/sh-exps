@@ -18,6 +18,7 @@ from ultimate_project.training.schedules import PSFR_SCHEDULE_CHOICES, validate_
 MODEL_CHOICES = ("vit", "unet")
 EVAL_MODES = ("rmse", "klvariance")
 COMMAND_MODE_CHOICES = ("real", "zero")
+PSF_HEAD_CHOICES = ("pixel_softmax", "veran_otf", "unified_otf")
 PSFR_OBJECTIVE_CHOICES = ("supervised", "pretrain")
 NSUBAP_CHOICES = (8, 16, 20, 32)
 PRECISION_CHOICES = ("fp32", "fp16", "bf16")
@@ -560,10 +561,10 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     psfr_train.set_defaults(_psf_head_explicit=False)
     psfr_train.add_argument(
         "--psf-head",
-        choices=("pixel_softmax", "veran_otf"),
+        choices=PSF_HEAD_CHOICES,
         default="pixel_softmax",
         action=_TrackExplicitAction,
-        help="Wide-field PSF decoder head: pixel_softmax (default) or veran_otf (CNN-free Bayesian OTF + Matrix DTFT).",
+        help="Wide-field PSF decoder head: pixel_softmax (default), veran_otf, or unified_otf.",
     )
     psfr_train.add_argument(
         "--command-mode",
@@ -882,9 +883,9 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
     )
     profile.add_argument(
         "--psf-head",
-        choices=("pixel_softmax", "veran_otf"),
+        choices=PSF_HEAD_CHOICES,
         default="pixel_softmax",
-        help="Wide-field PSF decoder head: pixel_softmax (default) or veran_otf.",
+        help="Wide-field PSF decoder head: pixel_softmax (default), veran_otf, or unified_otf.",
     )
     profile.add_argument(
         "--profile-frames",
@@ -966,9 +967,9 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         )
         sp.add_argument(
             "--psf-head",
-            choices=("pixel_softmax", "veran_otf"),
+            choices=PSF_HEAD_CHOICES,
             default="pixel_softmax",
-            help="Wide-field PSF decoder head for supervised sweeps: pixel_softmax (default) or veran_otf.",
+            help="Wide-field PSF decoder head for supervised sweeps: pixel_softmax (default), veran_otf, or unified_otf.",
         )
         sp.add_argument(
             "--command-mode",
