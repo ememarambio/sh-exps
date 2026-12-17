@@ -3487,4 +3487,427 @@ def test_dyadic_octave_unified_otf_eliminates_32_36_lambda_d_wing_notch(
     assert float(dex_k_unified[win_22_42].max()) <= 0.020
 
 
+def test_unified_otf_qr_zernike_petals_orthogonal_fourier_and_subaru_budget() -> None:
+    """Task 2.3: ExposureConfig defaults, <23.2M Subaru params, 30-mode QR Zernike+petal basis, full modal Jacobian rank, and Fourier orthogonality."""
+    from collections import deque
+    import dataclasses
+
+    from ultimate_project.models import (
+        ExposureConfig,
+        PSFReconstructionTransformer,
+        UnifiedVeranFieldPSFDecoder,
+        VeranFieldPSFDecoder,
+    )
+    from ultimate_project.models.psfr import _build_qr_zernike_basis
+    from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, generate_subaru_pupil
+
+    # 1. Head-aware ExposureConfig defaults, overrides, asdict serialization, and validation
+    cfg_px = ExposureConfig()
+    cfg_v1 = ExposureConfig(psf_head="veran_otf")
+    cfg_un = ExposureConfig(psf_head="unified_otf")
+    cfg_override = ExposureConfig(psf_head="unified_otf", coherent_fourier_max_cycles=48, uncert_polar_rings=7)
+    assert (cfg_px.coherent_fourier_max_cycles, cfg_px.uncert_polar_rings) == (32, 6)
+    assert (cfg_v1.coherent_fourier_max_cycles, cfg_v1.uncert_polar_rings) == (32, 6)
+    assert (cfg_un.coherent_fourier_max_cycles, cfg_un.uncert_polar_rings) == (64, 9)
+    assert (cfg_override.coherent_fourier_max_cycles, cfg_override.uncert_polar_rings) == (48, 7)
+    for cfg_item, exp_pair in ((cfg_px, (32, 6)), (cfg_v1, (32, 6)), (cfg_un, (64, 9)), (cfg_override, (48, 7))):
+        as_d = dataclasses.asdict(cfg_item)
+        assert type(as_d["coherent_fourier_max_cycles"]) is int
+        assert type(as_d["uncert_polar_rings"]) is int
+        assert (as_d["coherent_fourier_max_cycles"], as_d["uncert_polar_rings"]) == exp_pair
+
+    for bad_head in ("invalid", "", True, None):
+        with pytest.raises(ValueError, match="psf_head"):
+            ExposureConfig(psf_head=bad_head)  # type: ignore[arg-type]
+    for bad_val in (0, -4, True, 32.0):
+        with pytest.raises(ValueError):
+            ExposureConfig(psf_head="unified_otf", coherent_fourier_max_cycles=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            ExposureConfig(psf_head="unified_otf", uncert_polar_rings=bad_val)  # type: ignore[arg-type]
+
+    # 2. Production [256, 256] Subaru parameter budget (< 23,200,000) vs veran_otf v1 (< 24,048,000)
+    subaru = generate_subaru_pupil(npix=256, dtype=torch.float32)
+    cfg_prod_v1 = ExposureConfig(
+        dim=256, decoder_dim=192, heads=8, psf_depth=3, num_registers=16, psf_head="veran_otf"
+    )
+    cfg_prod_un = ExposureConfig(
+        dim=256, decoder_dim=192, heads=8, psf_depth=3, num_registers=16, psf_head="unified_otf"
+    )
+    m_v1 = PSFReconstructionTransformer(subaru, cfg_prod_v1)
+    m_un = PSFReconstructionTransformer(subaru, cfg_prod_un)
+    n_v1 = sum(p.numel() for p in m_v1.parameters())
+    n_un = sum(p.numel() for p in m_un.parameters())
+    assert n_v1 == 24047406 and n_v1 < 24048000
+    assert n_un < 23200000 and n_un < n_v1
+    assert m_un.phase_decoder is None
+    dec = m_un.psf_decoder
+    assert isinstance(dec, UnifiedVeranFieldPSFDecoder)
+    assert isinstance(m_v1.psf_decoder, VeranFieldPSFDecoder)
+    assert dec.num_zernike_modes == 30
+    assert (dec.patch_h, dec.patch_w, dec.coarse_h, dec.coarse_w) == (20, 20, 160, 160)
+    assert dec.coherent_max_cycles == 64
+    assert dec.num_fourier_modes == 10038
+    assert dec.uncert_head.in_features == 2 * 192 + 6
+    assert dec.uncert_head.out_features == 48
+
+    # 3. 30-mode Subaru QR Zernike + 4-connected spider-petal orthonormality, zero mean, and LWE residual < 1e-6
+    q_low = dec._zernike_basis.double()  # [30, 256, 256]
+    mask = subaru > PUPIL_SUPPORT_EPS
+    n_illum = int(mask.sum().item())
+    assert q_low.shape == (30, 256, 256)
+    assert torch.equal(q_low[:, ~mask], torch.zeros_like(q_low[:, ~mask]))
+    q_illum = q_low[:, mask]  # [30, N_illum]
+    mode_means = q_illum.mean(dim=-1)
+    assert torch.allclose(mode_means, torch.zeros_like(mode_means), atol=1e-6)
+    gram = (q_illum @ q_illum.T) / float(n_illum)
+    assert torch.allclose(gram, torch.eye(30, dtype=torch.float64), atol=1e-5)
+
+    # Identify the 4 disconnected Subaru spider petals via independent 4-connected BFS and build a pure LWE step
+    mask_np = mask.numpy()
+    visited = np.zeros_like(mask_np, dtype=bool)
+    petals: list[np.ndarray] = []
+    for r0 in range(256):
+        for c0 in range(256):
+            if mask_np[r0, c0] and not visited[r0, c0]:
+                visited[r0, c0] = True
+                queue = deque([(r0, c0)])
+                p_mask = np.zeros_like(mask_np, dtype=bool)
+                while queue:
+                    cr, cc = queue.popleft()
+                    p_mask[cr, cc] = True
+                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                        nr, nc = cr + dr, cc + dc
+                        if 0 <= nr < 256 and 0 <= nc < 256 and mask_np[nr, nc] and not visited[nr, nc]:
+                            visited[nr, nc] = True
+                            queue.append((nr, nc))
+                petals.append(p_mask)
+    assert len(petals) == 4
+
+    lwe_map = torch.zeros((256, 256), dtype=torch.float64)
+    for coeff, p_m in zip((0.85, -0.35, 0.45, -0.95), petals, strict=True):
+        lwe_map[torch.from_numpy(p_m)] = coeff
+    lwe_vec = lwe_map[mask]
+    lwe_vec = lwe_vec - lwe_vec.mean()
+
+    # Project onto 30-mode Q_low (< 1e-6 RMS residual) vs 27-mode Zernike-only (> 0.15 rad residual!)
+    proj_30 = ((q_illum @ lwe_vec) / float(n_illum)) @ q_illum
+    res_lwe_30 = float((lwe_vec - proj_30).square().mean().sqrt().item())
+    assert res_lwe_30 < 1e-6
+
+    q_zern27 = _build_qr_zernike_basis(subaru, 6).double()[:, mask]
+    proj_27 = ((q_zern27 @ lwe_vec) / float(n_illum)) @ q_zern27
+    res_lwe_27 = float((lwe_vec - proj_27).square().mean().sqrt().item())
+    assert res_lwe_27 > 0.15
+
+    # Also verify < 1e-6 projection residual on pure tip, tilt, defocus, and coma
+    c1d = (torch.arange(256, dtype=torch.float64) + 0.5 - 128.0) / 128.0
+    yy, xx = torch.meshgrid(c1d, c1d, indexing="ij")
+    for ab_field in (
+        1.3 * xx,
+        -0.9 * yy,
+        0.8 * (2.0 * (xx.square() + yy.square()) - 1.0),
+        0.7 * (3.0 * (xx.square() + yy.square()) - 2.0) * xx,
+    ):
+        v = ab_field[mask]
+        v = v - v.mean()
+        v_proj = ((q_illum @ v) / float(n_illum)) @ q_illum
+        assert float((v - v_proj).square().mean().sqrt().item()) < 1e-6
+
+    # 4. Single-component unobstructed [64, 64] disk fallback (27 modes) + isolated dust-pixel immunity
+    disk64 = _circular_pupil(64, device=torch.device("cpu"), dtype=torch.float32)
+    cfg64 = ExposureConfig(
+        frame_size=32, patch_grid=8, modes=12, command_tokens=3, dim=32, decoder_dim=16, heads=2,
+        encoder_pairs=1, psf_depth=2, stamp=16, fft_size=128, psf_head="unified_otf",
+    )
+    dec_disk = UnifiedVeranFieldPSFDecoder(cfg64, disk64)
+    assert dec_disk.num_zernike_modes == 27
+    q_disk = dec_disk._zernike_basis.double()[:, disk64 > PUPIL_SUPPORT_EPS]
+    assert torch.allclose(q_disk.mean(dim=-1), torch.zeros(27, dtype=torch.float64), atol=1e-6)
+    assert torch.allclose((q_disk @ q_disk.T) / float(q_disk.shape[1]), torch.eye(27, dtype=torch.float64), atol=1e-5)
+
+    disk64_dust = disk64.clone()
+    disk64_dust[0, 0] = 1.0
+    disk64_dust[0, 63] = 1.0
+    disk64_dust[63, 0] = 1.0
+    assert UnifiedVeranFieldPSFDecoder(cfg64, disk64_dust).num_zernike_modes == 27
+
+    subaru_dust = subaru.clone()
+    subaru_dust[0, 0] = 1.0
+    subaru_dust[0, 255] = 1.0
+    assert UnifiedVeranFieldPSFDecoder(cfg_prod_un, subaru_dust).num_zernike_modes == 30
+
+    # 5. Full row rank (rank == N_low) of spatially un-collapsed modal readout Jacobian w.r.t. [G_q^2, dec_dim]
+    for target_dec, expected_n_low in ((dec, 30), (dec_disk, 27)):
+        d_w = target_dec.zernike_head.weight.shape[0]
+        assert d_w == expected_n_low
+        sp_probe = torch.randn(
+            (target_dec.num_spatial_tokens, target_dec.cfg.effective_decoder_dim),
+            dtype=torch.float32,
+        )
+
+        def _modal_fn(sp_in: torch.Tensor) -> torch.Tensor:
+            bot = target_dec.modal_bottleneck(sp_in)
+            return target_dec.zernike_head(bot.flatten(-2))
+
+        jac = torch.autograd.functional.jacobian(_modal_fn, sp_probe).reshape(expected_n_low, -1)
+        assert int(torch.linalg.matrix_rank(jac.double()).item()) == expected_n_low
+
+    # 6. Exact pupil-inner-product orthogonality <phase_fourier_perp, Q_low_k>_P == 0 (atol=1e-5) & zero mean (atol=1e-6)
+    gen = torch.Generator(device="cpu").manual_seed(2030)
+    with torch.no_grad():
+        # (a) Adversarial Fourier input containing direct Zernike/petal components + piston + high-freq speckles
+        adv_fourier = (
+            2.75
+            + (torch.randn((3, 30), generator=gen) @ dec._zernike_basis.reshape(30, -1)).reshape(3, 256, 256)
+            + 0.6 * torch.randn((3, 256, 256), generator=gen)
+        )
+        perp = dec.project_fourier_orthogonal(adv_fourier)
+        assert torch.equal(perp[:, ~mask], torch.zeros_like(perp[:, ~mask]))
+        perp_illum = perp[:, mask].double()
+        assert torch.allclose(perp_illum.mean(dim=-1), torch.zeros(3, dtype=torch.float64), atol=1e-6)
+        inner_prods = (perp_illum @ q_illum.T) / float(n_illum)
+        assert torch.allclose(inner_prods, torch.zeros_like(inner_prods), atol=1e-5)
+
+        # (b) End-to-end predict_coherent_phase orthogonal decomposition: ||phi||_P^2 == ||z_coeffs||_2^2 + ||phi_f_perp||_P^2
+        sp_in = torch.randn((2, 3, dec.num_spatial_tokens, 192), generator=gen)
+        phi_out, z_c, sel_f = dec.predict_coherent_phase(sp_in, return_modes=True)
+        assert torch.equal(phi_out[:, :, ~mask], torch.zeros_like(phi_out[:, :, ~mask]))
+        phi_illum = phi_out[:, :, mask].double()
+        assert torch.allclose(phi_illum.mean(dim=-1), torch.zeros((2, 3), dtype=torch.float64), atol=1e-6)
+        recovered_z = (phi_illum @ q_illum.T) / float(n_illum)
+        assert torch.allclose(recovered_z.float(), z_c, rtol=1e-5, atol=1e-5)
+        phi_zern_only = (z_c.double() @ q_illum).reshape(2, 3, n_illum)
+        phi_perp_only = phi_illum - phi_zern_only
+        assert torch.allclose((phi_perp_only @ q_illum.T) / float(n_illum), torch.zeros((2, 3, 30), dtype=torch.float64), atol=1e-5)
+        total_ms = phi_illum.square().mean(dim=-1)
+        orth_ms = z_c.double().square().sum(dim=-1) + phi_perp_only.square().mean(dim=-1)
+        assert torch.allclose(total_ms, orth_ms, rtol=1e-5, atol=1e-6)
+        assert sel_f.shape[-1] == dec.num_fourier_modes
+
+
+def test_unified_otf_4moment_conditioning_2d_rope_hoisted_kv_and_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 2.3: 4-moment sub-patch discrimination & gray-edge smoothness, [-16, +16]^2 2D RoPE co-registration, hoisted (K_rot, V), deduplication, and O(1) streaming."""
+    from ultimate_project.models import (
+        ExposureConfig,
+        PSFReconstructionTransformer,
+        TelemetryAdapter,
+        UnifiedPSFQueryBlock,
+        UnifiedVeranFieldPSFDecoder,
+    )
+    import ultimate_project.models.psfr as psfr_mod
+
+    # 1. 4-moment pupil patch conditioning on [256, 256] (patch_grid = 32, 8 x 8 spatial patches on 320 x 320):
+    #    Pad = 32 -> patch (iy=1, ix=1) covers padded rows [40:80], cols [40:80], i.e. pupil rows [8:48], cols [8:48]!
+    cfg256 = ExposureConfig(
+        dim=32, decoder_dim=16, heads=2, encoder_pairs=1, psf_depth=2, num_registers=4, psf_head="unified_otf"
+    )
+    base_pupil = _circular_pupil(256, device=torch.device("cpu"), dtype=torch.float32)
+
+    # Geometry A vs B: identical patch mean(A) == 0.75 on patch (1, 1) (pupil [8:48, 8:48]),
+    # differing in sub-patch spider centroid (top 10 rows dark vs bottom 10 rows dark)!
+    pup_top_vane = base_pupil.clone()
+    pup_top_vane[8:48, 8:48] = 1.0
+    pup_top_vane[8:18, 8:48] = 0.0  # 10/40 dark at top -> mean(A) = 0.75, mean(A*dy) > 0
+
+    pup_bot_vane = base_pupil.clone()
+    pup_bot_vane[8:48, 8:48] = 1.0
+    pup_bot_vane[38:48, 8:48] = 0.0  # 10/40 dark at bottom -> mean(A) = 0.75, mean(A*dy) < 0
+
+    # Geometry C: identical patch mean(A) == 0.75 and symmetric centroid (0, 0), differing in second moment mean(A^2)!
+    pup_gray = base_pupil.clone()
+    pup_gray[8:48, 8:48] = 0.75  # mean(A) = 0.75, mean(A^2) = 0.5625 vs 0.75!
+
+    torch.manual_seed(2031)
+    dec_a = UnifiedVeranFieldPSFDecoder(cfg256, pup_top_vane).eval()
+    dec_b = UnifiedVeranFieldPSFDecoder(cfg256, pup_bot_vane).eval()
+    dec_c = UnifiedVeranFieldPSFDecoder(cfg256, pup_gray).eval()
+    dec_b.load_state_dict(dec_a.state_dict())
+    dec_c.load_state_dict(dec_a.state_dict())
+
+    p_idx = 1 * 8 + 1  # patch (iy=1, ix=1)
+    mom_a = dec_a.compute_pupil_patch_moments()
+    mom_b = dec_b.compute_pupil_patch_moments()
+    mom_c = dec_c.compute_pupil_patch_moments()
+    assert math.isclose(float(mom_a[p_idx, 0].item()), 0.75, abs_tol=1e-6)
+    assert math.isclose(float(mom_b[p_idx, 0].item()), 0.75, abs_tol=1e-6)
+    assert math.isclose(float(mom_c[p_idx, 0].item()), 0.75, abs_tol=1e-6)
+    assert float((mom_a[p_idx] - mom_b[p_idx]).abs().max().item()) > 0.1
+    assert float((mom_a[p_idx] - mom_c[p_idx]).abs().max().item()) > 0.1
+
+    xy_probe = torch.tensor([[[0.0, 0.0], [3.5, -2.5]]], dtype=torch.float32)
+    with torch.no_grad():
+        q_a = dec_a._build_field_query_tokens(xy_probe, torch.float32)
+        q_b = dec_b._build_field_query_tokens(xy_probe, torch.float32)
+        q_c = dec_c._build_field_query_tokens(xy_probe, torch.float32)
+        assert float((q_a[:, :, p_idx] - q_b[:, :, p_idx]).abs().max().item()) > 0.0
+        assert float((q_a[:, :, p_idx] - q_c[:, :, p_idx]).abs().max().item()) > 0.0
+        # Summary query token (index 64) does not receive patch moments and stays identical
+        assert torch.equal(q_a[:, :, -1], q_b[:, :, -1])
+        assert torch.equal(q_a[:, :, -1], q_c[:, :, -1])
+
+    # Continuous gray-edge apodization shift -> Lipschitz-smooth query variation & finite autograd derivative
+    c256 = torch.linspace(-1.0, 1.0, 256, dtype=torch.float32)
+    yy256, xx256 = torch.meshgrid(c256, c256, indexing="ij")
+    rr256 = torch.hypot(xx256, yy256)
+    shifts = torch.linspace(0.0, 0.04, 41, dtype=torch.float32)
+    q_traj: list[torch.Tensor] = []
+    with torch.no_grad():
+        for s_val in shifts:
+            gray_pup = torch.sigmoid((0.92 + s_val - rr256) / 0.03)
+            q_traj.append(dec_a._build_field_query_tokens(xy_probe[:, :1], torch.float32, pupil=gray_pup)[0, 0, :-1])
+    q_stack = torch.stack(q_traj, dim=0)  # [41, 64, 16]
+    step_diffs = (q_stack[1:] - q_stack[:-1]).abs().amax(dim=(-2, -1))
+    ds = float((shifts[1] - shifts[0]).item())
+    assert float(step_diffs.max().item()) > 0.0
+    assert float(step_diffs.max().item()) < 5.0 * ds  # Lipschitz continuous, zero step jump!
+    # Second differences remain tiny (smooth C^1 curve without staircase jumps)
+    second_diffs = (q_stack[2:] - 2.0 * q_stack[1:-1] + q_stack[:-2]).abs().amax(dim=(-2, -1))
+    assert float(second_diffs.max().item()) < 0.2 * float(step_diffs.max().item())
+
+    pup_grad = torch.sigmoid((0.92 - rr256) / 0.03).requires_grad_(True)
+    q_diff = dec_a._build_field_query_tokens(xy_probe[:, :1], torch.float32, pupil=pup_grad)
+    q_diff.square().sum().backward()
+    assert pup_grad.grad is not None and torch.isfinite(pup_grad.grad).all() and float(pup_grad.grad.abs().max().item()) > 0.0
+
+    # 2. Unshifted 2D pupil Axial RoPE co-registration on [-16, +16]^2 & (0, 0) summary/command/context coords
+    m256 = PSFReconstructionTransformer(
+        base_pupil,
+        cfg256,
+        telemetry_adapters={"wind": TelemetryAdapter(3, cfg256.dim)},
+    ).eval()
+    dec256 = m256.psf_decoder
+    assert isinstance(dec256, UnifiedVeranFieldPSFDecoder)
+    sp_rope = dec256._spatial_patch_rope_coords
+    assert sp_rope.shape == (64, 2)
+    assert float(sp_rope.abs().max().item()) <= 16.0
+    expected_1d = [-15.5, -12.5, -7.5, -2.5, 2.5, 7.5, 12.5, 15.5]
+    assert torch.allclose(sp_rope[:8, 0], torch.tensor(expected_1d), atol=1e-6)  # x increases across row 0
+    assert torch.allclose(sp_rope[:8, 1], torch.full((8,), -15.5), atol=1e-6)    # y == -15.5 across row 0
+    assert torch.allclose(sp_rope[::8, 1], torch.tensor(expected_1d), atol=1e-6) # y increases down col 0
+    # Matches CommandFrameEncoder.patch_coords axis orientation: patch_id 31 (row 0, col 31) is (+15.5, -15.5)
+    assert torch.allclose(m256.encoder.spatial.patch_coords[31], torch.tensor([15.5, -15.5]), atol=1e-6)
+    assert torch.allclose(sp_rope[7], torch.tensor([15.5, -15.5]), atol=1e-6)
+    assert torch.equal(dec256._field_token_rope_coords[64], torch.zeros(2))
+
+    # Key rotary coords: [patch_coords[patch_ids], zeros(N_cmd, 2), zeros(N_ctx, 2)] & identity at (0, 0)
+    frames256 = torch.rand((1, 2, 224, 224))
+    cmds256 = torch.randn((1, 2, 702))
+    tel256 = {"wind": (torch.randn((1, 2, 3)), torch.tensor([[0.0, 1.0]]))}
+    with torch.no_grad():
+        mem256 = m256.encode(frames256, cmds256, telemetry=tel256)
+        _, _, key_coords = dec256._build_per_frame_memory_and_key_pos(mem256)
+        n_spots = mem256.subapertures.shape[2]
+        assert key_coords.shape == (n_spots + cfg256.command_tokens + 2, 2)
+        assert torch.equal(key_coords[:n_spots], m256.encoder.spatial.patch_coords[mem256.patch_ids[0, 0]])
+        assert torch.equal(key_coords[n_spots:], torch.zeros((cfg256.command_tokens + 2, 2)))
+
+        # Verify exact identity at (0, 0) and relative-shift invariance <R(q, r1+d), R(k, r2+d)> == <R(q, r1), R(k, r2)>
+        cross0 = dec256.blocks[0].cross
+        t_test = torch.randn((1, cross0.num_heads, 3, cross0.head_dim))
+        assert torch.equal(cross0._apply_2d_rope(t_test, torch.zeros((3, 2))), t_test)
+        q_vec = torch.randn((1, cross0.num_heads, 4, cross0.head_dim))
+        k_vec = torch.randn((1, cross0.num_heads, 4, cross0.head_dim))
+        c1 = torch.tensor([[-12.5, 2.5], [7.5, -7.5], [0.0, 0.0], [15.5, -15.5]])
+        c2 = torch.tensor([[-10.5, 1.5], [3.5, -2.5], [-1.0, 4.0], [12.5, -12.5]])
+        shift = torch.tensor([[3.25, -4.75]])
+        dot_orig = (cross0._apply_2d_rope(q_vec, c1) * cross0._apply_2d_rope(k_vec, c2)).sum(dim=-1)
+        dot_shift = (cross0._apply_2d_rope(q_vec, c1 + shift) * cross0._apply_2d_rope(k_vec, c2 + shift)).sum(dim=-1)
+        assert torch.allclose(dot_orig, dot_shift, atol=1e-6)
+
+    # 3. Hoisted (K_rot, V) once per block independent of Q_f, paired J/K deduplication parity, 300-row O(P) filter, and O(1) cube streaming
+    torch.manual_seed(2032)
+    pupil32 = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    cfg32 = ExposureConfig(
+        frame_size=28, patch_grid=4, modes=6, command_tokens=3, dim=24, decoder_dim=16, heads=2,
+        encoder_pairs=1, psf_depth=3, frame_chunk=2, otf_frame_chunk=2, stamp=16, fft_size=64, psf_head="unified_otf",
+    )
+    m32 = PSFReconstructionTransformer(pupil32, cfg32).eval()
+    dec32 = m32.psf_decoder
+    assert isinstance(dec32, UnifiedVeranFieldPSFDecoder)
+    dec32.field_chunk = 2  # force 3 chunks across Q_f = 5 unique sky coordinates!
+
+    frames32 = torch.rand((1, 4, 28, 28))
+    cmds32 = torch.randn((1, 4, 6))
+    xy_5 = torch.tensor([[[0.0, 0.0], [3.0, -2.0], [-4.5, 1.5], [6.0, 5.0], [-8.0, -7.0]]], dtype=torch.float32)
+    q_paired = torch.cat(
+        (
+            torch.cat((xy_5, torch.full((1, 5, 1), 1250.0)), dim=-1),
+            torch.cat((xy_5, torch.full((1, 5, 1), 2200.0)), dim=-1),
+        ),
+        dim=1,
+    )  # [1, 10, 3] sharing Q_f = 5 sky coordinates
+
+    kv_calls = [0]
+    coh_field_counts: list[int] = []
+    orig_proj_kv = UnifiedPSFQueryBlock.project_kv
+    orig_pred_coh = UnifiedVeranFieldPSFDecoder.predict_coherent_phase
+
+    def _spy_kv(self_blk, mem_tok, k_pos, k_coords):  # type: ignore[no-untyped-def]
+        kv_calls[0] += 1
+        return orig_proj_kv(self_blk, mem_tok, k_pos, k_coords)
+
+    def _spy_coh(self_dec, sp_t, **kw):  # type: ignore[no-untyped-def]
+        coh_field_counts.append(int(sp_t.shape[1]))
+        return orig_pred_coh(self_dec, sp_t, **kw)
+
+    with torch.no_grad():
+        mem32 = m32.encode(frames32, cmds32)
+        monkeypatch.setattr(UnifiedPSFQueryBlock, "project_kv", _spy_kv)
+        monkeypatch.setattr(UnifiedVeranFieldPSFDecoder, "predict_coherent_phase", _spy_coh)
+        psf_paired = dec32(mem32, q_paired)
+        assert kv_calls[0] == len(dec32.blocks)  # strictly 3 (once per block across 3 field chunks!)
+        assert sum(coh_field_counts) == 5        # strictly Q_f = 5 unique coordinates (not 10)!
+
+        kv_calls[0] = 0
+        coh_field_counts.clear()
+        wl_300 = torch.linspace(1490.0, 1780.0, 300, dtype=torch.float32)
+        tr_300 = torch.exp(-0.5 * ((wl_300 - 1635.0) / 80.0).square())
+        sf_300 = SpectralFilter.from_throughput(
+            wl_300, tr_300, pixel_scale_mas=20.57, zenith_angle_deg=42.0, parallactic_angle_deg=20.0
+        )
+        psf_300 = m32.query_filter_psf(mem32, xy_5, sf_300)
+        assert kv_calls[0] == len(dec32.blocks)  # strictly 3 across 3 chunks & 300 wavelengths!
+        assert sum(coh_field_counts) == 5
+        assert psf_300.shape == (1, 5, 16, 16) and torch.isfinite(psf_300).all() and bool((psf_300 >= 0.0).all().item())
+        monkeypatch.setattr(UnifiedPSFQueryBlock, "project_kv", orig_proj_kv)
+        monkeypatch.setattr(UnifiedVeranFieldPSFDecoder, "predict_coherent_phase", orig_pred_coh)
+
+        # Paired [B, 2*Q_f, 3] matches independent single-row [B, 1, 3] evaluations within rtol=1e-5, atol=1e-6
+        single_rows = torch.cat([dec32(mem32, q_paired[:, i : i + 1]) for i in range(q_paired.shape[1])], dim=1)
+        assert torch.allclose(psf_paired, single_rows, rtol=1e-5, atol=1e-6)
+
+        # Bitwise parity between hoisted (K_rot, V) and direct block.forward
+        q_b = dec32._build_field_query_tokens(xy_5[:, :2], mem32.subapertures.dtype)
+        q_in = q_b.float().unsqueeze(1).expand(1, 4, 2, dec32.tokens_per_field, -1).reshape(4, 2 * dec32.tokens_per_field, -1)
+        q_coords = dec32._query_rope_coords(2, xy_5.device)
+        m_tok, k_p, k_c = dec32._build_per_frame_memory_and_key_pos(mem32)
+        q_dir = q_in.clone()
+        q_hst = q_in.clone()
+        for blk in dec32.blocks:
+            q_dir = blk(q_dir, m_tok, k_p, k_c, q_coords)
+            kr_h, vh_h = blk.project_kv(m_tok, k_p, k_c)
+            q_hst = blk.forward_with_kv(q_hst, kr_h, vh_h, q_coords)
+        assert torch.equal(q_dir, q_hst)
+
+        # O(1) lazy generator accumulate_long_exposure_psf_cube matches explicit float64 weighted DAR average
+        sf_h5 = canonical_h_filter(5, pixel_scale_mas=20.57)
+        windows = [
+            {"frames": torch.rand((1, 4, 28, 28)), "commands": torch.randn((1, 4, 6)), "weight": 0.7, "zenith_angle_deg": 25.0, "parallactic_angle_deg": 15.0},
+            {"frames": torch.rand((1, 4, 28, 28)), "commands": torch.randn((1, 4, 6)), "weight": 1.3, "zenith_angle_deg": 48.0, "parallactic_angle_deg": -30.0},
+        ]
+        ref_acc = torch.zeros((1, 2, 16, 16), dtype=torch.float64)
+        w_tot = 0.0
+        for win in windows:
+            mw = m32.encode(win["frames"], win["commands"])  # type: ignore[arg-type]
+            sfw = canonical_h_filter(
+                5, pixel_scale_mas=20.57, zenith_angle_deg=float(win["zenith_angle_deg"]), parallactic_angle_deg=float(win["parallactic_angle_deg"])  # type: ignore[arg-type]
+            )
+            ref_acc += float(win["weight"]) * m32.query_filter_psf(mw, xy_5[:, :2], sfw).double()  # type: ignore[arg-type]
+            w_tot += float(win["weight"])  # type: ignore[arg-type]
+        cube = m32.accumulate_long_exposure_psf_cube((w for w in windows), xy_5[:, :2], sf_h5)
+        assert torch.allclose(cube, (ref_acc / w_tot).float(), atol=1e-6)
+
+
 

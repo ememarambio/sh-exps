@@ -21,6 +21,9 @@ from ultimate_project.models.psfr import (
     FieldPSFDecoder,
     PSFReconstructionTransformer,
     TelemetryAdapter,
+    UnifiedPSFCrossAttention,
+    UnifiedPSFQueryBlock,
+    UnifiedVeranFieldPSFDecoder,
     VeranFieldPSFDecoder,
 )
 from ultimate_project.models.psfr_pretrain import TubeMaskPretrainer
@@ -103,6 +106,9 @@ __all__ = [
     "PSFReconstructionTransformer",
     "TelemetryAdapter",
     "TubeMaskPretrainer",
+    "UnifiedPSFCrossAttention",
+    "UnifiedPSFQueryBlock",
+    "UnifiedVeranFieldPSFDecoder",
     "VeranFieldPSFDecoder",
     "ViT5Block",
     "ViT5decoder",
