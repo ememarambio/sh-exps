@@ -16,7 +16,7 @@
 
 ## 4. Full-Suite Integration and OpenSpec Verification
 
-- [ ] 4.1 Run the full repository test suite (`HOME=/tmp .venv/bin/pytest -q`, confirming zero `UserWarning`-as-error regressions across `include_long_exposures=False` fixtures and all available `cpu`/`mps`/`cuda` checks) and strict OpenSpec validation (`openspec validate add-long-exposure-eval-and-ircs-filters --strict`).
+- [x] 4.1 Run the full repository test suite (`HOME=/tmp .venv/bin/pytest -q`, confirming zero `UserWarning`-as-error regressions across `include_long_exposures=False` fixtures and all available `cpu`/`mps`/`cuda` checks) and strict OpenSpec validation (`openspec validate add-long-exposure-eval-and-ircs-filters --strict`).
 
 ## Workflow follow-up
 
