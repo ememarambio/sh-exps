@@ -19,10 +19,14 @@ import weakref
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from ultimate_project.data.specula import (
     ExposureLike,
+    ExposureSampleRef,
     SpeculaEvalDataset,
+    _has_member,
+    _load_index_npz,
     _resolve_exposure_n_frames,
     accumulate_mean_psf_baseline_shard,
     batch_tensor,
@@ -38,8 +42,11 @@ from ultimate_project.data.specula import (
     exposure_readings,
     exposure_residual_phase,
     exposure_run_id,
+    exposure_window_sort_key,
     read_supervised_exposures,
+    resolve_long_psf_exposure_ref,
     resolve_specula_num_workers,
+    select_stratified_field_indices,
     streaming_mean_psf_baseline,
     validate_disjoint_exposure_splits,
 )
@@ -53,11 +60,16 @@ from ultimate_project.models import (
 from ultimate_project.optics import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 from ultimate_project.optics.polychromatic import (
     SpectralFilter,
+    _ieee_fp32_matmul_context,
+    _optical_autocast_disabled,
     canonical_h_filter,
     canonical_j_filter,
     canonical_ks_filter,
     coherent_pupil_lag_otf,
     integrated_polychromatic_on_axis_psf,
+    ircs_h_filter,
+    ircs_j_filter,
+    ircs_kp_filter,
     separable_matrix_dtft,
 )
 from ultimate_project.optics.propagation import calibrated_amplitude, integrated_on_axis_psf
@@ -1104,23 +1116,23 @@ class PolychromaticDLReference:
 
         sf_dev = spectral_filter.to(device=dev, dtype=torch.float32)
         self._weights = sf_dev.weights.detach()
-        self._gammas = [
-            float(v)
-            for v in sf_dev.zoom_factors(
-                pupil_diameter_px=pupil_px,
-                fft_size=self.ref_fft_size,
-                device="cpu",
-                dtype=torch.float64,
-            ).tolist()
-        ]
+        self._gammas_f64 = sf_dev.zoom_factors(
+            pupil_diameter_px=pupil_px,
+            fft_size=self.ref_fft_size,
+            device="cpu",
+            dtype=torch.float64,
+        ).detach()
+        self._gammas = [float(v) for v in self._gammas_f64.tolist()]
         dar_y, dar_x = sf_dev.dar_shifts_px(
             pupil_diameter_px=pupil_px,
             fft_size=self.ref_fft_size,
             device="cpu",
             dtype=torch.float64,
         )
-        self._dar_y = [float(v) for v in dar_y.tolist()]
-        self._dar_x = [float(v) for v in dar_x.tolist()]
+        self._dar_y_f64 = dar_y.detach()
+        self._dar_x_f64 = dar_x.detach()
+        self._dar_y = [float(v) for v in self._dar_y_f64.tolist()]
+        self._dar_x = [float(v) for v in self._dar_x_f64.tolist()]
         self._pixel_integration = bool(sf_dev.pixel_integration)
 
         with torch.inference_mode():
@@ -1158,35 +1170,204 @@ class PolychromaticDLReference:
                 y0 = max(0, c_mid - self._lut_rad)
                 y1 = min(lut_side, c_mid + self._lut_rad + 1)
                 coords = np.arange(lut_side, dtype=np.float64) - float(c_mid)
-                cy_vals: list[float] = []
-                cx_vals: list[float] = []
-                for s_val in self._grid_s:
-                    st_y = self.render(float(s_val), 0.0, stamp_side=lut_side).float().cpu().numpy().astype(np.float64)
-                    sub_y = np.maximum(st_y[y0:y1, y0:y1], 0.0)
-                    cy_vals.append(float((sub_y * coords[y0:y1, None]).sum() / max(float(sub_y.sum()), 1e-30)))
-
-                    st_x = self.render(0.0, float(s_val), stamp_side=lut_side).float().cpu().numpy().astype(np.float64)
-                    sub_x = np.maximum(st_x[y0:y1, y0:y1], 0.0)
-                    cx_vals.append(float((sub_x * coords[None, y0:y1]).sum() / max(float(sub_x.sum()), 1e-30)))
+                st_y_all, st_x_all = self._render_1d_lut_sweeps(
+                    torch.from_numpy(self._grid_s), stamp_side=lut_side
+                )
+                st_y_np = st_y_all.float().cpu().numpy().astype(np.float64)
+                st_x_np = st_x_all.float().cpu().numpy().astype(np.float64)
+                sub_y = np.maximum(st_y_np[:, y0:y1, y0:y1], 0.0)
+                sub_x = np.maximum(st_x_np[:, y0:y1, y0:y1], 0.0)
+                cy_vals = (sub_y * coords[None, y0:y1, None]).sum(axis=(-2, -1)) / np.maximum(
+                    sub_y.sum(axis=(-2, -1)), 1e-30
+                )
+                cx_vals = (sub_x * coords[None, None, y0:y1]).sum(axis=(-2, -1)) / np.maximum(
+                    sub_x.sum(axis=(-2, -1)), 1e-30
+                )
                 self._c_map_y = np.maximum.accumulate(np.asarray(cy_vals, dtype=np.float64))
                 self._c_map_x = np.maximum.accumulate(np.asarray(cx_vals, dtype=np.float64))
 
-    def render(self, shift_y_px: float, shift_x_px: float, *, stamp_side: int | None = None) -> torch.Tensor:
+    def _render_1d_lut_sweeps(
+        self,
+        grid_s_f64: torch.Tensor,
+        *,
+        stamp_side: int,
+        chunk_size: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vectorized IEEE-FP32 separable Matrix DTFT sweep over 1D sub-pixel ``grid_s_f64`` shifts."""
+        side = int(stamp_side)
+        n_ref = self.ref_fft_size
+        dev = self.device
+        comp_dev = torch.device("cpu") if dev.type == "mps" else dev
+        l_y, l_x = int(self._r_dl.shape[-2]), int(self._r_dl.shape[-1])
+        n_s = int(grid_s_f64.shape[0])
+        gs = grid_s_f64.to(device=comp_dev, dtype=torch.float64)
+        m_1d = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
+        ell_y = torch.arange(l_y, device=comp_dev, dtype=torch.float64) - float(l_y // 2)
+        ell_x = torch.arange(l_x, device=comp_dev, dtype=torch.float64) - float(l_x // 2)
+        box_half = 0.5 if self._pixel_integration else 0.0
+
+        with _optical_autocast_disabled(dev), _ieee_fp32_matmul_context():
+            a_mat = self._r_dl.real.to(dtype=torch.float32)  # [1, L_y, L_x]
+            b_mat = self._r_dl.imag.to(dtype=torch.float32) if self._r_dl.is_complex() else None
+            has_imag = b_mat is not None and bool((b_mat != 0.0).any().item())
+            out_y = torch.zeros((n_s, side, side), device=dev, dtype=torch.float32)
+            out_x = torch.zeros((n_s, side, side), device=dev, dtype=torch.float32)
+            m_tot = int(self._gammas_f64.shape[0])
+            step = max(1, int(chunk_size))
+            for s0 in range(0, m_tot, step):
+                s1 = min(s0 + step, m_tot)
+                c_len = s1 - s0
+                g_c = self._gammas_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                dy_c = self._dar_y_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                dx_c = self._dar_x_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                gn = g_c / float(n_ref)
+                sinc_y = torch.sinc(gn[:, None] * ell_y[None, :]) if self._pixel_integration else None
+                sinc_x = torch.sinc(gn[:, None] * ell_x[None, :]) if self._pixel_integration else None
+
+                my0 = m_1d[None, :] - dy_c[:, None]
+                ang_y0 = (2.0 * math.pi) * gn[:, None, None] * (my0[:, :, None] * ell_y[None, None, :])
+                br_y0 = ((gn[:, None] * (my0.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                cy0 = torch.cos(ang_y0) * br_y0
+                sy0 = torch.sin(ang_y0) * br_y0
+                if sinc_y is not None:
+                    cy0 = cy0 * sinc_y[:, None, :]
+                    sy0 = sy0 * sinc_y[:, None, :]
+                cy0_32 = cy0.to(device=dev, dtype=torch.float32)
+                sy0_32 = sy0.to(device=dev, dtype=torch.float32)
+
+                mx0 = m_1d[None, :] - dx_c[:, None]
+                ang_x0 = (2.0 * math.pi) * gn[:, None, None] * (mx0[:, :, None] * ell_x[None, None, :])
+                br_x0 = ((gn[:, None] * (mx0.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                cx0 = torch.cos(ang_x0) * br_x0
+                sx0 = torch.sin(ang_x0) * br_x0
+                if sinc_x is not None:
+                    cx0 = cx0 * sinc_x[:, None, :]
+                    sx0 = sx0 * sinc_x[:, None, :]
+                cx0_t32 = cx0.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+                sx0_t32 = sx0.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+
+                my_all = (m_1d[None, None, :] - (gs[None, :, None] + dy_c[:, None, None])).reshape(c_len, n_s * side)
+                ang_ya = (2.0 * math.pi) * gn[:, None, None] * (my_all[:, :, None] * ell_y[None, None, :])
+                br_ya = ((gn[:, None] * (my_all.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                cya = torch.cos(ang_ya) * br_ya
+                sya = torch.sin(ang_ya) * br_ya
+                if sinc_y is not None:
+                    cya = cya * sinc_y[:, None, :]
+                    sya = sya * sinc_y[:, None, :]
+                cya_32 = cya.to(device=dev, dtype=torch.float32)
+                sya_32 = sya.to(device=dev, dtype=torch.float32)
+
+                mx_all = (m_1d[None, None, :] - (gs[None, :, None] + dx_c[:, None, None])).reshape(c_len, n_s * side)
+                ang_xa = (2.0 * math.pi) * gn[:, None, None] * (mx_all[:, :, None] * ell_x[None, None, :])
+                br_xa = ((gn[:, None] * (mx_all.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                cxa = torch.cos(ang_xa) * br_xa
+                sxa = torch.sin(ang_xa) * br_xa
+                if sinc_x is not None:
+                    cxa = cxa * sinc_x[:, None, :]
+                    sxa = sxa * sinc_x[:, None, :]
+                cxa_t32 = cxa.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+                sxa_t32 = sxa.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+
+                jac = (gn * gn).to(device=dev, dtype=torch.float32)[:, None, None, None]
+                w_c = self._weights[s0:s1][:, None, None, None]
+                if not has_imag:
+                    acx0 = torch.matmul(a_mat, cx0_t32)
+                    asx0 = torch.matmul(a_mat, sx0_t32)
+                    raw_y = (torch.matmul(cya_32, acx0) - torch.matmul(sya_32, asx0)).reshape(c_len, n_s, side, side)
+
+                    cy0a = torch.matmul(cy0_32, a_mat)
+                    sy0a = torch.matmul(sy0_32, a_mat)
+                    raw_x = (
+                        (torch.matmul(cy0a, cxa_t32) - torch.matmul(sy0a, sxa_t32))
+                        .reshape(c_len, side, n_s, side)
+                        .permute(0, 2, 1, 3)
+                    )
+                else:
+                    assert b_mat is not None
+                    acx0 = torch.matmul(a_mat, cx0_t32) + torch.matmul(b_mat, sx0_t32)
+                    bcx0 = torch.matmul(b_mat, cx0_t32) - torch.matmul(a_mat, sx0_t32)
+                    raw_y = (torch.matmul(cya_32, acx0) + torch.matmul(sya_32, bcx0)).reshape(c_len, n_s, side, side)
+
+                    re_y0 = torch.matmul(cy0_32, a_mat) + torch.matmul(sy0_32, b_mat)
+                    im_y0 = torch.matmul(cy0_32, b_mat) - torch.matmul(sy0_32, a_mat)
+                    raw_x = (
+                        (torch.matmul(re_y0, cxa_t32) + torch.matmul(im_y0, sxa_t32))
+                        .reshape(c_len, side, n_s, side)
+                        .permute(0, 2, 1, 3)
+                    )
+                out_y = out_y + (w_c * (jac * raw_y).clamp_min(0.0)).sum(dim=0)
+                out_x = out_x + (w_c * (jac * raw_x).clamp_min(0.0)).sum(dim=0)
+            return out_y, out_x
+
+    def render(
+        self,
+        shift_y_px: float,
+        shift_x_px: float,
+        *,
+        stamp_side: int | None = None,
+        chunk_size: int = 128,
+    ) -> torch.Tensor:
         """Render the diffraction-limited polychromatic stamp shifted by ``(shift_y_px, shift_x_px)``."""
         side = self.stamp if stamp_side is None else int(stamp_side)
-        out = torch.zeros((1, side, side), device=self.device, dtype=torch.float32)
-        for m in range(len(self._gammas)):
-            psf_m = separable_matrix_dtft(
-                self._r_dl,
-                side,
-                self.ref_fft_size,
-                gamma=self._gammas[m],
-                shift_y_px=float(shift_y_px) + self._dar_y[m],
-                shift_x_px=float(shift_x_px) + self._dar_x[m],
-                pixel_integration=self._pixel_integration,
-            )
-            out = out + self._weights[m] * psf_m
-        return out[0]
+        n_ref = self.ref_fft_size
+        dev = self.device
+        comp_dev = torch.device("cpu") if dev.type == "mps" else dev
+        l_y, l_x = int(self._r_dl.shape[-2]), int(self._r_dl.shape[-1])
+        m_y = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
+        m_x = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
+        ell_y = torch.arange(l_y, device=comp_dev, dtype=torch.float64) - float(l_y // 2)
+        ell_x = torch.arange(l_x, device=comp_dev, dtype=torch.float64) - float(l_x // 2)
+        box_half = 0.5 if self._pixel_integration else 0.0
+
+        with _optical_autocast_disabled(dev), _ieee_fp32_matmul_context():
+            a_mat = self._r_dl.real.to(dtype=torch.float32)
+            b_mat = self._r_dl.imag.to(dtype=torch.float32) if self._r_dl.is_complex() else None
+            has_imag = b_mat is not None and bool((b_mat != 0.0).any().item())
+            out = torch.zeros((side, side), device=dev, dtype=torch.float32)
+            m_tot = int(self._gammas_f64.shape[0])
+            step = max(1, int(chunk_size))
+            for s0 in range(0, m_tot, step):
+                s1 = min(s0 + step, m_tot)
+                g_c = self._gammas_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                sy_c = float(shift_y_px) + self._dar_y_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                sx_c = float(shift_x_px) + self._dar_x_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                gn = g_c / float(n_ref)
+
+                my_sh = m_y[None, :] - sy_c[:, None]
+                mx_sh = m_x[None, :] - sx_c[:, None]
+                ang_y = (2.0 * math.pi) * gn[:, None, None] * (my_sh[:, :, None] * ell_y[None, None, :])
+                ang_x = (2.0 * math.pi) * gn[:, None, None] * (mx_sh[:, :, None] * ell_x[None, None, :])
+                br_y = ((gn[:, None] * (my_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                br_x = ((gn[:, None] * (mx_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
+                cy = torch.cos(ang_y) * br_y
+                sy = torch.sin(ang_y) * br_y
+                cx = torch.cos(ang_x) * br_x
+                sx = torch.sin(ang_x) * br_x
+                if self._pixel_integration:
+                    sinc_y = torch.sinc(gn[:, None] * ell_y[None, :])[:, None, :]
+                    sinc_x = torch.sinc(gn[:, None] * ell_x[None, :])[:, None, :]
+                    cy = cy * sinc_y
+                    sy = sy * sinc_y
+                    cx = cx * sinc_x
+                    sx = sx * sinc_x
+                cy32 = cy.to(device=dev, dtype=torch.float32)
+                sy32 = sy.to(device=dev, dtype=torch.float32)
+                cxt32 = cx.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+                sxt32 = sx.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+                jac = (gn * gn).to(device=dev, dtype=torch.float32)[:, None, None]
+                if not has_imag:
+                    raw = torch.matmul(torch.matmul(cy32, a_mat), cxt32) - torch.matmul(
+                        torch.matmul(sy32, a_mat), sxt32
+                    )
+                else:
+                    assert b_mat is not None
+                    re_y = torch.matmul(cy32, a_mat) + torch.matmul(sy32, b_mat)
+                    im_y = torch.matmul(cy32, b_mat) - torch.matmul(sy32, a_mat)
+                    raw = torch.matmul(re_y, cxt32) + torch.matmul(im_y, sxt32)
+                psf_c = (jac * raw).clamp_min(0.0)
+                w_c = self._weights[s0:s1][:, None, None]
+                out = out + (w_c * psf_c).sum(dim=0)
+            return out
 
     def estimate_shift_px(self, stamp: torch.Tensor | np.ndarray) -> tuple[float, float]:
         """Estimate sub-pixel shift ``(dy_px, dx_px)`` by inverting the 5x5 windowed-centroid pixel-phase LUT."""
@@ -1974,6 +2155,265 @@ def _sdpa_backend_context(device: torch.device) -> AbstractContextManager[Any]:
     return psfr_runners._sdpa_backend_context(device)
 
 
+@dataclass(frozen=True)
+class _EvalRunGroup:
+    """Manifest-ordered ``run_id`` group of contiguous short-exposure window indices."""
+
+    obs_idx: int
+    run_id: str
+    has_explicit_run_id: bool
+    exp_indices: tuple[int, ...]
+
+
+@dataclass
+class _ActiveRunAccumulator:
+    """Single-run ``O(1)`` ``float64`` accumulator freed immediately when its ``run_id`` finishes."""
+
+    obs_idx: int
+    run_id: str
+    campaign: str
+    long_ref: ExposureSampleRef
+    n_frames_expected: int
+    num_windows_expected: int
+    bands_nm: tuple[float, float]
+    j_mas: float
+    k_mas: float
+    dl_peak_j: float
+    dl_peak_k: float
+    field_ids: np.ndarray
+    field_xy: np.ndarray
+    sum_true_stamps: torch.Tensor
+    sum_pred_stamps: torch.Tensor | None
+    windows_seen: int = 0
+    total_frames: int = 0
+    sum_phase_rms_rad: float = 0.0
+    sum_signed_piston_rad: float = 0.0
+    sum_abs_piston_rad: float = 0.0
+    sum_veran_phase_rms_rad: float | None = None
+    poly_pred_sum: dict[str, torch.Tensor] | None = None
+    poly_gt_sum: dict[str, torch.Tensor] | None = None
+    phase_pred_mid_j_rad: np.ndarray | None = None
+    phase_true_mid_j_rad: np.ndarray | None = None
+
+
+def _group_eval_records_by_run_id(eval_refs: Sequence[ExposureSampleRef]) -> list[_EvalRunGroup]:
+    """Group evaluation window references by ``run_id`` in manifest first-appearance order."""
+    group_order: list[str] = []
+    grouped: dict[str, tuple[str, bool, list[tuple[int, ExposureSampleRef]]]] = {}
+    for exp_idx, ref in enumerate(eval_refs):
+        explicit_rid = exposure_run_id(ref)
+        if explicit_rid is not None:
+            g_key = f"run:{explicit_rid}"
+            label = explicit_rid
+            has_explicit = True
+        else:
+            g_key = f"singleton:{exp_idx}"
+            label = ref.name
+            has_explicit = False
+        if g_key not in grouped:
+            group_order.append(g_key)
+            grouped[g_key] = (label, has_explicit, [])
+        grouped[g_key][2].append((exp_idx, ref))
+
+    out: list[_EvalRunGroup] = []
+    for obs_idx, g_key in enumerate(group_order):
+        label, has_explicit, pairs = grouped[g_key]
+        if len(pairs) > 1:
+            pairs = sorted(pairs, key=lambda item: exposure_window_sort_key(item[1], item[0]))
+        out.append(
+            _EvalRunGroup(
+                obs_idx=obs_idx,
+                run_id=label,
+                has_explicit_run_id=has_explicit,
+                exp_indices=tuple(int(p[0]) for p in pairs),
+            )
+        )
+    return out
+
+
+def _assign_run_id_shards(
+    run_groups: Sequence[tuple[str, Sequence[int]]] | Sequence[_EvalRunGroup],
+    world_size: int,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Assign whole ``run_id`` window groups across ``world_size`` ranks via greedy window-count balancing.
+
+    Iterates ``run_groups`` in manifest first-appearance order and assigns each ``run_id`` group to
+    the rank with the fewest assigned windows (breaking ties by lowest rank index). Returns
+    ``(rank_exp_indices, rank_obs_indices)``.
+    """
+    if isinstance(world_size, bool) or int(world_size) < 1:
+        raise ValueError("world_size must be a positive integer")
+    ws = int(world_size)
+    rank_loads = [0] * ws
+    rank_exp_indices: list[list[int]] = [[] for _ in range(ws)]
+    rank_obs_indices: list[list[int]] = [[] for _ in range(ws)]
+    for obs_idx, group in enumerate(run_groups):
+        exp_indices = group.exp_indices if isinstance(group, _EvalRunGroup) else group[1]
+        best_rank = min(range(ws), key=lambda r: (rank_loads[r], r))
+        win_list = [int(i) for i in exp_indices]
+        rank_exp_indices[best_rank].extend(win_list)
+        rank_obs_indices[best_rank].append(obs_idx)
+        rank_loads[best_rank] += len(win_list)
+    return rank_exp_indices, rank_obs_indices
+
+
+def _fast_window_n_frames(ref: ExposureSampleRef) -> int:
+    """Resolve window ``n_frames`` in ``O(1)`` from hydrated ``.tar`` index slices or ``meta.json``."""
+    if ref.index_file is not None and ref.index_sample_idx is not None and ref.index_file.is_file():
+        idx_data = _load_index_npz(ref.index_file)
+        win_cnt = idx_data["raw"].get("window_dm_frame_count")
+        if win_cnt is not None and int(win_cnt[ref.index_sample_idx]) > 0:
+            return int(win_cnt[ref.index_sample_idx])
+    if ref.arrays is not None:
+        for fname in ("residual_phase.npy", "shwfs_frames.npy"):
+            sl = ref.arrays.get(fname)
+            if sl is not None and len(sl.shape) == 3 and sl.shape[0] >= 1:
+                return int(sl.shape[0])
+    return _resolve_exposure_n_frames(ref, exposure_meta(ref))
+
+
+def _is_long_psf_sample(ref: ExposureSampleRef) -> bool:
+    if ref.index_file is not None and ref.index_sample_idx is not None and ref.index_file.is_file():
+        idx_data = _load_index_npz(ref.index_file)
+        return int(idx_data["sample_is_long_psf"][ref.index_sample_idx]) != 0
+    return exposure_meta(ref).get("sample_kind") == "long_psf"
+
+
+def _preflight_long_exposures(
+    eval_refs: Sequence[ExposureSampleRef],
+    run_groups: Sequence[_EvalRunGroup],
+    *,
+    eval_ref_field_ids: np.ndarray,
+    eval_ref_field_xy: np.ndarray,
+    require_long_exposures: bool,
+    checkpoint_present: bool,
+) -> dict[int, tuple[ExposureSampleRef, int]] | None:
+    """Enforce tri-state ``dataset/long_exposures/`` availability and metadata/frame-count consistency."""
+    if not checkpoint_present and not require_long_exposures and any(_is_long_psf_sample(r) for r in eval_refs):
+        return None
+
+    resolved_by_obs: list[ExposureSampleRef | None] = [
+        resolve_long_psf_exposure_ref(eval_refs[g.exp_indices[0]]) for g in run_groups
+    ]
+    n_found = sum(1 for r in resolved_by_obs if r is not None)
+    n_obs = len(run_groups)
+
+    if n_found == 0:
+        if require_long_exposures:
+            raise ValueError(
+                "dataset/long_exposures/ was not found for any evaluated run_id "
+                "(--require-long-exposures is enabled)"
+            )
+        return None
+
+    if n_found < n_obs:
+        missing = [g.run_id for g, r in zip(run_groups, resolved_by_obs) if r is None]
+        raise ValueError(
+            f"Inconsistent dataset/long_exposures/ availability across evaluated run_ids; missing for: {missing}"
+        )
+
+    validated: dict[int, tuple[ExposureSampleRef, int]] = {}
+    for g, long_ref in zip(run_groups, resolved_by_obs):
+        assert long_ref is not None
+        long_meta = exposure_meta(long_ref)
+        if "sample_kind" in long_meta and long_meta["sample_kind"] is not None and long_meta["sample_kind"] != "long_psf":
+            raise ValueError(
+                f"Expected sample_kind='long_psf' in {long_ref}, got {long_meta['sample_kind']!r}"
+            )
+        raw_meta_rid = long_meta.get("run_id")
+        if raw_meta_rid is not None:
+            if isinstance(raw_meta_rid, bool) or not str(raw_meta_rid).strip():
+                raise ValueError(f"Invalid meta.json run_id={raw_meta_rid!r} in {long_ref}")
+            long_rid: str | None = str(raw_meta_rid).strip()
+        else:
+            long_rid = exposure_run_id(long_ref)
+        if g.has_explicit_run_id and long_rid != g.run_id:
+            raise ValueError(
+                f"long_exposures run_id={long_rid!r} in {long_ref} disagrees with window run_id={g.run_id!r}"
+            )
+
+        raw_n_long = long_meta.get("n_frames")
+        if raw_n_long is None or isinstance(raw_n_long, bool) or int(raw_n_long) < 1:  # type: ignore[arg-type]
+            raise ValueError(
+                f"Expected positive integer meta.json n_frames in {long_ref}, got {raw_n_long!r}"
+            )
+        n_frames_long = int(raw_n_long)  # type: ignore[arg-type]
+
+        long_fids, long_fxy = exposure_field_catalog(long_ref)
+        if not np.array_equal(long_fids, eval_ref_field_ids) or not np.allclose(
+            long_fxy, eval_ref_field_xy, rtol=0.0, atol=1e-6
+        ):
+            raise ValueError(
+                f"Field catalog in {long_ref} disagrees with evaluated window field catalog"
+            )
+
+        stacked_window_frames = sum(_fast_window_n_frames(eval_refs[e_i]) for e_i in g.exp_indices)
+        if stacked_window_frames != n_frames_long:
+            raise ValueError(
+                f"Stacked window frame count ({stacked_window_frames} across {len(g.exp_indices)} windows) "
+                f"disagrees with long_exposures meta.json n_frames={n_frames_long} for run_id={g.run_id!r}"
+            )
+        validated[g.obs_idx] = (long_ref, n_frames_long)
+
+    return validated
+
+
+def _evaluate_single_polychromatic_pair(
+    pred_poly_t: torch.Tensor,
+    gt_poly_t: torch.Tensor,
+    *,
+    filt_geom: StampGridGeometry,
+    dl_ref: PolychromaticDLReference,
+    px_mas: float,
+    metric_device: torch.device,
+) -> dict[str, Any]:
+    """Evaluate one on-axis polychromatic ``(pred, gt)`` stamp pair with sub-pixel ``PolychromaticDLReference``."""
+    dl_peak_p, dl_fwhm_p, dl_ee50_p = dl_ref.reference_for_stamp(pred_poly_t, metric_device=metric_device)
+    dl_peak_t, dl_fwhm_t, dl_ee50_t = dl_ref.reference_for_stamp(gt_poly_t, metric_device=metric_device)
+    f_metrics = evaluate_psf_stamp_batch(
+        pred_poly_t,
+        gt_poly_t,
+        pixel_scales_mas=px_mas,
+        geometry=filt_geom,
+        dl_peaks=dl_peak_p,
+        target_dl_peaks=dl_peak_t,
+        device=metric_device,
+    )
+    f_metrics.pop("geometry", None)
+    f_metrics["strehl"] = f_metrics["strehl_pred"]
+    f_metrics["fwhm_mas"] = f_metrics["fwhm_pred_mas"]
+    f_metrics["ee50_mas"] = f_metrics["ee50_pred_mas"]
+    f_metrics["fwhm_over_dl"] = (
+        float(f_metrics["fwhm_pred_mas"]) / dl_fwhm_p
+        if (math.isfinite(dl_fwhm_p) and dl_fwhm_p > 0.0)
+        else float("nan")
+    )
+    f_metrics["fwhm_true_over_dl"] = (
+        float(f_metrics["fwhm_true_mas"]) / dl_fwhm_t
+        if (math.isfinite(dl_fwhm_t) and dl_fwhm_t > 0.0)
+        else float("nan")
+    )
+    f_metrics["ee50_over_dl"] = (
+        float(f_metrics["ee50_pred_mas"]) / dl_ee50_p
+        if (
+            math.isfinite(float(f_metrics["ee50_pred_mas"]))
+            and math.isfinite(dl_ee50_p)
+            and dl_ee50_p > 0.0
+        )
+        else float("nan")
+    )
+    f_metrics["ee50_true_over_dl"] = (
+        float(f_metrics["ee50_true_mas"]) / dl_ee50_t
+        if (
+            math.isfinite(float(f_metrics["ee50_true_mas"]))
+            and math.isfinite(dl_ee50_t)
+            and dl_ee50_t > 0.0
+        )
+        else float("nan")
+    )
+    return f_metrics
+
+
 def run_psfr_eval(args: Any) -> dict[str, Any]:
     """Run wide-field closed-loop PSF evaluation and/or standalone GT Fraunhofer propagation audit."""
     checkpoint_arg = getattr(args, "checkpoint", None)
@@ -2013,6 +2453,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
     raw_num_workers = getattr(args, "num_workers", None)
     if raw_num_workers is not None:
         resolve_specula_num_workers(raw_num_workers, "cpu")
+
+    raw_require_long = getattr(args, "require_long_exposures", False)
+    if not isinstance(raw_require_long, bool):
+        raise ValueError("require-long-exposures must be a boolean")
+    require_long_exposures = bool(raw_require_long)
 
     save_predictions = bool(getattr(args, "save_predictions", False))
     manifest_path = Path(args.manifest)
@@ -2056,7 +2501,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 filter_curve_paths.append(Path(raw_str))
 
     custom_filters: list[tuple[str, SpectralFilter]] = []
-    seen_filter_names: set[str] = {"J", "H", "Ks"}
+    seen_filter_names: set[str] = {"IRCS_J", "IRCS_H", "IRCS_Kp"}
     for fc_path in filter_curve_paths:
         filt = load_filter_curve(fc_path, diameter_m=diameter_m)
         fname = filt.name or fc_path.stem
@@ -2074,12 +2519,26 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         )
 
     eval_records = read_supervised_exposures(manifest_path, reject_long_psf=(checkpoint_path is not None))
+    eval_refs = [coerce_exposure_ref(r) for r in eval_records]
     train_records: list[ExposureLike] | None = None
     if train_manifest_path is not None:
         train_records = read_supervised_exposures(train_manifest_path, reject_long_psf=True)
         validate_disjoint_exposure_splits(train_records, eval_records)
-    pupil_np = calibrated_amplitude(exposure_pupil(eval_records[0])).numpy()
-    eval_ref_field_ids, eval_ref_field_xy = exposure_field_catalog(eval_records[0])
+    pupil_np = calibrated_amplitude(exposure_pupil(eval_refs[0])).numpy()
+    eval_ref_field_ids, eval_ref_field_xy = exposure_field_catalog(eval_refs[0])
+    run_groups = _group_eval_records_by_run_id(eval_refs)
+    exp_idx_to_obs_idx: dict[int, int] = {
+        exp_i: g.obs_idx for g in run_groups for exp_i in g.exp_indices
+    }
+    long_psf_plan = _preflight_long_exposures(
+        eval_refs,
+        run_groups,
+        eval_ref_field_ids=eval_ref_field_ids,
+        eval_ref_field_xy=eval_ref_field_xy,
+        require_long_exposures=require_long_exposures,
+        checkpoint_present=(checkpoint_path is not None),
+    )
+    enable_long_exposure_10s = long_psf_plan is not None
 
     distributed, rank, _local_rank, world_size, device = setup_distributed(getattr(args, "device", "auto"))
     main_process = is_main_process(rank)
@@ -2335,9 +2794,9 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         )
 
         poly_filters: list[tuple[str, SpectralFilter]] = [
-            ("J", canonical_j_filter(num_wavelengths=11, diameter_m=diameter_m)),
-            ("H", canonical_h_filter(num_wavelengths=11, diameter_m=diameter_m)),
-            ("Ks", canonical_ks_filter(num_wavelengths=11, diameter_m=diameter_m)),
+            ("IRCS_J", ircs_j_filter(diameter_m=diameter_m)),
+            ("IRCS_H", ircs_h_filter(diameter_m=diameter_m)),
+            ("IRCS_Kp", ircs_kp_filter(diameter_m=diameter_m)),
             *custom_filters,
         ]
         run_poly_on_axis = model is not None and isinstance(
@@ -2397,9 +2856,10 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 )
             ).to(device=metric_device, dtype=torch.float64)
 
-        local_indices = range(rank, len(eval_records), world_size)
+        rank_exp_indices, _rank_obs_indices = _assign_run_id_shards(run_groups, world_size)
+        local_indices = rank_exp_indices[rank] if rank < len(rank_exp_indices) else []
         eval_ds = SpeculaEvalDataset(
-            eval_records,
+            eval_refs,
             pupil_np,
             include_model_inputs=(model is not None),
             telemetry_names=telemetry_names,
@@ -2419,22 +2879,250 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
         )
         total_local = len(eval_ds)
         total_global = len(eval_records)
-        log_every = max(1, min(25, total_local // 20))
+        log_every = max(1, min(25, max(1, total_local) // 20))
         non_blocking_dev = device.type == "cuda"
         non_blocking_metric = metric_device.type == "cuda"
+        illum_pupil_mask = pupil_np > PUPIL_SUPPORT_EPS
 
         local_results: list[dict[str, Any]] = []
+        local_10s_results: list[dict[str, Any]] = []
+        local_probe_10s: dict[str, Any] | None = None
         local_eval_err: str | None = None
+        active_acc: _ActiveRunAccumulator | None = None
+
+        def _finalize_active_run_accumulator(acc: _ActiveRunAccumulator) -> None:
+            nonlocal local_probe_10s
+            if acc.windows_seen != acc.num_windows_expected:
+                raise ValueError(
+                    f"Incomplete window stack ({acc.windows_seen}/{acc.num_windows_expected}) "
+                    f"for run_id={acc.run_id!r}"
+                )
+            if acc.total_frames != acc.n_frames_expected:
+                raise ValueError(
+                    f"Stacked window frame count ({acc.total_frames}) disagrees with "
+                    f"long_exposures n_frames={acc.n_frames_expected} for run_id={acc.run_id!r}"
+                )
+
+            if _has_member(acc.long_ref, "pupil.npy"):
+                long_p = calibrated_amplitude(exposure_pupil(acc.long_ref)).numpy()
+                if long_p.shape != pupil_np.shape or not np.allclose(long_p, pupil_np, rtol=0.0, atol=1e-7):
+                    raise ValueError(f"The registered pupil differs in {acc.long_ref}")
+
+            long_j_raw, long_k_raw = exposure_psf_stamps(acc.long_ref, dtype=np.float64)
+            n_fields_obs = len(acc.field_ids)
+            if (
+                long_j_raw.ndim != 3
+                or long_k_raw.shape != long_j_raw.shape
+                or long_j_raw.shape != (n_fields_obs, cfg.stamp, cfg.stamp)
+            ):
+                raise ValueError(
+                    f"Invalid long_exposures psf_j.npy / psf_k.npy shapes {long_j_raw.shape} in {acc.long_ref}"
+                )
+            long_j_norm = normalize_psf_stamps(
+                torch.from_numpy(long_j_raw),
+                n_frames=acc.n_frames_expected,
+            )
+            long_k_norm = normalize_psf_stamps(
+                torch.from_numpy(long_k_raw),
+                n_frames=acc.n_frames_expected,
+            )
+            long_true_t = torch.stack((long_j_norm, long_k_norm), dim=1).to(
+                device=metric_device, dtype=torch.float64
+            )
+            long_true_flat_t = long_true_t.reshape(-1, cfg.stamp, cfg.stamp)
+
+            inv_frames = 1.0 / float(acc.total_frames)
+            stacked_win_true_t = acc.sum_true_stamps * inv_frames
+            win_vs_long_l1 = float(
+                (stacked_win_true_t - long_true_t).abs().sum(dim=(-2, -1)).max().item()
+            )
+
+            obs_scales_pair = np.broadcast_to(
+                np.array([acc.j_mas, acc.k_mas], dtype=np.float64)[None, :],
+                (n_fields_obs, 2),
+            ).reshape(-1)
+            obs_dl_peaks_pair = np.broadcast_to(
+                np.array([acc.dl_peak_j, acc.dl_peak_k], dtype=np.float64)[None, :],
+                (n_fields_obs, 2),
+            ).reshape(-1)
+            obs_zones = _field_zone_masks(acc.field_ids, acc.field_xy)
+
+            obs_item: dict[str, Any] = {
+                "obs_idx": acc.obs_idx,
+                "exp_dir": str(acc.long_ref),
+                "run_id": acc.run_id,
+                "campaign": acc.campaign,
+                "n_frames": acc.total_frames,
+                "num_windows": acc.num_windows_expected,
+                "window_vs_long_psf_max_l1": win_vs_long_l1,
+                "field_ids": acc.field_ids,
+                "field_xy": acc.field_xy,
+                "bands_nm": acc.bands_nm,
+            }
+
+            if model is not None:
+                assert acc.sum_pred_stamps is not None
+                pred_10s_t = acc.sum_pred_stamps * inv_frames
+                pred_10s_flat_t = pred_10s_t.reshape(-1, cfg.stamp, cfg.stamp)
+                obs_phase_metrics: dict[str, float] = {
+                    "phase_rms_rad": acc.sum_phase_rms_rad * inv_frames,
+                    "signed_piston_rad": acc.sum_signed_piston_rad * inv_frames,
+                    "abs_piston_rad": acc.sum_abs_piston_rad * inv_frames,
+                }
+                veran_rms_10s = (
+                    acc.sum_veran_phase_rms_rad * inv_frames
+                    if acc.sum_veran_phase_rms_rad is not None
+                    else None
+                )
+                obs_item["phase_metrics"] = obs_phase_metrics
+                obs_item["model_psf"] = _pack_exposure_psf_metrics(
+                    evaluate_psf_stamp_batch(
+                        pred_10s_flat_t,
+                        long_true_flat_t,
+                        pixel_scales_mas=obs_scales_pair,
+                        geometry=geom,
+                        dl_peaks=obs_dl_peaks_pair,
+                        device=metric_device,
+                    ),
+                    n_fields_obs,
+                    obs_zones,
+                )
+
+                if run_poly_on_axis:
+                    assert acc.poly_pred_sum is not None and acc.poly_gt_sum is not None
+                    obs_poly: dict[str, dict[str, Any]] = {}
+                    for filt_name, _filt in poly_filters:
+                        filt_geom, dl_ref, px_mas = poly_filter_meta[filt_name]
+                        pred_poly_10s = acc.poly_pred_sum[filt_name] * inv_frames
+                        gt_poly_10s = acc.poly_gt_sum[filt_name] * inv_frames
+                        obs_poly[filt_name] = _evaluate_single_polychromatic_pair(
+                            pred_poly_10s,
+                            gt_poly_10s,
+                            filt_geom=filt_geom,
+                            dl_ref=dl_ref,
+                            px_mas=px_mas,
+                            metric_device=metric_device,
+                        )
+                    obs_item["polychromatic_on_axis"] = obs_poly
+
+                if acc.obs_idx == 0:
+                    assert acc.phase_pred_mid_j_rad is not None and acc.phase_true_mid_j_rad is not None
+                    n_panel = min(16, n_fields_obs)
+                    sel_idx = select_stratified_field_indices(acc.field_ids, acc.field_xy, n_panel)
+                    sel_idx_t = torch.from_numpy(sel_idx).to(device=metric_device, dtype=torch.long)
+                    pred_16_t = pred_10s_t.index_select(0, sel_idx_t)
+                    true_16_t = long_true_t.index_select(0, sel_idx_t)
+                    scales_16 = np.broadcast_to(
+                        np.array([acc.j_mas, acc.k_mas], dtype=np.float64)[None, :],
+                        (len(sel_idx), 2),
+                    ).reshape(-1)
+                    dl_peaks_16 = np.broadcast_to(
+                        np.array([acc.dl_peak_j, acc.dl_peak_k], dtype=np.float64)[None, :],
+                        (len(sel_idx), 2),
+                    ).reshape(-1)
+                    probe_bm = evaluate_psf_stamp_batch(
+                        pred_16_t.reshape(-1, cfg.stamp, cfg.stamp),
+                        true_16_t.reshape(-1, cfg.stamp, cfg.stamp),
+                        pixel_scales_mas=scales_16,
+                        geometry=geom,
+                        dl_peaks=dl_peaks_16,
+                        device=metric_device,
+                    )
+                    rad_dex = np.asarray(probe_bm["radial_dex"]).reshape(len(sel_idx), 2, -1)
+                    rad_pred = np.asarray(probe_bm["radial_pred"]).reshape(len(sel_idx), 2, -1)
+                    rad_true = np.asarray(probe_bm["radial_true"]).reshape(len(sel_idx), 2, -1)
+                    mtf_rel = np.asarray(probe_bm["mtf_rel_error_curve"]).reshape(len(sel_idx), 2, -1)
+                    mtf_pred = np.asarray(probe_bm["mtf_pred_radial"]).reshape(len(sel_idx), 2, -1)
+                    mtf_true = np.asarray(probe_bm["mtf_true_radial"]).reshape(len(sel_idx), 2, -1)
+                    hell_arr = np.asarray(probe_bm["hellinger"]).reshape(len(sel_idx), 2)
+                    flux_err_arr = np.asarray(probe_bm["flux_abs_error"]).reshape(len(sel_idx), 2)
+                    dex_core_arr = np.asarray(probe_bm["radial_dex_core"]).reshape(len(sel_idx), 2)
+                    dex_ao_arr = np.asarray(probe_bm["radial_dex_ao_control"]).reshape(len(sel_idx), 2)
+                    dex_wings_arr = np.asarray(probe_bm["radial_dex_super_nyquist_wings"]).reshape(
+                        len(sel_idx), 2
+                    )
+                    mtf_err_arr = np.asarray(probe_bm["mtf_rel_error"]).reshape(len(sel_idx), 2)
+
+                    panel_slots = [0, len(sel_idx) - 1] if len(sel_idx) > 1 else [0]
+                    pred_16_np = pred_16_t.detach().cpu().numpy()
+                    true_16_np = true_16_t.detach().cpu().numpy()
+                    probe_dict: dict[str, Any] = {
+                        "probe_kind": np.asarray("long_exposure_10s"),
+                        "run_id": np.asarray(acc.run_id),
+                        "campaign": np.asarray(acc.campaign),
+                        "num_windows": np.int64(acc.num_windows_expected),
+                        "n_frames": np.int64(acc.total_frames),
+                        "exposure_duration_s": np.float64(float(acc.total_frames) * float(cadence_s)),
+                        "global_step": np.int64(ckpt_global_step),
+                        "epoch": np.int64(0),
+                        "lr": np.float32(0.0),
+                        "schedule_phase": np.asarray("eval_10s"),
+                        "bands_nm": np.asarray(acc.bands_nm, dtype=np.float32),
+                        "selected_field_ids": np.asarray(acc.field_ids[sel_idx], dtype=np.int64),
+                        "selected_field_xy_arcsec": np.asarray(acc.field_xy[sel_idx], dtype=np.float32),
+                        "panel_field_xy_arcsec": np.asarray(
+                            acc.field_xy[sel_idx[panel_slots]], dtype=np.float32
+                        ),
+                        "phase_rms_rad": np.float32(obs_phase_metrics["phase_rms_rad"]),
+                        "signed_piston_rad": np.float32(obs_phase_metrics["signed_piston_rad"]),
+                        "abs_piston_rad": np.float32(obs_phase_metrics["abs_piston_rad"]),
+                        "hellinger_j": np.float32(np.mean(hell_arr[:, 0])),
+                        "hellinger_k": np.float32(np.mean(hell_arr[:, 1])),
+                        "flux_abs_error_j": np.float32(np.mean(flux_err_arr[:, 0])),
+                        "flux_abs_error_k": np.float32(np.mean(flux_err_arr[:, 1])),
+                        "radial_dex_core_j": np.float32(np.mean(dex_core_arr[:, 0])),
+                        "radial_dex_ao_control_j": np.float32(np.mean(dex_ao_arr[:, 0])),
+                        "radial_dex_super_nyquist_wings_j": np.float32(np.mean(dex_wings_arr[:, 0])),
+                        "mtf_rel_error_passband_j": np.float32(np.mean(mtf_err_arr[:, 0])),
+                        "radial_bin_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+                        "radial_dex_j": rad_dex[:, 0, :].mean(axis=0).astype(np.float32),
+                        "radial_dex_k": rad_dex[:, 1, :].mean(axis=0).astype(np.float32),
+                        "radial_pred_on_axis_j": rad_pred[0, 0, :].astype(np.float32),
+                        "radial_true_on_axis_j": rad_true[0, 0, :].astype(np.float32),
+                        "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+                        "mtf_passband_mask": geom.mtf_passband_mask,
+                        "mtf_rel_error_j": mtf_rel[:, 0, :].mean(axis=0).astype(np.float32),
+                        "mtf_rel_error_k": mtf_rel[:, 1, :].mean(axis=0).astype(np.float32),
+                        "mtf_pred_on_axis_j": mtf_pred[0, 0, :].astype(np.float32),
+                        "mtf_true_on_axis_j": mtf_true[0, 0, :].astype(np.float32),
+                        "phase_pred_mid_j_rad": acc.phase_pred_mid_j_rad,
+                        "phase_true_mid_j_rad": acc.phase_true_mid_j_rad,
+                        "psf_pred_panel": pred_16_np[panel_slots].astype(np.float32),
+                        "psf_true_panel": true_16_np[panel_slots].astype(np.float32),
+                    }
+                    if veran_rms_10s is not None and math.isfinite(veran_rms_10s):
+                        probe_dict["veran_phase_rms_rad"] = np.float32(veran_rms_10s)
+                    local_probe_10s = probe_dict
+
+            if baseline_stamps is not None:
+                assert baseline_stamps_flat_t is not None
+                obs_item["baseline_psf"] = _pack_exposure_psf_metrics(
+                    evaluate_psf_stamp_batch(
+                        baseline_stamps_flat_t,
+                        long_true_flat_t,
+                        pixel_scales_mas=obs_scales_pair,
+                        geometry=geom,
+                        dl_peaks=obs_dl_peaks_pair,
+                        device=metric_device,
+                    ),
+                    n_fields_obs,
+                    obs_zones,
+                )
+
+            local_10s_results.append(obs_item)
+
         t_eval_start = time.perf_counter()
         try:
             with torch.inference_mode():
                 for done_local, batch in enumerate(eval_loader, start=1):
                     exp_idx = int(batch["exp_idx"])
+                    obs_idx = exp_idx_to_obs_idx[exp_idx]
                     exp_dir_str = str(eval_records[exp_idx])
                     safe_name = str(batch["safe_name"])
                     run_id = str(batch["run_id"])
                     campaign = str(batch["campaign"])
                     on_axis_idx = int(batch["on_axis_idx"])
+                    n_frames_w = int(batch["n_frames"])
                     raw_bands = batch["bands_nm"]
                     bands_nm = (float(raw_bands[0]), float(raw_bands[1]))
                     j_mas = float(batch["j_mas"])
@@ -2487,6 +3175,59 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         (n_fields, 2),
                     ).reshape(-1)
 
+                    if enable_long_exposure_10s:
+                        assert long_psf_plan is not None
+                        if active_acc is None or active_acc.obs_idx != obs_idx:
+                            if active_acc is not None:
+                                _finalize_active_run_accumulator(active_acc)
+                                active_acc = None
+                            grp = run_groups[obs_idx]
+                            long_ref_obs, n_frames_long_obs = long_psf_plan[obs_idx]
+                            active_acc = _ActiveRunAccumulator(
+                                obs_idx=obs_idx,
+                                run_id=grp.run_id if grp.has_explicit_run_id else run_id,
+                                campaign=campaign,
+                                long_ref=long_ref_obs,
+                                n_frames_expected=n_frames_long_obs,
+                                num_windows_expected=len(grp.exp_indices),
+                                bands_nm=bands_nm,
+                                j_mas=j_mas,
+                                k_mas=k_mas,
+                                dl_peak_j=dl_peak_j,
+                                dl_peak_k=dl_peak_k,
+                                field_ids=field_ids,
+                                field_xy=field_xy,
+                                sum_true_stamps=torch.zeros_like(true_stamps_t),
+                                sum_pred_stamps=(
+                                    torch.zeros_like(true_stamps_t) if model is not None else None
+                                ),
+                                poly_pred_sum=(
+                                    {
+                                        fname: torch.zeros(
+                                            (cfg.stamp, cfg.stamp),
+                                            device=metric_device,
+                                            dtype=torch.float64,
+                                        )
+                                        for fname, _ in poly_filters
+                                    }
+                                    if run_poly_on_axis
+                                    else None
+                                ),
+                                poly_gt_sum=(
+                                    {
+                                        fname: torch.zeros(
+                                            (cfg.stamp, cfg.stamp),
+                                            device=metric_device,
+                                            dtype=torch.float64,
+                                        )
+                                        for fname, _ in poly_filters
+                                    }
+                                    if run_poly_on_axis
+                                    else None
+                                ),
+                            )
+                        active_acc.sum_true_stamps.add_(true_stamps_t, alpha=float(n_frames_w))
+
                     item: dict[str, Any] = {
                         "exp_idx": exp_idx,
                         "exp_dir": exp_dir_str,
@@ -2516,10 +3257,12 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             device=device, non_blocking=non_blocking_dev
                         )
 
-                        # Encode once, decode phase once (reusing on-axis coherent phase with zero extra pass on unified_otf),
-                        # and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast,
-                        # upcasting decoded phase and PSF stamps immediately to float32 before float64 metric reductions.
+                        # Encode once, decode phase once (reusing on-axis coherent phase with zero extra pass on
+                        # unified_otf and capturing Veran R_coh on-axis phase with zero extra pass on veran_otf),
+                        # and chunk-decode all 2 * N_fields queries under BF16 SDPA autocast.
                         is_unified_eval = isinstance(model.psf_decoder, UnifiedVeranFieldPSFDecoder)
+                        is_veran_eval = isinstance(model.psf_decoder, VeranFieldPSFDecoder)
+                        veran_oa_phase_t: torch.Tensor | None = None
                         with _sdpa_backend_context(device), torch.autocast(
                             device.type,
                             dtype=torch.bfloat16,
@@ -2543,6 +3286,26 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 phase_pred_t = (
                                     model.decode_phase(memory).float() if phase_opt is None else phase_opt
                                 )
+                            elif is_veran_eval and enable_long_exposure_10s:
+                                phase_pred_t = model.decode_phase(memory).float()
+                                psf_chunks = []
+                                for q_chunk in queries_t.split(query_chunk, dim=1):
+                                    if veran_oa_phase_t is None and bool(
+                                        (q_chunk[..., :2].detach().abs() <= 1e-6).all(dim=-1).any(dim=1).all()
+                                    ):
+                                        psf_c, parity_aux = model.psf_decoder(
+                                            memory, q_chunk, return_parity_aux=True
+                                        )
+                                        psf_chunks.append(psf_c.float())
+                                        cand_oa = (
+                                            parity_aux.get("on_axis_phase")
+                                            if isinstance(parity_aux, Mapping)
+                                            else None
+                                        )
+                                        if cand_oa is not None and cand_oa.numel() > 0:
+                                            veran_oa_phase_t = cand_oa.float()
+                                    else:
+                                        psf_chunks.append(model.psf_decoder(memory, q_chunk).float())
                             else:
                                 phase_pred_t = model.decode_phase(memory).float()
                                 psf_chunks = [
@@ -2569,7 +3332,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             )
 
                         exp_zones = _field_zone_masks(field_ids, field_xy)
-                        item["phase_metrics"] = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
+                        phase_metrics_w = evaluate_phase_window(phase_pred_np, phase_gt, pupil_np)
+                        item["phase_metrics"] = phase_metrics_w
                         item["model_psf"] = _pack_exposure_psf_metrics(
                             evaluate_psf_stamp_batch(
                                 psf_pred_flat_t,
@@ -2582,6 +3346,63 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             n_fields,
                             exp_zones,
                         )
+
+                        if active_acc is not None:
+                            assert active_acc.sum_pred_stamps is not None
+                            pred_w_f64 = (
+                                psf_pred_flat_t.reshape(n_fields, 2, cfg.stamp, cfg.stamp)
+                                .to(device=metric_device, non_blocking=non_blocking_metric)
+                                .to(dtype=torch.float64)
+                            )
+                            active_acc.sum_pred_stamps.add_(pred_w_f64, alpha=float(n_frames_w))
+                            active_acc.sum_phase_rms_rad += float(n_frames_w) * float(
+                                phase_metrics_w["phase_rms_rad"]
+                            )
+                            active_acc.sum_signed_piston_rad += float(n_frames_w) * float(
+                                phase_metrics_w["signed_piston_rad"]
+                            )
+                            active_acc.sum_abs_piston_rad += float(n_frames_w) * float(
+                                phase_metrics_w["abs_piston_rad"]
+                            )
+                            if is_unified_eval:
+                                prev_v = active_acc.sum_veran_phase_rms_rad or 0.0
+                                active_acc.sum_veran_phase_rms_rad = prev_v + float(n_frames_w) * float(
+                                    phase_metrics_w["phase_rms_rad"]
+                                )
+                            elif veran_oa_phase_t is not None and veran_oa_phase_t.numel() > 0:
+                                oa_eval = veran_oa_phase_t
+                                if tuple(oa_eval.shape[-2:]) != tuple(pupil_np.shape):
+                                    oa_eval = F.interpolate(
+                                        oa_eval,
+                                        size=tuple(pupil_np.shape),
+                                        mode="bilinear",
+                                        align_corners=False,
+                                    )
+                                veran_rms_w = float(
+                                    evaluate_phase_window(
+                                        oa_eval[0].float().cpu().numpy(), phase_gt, pupil_np
+                                    )["phase_rms_rad"]
+                                )
+                                prev_v = active_acc.sum_veran_phase_rms_rad or 0.0
+                                active_acc.sum_veran_phase_rms_rad = prev_v + float(n_frames_w) * veran_rms_w
+
+                            if (
+                                active_acc.obs_idx == 0
+                                and active_acc.windows_seen == (active_acc.num_windows_expected // 2)
+                            ):
+                                t_mid = phase_pred_np.shape[0] // 2
+                                p_mid = phase_pred_np[t_mid].copy()
+                                t_mid_arr = phase_gt[t_mid].copy()
+                                p_mid[illum_pupil_mask] = p_mid[illum_pupil_mask] - float(
+                                    np.mean(p_mid[illum_pupil_mask])
+                                )
+                                t_mid_arr[illum_pupil_mask] = t_mid_arr[illum_pupil_mask] - float(
+                                    np.mean(t_mid_arr[illum_pupil_mask])
+                                )
+                                p_mid[~illum_pupil_mask] = 0.0
+                                t_mid_arr[~illum_pupil_mask] = 0.0
+                                active_acc.phase_pred_mid_j_rad = p_mid.astype(np.float16)
+                                active_acc.phase_true_mid_j_rad = t_mid_arr.astype(np.float16)
 
                         # Zero-shot on-axis broadband polychromatic evaluation (veran_otf and unified_otf).
                         if run_poly_on_axis:
@@ -2609,54 +3430,28 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                     cfg,
                                     use_chebyshev=True,
                                 )[0].float()
-                                dl_peak_p, dl_fwhm_p, dl_ee50_p = dl_ref.reference_for_stamp(
-                                    pred_poly_t, metric_device=metric_device
-                                )
-                                dl_peak_t, dl_fwhm_t, dl_ee50_t = dl_ref.reference_for_stamp(
-                                    gt_poly_t, metric_device=metric_device
-                                )
-                                f_metrics = evaluate_psf_stamp_batch(
+                                poly_exp[filt_name] = _evaluate_single_polychromatic_pair(
                                     pred_poly_t,
                                     gt_poly_t,
-                                    pixel_scales_mas=px_mas,
-                                    geometry=filt_geom,
-                                    dl_peaks=dl_peak_p,
-                                    target_dl_peaks=dl_peak_t,
-                                    device=metric_device,
+                                    filt_geom=filt_geom,
+                                    dl_ref=dl_ref,
+                                    px_mas=px_mas,
+                                    metric_device=metric_device,
                                 )
-                                f_metrics.pop("geometry", None)
-                                f_metrics["strehl"] = f_metrics["strehl_pred"]
-                                f_metrics["fwhm_mas"] = f_metrics["fwhm_pred_mas"]
-                                f_metrics["ee50_mas"] = f_metrics["ee50_pred_mas"]
-                                f_metrics["fwhm_over_dl"] = (
-                                    float(f_metrics["fwhm_pred_mas"]) / dl_fwhm_p
-                                    if (math.isfinite(dl_fwhm_p) and dl_fwhm_p > 0.0)
-                                    else float("nan")
-                                )
-                                f_metrics["fwhm_true_over_dl"] = (
-                                    float(f_metrics["fwhm_true_mas"]) / dl_fwhm_t
-                                    if (math.isfinite(dl_fwhm_t) and dl_fwhm_t > 0.0)
-                                    else float("nan")
-                                )
-                                f_metrics["ee50_over_dl"] = (
-                                    float(f_metrics["ee50_pred_mas"]) / dl_ee50_p
-                                    if (
-                                        math.isfinite(float(f_metrics["ee50_pred_mas"]))
-                                        and math.isfinite(dl_ee50_p)
-                                        and dl_ee50_p > 0.0
+                                if active_acc is not None:
+                                    assert active_acc.poly_pred_sum is not None and active_acc.poly_gt_sum is not None
+                                    active_acc.poly_pred_sum[filt_name].add_(
+                                        pred_poly_t.to(device=metric_device, non_blocking=non_blocking_metric).to(
+                                            dtype=torch.float64
+                                        ),
+                                        alpha=float(n_frames_w),
                                     )
-                                    else float("nan")
-                                )
-                                f_metrics["ee50_true_over_dl"] = (
-                                    float(f_metrics["ee50_true_mas"]) / dl_ee50_t
-                                    if (
-                                        math.isfinite(float(f_metrics["ee50_true_mas"]))
-                                        and math.isfinite(dl_ee50_t)
-                                        and dl_ee50_t > 0.0
+                                    active_acc.poly_gt_sum[filt_name].add_(
+                                        gt_poly_t.to(device=metric_device, non_blocking=non_blocking_metric).to(
+                                            dtype=torch.float64
+                                        ),
+                                        alpha=float(n_frames_w),
                                     )
-                                    else float("nan")
-                                )
-                                poly_exp[filt_name] = f_metrics
                             item["polychromatic_on_axis"] = poly_exp
 
                     if baseline_stamps is not None:
@@ -2719,6 +3514,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
 
                     local_results.append(item)
 
+                    if active_acc is not None:
+                        active_acc.windows_seen += 1
+                        active_acc.total_frames += n_frames_w
+                        if active_acc.windows_seen == active_acc.num_windows_expected:
+                            _finalize_active_run_accumulator(active_acc)
+                            active_acc = None
+
                     if main_process and (
                         done_local == 1
                         or done_local % log_every == 0
@@ -2738,7 +3540,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             f"elapsed {_format_eval_duration(elapsed_s)} | ETA {_format_eval_duration(eta_s)}",
                             flush=True,
                         )
+                if active_acc is not None:
+                    _finalize_active_run_accumulator(active_acc)
+                    active_acc = None
         except Exception as exc:
+            active_acc = None
             local_eval_err = f"{type(exc).__name__}: {exc}"
             if not (distributed and dist.is_available() and dist.is_initialized()):
                 raise
@@ -2749,14 +3555,31 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             first_eval_err = next((e for e in gathered_eval_errs if e is not None), None)
             if first_eval_err is not None:
                 raise ValueError(first_eval_err)
-            gathered_lists: list[list[dict[str, Any]]] = [[] for _ in range(world_size)]
-            dist.all_gather_object(gathered_lists, local_results)
+            local_bundle: dict[str, Any] = {
+                "windows": local_results,
+                "long_10s": local_10s_results,
+                "probe_10s": local_probe_10s,
+            }
+            gathered_bundles: list[dict[str, Any]] = [{} for _ in range(world_size)]
+            dist.all_gather_object(gathered_bundles, local_bundle)
             ordered = sorted(
-                (entry for sublist in gathered_lists for entry in sublist),
+                (entry for b in gathered_bundles for entry in b.get("windows", ())),
                 key=lambda d: int(d["exp_idx"]),
+            )
+            ordered_10s = sorted(
+                (entry for b in gathered_bundles for entry in b.get("long_10s", ())),
+                key=lambda d: int(d["obs_idx"]),
+            )
+            probe_10s_payload = next(
+                (b["probe_10s"] for b in gathered_bundles if b.get("probe_10s") is not None),
+                None,
             )
         else:
             ordered = sorted(local_results, key=lambda d: int(d["exp_idx"]))
+            ordered_10s = sorted(local_10s_results, key=lambda d: int(d["obs_idx"]))
+            probe_10s_payload = local_probe_10s
+            if not ordered and not main_process:
+                return {}
 
         ref_ids = ordered[0]["field_ids"]
         ref_xy = ordered[0]["field_xy"]
@@ -2859,6 +3682,9 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     campaigns=campaigns,
                     pupil_diameter_px=int(pupil_np.shape[0]),
                     fft_size=cfg.fft_size,
+                    poly_filter_meta=poly_filter_meta,
+                    stamp=cfg.stamp,
+                    patch_grid=cfg.patch_grid,
                 )
                 model_report["polychromatic_on_axis"] = poly_report
                 summary["polychromatic_on_axis"] = poly_report
@@ -2913,10 +3739,140 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             summary["gt_propagation"] = gt_report
             npz_payload.update(gt_arrays)
 
+        npz_payload_10s: dict[str, np.ndarray] | None = None
+        if enable_long_exposure_10s and ordered_10s:
+            run_ids_10s = [str(entry["run_id"]) for entry in ordered_10s]
+            campaigns_10s = [str(entry["campaign"]) for entry in ordered_10s]
+            long_dirs_10s = [str(entry["exp_dir"]) for entry in ordered_10s]
+            frames_10s = [int(entry["n_frames"]) for entry in ordered_10s]
+            windows_10s = [int(entry["num_windows"]) for entry in ordered_10s]
+            l1_10s = [float(entry["window_vs_long_psf_max_l1"]) for entry in ordered_10s]
+            total_frames_obs = (
+                int(frames_10s[0])
+                if len(set(frames_10s)) == 1
+                else int(round(float(np.mean(frames_10s))))
+            )
+            exposure_duration_s = float(np.mean([float(n_f) * float(cadence_s) for n_f in frames_10s]))
+
+            long_summary: dict[str, Any] = {
+                "num_observations": len(ordered_10s),
+                "num_exposures": len(ordered_10s),
+                "total_frames_per_observation": total_frames_obs,
+                "exposure_duration_s": exposure_duration_s,
+                "ground_truth_source": "long_exposures",
+                "window_vs_long_psf_max_l1": float(max(l1_10s)),
+                "optical_geometry": summary["optical_geometry"],
+            }
+            npz_payload_10s = {
+                "exposure_dirs": np.asarray(long_dirs_10s),
+                "long_exposure_dirs": np.asarray(long_dirs_10s),
+                "run_ids": np.asarray(run_ids_10s),
+                "campaigns": np.asarray(campaigns_10s),
+                "n_frames": np.asarray(frames_10s, dtype=np.int64),
+                "num_windows": np.asarray(windows_10s, dtype=np.int64),
+                "window_vs_long_psf_l1": np.asarray(l1_10s, dtype=np.float64),
+                "field_ids": np.asarray(ref_ids, dtype=np.int64),
+                "field_xy_arcsec": np.asarray(ref_xy, dtype=np.float32),
+                "bands_nm": np.asarray(ordered_10s[0]["bands_nm"], dtype=np.float64),
+                "radial_bin_edges_lam_d": geom.radial_edges_lam_d,
+                "radial_bin_centers_lam_d": geom.radial_centers_lam_d,
+                "radial_bin_zones": np.asarray(geom.radial_zones),
+                "mtf_bin_edges_u_norm": geom.mtf_edges_u_norm,
+                "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm,
+                "mtf_passband_mask": geom.mtf_passband_mask,
+            }
+            target_export_10s: dict[str, np.ndarray] | None = None
+
+            if model is not None:
+                phase_list_10s = [entry["phase_metrics"] for entry in ordered_10s]
+                model_cube_10s, model_curves_10s = _collate_psf_cubes(
+                    [entry["model_psf"] for entry in ordered_10s],
+                )
+                target_export_10s = model_cube_10s
+                model_report_10s = _build_stratified_psf_report(
+                    model_cube_10s,
+                    zone_masks_1d,
+                    run_ids_10s,
+                    campaigns=campaigns_10s,
+                    phase_per_exp=phase_list_10s,
+                )
+                model_report_10s["command_mode"] = command_mode
+                model_report_10s["psf_head"] = cfg.psf_head
+                if run_poly_on_axis:
+                    poly_report_10s, poly_arrays_10s = _summarize_polychromatic_on_axis(
+                        ordered_10s,
+                        poly_filters,
+                        campaigns=campaigns_10s,
+                        pupil_diameter_px=int(pupil_np.shape[0]),
+                        fft_size=cfg.fft_size,
+                        poly_filter_meta=poly_filter_meta,
+                        stamp=cfg.stamp,
+                        patch_grid=cfg.patch_grid,
+                    )
+                    model_report_10s["polychromatic_on_axis"] = poly_report_10s
+                    long_summary["polychromatic_on_axis"] = poly_report_10s
+                    npz_payload_10s.update(poly_arrays_10s)
+                long_summary["model"] = model_report_10s
+                long_summary["by_campaign"] = model_report_10s["by_campaign"]
+
+                npz_payload_10s["phase_rms_rad"] = np.array(
+                    [p["phase_rms_rad"] for p in phase_list_10s], dtype=np.float64
+                )
+                npz_payload_10s["signed_piston_rad"] = np.array(
+                    [p["signed_piston_rad"] for p in phase_list_10s], dtype=np.float64
+                )
+                npz_payload_10s["abs_piston_rad"] = np.array(
+                    [p["abs_piston_rad"] for p in phase_list_10s], dtype=np.float64
+                )
+                for k in npz_export_keys:
+                    npz_payload_10s[f"model_{k}"] = model_cube_10s[k].astype(np.float32)
+                for k, arr in model_curves_10s.items():
+                    npz_payload_10s[f"model_{k}"] = arr
+
+            if baseline_stamps is not None:
+                base_cube_10s, base_curves_10s = _collate_psf_cubes(
+                    [entry["baseline_psf"] for entry in ordered_10s],
+                )
+                if target_export_10s is None:
+                    target_export_10s = base_cube_10s
+                long_summary["baseline"] = _build_stratified_psf_report(
+                    base_cube_10s,
+                    zone_masks_1d,
+                    run_ids_10s,
+                    campaigns=campaigns_10s,
+                    phase_per_exp=None,
+                )
+                for k in npz_export_keys:
+                    npz_payload_10s[f"baseline_{k}"] = base_cube_10s[k].astype(np.float32)
+                for k, arr in base_curves_10s.items():
+                    npz_payload_10s[f"baseline_{k}"] = arr
+
+            if target_export_10s is not None:
+                for tk, out_name in (
+                    ("flux_true", "target_flux"),
+                    ("core_e1_true", "target_core_e1"),
+                    ("core_e2_true", "target_core_e2"),
+                    ("core_r2_true", "target_core_r2"),
+                    ("wing_e1_true", "target_wing_e1"),
+                    ("wing_e2_true", "target_wing_e2"),
+                    ("wing_r2_true", "target_wing_r2"),
+                    ("mtf_beyond_cutoff_true", "target_mtf_beyond_cutoff"),
+                    ("strehl_true", "target_strehl"),
+                    ("fwhm_true_mas", "target_fwhm_mas"),
+                    ("ee50_true_mas", "target_ee50_mas"),
+                ):
+                    npz_payload_10s[out_name] = target_export_10s[tk].astype(np.float32)
+
+            summary["long_exposure_10s"] = long_summary
+
         if main_process:
             output_dir.mkdir(parents=True, exist_ok=True)
             _atomic_write_json(summary, output_dir / "summary.json")
             _atomic_write_npz(npz_payload, output_dir / "metrics.npz")
+            if npz_payload_10s is not None:
+                _atomic_write_npz(npz_payload_10s, output_dir / "metrics_10s.npz")
+            if probe_10s_payload is not None:
+                _atomic_write_npz(probe_10s_payload, output_dir / "probe_10s.npz")
             if tb_logdir is not None:
                 from ultimate_project.training.psfr_telemetry import (
                     create_psfr_summary_writer,
@@ -3217,6 +4173,9 @@ def _summarize_polychromatic_on_axis(
     campaigns: list[str],
     pupil_diameter_px: int,
     fft_size: int,
+    poly_filter_meta: Mapping[str, tuple[StampGridGeometry, PolychromaticDLReference, float]] | None = None,
+    stamp: int = 128,
+    patch_grid: int = 32,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Aggregate zero-shot on-axis polychromatic filter metrics across exposures and campaigns."""
     mean_keys = (
@@ -3264,8 +4223,11 @@ def _summarize_polychromatic_on_axis(
     rad_dex_by_filt: list[np.ndarray] = []
     mtf_pred_by_filt: list[np.ndarray] = []
     mtf_true_by_filt: list[np.ndarray] = []
+    mtf_rel_err_by_filt: list[np.ndarray] = []
+    rad_centers_by_filt: list[np.ndarray] = []
+    mtf_centers_by_filt: list[np.ndarray] = []
 
-    for f_idx, (fname, _) in enumerate(poly_filters):
+    for f_idx, (fname, filt) in enumerate(poly_filters):
         for e_idx, entry in enumerate(ordered):
             rec = entry["polychromatic_on_axis"][fname]
             for k in all_scalar_keys:
@@ -3279,6 +4241,36 @@ def _summarize_polychromatic_on_axis(
         mtf_true_by_filt.append(
             np.mean([entry["polychromatic_on_axis"][fname]["mtf_true_radial"] for entry in ordered], axis=0)
         )
+        mtf_rel_err_by_filt.append(
+            np.mean(
+                [entry["polychromatic_on_axis"][fname]["mtf_rel_error_curve"] for entry in ordered],
+                axis=0,
+            )
+        )
+        if poly_filter_meta is not None and fname in poly_filter_meta:
+            f_geom = poly_filter_meta[fname][0]
+        else:
+            px_mas = float(filt.resolve_pixel_scale_mas(pupil_diameter_px=pupil_diameter_px, fft_size=fft_size))
+            ref_px_mas = float(
+                analytical_pixel_scale_mas(
+                    filt.effective_wavelength_nm,
+                    pupil_diameter_px=pupil_diameter_px,
+                    fft_size=fft_size,
+                    diameter_m=filt.diameter_m,
+                )
+            )
+            gamma_eff = px_mas / ref_px_mas
+            lam_min = float(filt.wavelengths_nm[0].item())
+            f_geom = build_stamp_grid_geometry(
+                stamp,
+                pupil_diameter_px=pupil_diameter_px,
+                fft_size=fft_size,
+                patch_grid=patch_grid,
+                scale_lam_d_per_px=gamma_eff * float(pupil_diameter_px) / float(fft_size),
+                mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / lam_min,
+            )
+        rad_centers_by_filt.append(f_geom.radial_centers_lam_d)
+        mtf_centers_by_filt.append(f_geom.mtf_centers_u_norm)
 
     def _agg(mask: np.ndarray) -> dict[str, float | int | None]:
         count = int(mask.sum())
@@ -3379,9 +4371,12 @@ def _summarize_polychromatic_on_axis(
         "polychromatic_filter_names": np.asarray(filt_names),
         "polychromatic_effective_wavelength_nm": np.asarray(eff_wl_list, dtype=np.float64),
         "polychromatic_pixel_scale_mas": np.asarray(px_scale_list, dtype=np.float64),
+        "polychromatic_radial_bin_centers_lam_d_by_filter": _pad_and_stack_1d(rad_centers_by_filt),
         "polychromatic_radial_dex_by_filter": _pad_and_stack_1d(rad_dex_by_filt),
+        "polychromatic_mtf_bin_centers_u_norm_by_filter": _pad_and_stack_1d(mtf_centers_by_filt),
         "polychromatic_mtf_pred_radial_by_filter": _pad_and_stack_1d(mtf_pred_by_filt),
         "polychromatic_mtf_true_radial_by_filter": _pad_and_stack_1d(mtf_true_by_filt),
+        "polychromatic_mtf_rel_error_curve_by_filter": _pad_and_stack_1d(mtf_rel_err_by_filt),
     }
     for k in npz_keys:
         arrays[f"polychromatic_{k}"] = stacked[k].astype(np.float32)

@@ -815,6 +815,12 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Also write per-exposure predicted PSF cubes and phase windows under output_dir/predictions/.",
     )
     psfr_eval.add_argument(
+        "--require-long-exposures",
+        action="store_true",
+        default=False,
+        help="Require dataset/long_exposures/ (sample_kind='long_psf') for all evaluated run_ids and fail if absent.",
+    )
+    psfr_eval.add_argument(
         "--query-chunk",
         type=int,
         default=256,

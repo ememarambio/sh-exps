@@ -497,11 +497,17 @@ def _load_index_npz_cached(index_path_str: str, mtime_ns: int) -> dict[str, Any]
 
     lookup_by_shard_and_key: dict[tuple[Path, str], int] = {}
     single_sample_by_shard: dict[Path, list[int]] = {}
+    long_psf_by_run_id: dict[str, int] = {}
+    long_psf_by_obs_idx: dict[int, int] = {}
     for s_idx in range(len(sample_keys)):
         s_path = shard_paths[int(sample_shard_idx[s_idx])]
         s_key = str(sample_keys[s_idx])
         lookup_by_shard_and_key[(s_path, s_key)] = s_idx
         single_sample_by_shard.setdefault(s_path, []).append(s_idx)
+        if int(sample_is_long_psf[s_idx]) != 0:
+            obs_i = int(sample_obs_idx[s_idx])
+            long_psf_by_obs_idx.setdefault(obs_i, s_idx)
+            long_psf_by_run_id.setdefault(run_ids[obs_i], s_idx)
 
     def build_ref(s_idx: int) -> ExposureSampleRef:
         s_path = shard_paths[int(sample_shard_idx[s_idx])]
@@ -543,6 +549,8 @@ def _load_index_npz_cached(index_path_str: str, mtime_ns: int) -> dict[str, Any]
         "lookup": lookup_by_shard_and_key,
         "by_shard": single_sample_by_shard,
         "sample_is_long_psf": sample_is_long_psf,
+        "long_psf_by_run_id": long_psf_by_run_id,
+        "long_psf_by_obs_idx": long_psf_by_obs_idx,
         "build_ref": build_ref,
     }
 
@@ -1239,6 +1247,69 @@ def _resolve_run_id_from_ref_and_meta(
 def exposure_run_id(directory: ExposureLike | tuple[ExposureLike, float]) -> str | None:
     """Return the normalized ``run_id`` string for an exposure directory or ``.tar`` window, or ``None``."""
     return _resolve_run_id_from_ref_and_meta(coerce_exposure_ref(directory))
+
+
+def resolve_long_psf_exposure_ref(
+    window_ref: ExposureLike | tuple[ExposureLike, float],
+) -> ExposureSampleRef | None:
+    """Resolve the matching ``dataset/long_exposures`` (``sample_kind == 'long_psf'``) reference in ``O(1)``.
+
+    Uses ``obs_stats_and_offsets.npz`` (``sample_is_long_psf == True``) directly with zero filesystem
+    or ``.tar`` scans when indexed, falling back to sibling ``<dataset_dir>/long_exposures`` (``.tar``
+    or loose directory) for un-indexed fixtures and returning ``None`` without warnings when absent.
+    """
+    ref = coerce_exposure_ref(window_ref)
+    idx_cand: Path | None = None
+    if ref.index_file is not None and ref.index_file.is_file():
+        idx_cand = ref.index_file.resolve()
+    elif ref.kind == "tar" and ref.tar_path is not None:
+        idx_cand = _discover_nearby_index_file(ref.tar_path)
+    elif ref.kind == "dir" and ref.exposure_dir is not None:
+        idx_cand = _discover_nearby_index_file(ref.exposure_dir)
+
+    if idx_cand is not None and idx_cand.is_file():
+        idx_data = _load_index_npz(idx_cand)
+        if (
+            ref.index_sample_idx is not None
+            and ref.index_file is not None
+            and ref.index_file.resolve() == idx_cand
+        ):
+            obs_i = int(idx_data["raw"]["sample_obs_idx"][ref.index_sample_idx])
+            long_s_idx = idx_data["long_psf_by_obs_idx"].get(obs_i)
+            if long_s_idx is not None:
+                return idx_data["build_ref"](long_s_idx)
+        else:
+            rid = _resolve_run_id_from_ref_and_meta(ref)
+            if rid is not None:
+                long_s_idx = idx_data["long_psf_by_run_id"].get(rid)
+                if long_s_idx is not None:
+                    return idx_data["build_ref"](long_s_idx)
+
+    anchor_parent: Path | None = None
+    if ref.kind == "tar" and ref.tar_path is not None:
+        anchor_parent = ref.tar_path.parent
+    elif ref.kind == "dir" and ref.exposure_dir is not None:
+        anchor_parent = ref.exposure_dir.parent
+
+    if anchor_parent is not None:
+        cand_dirs: list[Path] = [anchor_parent / "long_exposures"]
+        if anchor_parent.name in ("short_exposures", "windows", "exposures", "short_psf"):
+            cand_dirs.append(anchor_parent.parent / "long_exposures")
+        for long_dir in cand_dirs:
+            if not long_dir.is_dir():
+                continue
+            has_content = (
+                any(
+                    (long_dir / fn).is_file()
+                    for fn in ("psf_j.npy", "psf_k.npy", "meta.json", "field_ids.npy")
+                )
+                or (long_dir / "dataset.json").is_file()
+                or any(long_dir.glob("*.tar"))
+            )
+            if has_content:
+                return coerce_exposure_ref(long_dir, index_file=idx_cand)
+
+    return None
 
 
 def _resolve_campaign_from_ref_and_meta(
@@ -3611,6 +3682,7 @@ __all__ = [
     "fold_sample_seed",
     "read_exposures",
     "read_supervised_exposures",
+    "resolve_long_psf_exposure_ref",
     "resolve_specula_num_workers",
     "run_psfr_index",
     "sample_training_field_indices",

@@ -11952,10 +11952,10 @@ def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_
 
         poly = summary["polychromatic_on_axis"]
         assert poly == summary["model"]["polychromatic_on_axis"]
-        assert poly["filters"] == ["J", "H", "Ks", "custom_yband", "custom_nb164"]
-        assert set(poly["by_filter"].keys()) == {"J", "H", "Ks", "custom_yband", "custom_nb164"}
+        assert poly["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp", "custom_yband", "custom_nb164"]
+        assert set(poly["by_filter"].keys()) == {"IRCS_J", "IRCS_H", "IRCS_Kp", "custom_yband", "custom_nb164"}
         assert math.isfinite(poly["overall"]["hellinger"])
-        for fname in ("J", "H", "Ks", "custom_yband", "custom_nb164"):
+        for fname in ("IRCS_J", "IRCS_H", "IRCS_Kp", "custom_yband", "custom_nb164"):
             fsec = poly["by_filter"][fname]
             assert fsec["count"] == 2
             assert len(fsec["wavelength_range_nm"]) == 2
@@ -11983,13 +11983,16 @@ def test_veran_otf_train_transfer_resume_branch_legacy_compat_and_polychromatic_
             assert mz["polychromatic_hellinger"].shape == (2, 5)
             assert mz["polychromatic_radial_dex_super_nyquist_wings"].shape == (2, 5)
             assert mz["polychromatic_mtf_rel_error"].shape == (2, 5)
+            assert mz["polychromatic_radial_bin_centers_lam_d_by_filter"].shape[0] == 5
+            assert mz["polychromatic_mtf_bin_centers_u_norm_by_filter"].shape[0] == 5
+            assert mz["polychromatic_mtf_rel_error_curve_by_filter"].shape[0] == 5
             assert np.isfinite(mz["polychromatic_hellinger"]).all()
 
         # Verify rank-0 TensorBoard polychromatic scalars
         ea = EventAccumulator(str(tb_dir), size_guidance={"images": 0, "scalars": 0})
         ea.Reload()
         tb_tags = set(ea.Tags().get("scalars", []))
-        for prefix in ("overall", "j", "h", "ks", "custom_yband", "custom_nb164"):
+        for prefix in ("overall", "ircs_j", "ircs_h", "ircs_kp", "custom_yband", "custom_nb164"):
             for mk in (
                 "hellinger",
                 "hellinger_super_nyquist_wings",
@@ -12150,7 +12153,7 @@ def test_psfr_eval_polychromatic_veran_otf_two_rank_gloo_ddp_parity(tmp_path: Pa
 
     summary_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
     assert summary_2r["model"]["psf_head"] == "veran_otf"
-    for fname in ("J", "H", "Ks", "ddp_filter"):
+    for fname in ("IRCS_J", "IRCS_H", "IRCS_Kp", "ddp_filter"):
         for pk in (
             "hellinger",
             "hellinger_super_nyquist_wings",
@@ -12704,7 +12707,7 @@ def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path
         )
     )
     poly = summary["polychromatic_on_axis"]
-    assert poly["filters"] == ["J", "H", "Ks", "IRCS_J52", "IRCS_J52_NOSINC"]
+    assert poly["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp", "IRCS_J52", "IRCS_J52_NOSINC"]
     for fname in poly["filters"]:
         fsec = poly["by_filter"][fname]
         for mk in (
@@ -14366,7 +14369,7 @@ def test_psfr_eval_step_averaged_tar_gt_prop_polychromatic_and_stale_cache_heali
             assert 0.0 <= bsec["ee50_valid_fraction"] <= 1.0
         if head_name == "veran_otf":
             poly = summary["polychromatic_on_axis"]["by_filter"]
-            for band_key in ("J", "H", "Ks"):
+            for band_key in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
                 assert band_key in poly
                 assert math.isfinite(poly[band_key]["strehl"])
                 assert math.isfinite(poly[band_key]["radial_dex_core"])
@@ -15927,8 +15930,10 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
         else:
             assert "polychromatic_on_axis" in on_disk
             by_f = on_disk["polychromatic_on_axis"]["by_filter"]
-            assert set(by_f.keys()) == {"J", "H", "Ks", "IRCS_J52"}
-            assert by_f["J"]["undersampled"] is False
+            assert set(by_f.keys()) == {"IRCS_J", "IRCS_H", "IRCS_Kp", "IRCS_J52"}
+            assert by_f["IRCS_J"]["undersampled"] is True
+            assert by_f["IRCS_H"]["undersampled"] is False
+            assert by_f["IRCS_Kp"]["undersampled"] is False
             assert by_f["IRCS_J52"]["undersampled"] is True
             assert math.isfinite(float(by_f["IRCS_J52"]["fwhm_over_dl"]))
 
@@ -18609,7 +18614,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
     assert summary["model"]["psf_head"] == "unified_otf"
     assert "polychromatic_on_axis" in summary
     poly_by_filt = summary["polychromatic_on_axis"]["by_filter"]
-    assert set(poly_by_filt) == {"J", "H", "Ks", "ircs_j_52p77"}
+    assert set(poly_by_filt) == {"IRCS_J", "IRCS_H", "IRCS_Kp", "ircs_j_52p77"}
     assert poly_by_filt["ircs_j_52p77"]["pixel_scale_mas"] == pytest.approx(52.77)
     assert poly_by_filt["ircs_j_52p77"]["undersampled"] is True
     for filt_name, f_rep in poly_by_filt.items():
@@ -18619,7 +18624,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
     with np.load(eval_out / "metrics.npz", allow_pickle=False) as m_npz:
         assert m_npz["radial_bin_centers_lam_d"].shape == (47,)
         assert m_npz["model_radial_dex_by_band_zone"].shape[-1] == 47
-        assert list(m_npz["polychromatic_filter_names"].tolist()) == ["J", "H", "Ks", "ircs_j_52p77"]
+        assert list(m_npz["polychromatic_filter_names"].tolist()) == ["IRCS_J", "IRCS_H", "IRCS_Kp", "ircs_j_52p77"]
 
     ea_ev = EventAccumulator(str(eval_tb), size_guidance={"images": 0, "scalars": 0})
     ea_ev.Reload()
@@ -18750,7 +18755,7 @@ def test_psfr_eval_polychromatic_unified_otf_two_rank_gloo_ddp_parity(tmp_path: 
     assert summary_2r["baseline"]["psf"]["overall"]["hellinger"] == pytest.approx(
         summary_1r["baseline"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
     )
-    for fname in ("J", "H", "Ks", "ddp_ircs_52p77"):
+    for fname in ("IRCS_J", "IRCS_H", "IRCS_Kp", "ddp_ircs_52p77"):
         for pk in (
             "hellinger",
             "hellinger_super_nyquist_wings",
@@ -18766,6 +18771,1114 @@ def test_psfr_eval_polychromatic_unified_otf_two_rank_gloo_ddp_parity(tmp_path: 
             )
     assert (tb_2r_root / "rank_0").is_dir() and list((tb_2r_root / "rank_0").glob("events.out.tfevents.*"))
     assert not (tb_2r_root / "rank_1").exists()
+
+
+def test_resolve_long_psf_exposure_ref_zero_untar_index_and_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.1: O(1) zero-rescan .tar byte-offset long_psf lookup, un-indexed fallbacks, and silent None."""
+    import json
+    import warnings
+    import numpy as np
+    import ultimate_project.data.specula as specula_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data import resolve_long_psf_exposure_ref
+    from ultimate_project.data.specula import (
+        coerce_exposure_ref,
+        exposure_field_catalog,
+        exposure_meta,
+        exposure_psf_stamps,
+        read_supervised_exposures,
+    )
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    # 1. Indexed .tar observations -> O(1) byte-offset lookup without calling scan_tar_shard!
+    obs_root = tmp_path / "obs_indexed"
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"long_idx_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.0, 14.0],
+            num_windows=2,
+            t_steps=3,
+            modes=702,
+            n_fields=8,
+            seed=9100 + k,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_with_long"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    val_refs = read_supervised_exposures(idx_dir / "val.csv")
+    assert len(val_refs) == 2
+
+    def _forbid_tar_scan(*_a: object, **_kw: object) -> object:
+        raise AssertionError("scan_tar_shard must not be called when obs_stats_and_offsets.npz is present")
+
+    monkeypatch.setattr(specula_mod, "scan_tar_shard", _forbid_tar_scan)
+    long_ref = resolve_long_psf_exposure_ref(val_refs[0])
+    assert long_ref is not None
+    assert long_ref.kind == "tar"
+    assert long_ref.arrays is not None and "psf_j.npy" in long_ref.arrays and "psf_k.npy" in long_ref.arrays
+    assert long_ref.blobs is not None and "meta.json" in long_ref.blobs
+    long_meta = exposure_meta(long_ref)
+    assert long_meta["sample_kind"] == "long_psf"
+    assert long_meta["run_id"] == coerce_exposure_ref(val_refs[0]).run_id
+    assert int(long_meta["n_frames"]) == 6  # type: ignore[arg-type]
+    lj, lk = exposure_psf_stamps(long_ref)
+    assert lj.shape == (8, 128, 128) and lk.shape == (8, 128, 128)
+    fids, fxy = exposure_field_catalog(long_ref)
+    assert len(fids) == 8 and fxy.shape == (8, 2)
+    # Second window of the same run_id resolves the exact same long_psf sample key
+    long_ref_w1 = resolve_long_psf_exposure_ref(val_refs[1])
+    assert long_ref_w1 is not None and long_ref_w1.sample_key == long_ref.sample_key
+    monkeypatch.undo()
+
+    # 2. Un-indexed .tar shard without obs_stats_and_offsets.npz -> sibling <dataset_dir>/long_exposures fallback
+    obs_unindexed = tmp_path / "obs_unindexed"
+    _write_synthetic_specula_obs_tree(
+        obs_unindexed / "obs_000000",
+        pupil_f64,
+        run_id="unidx_tar_run",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=0,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[10.0],
+        num_windows=2,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9150,
+        include_long_exposures=True,
+    )
+    unidx_win_ref = coerce_exposure_ref(
+        f"{obs_unindexed / 'obs_000000' / 'dataset' / 'data-000000.tar'}#unidx_tar_run_000000"
+    )
+    assert unidx_win_ref.index_file is None
+    unidx_long = resolve_long_psf_exposure_ref(unidx_win_ref)
+    assert unidx_long is not None and unidx_long.kind == "tar"
+    assert exposure_meta(unidx_long)["sample_kind"] == "long_psf"
+
+    # 3. Un-indexed loose directory layouts: <dataset_dir>/window_0000 and <dataset_dir>/short_exposures/window_0000
+    for use_short_subdir in (False, True):
+        ds_dir = tmp_path / f"loose_ds_{int(use_short_subdir)}"
+        win_parent = (ds_dir / "short_exposures") if use_short_subdir else ds_dir
+        win_dir = win_parent / "window_0000"
+        _write_mini_supervised_specula_exposure(
+            win_dir,
+            torch.from_numpy(pupil_f64.astype(np.float32)),
+            seed=9200 + int(use_short_subdir),
+            run_id=f"loose_run_{int(use_short_subdir)}",
+            t_steps=2,
+            n_fields=6,
+            with_probe=False,
+        )
+        # Before long_exposures exists -> returns None with zero UserWarnings
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert resolve_long_psf_exposure_ref(win_dir) is None
+            assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        long_dir = ds_dir / "long_exposures"
+        long_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("field_ids.npy", "field_xy_arcsec.npy", "psf_j.npy", "psf_k.npy"):
+            np.save(long_dir / fn, np.load(win_dir / fn))
+        (long_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": f"loose_run_{int(use_short_subdir)}",
+                    "sample_kind": "long_psf",
+                    "n_frames": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        resolved_dir = resolve_long_psf_exposure_ref(win_dir)
+        assert resolved_dir is not None and resolved_dir.kind == "dir"
+        assert exposure_meta(resolved_dir)["sample_kind"] == "long_psf"
+
+    # 4. Indexed dataset WITHOUT long_exposures -> returns None with zero UserWarnings
+    obs_no_long = tmp_path / "obs_no_long"
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_no_long / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"nolong_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.0],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=9300 + k,
+            include_long_exposures=False,
+        )
+    idx_no_long = tmp_path / "idx_no_long"
+    assert cli_main(["psfr", "index", str(obs_no_long), "--output-dir", str(idx_no_long)]) == 0
+    val_no_long = read_supervised_exposures(idx_no_long / "val.csv")
+    with warnings.catch_warnings(record=True) as caught_idx:
+        warnings.simplefilter("always")
+        assert resolve_long_psf_exposure_ref(val_no_long[0]) is None
+        assert [w for w in caught_idx if issubclass(w.category, UserWarning)] == []
+
+
+def test_psfr_eval_single_pass_10s_stacking_ircs_filters_and_probes_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.2: Single-pass 0.2s + 10.0s run_id stacking, IRCS J/H/Kp 20.57 mas/px defaults, and probes compat."""
+    import csv
+    import json
+    from types import SimpleNamespace
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import (
+        coerce_exposure_ref,
+        exposure_field_catalog,
+        exposure_psf_stamps,
+        exposure_pupil,
+        exposure_residual_phase,
+        read_supervised_exposures,
+        resolve_long_psf_exposure_ref,
+    )
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        evaluate_phase_window,
+        evaluate_psf_stamp_batch,
+        run_psfr_eval,
+    )
+    from ultimate_project.models import PSFReconstructionTransformer
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.training.psfr_losses import normalize_psf_stamps
+    from ultimate_project.optics import IRCS_20MAS_PIXEL_SCALE_MAS
+    from ultimate_project.training import run_psfr_train
+    from ultimate_project.training.psfr_telemetry import render_supervised_probe_figure
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for supervised PSFR train/eval tests")
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+
+    obs_root = tmp_path / "obs_10s"
+    # Build 2 reference_profile + 2 intermediate_profile observations with W=3 windows x 2 frames = 6 frames/obs
+    for k in range(2):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"s10_ref_{k}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.0, 14.0],
+            num_windows=3,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=9400 + k,
+            include_long_exposures=True,
+        )
+        _write_synthetic_specula_obs_tree(
+            obs_root / "intermediate" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"s10_inter_{k}",
+            campaign="intermediate_profile",
+            profile_ids=["good", "moderate"],
+            observation_index=k,
+            zenith_angle_deg=15.0,
+            wind_speed_scale=1.1,
+            wind_speed_m_s=[11.0, 16.0],
+            interpolation_alpha=0.3 + 0.4 * k,
+            num_windows=3,
+            t_steps=2,
+            modes=702,
+            n_fields=18,
+            seed=9450 + k,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_10s"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+
+    # Partition the 4 indexed observations into 2 train runs (1 ref + 1 inter) and 2 val runs (1 ref + 1 inter)
+    all_rows: list[dict[str, str]] = []
+    fieldnames: list[str] = []
+    for split_csv in ("train.csv", "val.csv", "test.csv"):
+        p_csv = idx_dir / split_csv
+        if p_csv.is_file():
+            with p_csv.open(newline="", encoding="utf-8") as fh:
+                rdr = csv.DictReader(fh)
+                if not fieldnames and rdr.fieldnames:
+                    fieldnames = list(rdr.fieldnames)
+                all_rows.extend(list(rdr))
+
+    train_rids = {"s10_ref_0", "s10_inter_0"}
+    val_rids = {"s10_ref_1", "s10_inter_1"}
+    train_rows = [r for r in all_rows if r["run_id"] in train_rids]
+    val_rows_grouped = [r for r in all_rows if r["run_id"] in val_rids]
+    assert len(train_rows) == 6 and len(val_rows_grouped) == 6
+
+    # Interleave & permute window_index order in val_csv to test O(1) run_id grouping + 0.2s exp_idx restoration!
+    ref_w = {int(r["window_index"]): r for r in val_rows_grouped if r["run_id"] == "s10_ref_1"}
+    int_w = {int(r["window_index"]): r for r in val_rows_grouped if r["run_id"] == "s10_inter_1"}
+    val_rows = [ref_w[2], int_w[0], ref_w[0], int_w[2], ref_w[1], int_w[1]]
+
+    train_csv = idx_dir / "train_2obs.csv"
+    val_csv = idx_dir / "val_2obs_interleaved.csv"
+    for out_csv, rows_to_write in ((train_csv, train_rows), (val_csv, val_rows)):
+        with out_csv.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=fieldnames)
+            w.writeheader()
+            w.writerows(rows_to_write)
+
+    val_refs = [coerce_exposure_ref(r) for r in read_supervised_exposures(val_csv)]
+    pupil_np = calibrated_amplitude(exposure_pupil(val_refs[0])).numpy()
+    fids_ref, fxy_ref = exposure_field_catalog(val_refs[0])
+    j_mas = analytical_pixel_scale_mas(1250.0, pupil_diameter_px=256, fft_size=512)
+    k_mas = analytical_pixel_scale_mas(2200.0, pupil_diameter_px=256, fft_size=512)
+    dl_peak = float((pupil_np.astype(np.float64).sum() ** 2) / ((512.0 ** 2) * np.square(pupil_np.astype(np.float64)).sum()))
+    geom_128 = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+
+    orig_encode = PSFReconstructionTransformer.encode
+    for head in ("pixel_softmax", "veran_otf", "unified_otf"):
+        ckpt = tmp_path / f"ckpt_{head}.pt"
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=train_csv,
+                val_manifest=None,
+                checkpoint=ckpt,
+                no_probes=True,
+                psf_head=head,
+                coherent_fourier_max_cycles=16,
+                uncert_polar_rings=5,
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=2,
+                max_steps=1,
+                device="cpu",
+                seed=61,
+            )
+        )
+
+        encode_calls = 0
+
+        def _spy_encode(self: PSFReconstructionTransformer, *a: object, **kw: object) -> torch.Tensor:
+            nonlocal encode_calls
+            encode_calls += 1
+            return orig_encode(self, *a, **kw)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(PSFReconstructionTransformer, "encode", _spy_encode)
+        eval_dir = tmp_path / f"eval_{head}"
+        summary = run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt,
+                output_dir=eval_dir,
+                train_manifest=train_csv,
+                baseline_cache=tmp_path / "base_cache.npz",
+                tb_logdir=None,
+                filter_curve=None,
+                check_gt_propagation=False,
+                save_predictions=True,
+                require_long_exposures=True,
+                query_chunk=16,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        monkeypatch.setattr(PSFReconstructionTransformer, "encode", orig_encode)
+
+        # Strictly single-pass: each of the 6 short-exposure windows was encoded exactly ONCE!
+        assert encode_calls == 6
+
+        # 0.2s top-level schema & manifest exp_idx order preserved
+        assert summary["num_exposures"] == 6
+        with np.load(eval_dir / "metrics.npz", allow_pickle=False) as mz02:
+            assert list(mz02["run_ids"].tolist()) == [r["run_id"] for r in val_rows]
+            assert mz02["model_hellinger"].shape == (6, 18, 2)
+            assert mz02["baseline_hellinger"].shape == (6, 18, 2)
+
+        # 10.0s summary, metrics_10s.npz, and probe_10s.npz validation
+        assert "long_exposure_10s" in summary
+        long_sec = summary["long_exposure_10s"]
+        assert long_sec["num_observations"] == 2
+        assert long_sec["num_exposures"] == 2
+        assert long_sec["total_frames_per_observation"] == 6
+        assert long_sec["exposure_duration_s"] == pytest.approx(6 * 0.002)
+        assert long_sec["ground_truth_source"] == "long_exposures"
+        assert long_sec["window_vs_long_psf_max_l1"] <= 1e-5
+        assert set(long_sec["by_campaign"].keys()) == {"reference_profile", "intermediate_profile"}
+        assert "baseline" in long_sec and "psf" in long_sec["baseline"]
+
+        assert (eval_dir / "metrics_10s.npz").is_file()
+        assert (eval_dir / "probe_10s.npz").is_file()
+        with np.load(eval_dir / "metrics_10s.npz", allow_pickle=False) as mz10:
+            # First-appearance run_id order in val_rows is ["s10_ref_1", "s10_inter_1"]
+            assert list(mz10["run_ids"].tolist()) == ["s10_ref_1", "s10_inter_1"]
+            assert list(mz10["campaigns"].tolist()) == ["reference_profile", "intermediate_profile"]
+            assert list(mz10["n_frames"].tolist()) == [6, 6]
+            assert list(mz10["num_windows"].tolist()) == [3, 3]
+            assert mz10["model_hellinger"].shape == (2, 18, 2)
+            assert mz10["baseline_hellinger"].shape == (2, 18, 2)
+            assert mz10["target_flux"].shape == (2, 18, 2)
+
+            if head == "pixel_softmax":
+                assert "polychromatic_on_axis" not in summary
+                assert "polychromatic_on_axis" not in long_sec
+                assert "polychromatic_filter_names" not in mz10.files
+            else:
+                poly_10 = long_sec["polychromatic_on_axis"]
+                assert poly_10["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp"]
+                for fn in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
+                    assert poly_10["by_filter"][fn]["pixel_scale_mas"] == pytest.approx(IRCS_20MAS_PIXEL_SCALE_MAS)
+                    assert poly_10["by_filter"][fn]["count"] == 2
+                assert poly_10["by_filter"]["IRCS_J"]["undersampled"] is True
+                assert poly_10["by_filter"]["IRCS_H"]["undersampled"] is False
+                assert poly_10["by_filter"]["IRCS_Kp"]["undersampled"] is False
+                assert list(mz10["polychromatic_filter_names"].tolist()) == ["IRCS_J", "IRCS_H", "IRCS_Kp"]
+                assert mz10["polychromatic_hellinger"].shape == (2, 3)
+                assert mz10["polychromatic_radial_bin_centers_lam_d_by_filter"].shape[0] == 3
+                assert mz10["polychromatic_mtf_bin_centers_u_norm_by_filter"].shape[0] == 3
+                assert mz10["polychromatic_mtf_rel_error_curve_by_filter"].shape[0] == 3
+
+            # Independent analytical 10s stamp & 6-frame concatenated phase verification for obs 0 ("s10_ref_1")
+            pred_files = sorted((eval_dir / "predictions").glob("*.npz"))
+            assert len(pred_files) == 6
+            obs0_exp_indices = [0, 2, 4]  # chronological windows (w0=idx 2, w1=idx 4, w2=idx 0)
+            obs0_chron = [2, 4, 0]
+            stack_j = np.zeros((18, 128, 128), dtype=np.float64)
+            stack_k = np.zeros((18, 128, 128), dtype=np.float64)
+            pred_phases_cat: list[np.ndarray] = []
+            gt_phases_cat: list[np.ndarray] = []
+            for e_i in obs0_chron:
+                with np.load(pred_files[e_i], allow_pickle=False) as pz:
+                    stack_j += 2.0 * pz["psf_j"].astype(np.float64)
+                    stack_k += 2.0 * pz["psf_k"].astype(np.float64)
+                    pred_phases_cat.append(pz["phase_j_rad"].astype(np.float64))
+                gt_phases_cat.append(exposure_residual_phase(val_refs[e_i], dtype=np.float64))
+            assert set(obs0_exp_indices) == set(obs0_chron)
+            stack_pred_0 = np.stack((stack_j / 6.0, stack_k / 6.0), axis=1).reshape(-1, 128, 128)
+
+            long_ref_0 = resolve_long_psf_exposure_ref(val_refs[2])
+            assert long_ref_0 is not None
+            lj0, lk0 = exposure_psf_stamps(long_ref_0, dtype=np.float64)
+            long_true_0 = np.stack(
+                (
+                    normalize_psf_stamps(torch.from_numpy(lj0), n_frames=6).numpy(),
+                    normalize_psf_stamps(torch.from_numpy(lk0), n_frames=6).numpy(),
+                ),
+                axis=1,
+            ).reshape(-1, 128, 128)
+            manual_bm = evaluate_psf_stamp_batch(
+                stack_pred_0,
+                long_true_0,
+                pixel_scales_mas=np.broadcast_to(np.array([[j_mas, k_mas]], dtype=np.float64), (18, 2)).reshape(-1),
+                geometry=geom_128,
+                dl_peaks=dl_peak,
+            )
+            np.testing.assert_allclose(
+                mz10["model_hellinger"][0],
+                np.asarray(manual_bm["hellinger"]).reshape(18, 2),
+                rtol=1e-6,
+                atol=1e-7,
+            )
+            manual_phase = evaluate_phase_window(
+                np.concatenate(pred_phases_cat, axis=0),
+                np.concatenate(gt_phases_cat, axis=0),
+                pupil_np,
+            )
+            assert float(mz10["phase_rms_rad"][0]) == pytest.approx(manual_phase["phase_rms_rad"], rel=1e-6, abs=1e-6)
+            assert float(mz10["signed_piston_rad"][0]) == pytest.approx(
+                manual_phase["signed_piston_rad"], rel=1e-6, abs=1e-6
+            )
+            assert float(mz10["abs_piston_rad"][0]) == pytest.approx(manual_phase["abs_piston_rad"], rel=1e-6, abs=1e-6)
+
+        # probe_10s.npz schema, midpoint window (w_mid = 3 // 2 = 1 -> val_refs[4]), and figure rendering
+        with np.load(eval_dir / "probe_10s.npz", allow_pickle=False) as pr10:
+            assert str(pr10["probe_kind"].item()) == "long_exposure_10s"
+            assert str(pr10["run_id"].item()) == "s10_ref_1"
+            assert int(pr10["num_windows"].item()) == 3
+            assert int(pr10["n_frames"].item()) == 6
+            assert pr10["selected_field_ids"].shape == (16,)
+            assert float(pr10["phase_rms_rad"].item()) == pytest.approx(manual_phase["phase_rms_rad"], rel=1e-5, abs=1e-5)
+            if head == "pixel_softmax":
+                assert "veran_phase_rms_rad" not in pr10.files
+            else:
+                assert "veran_phase_rms_rad" in pr10.files
+                assert math.isfinite(float(pr10["veran_phase_rms_rad"].item()))
+            fig = render_supervised_probe_figure({k: pr10[k] for k in pr10.files})
+            plt.close(fig)
+
+        # Verify psfr probes --eval-metrics compatibility on pixel_softmax
+        if head == "pixel_softmax":
+            probes_out = tmp_path / "probes_compat"
+            assert (
+                cli_main(
+                    [
+                        "psfr",
+                        "probes",
+                        "--checkpoint",
+                        str(ckpt),
+                        "--manifest",
+                        str(val_csv),
+                        "--eval-metrics",
+                        str(eval_dir),
+                        "--max-stack-windows",
+                        "2",
+                        "--output-dir",
+                        str(probes_out),
+                        "--device",
+                        "cpu",
+                    ]
+                )
+                == 0
+            )
+            bm = json.loads((probes_out / "bundle_manifest.json").read_text(encoding="utf-8"))
+            assert bm["available_ablations"]["eval_metrics"] is True
+            assert len(fids_ref) == 18 and fxy_ref.shape == (18, 2)
+
+
+def test_psfr_eval_long_exposures_validation_errors_and_silent_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.2: Fail-fast ValueErrors on partial/mixed/mismatched long_exposures, silent skip, and DDP error gather."""
+    import io
+    import json
+    import tarfile
+    import warnings
+    from types import SimpleNamespace
+    import numpy as np
+    import ultimate_project.evaluation.psfr_eval as psfr_eval_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for supervised PSFR validation error tests")
+
+    pupil = torch.zeros(256, 256, dtype=torch.float32)
+    pupil[0:16, 0:16] = 1.0
+    pupil_f64 = pupil.numpy().astype(np.float64)
+
+    # Train a miniature checkpoint on 1 loose exposure
+    tr_dir = tmp_path / "tr_0"
+    _write_mini_supervised_specula_exposure(
+        tr_dir, pupil, seed=9500, run_id="tr_run_0", t_steps=2, n_fields=8, with_probe=False
+    )
+    train_csv = tmp_path / "train.csv"
+    train_csv.write_text("exposure_dir\ntr_0\n", encoding="utf-8")
+    ckpt = tmp_path / "ckpt_val_err.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="pixel_softmax",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=71,
+        )
+    )
+
+    # Case (c): Zero observations have long_exposures -> silent skip by default, ValueError with --require-long-exposures
+    va_nolong = tmp_path / "va_nolong"
+    _write_mini_supervised_specula_exposure(
+        va_nolong, pupil, seed=9501, run_id="va_nolong_run", t_steps=2, n_fields=8, with_probe=False
+    )
+    val_nolong_csv = tmp_path / "val_nolong.csv"
+    val_nolong_csv.write_text("exposure_dir\nva_nolong\n", encoding="utf-8")
+
+    out_skip = tmp_path / "out_silent_skip"
+    with warnings.catch_warnings(record=True) as caught_skip:
+        warnings.simplefilter("always")
+        sum_skip = run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_nolong_csv,
+                checkpoint=ckpt,
+                output_dir=out_skip,
+                device="cpu",
+            )
+        )
+        assert [w for w in caught_skip if issubclass(w.category, UserWarning)] == []
+    assert "long_exposure_10s" not in sum_skip
+    assert (out_skip / "summary.json").is_file()
+    assert (out_skip / "metrics.npz").is_file()
+    assert not (out_skip / "metrics_10s.npz").exists()
+    assert not (out_skip / "probe_10s.npz").exists()
+
+    with pytest.raises(ValueError, match="--require-long-exposures"):
+        cli_main(
+            [
+                "psfr",
+                "eval",
+                str(val_nolong_csv),
+                "--checkpoint",
+                str(ckpt),
+                "--output-dir",
+                str(tmp_path / "out_req_fail"),
+                "--require-long-exposures",
+                "--device",
+                "cpu",
+            ]
+        )
+
+    # Build 2 un-indexed observations with long_exposures to test Cases (a), (b), and (d)
+    obs_a = tmp_path / "obs_a"
+    obs_b = tmp_path / "obs_b"
+    _write_synthetic_specula_obs_tree(
+        obs_a,
+        pupil_f64,
+        run_id="err_run_a",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=0,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[9.0],
+        num_windows=2,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9510,
+        include_long_exposures=True,
+    )
+    _write_synthetic_specula_obs_tree(
+        obs_b,
+        pupil_f64,
+        run_id="err_run_b",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=1,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[9.0],
+        num_windows=2,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9520,
+        include_long_exposures=False,
+    )
+
+    # Case (a): Partial window manifest (only window 0 of obs_a -> 2 frames != long_exposures n_frames=4)
+    partial_csv = tmp_path / "partial.csv"
+    partial_csv.write_text(
+        f"exposure_dir\n{obs_a / 'dataset' / 'data-000000.tar'}#err_run_a_000000\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Stacked window frame count"):
+        run_psfr_eval(SimpleNamespace(manifest=partial_csv, checkpoint=ckpt, output_dir=tmp_path / "e_a", device="cpu"))
+
+    # Case (b): Mixed availability (obs_a has long_exposures, obs_b lacks long_exposures) -> names missing run_id
+    mixed_csv = tmp_path / "mixed.csv"
+    mixed_csv.write_text(
+        "exposure_dir\n"
+        f"{obs_a / 'dataset' / 'data-000000.tar'}#err_run_a_000000\n"
+        f"{obs_a / 'dataset' / 'data-000001.tar'}#err_run_a_000001\n"
+        f"{obs_b / 'dataset' / 'data-000000.tar'}#err_run_b_000000\n"
+        f"{obs_b / 'dataset' / 'data-000001.tar'}#err_run_b_000001\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="err_run_b"):
+        run_psfr_eval(SimpleNamespace(manifest=mixed_csv, checkpoint=ckpt, output_dir=tmp_path / "e_b", device="cpu"))
+
+    # Case (d): Mismatched long_exposures meta.json["run_id"] AND mismatched field_ids
+    full_a_csv = tmp_path / "full_a.csv"
+    full_a_csv.write_text(
+        "exposure_dir\n"
+        f"{obs_a / 'dataset' / 'data-000000.tar'}#err_run_a_000000\n"
+        f"{obs_a / 'dataset' / 'data-000001.tar'}#err_run_a_000001\n",
+        encoding="utf-8",
+    )
+    long_tar_a = obs_a / "dataset" / "long_exposures" / "data-000000.tar"
+    orig_long_bytes = long_tar_a.read_bytes()
+
+    def _rewrite_long_tar(
+        override_run_id: str,
+        override_fids: np.ndarray | None = None,
+        override_psfj: np.ndarray | None = None,
+    ) -> None:
+        members: dict[str, bytes] = {}
+        with tarfile.open(fileobj=io.BytesIO(orig_long_bytes), mode="r:") as tf_in:
+            for m in tf_in.getmembers():
+                fobj = tf_in.extractfile(m)
+                assert fobj is not None
+                members[m.name] = fobj.read()
+        meta_k = next(k for k in members if k.endswith(".meta.json"))
+        meta_d = json.loads(members[meta_k].decode("utf-8"))
+        meta_d["run_id"] = override_run_id
+        members[meta_k] = json.dumps(meta_d).encode("utf-8")
+        if override_fids is not None:
+            fid_k = next(k for k in members if k.endswith(".field_ids.npy"))
+            members[fid_k] = _npy_bytes_versioned(override_fids)
+        if override_psfj is not None:
+            psfj_k = next(k for k in members if k.endswith(".psf_j.npy"))
+            members[psfj_k] = _npy_bytes_versioned(override_psfj)
+        with tarfile.open(long_tar_a, mode="w:") as tf_out:
+            for name, payload in members.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(payload)
+                tf_out.addfile(ti, io.BytesIO(payload))
+        ds_json_path = long_tar_a.parent / "dataset.json"
+        if ds_json_path.is_file():
+            ds_obj = json.loads(ds_json_path.read_text(encoding="utf-8"))
+            if isinstance(ds_obj.get("shards"), list) and isinstance(ds_obj["shards"][0], dict):
+                ds_obj["shards"][0]["bytes"] = int(long_tar_a.stat().st_size)
+                ds_json_path.write_text(json.dumps(ds_obj), encoding="utf-8")
+
+    try:
+        _rewrite_long_tar("wrong_run_id_xyz")
+        with pytest.raises(ValueError, match="wrong_run_id_xyz"):
+            run_psfr_eval(
+                SimpleNamespace(manifest=full_a_csv, checkpoint=ckpt, output_dir=tmp_path / "e_d1", device="cpu")
+            )
+
+        bad_fids = np.array([-1, 10, 11, 12, 13, 14, 15, 16], dtype=np.int64)
+        _rewrite_long_tar("err_run_a", override_fids=bad_fids)
+        with pytest.raises(ValueError, match="Field catalog"):
+            run_psfr_eval(
+                SimpleNamespace(manifest=full_a_csv, checkpoint=ckpt, output_dir=tmp_path / "e_d2", device="cpu")
+            )
+
+        # Case (e): DDP-safe error gather when long_exposures stamp shape fails inside _finalize_active_run_accumulator!
+        _rewrite_long_tar("err_run_a", override_psfj=np.zeros((8, 64, 64), dtype=np.float32))
+
+        gather_err_calls: list[object] = []
+
+        class _FakeEvalDist:
+            @staticmethod
+            def is_available() -> bool:
+                return True
+
+            @staticmethod
+            def is_initialized() -> bool:
+                return True
+
+            @staticmethod
+            def barrier() -> None:
+                return None
+
+            @staticmethod
+            def all_gather_object(out_list: list[object], obj: object) -> None:
+                gather_err_calls.append(obj)
+                out_list[0] = obj
+                out_list[1] = None
+
+        monkeypatch.setattr(
+            psfr_eval_mod,
+            "setup_distributed",
+            lambda _dev: (True, 0, 0, 2, torch.device("cpu")),
+        )
+        monkeypatch.setattr(psfr_eval_mod, "cleanup_distributed", lambda _d: None)
+        monkeypatch.setattr(psfr_eval_mod, "dist", _FakeEvalDist)
+        with pytest.raises(ValueError, match="Invalid long_exposures psf_j.npy"):
+            run_psfr_eval(
+                SimpleNamespace(manifest=full_a_csv, checkpoint=ckpt, output_dir=tmp_path / "e_ddp", device="cpu")
+            )
+        assert len(gather_err_calls) == 1 and isinstance(gather_err_calls[0], str)
+    finally:
+        long_tar_a.write_bytes(orig_long_bytes)
+
+
+def test_psfr_eval_assign_run_id_shards_and_simulated_two_rank_10s_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.2: _assign_run_id_shards greedy balancing + in-process 1-rank vs 2-rank 0.2s & 10s parity."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import ultimate_project.evaluation.psfr_eval as psfr_eval_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import _assign_run_id_shards, run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    # 1. Direct unit test of _assign_run_id_shards greedy balancing & lowest-rank tie-breaking
+    groups = [
+        ("run_0", [0, 1, 2]),     # 3 windows -> rank 0 (loads: [3, 0])
+        ("run_1", [3, 4]),        # 2 windows -> rank 1 (loads: [3, 2])
+        ("run_2", [5, 6]),        # 2 windows -> rank 1 (loads: [3, 4])
+        ("run_3", [7]),           # 1 window  -> rank 0 (loads: [4, 4])
+        ("run_4", [8, 9]),        # 2 windows -> tie [4, 4] -> rank 0 (loads: [6, 4])
+    ]
+    r_exp_2, r_obs_2 = _assign_run_id_shards(groups, 2)
+    assert r_obs_2 == [[0, 3, 4], [1, 2]]
+    assert r_exp_2 == [[0, 1, 2, 7, 8, 9], [3, 4, 5, 6]]
+
+    r_exp_3, r_obs_3 = _assign_run_id_shards(groups, 3)
+    assert r_obs_3 == [[0], [1, 3], [2, 4]]
+    assert sorted(i for sub in r_exp_3 for i in sub) == list(range(10))
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for 2-rank simulated 10s DDP parity test")
+
+    # 2. Build 3 observations (1 train + 2 val with unequal window counts W=3 and W=2) with long_exposures
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_tr = tmp_path / "sim_tr"
+    obs_v0 = tmp_path / "sim_v0"
+    obs_v1 = tmp_path / "sim_v1"
+    _write_synthetic_specula_obs_tree(
+        obs_tr,
+        pupil_f64,
+        run_id="sim_tr_run",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=0,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[9.0],
+        num_windows=2,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9600,
+        include_long_exposures=True,
+    )
+    _write_synthetic_specula_obs_tree(
+        obs_v0,
+        pupil_f64,
+        run_id="sim_val_0",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=1,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[10.0],
+        num_windows=3,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9610,
+        include_long_exposures=True,
+    )
+    _write_synthetic_specula_obs_tree(
+        obs_v1,
+        pupil_f64,
+        run_id="sim_val_1",
+        campaign="intermediate_profile",
+        profile_ids=["good", "moderate"],
+        observation_index=2,
+        zenith_angle_deg=15.0,
+        wind_speed_scale=1.1,
+        wind_speed_m_s=[12.0],
+        interpolation_alpha=0.5,
+        num_windows=2,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9620,
+        include_long_exposures=True,
+    )
+    train_csv = tmp_path / "sim_train.csv"
+    train_csv.write_text(
+        "exposure_dir\n"
+        f"{obs_tr / 'dataset' / 'data-000000.tar'}#sim_tr_run_000000\n"
+        f"{obs_tr / 'dataset' / 'data-000001.tar'}#sim_tr_run_000001\n",
+        encoding="utf-8",
+    )
+    val_csv = tmp_path / "sim_val.csv"
+    val_csv.write_text(
+        "exposure_dir\n"
+        f"{obs_v0 / 'dataset' / 'data-000000.tar'}#sim_val_0_000000\n"
+        f"{obs_v0 / 'dataset' / 'data-000001.tar'}#sim_val_0_000001\n"
+        f"{obs_v0 / 'dataset' / 'data-000002.tar'}#sim_val_0_000002\n"
+        f"{obs_v1 / 'dataset' / 'data-000000.tar'}#sim_val_1_000000\n"
+        f"{obs_v1 / 'dataset' / 'data-000001.tar'}#sim_val_1_000001\n",
+        encoding="utf-8",
+    )
+
+    ckpt = tmp_path / "sim_unified.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=83,
+        )
+    )
+
+    # 1-rank reference run
+    out_1r = tmp_path / "sim_1r"
+    base_cache = tmp_path / "sim_base.npz"
+    sum_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=base_cache,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    assert cli_main is not None
+
+    # Execute rank 1 first (capturing its local bundle), then rank 0 (merging rank 0 + rank 1 bundles)!
+    captured_r1: dict[str, object] = {}
+    active_rank = 1
+
+    class _InProcessTwoRankDist:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_initialized() -> bool:
+            return True
+
+        @staticmethod
+        def barrier() -> None:
+            return None
+
+        @staticmethod
+        def all_gather_object(out_list: list[object], obj: object) -> None:
+            if obj is None or isinstance(obj, str):
+                out_list[0] = None
+                out_list[1] = None
+                return
+            if active_rank == 1:
+                captured_r1["bundle"] = obj
+                out_list[0] = {"windows": [], "long_10s": [], "probe_10s": None}
+                out_list[1] = obj
+            else:
+                out_list[0] = obj
+                out_list[1] = captured_r1["bundle"]
+
+    monkeypatch.setattr(psfr_eval_mod, "cleanup_distributed", lambda _d: None)
+    monkeypatch.setattr(psfr_eval_mod, "dist", _InProcessTwoRankDist)
+
+    out_2r = tmp_path / "sim_2r"
+    monkeypatch.setattr(
+        psfr_eval_mod,
+        "setup_distributed",
+        lambda _dev: (True, 1, 1, 2, torch.device("cpu")),
+    )
+    _ = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_2r,
+            baseline_cache=base_cache,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    # Rank 1 must not write summary.json / metrics_10s.npz / probe_10s.npz!
+    assert not (out_2r / "summary.json").exists()
+
+    active_rank = 0
+    monkeypatch.setattr(
+        psfr_eval_mod,
+        "setup_distributed",
+        lambda _dev: (True, 0, 0, 2, torch.device("cpu")),
+    )
+    _ = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_2r,
+            baseline_cache=base_cache,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    sum_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    assert sum_2r["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+        sum_1r["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+    )
+    assert sum_2r["long_exposure_10s"]["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+        sum_1r["long_exposure_10s"]["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+    )
+    assert sum_2r["long_exposure_10s"]["model"]["phase"]["phase_rms_rad"] == pytest.approx(
+        sum_1r["long_exposure_10s"]["model"]["phase"]["phase_rms_rad"], rel=1e-6, abs=1e-7
+    )
+    for fn in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
+        assert sum_2r["long_exposure_10s"]["polychromatic_on_axis"]["by_filter"][fn]["hellinger"] == pytest.approx(
+            sum_1r["long_exposure_10s"]["polychromatic_on_axis"]["by_filter"][fn]["hellinger"], rel=1e-6, abs=1e-7
+        )
+    for art_name in ("metrics.npz", "metrics_10s.npz", "probe_10s.npz"):
+        with np.load(out_1r / art_name, allow_pickle=False) as z1, np.load(out_2r / art_name, allow_pickle=False) as z2:
+            assert set(z1.files) == set(z2.files)
+            for k in z1.files:
+                if z1[k].dtype.kind in ("U", "S", "b", "i", "u"):
+                    assert np.array_equal(z1[k], z2[k]), f"Mismatch in {art_name}:{k}"
+                else:
+                    np.testing.assert_allclose(z2[k], z1[k], rtol=1e-6, atol=1e-7, err_msg=f"{art_name}:{k}")
+
+
+@pytest.mark.ddp
+def test_psfr_eval_10s_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
+    """Task 2.2: Real 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for 0.2s + 10.0s run_id-stacked evaluation."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.evaluation import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for 10s gloo DDP eval parity test")
+
+    port = _require_loopback_tcp_port()
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    for idx, camp in enumerate(("reference_profile", "reference_profile", "intermediate_profile")):
+        _write_synthetic_specula_obs_tree(
+            tmp_path / f"ddp10_obs_{idx}",
+            pupil_f64,
+            run_id=f"ddp10_run_{idx}",
+            campaign=camp,
+            profile_ids=["good"] if camp == "reference_profile" else ["good", "moderate"],
+            observation_index=idx,
+            zenith_angle_deg=0.0 if camp == "reference_profile" else 15.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[10.0],
+            interpolation_alpha=(0.5 if camp == "intermediate_profile" else None),
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=9700 + idx,
+            include_long_exposures=True,
+        )
+
+    train_csv = tmp_path / "ddp10_train.csv"
+    train_csv.write_text(
+        "exposure_dir\n"
+        f"{tmp_path / 'ddp10_obs_0' / 'dataset' / 'data-000000.tar'}#ddp10_run_0_000000\n"
+        f"{tmp_path / 'ddp10_obs_0' / 'dataset' / 'data-000001.tar'}#ddp10_run_0_000001\n",
+        encoding="utf-8",
+    )
+    val_csv = tmp_path / "ddp10_val.csv"
+    val_csv.write_text(
+        "exposure_dir\n"
+        f"{tmp_path / 'ddp10_obs_1' / 'dataset' / 'data-000000.tar'}#ddp10_run_1_000000\n"
+        f"{tmp_path / 'ddp10_obs_1' / 'dataset' / 'data-000001.tar'}#ddp10_run_1_000001\n"
+        f"{tmp_path / 'ddp10_obs_2' / 'dataset' / 'data-000000.tar'}#ddp10_run_2_000000\n"
+        f"{tmp_path / 'ddp10_obs_2' / 'dataset' / 'data-000001.tar'}#ddp10_run_2_000001\n",
+        encoding="utf-8",
+    )
+
+    ckpt = tmp_path / "ddp10_veran.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="veran_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=91,
+        )
+    )
+
+    out_1r = tmp_path / "ddp10_1r"
+    tb_1r = tmp_path / "tb_ddp10_1r"
+    sum_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=tmp_path / "c1.npz",
+            tb_logdir=tb_1r,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "ddp10_2r"
+    tb_2r = tmp_path / "tb_ddp10_2r"
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=train_csv,
+        baseline_cache=tmp_path / "c2.npz",
+        require_long_exposures=True,
+        query_chunk=8,
+        frame_chunk=2,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r), nprocs=2, join=True)
+
+    sum_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    assert sum_2r["long_exposure_10s"]["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+        sum_1r["long_exposure_10s"]["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+    )
+    for fn in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
+        assert sum_2r["long_exposure_10s"]["polychromatic_on_axis"]["by_filter"][fn]["hellinger"] == pytest.approx(
+            sum_1r["long_exposure_10s"]["polychromatic_on_axis"]["by_filter"][fn]["hellinger"], rel=1e-6, abs=1e-7
+        )
+    for art_name in ("metrics.npz", "metrics_10s.npz", "probe_10s.npz"):
+        with np.load(out_1r / art_name, allow_pickle=False) as z1, np.load(out_2r / art_name, allow_pickle=False) as z2:
+            for k in z1.files:
+                if z1[k].dtype.kind in ("U", "S", "b", "i", "u"):
+                    assert np.array_equal(z1[k], z2[k])
+                else:
+                    np.testing.assert_allclose(z2[k], z1[k], rtol=1e-6, atol=1e-7)
+    assert (tb_2r / "rank_0").is_dir() and not (tb_2r / "rank_1").exists()
+
 
 
 

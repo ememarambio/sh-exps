@@ -39,6 +39,7 @@ _EXPORTS: dict[str, str] = {
     "fold_sample_seed": "ultimate_project.data.specula",
     "read_exposures": "ultimate_project.data.specula",
     "read_supervised_exposures": "ultimate_project.data.specula",
+    "resolve_long_psf_exposure_ref": "ultimate_project.data.specula",
     "resolve_specula_num_workers": "ultimate_project.data.specula",
     "run_psfr_index": "ultimate_project.data.specula",
     "sample_training_field_indices": "ultimate_project.data.specula",

@@ -639,6 +639,14 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
         ["psfr", "probes", "--demo", "--baseline-cache", str(tmp_path / "b.npz")],
         ["psfr", "render-paper", str(tmp_path / "bundle"), "--baseline-cache", str(tmp_path / "b.npz")],
         ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--baseline-cache", str(tmp_path / "b.npz")],
+        ["psfr", "index", str(tmp_path / "obs_root"), "--require-long-exposures"],
+        ["psfr", "pretrain", str(manifest), "--checkpoint", str(new_ckpt), "--subaperture-pitch-m", "0.24757", "--require-long-exposures"],
+        ["psfr", "train", str(manifest), "--checkpoint", str(new_ckpt), "--require-long-exposures"],
+        ["psfr", "profile", "--cpu-smoke", "--require-long-exposures"],
+        ["psfr", "probes", "--demo", "--require-long-exposures"],
+        ["psfr", "lr-range", str(manifest), "--require-long-exposures"],
+        ["psfr", "sobol-sweep", str(manifest), "--val-manifest", str(manifest), "--require-long-exposures"],
+        ["psfr", "render-paper", str(tmp_path / "bundle"), "--require-long-exposures"],
     ):
         with pytest.raises(SystemExit):
             parse_args(bad_tb_argv)
@@ -718,6 +726,7 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
     assert ns_psfr_eval.tb_logdir is None
     assert ns_psfr_eval.check_gt_propagation is False
     assert ns_psfr_eval.save_predictions is False
+    assert ns_psfr_eval.require_long_exposures is False
     assert ns_psfr_eval.query_chunk == 256
     assert ns_psfr_eval.frame_chunk is None
     assert ns_psfr_eval.cadence_s == pytest.approx(0.002)
@@ -737,10 +746,12 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             str(tmp_path / "mean_psf_cache.npz"),
             "--tb-logdir",
             str(tmp_path / "tb_eval"),
+            "--require-long-exposures",
         ]
     )
     assert ns_psfr_eval_cache_tb.baseline_cache == tmp_path / "mean_psf_cache.npz"
     assert ns_psfr_eval_cache_tb.tb_logdir == tmp_path / "tb_eval"
+    assert ns_psfr_eval_cache_tb.require_long_exposures is True
 
     ns_psfr_gt = parse_args(
         [
@@ -750,11 +761,13 @@ def test_parse_args_psfr_validation_and_scoping(tmp_path: Path) -> None:
             "--check-gt-propagation",
             "--frame-chunk",
             "25",
+            "--require-long-exposures",
         ]
     )
     assert ns_psfr_gt.checkpoint is None
     assert ns_psfr_gt.check_gt_propagation is True
     assert ns_psfr_gt.frame_chunk == 25
+    assert ns_psfr_gt.require_long_exposures is True
 
     ns_probes = parse_args(
         [
