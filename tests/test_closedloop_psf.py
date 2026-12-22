@@ -19878,6 +19878,530 @@ def test_psfr_eval_10s_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
                 else:
                     np.testing.assert_allclose(z2[k], z1[k], rtol=1e-6, atol=1e-7)
     assert (tb_2r / "rank_0").is_dir() and not (tb_2r / "rank_1").exists()
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    from ultimate_project.training.psfr_telemetry import (
+        EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+        EVAL_PROBE_10S_FIGURE_TAG,
+        EVAL_WIDEFIELD_10S_FIGURE_TAG,
+    )
+
+    ea_ddp10 = EventAccumulator(str(tb_2r / "rank_0"), size_guidance={"images": 0, "scalars": 0})
+    ea_ddp10.Reload()
+    assert {
+        EVAL_WIDEFIELD_10S_FIGURE_TAG,
+        EVAL_PROBE_10S_FIGURE_TAG,
+        EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+    } <= set(ea_ddp10.Tags().get("images", []))
+    assert "eval_10s/polychromatic/ircs_j/hellinger" in set(ea_ddp10.Tags().get("scalars", []))
+
+
+def test_render_polychromatic_ircs_eval_figure_and_10s_probe_figure_titles_and_leak_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.1: Variable-bin NaN-masked IRCS polychromatic figure, 10s suptitle overrides, unit labels, and leak safety."""
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from ultimate_project.optics import SUBARU_DIAMETER_M
+    from ultimate_project.training import (
+        EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+        EVAL_PROBE_10S_FIGURE_TAG,
+        EVAL_WIDEFIELD_10S_FIGURE_TAG,
+        render_polychromatic_ircs_eval_figure,
+        render_psfr_eval_figure,
+        render_supervised_probe_figure,
+    )
+
+    assert EVAL_WIDEFIELD_10S_FIGURE_TAG == "eval/widefield_wing_and_mtf_10s"
+    assert EVAL_PROBE_10S_FIGURE_TAG == "eval/probe_10s_phase_psf_mtf"
+    assert EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG == "eval/polychromatic_ircs_10s"
+
+    def _collect_fig_strings(fig: Figure) -> str:
+        chunks: list[str] = []
+        if fig._suptitle is not None:  # type: ignore[attr-defined]
+            chunks.append(fig._suptitle.get_text())  # type: ignore[attr-defined]
+        for ax in fig.axes:
+            chunks.extend([ax.get_title(), ax.get_xlabel(), ax.get_ylabel()])
+            chunks.extend(t.get_text() for t in ax.get_xticklabels())
+            chunks.extend(t.get_text() for t in ax.get_yticklabels())
+            leg = ax.get_legend()
+            if leg is not None:
+                chunks.extend(t.get_text() for t in leg.get_texts())
+        return "\n".join(chunks)
+
+    fignums_before = list(plt.get_fignums())
+
+    # 1. Construct variable-bin NaN-padded 4-filter IRCS + custom payload (59/45/35/40 rad bins, 17/21/28/20 MTF bins)
+    rad_counts = (59, 45, 35, 40)
+    mtf_counts = (17, 21, 28, 20)
+    rad_max = max(rad_counts)
+    mtf_max = max(mtf_counts)
+    n_f = 4
+
+    rad_centers = np.full((n_f, rad_max), np.nan, dtype=np.float64)
+    rad_dex = np.full((n_f, rad_max), np.nan, dtype=np.float64)
+    mtf_centers = np.full((n_f, mtf_max), np.nan, dtype=np.float64)
+    mtf_pred = np.full((n_f, mtf_max), np.nan, dtype=np.float64)
+    mtf_true = np.full((n_f, mtf_max), np.nan, dtype=np.float64)
+    mtf_err = np.full((n_f, mtf_max), np.nan, dtype=np.float64)
+
+    max_r_vals = (57.3, 43.4, 33.3, 48.0)
+    max_u_vals = (1.12, 1.46, 1.89, 1.30)
+    for i, (rc, mc, r_hi, u_hi) in enumerate(zip(rad_counts, mtf_counts, max_r_vals, max_u_vals, strict=True)):
+        rad_centers[i, :rc] = np.linspace(0.5, r_hi, rc)
+        rad_dex[i, :rc] = 0.03 + 0.01 * i + 0.002 * np.linspace(0.0, 5.0, rc)
+        mtf_centers[i, :mc] = np.linspace(0.04, u_hi, mc)
+        mtf_true[i, :mc] = np.exp(-2.2 * np.linspace(0.04, u_hi, mc))
+        mtf_pred[i, :mc] = 0.96 * mtf_true[i, :mc]
+        mtf_err[i, :mc] = 0.04 + 0.01 * i
+
+    poly_npz = {
+        "polychromatic_filter_names": np.asarray(["IRCS_J", "IRCS_H", "IRCS_Kp", "NB_1644"]),
+        "polychromatic_effective_wavelength_nm": np.asarray([1248.38, 1629.83, 2112.52, 1644.0], dtype=np.float64),
+        "polychromatic_pixel_scale_mas": np.asarray([20.57, 20.57, 20.57, 52.77], dtype=np.float64),
+        "polychromatic_radial_bin_centers_lam_d_by_filter": rad_centers,
+        "polychromatic_radial_dex_by_filter": rad_dex,
+        "polychromatic_mtf_bin_centers_u_norm_by_filter": mtf_centers,
+        "polychromatic_mtf_pred_radial_by_filter": mtf_pred,
+        "polychromatic_mtf_true_radial_by_filter": mtf_true,
+        "polychromatic_mtf_rel_error_curve_by_filter": mtf_err,
+    }
+    poly_summary_10s = {
+        "num_observations": 4,
+        "total_frames_per_observation": 5000,
+        "exposure_duration_s": 10.0,
+        "optical_geometry": {
+            "core_radius_lam_d": 2.44,
+            "ao_nyquist_radius_lam_d": 16.0,
+            "diameter_m": SUBARU_DIAMETER_M,
+        },
+        "polychromatic_on_axis": {
+            "overall": {"hellinger": 0.0123, "mtf_rel_error": 0.045},
+        },
+    }
+
+    fig_poly = render_polychromatic_ircs_eval_figure(poly_summary_10s, poly_npz)
+    try:
+        assert isinstance(fig_poly.canvas, FigureCanvasAgg)
+        assert len(fig_poly.axes) == 2
+        ax_dex, ax_mtf = fig_poly.axes[0], fig_poly.axes[1]
+        # 4 filter radial curves + 2 vertical markers (2.44 core, 16.0 Nyquist) = 6 Line2D artists
+        dex_lines = ax_dex.get_lines()
+        assert len(dex_lines) == 6
+        assert [len(ln.get_xdata()) for ln in dex_lines[:4]] == list(rad_counts)
+        for ln in dex_lines[:4]:
+            assert np.all(np.isfinite(ln.get_xdata())) and np.all(np.isfinite(ln.get_ydata()))
+        # 4 filters x 3 curves (GT, PSFR, |dMTF|/MTF) + 1 cutoff vertical line = 13 Line2D artists
+        mtf_lines = ax_mtf.get_lines()
+        assert len(mtf_lines) == 13
+        assert [len(mtf_lines[3 * i].get_xdata()) for i in range(4)] == list(mtf_counts)
+        for ln in mtf_lines[:12]:
+            assert np.all(np.isfinite(ln.get_xdata())) and np.all(np.isfinite(ln.get_ydata()))
+
+        poly_text = _collect_fig_strings(fig_poly)
+        for tok in (
+            "10.0 s",
+            "N=4 observations",
+            "5000 frames/obs",
+            "IRCS_J",
+            "IRCS_H",
+            "IRCS_Kp",
+            "NB_1644",
+            "20.57 mas/px",
+            "52.77 mas/px",
+            "lam/D",
+            "2.44",
+            "16.0",
+            "dex",
+            "u/(D/lam)",
+            "7.92223",
+            "|dMTF|/MTF",
+        ):
+            assert tok in poly_text, f"Missing expected token {tok!r} in IRCS polychromatic figure"
+        assert "SPECULA" not in poly_text
+    finally:
+        plt.close(fig_poly)
+    assert list(plt.get_fignums()) == fignums_before
+
+    fig_poly_ov = render_polychromatic_ircs_eval_figure(
+        poly_summary_10s, poly_npz, suptitle_override="Custom IRCS 10s Header"
+    )
+    try:
+        assert "Custom IRCS 10s Header" in _collect_fig_strings(fig_poly_ov)
+    finally:
+        plt.close(fig_poly_ov)
+    assert list(plt.get_fignums()) == fignums_before
+
+    # 2. Verify 0.2s default vs 10.0s override on render_psfr_eval_figure and render_supervised_probe_figure
+    wf_npz = {
+        "radial_bin_centers_lam_d": np.linspace(0.5, 45.0, 47, dtype=np.float64),
+        "mtf_bin_centers_u_norm": np.linspace(0.05, 1.0, 16, dtype=np.float64),
+        "bands_nm": np.asarray([1250.0, 2200.0], dtype=np.float64),
+        "model_radial_dex_by_band_zone": np.full((2, 5, 47), 0.04, dtype=np.float64),
+        "model_mtf_true_radial_by_band_zone": np.full((2, 5, 16), 0.5, dtype=np.float64),
+        "model_mtf_pred_radial_by_band_zone": np.full((2, 5, 16), 0.48, dtype=np.float64),
+        "model_mtf_rel_error_curve_by_band_zone": np.full((2, 5, 16), 0.04, dtype=np.float64),
+    }
+    wf_summary = {
+        "num_exposures": 50,
+        "num_observations": 2,
+        "total_frames_per_observation": 5000,
+        "exposure_duration_s": 10.0,
+        "model": {"psf": {"overall": {"hellinger": 0.025}}, "phase": {"phase_rms_rad": 0.312}},
+    }
+    fig_wf_02 = render_psfr_eval_figure(wf_summary, wf_npz)
+    try:
+        t02 = _collect_fig_strings(fig_wf_02)
+        assert "Wide-Field Eval (N=50 exposures)" in t02
+    finally:
+        plt.close(fig_wf_02)
+
+    fig_wf_10 = render_psfr_eval_figure(wf_summary, wf_npz, long_exposure_10s=True)
+    try:
+        t10 = _collect_fig_strings(fig_wf_10)
+        for tok in ("Long-Exposure Wide-Field Eval", "10.0 s", "N=2 observations", "5000 frames/obs", "Hellinger=0.0250", "Phase RMS=0.312 rad"):
+            assert tok in t10
+    finally:
+        plt.close(fig_wf_10)
+
+    probe_10s = {
+        "run_id": np.asarray("obs_ref_007"),
+        "num_windows": np.int64(50),
+        "n_frames": np.int64(5000),
+        "exposure_duration_s": np.float64(10.0),
+        "global_step": np.int64(4200),
+        "epoch": np.int64(0),
+        "lr": np.float32(0.0),
+        "schedule_phase": np.asarray("eval_10s"),
+        "bands_nm": np.asarray([1250.0, 2200.0], dtype=np.float32),
+        "panel_field_xy_arcsec": np.asarray([[0.0, 0.0], [10.5, -10.5]], dtype=np.float32),
+        "phase_rms_rad": np.float32(0.285),
+        "veran_phase_rms_rad": np.float32(0.291),
+        "hellinger_j": np.float32(0.0195),
+        "hellinger_k": np.float32(0.0142),
+        "mtf_rel_error_passband_j": np.float32(0.031),
+        "radial_bin_centers_lam_d": np.linspace(0.5, 45.0, 47, dtype=np.float32),
+        "radial_dex_j": np.full(47, 0.03, dtype=np.float32),
+        "radial_dex_k": np.full(47, 0.02, dtype=np.float32),
+        "mtf_bin_centers_u_norm": np.linspace(0.05, 1.0, 16, dtype=np.float32),
+        "mtf_true_on_axis_j": np.linspace(0.95, 0.05, 16, dtype=np.float32),
+        "mtf_pred_on_axis_j": np.linspace(0.93, 0.05, 16, dtype=np.float32),
+        "mtf_rel_error_j": np.full(16, 0.03, dtype=np.float32),
+        "phase_true_mid_j_rad": np.zeros((32, 32), dtype=np.float16),
+        "phase_pred_mid_j_rad": np.full((32, 32), 0.1, dtype=np.float16),
+        "psf_true_panel": np.full((2, 2, 16, 16), 1e-3, dtype=np.float32),
+        "psf_pred_panel": np.full((2, 2, 16, 16), 1e-3, dtype=np.float32),
+    }
+    fig_pr_default = render_supervised_probe_figure(probe_10s)
+    try:
+        assert "PSF-Reconstruction Transformer WSD Probe | step 4200" in _collect_fig_strings(fig_pr_default)
+    finally:
+        plt.close(fig_pr_default)
+
+    fig_pr_10s = render_supervised_probe_figure(probe_10s, long_exposure_10s=True)
+    try:
+        tp10 = _collect_fig_strings(fig_pr_10s)
+        for tok in (
+            "Long-Exposure Eval Probe (10.0 s, 5000 frames/50 windows)",
+            "run_id=obs_ref_007 (step 4200)",
+            "Hellinger J/K=0.0195/0.0142",
+            "Phase RMS=0.285 rad",
+            "R_coh RMS=0.291 rad",
+        ):
+            assert tok in tp10
+    finally:
+        plt.close(fig_pr_10s)
+    assert list(plt.get_fignums()) == fignums_before
+
+    # 3. Error & dpi < 36 validation + zero figure handle leaks
+    with pytest.raises(ValueError, match="dpi"):
+        render_polychromatic_ircs_eval_figure(poly_summary_10s, poly_npz, dpi=24)
+    bad_poly = dict(poly_npz)
+    bad_poly["polychromatic_radial_dex_by_filter"] = np.zeros((2, 10), dtype=np.float64)
+    with pytest.raises(ValueError):
+        render_polychromatic_ircs_eval_figure(poly_summary_10s, bad_poly)
+
+    def _fail_suptitle(_self: object, *_a: object, **_k: object) -> None:
+        raise RuntimeError("simulated suptitle failure")
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(Figure, "suptitle", _fail_suptitle)
+        with pytest.raises(RuntimeError, match="simulated suptitle failure"):
+            render_polychromatic_ircs_eval_figure(poly_summary_10s, poly_npz)
+        with pytest.raises(RuntimeError, match="simulated suptitle failure"):
+            render_psfr_eval_figure(wf_summary, wf_npz, long_exposure_10s=True)
+    assert list(plt.get_fignums()) == fignums_before
+
+
+def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 3.1: Rank-0 eval_10s/* scalars & 10s diagnostic figures across pixel_softmax vs veran_otf/unified_otf."""
+    from types import SimpleNamespace
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+    import ultimate_project.evaluation.psfr_eval as psfr_eval_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import (
+        EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+        EVAL_PROBE_10S_FIGURE_TAG,
+        EVAL_WIDEFIELD_10S_FIGURE_TAG,
+        EVAL_WIDEFIELD_FIGURE_TAG,
+        log_psfr_eval_to_tensorboard,
+        run_psfr_train,
+    )
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for 10s TensorBoard eval test")
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_root = tmp_path / "obs_tb10"
+    for idx, camp in enumerate(("reference_profile", "reference_profile", "intermediate_profile")):
+        _write_synthetic_specula_obs_tree(
+            obs_root / ("reference" if camp == "reference_profile" else "intermediate") / f"obs_{idx:06d}",
+            pupil_f64,
+            run_id=f"tb10_run_{idx}",
+            campaign=camp,
+            profile_ids=["good"] if camp == "reference_profile" else ["good", "moderate"],
+            observation_index=idx,
+            zenith_angle_deg=0.0 if camp == "reference_profile" else 15.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[9.5, 14.0],
+            interpolation_alpha=(0.4 if camp == "intermediate_profile" else None),
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=9800 + idx,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_tb10"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    # Build disjoint 1-obs train manifest (tb10_run_0) and 2-obs val manifest (tb10_run_1, tb10_run_2)
+    import csv
+
+    rows_all: list[dict[str, str]] = []
+    cols: list[str] = []
+    for sp in ("train.csv", "val.csv", "test.csv"):
+        p_sp = idx_dir / sp
+        if p_sp.is_file():
+            with p_sp.open(newline="", encoding="utf-8") as fh:
+                rd = csv.DictReader(fh)
+                if not cols and rd.fieldnames:
+                    cols = list(rd.fieldnames)
+                rows_all.extend(list(rd))
+    train_csv = idx_dir / "tb10_train.csv"
+    val_csv = idx_dir / "tb10_val.csv"
+    for p_out, rids in ((train_csv, {"tb10_run_0"}), (val_csv, {"tb10_run_1", "tb10_run_2"})):
+        with p_out.open("w", newline="", encoding="utf-8") as fh:
+            wr = csv.DictWriter(fh, fieldnames=cols)
+            wr.writeheader()
+            wr.writerows([r for r in rows_all if r["run_id"] in rids])
+
+    figs_before = set(plt.get_fignums())
+    base_cache = tmp_path / "tb10_base.npz"
+
+    for head in ("pixel_softmax", "veran_otf", "unified_otf"):
+        ckpt = tmp_path / f"tb10_{head}.pt"
+        run_psfr_train(
+            SimpleNamespace(
+                manifest=train_csv,
+                val_manifest=None,
+                checkpoint=ckpt,
+                no_probes=True,
+                psf_head=head,
+                coherent_fourier_max_cycles=16,
+                uncert_polar_rings=5,
+                dim=16,
+                decoder_dim=16,
+                heads=2,
+                encoder_pairs=1,
+                phase_depth=1,
+                psf_depth=1,
+                frame_chunk=2,
+                grad_accum=1,
+                max_steps=2,
+                device="cpu",
+                seed=95,
+            )
+        )
+        out_dir = tmp_path / f"out_tb10_{head}"
+        tb_dir = tmp_path / f"tb_tb10_{head}"
+        summary = run_psfr_eval(
+            SimpleNamespace(
+                manifest=val_csv,
+                checkpoint=ckpt,
+                output_dir=out_dir,
+                train_manifest=train_csv,
+                baseline_cache=base_cache,
+                tb_logdir=tb_dir,
+                require_long_exposures=True,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        assert set(plt.get_fignums()) == figs_before
+
+        ea = EventAccumulator(str(tb_dir), size_guidance={"images": 0, "scalars": 0})
+        ea.Reload()
+        tags = ea.Tags()
+        assert tags["histograms"] == []
+        s_tags = set(tags.get("scalars", []))
+        i_tags = set(tags.get("images", []))
+
+        # 0.2s and 10.0s wide-field scalars present at global_step == 2
+        for req_s in (
+            "eval/phase/phase_rms_rad",
+            "eval/psf/overall/hellinger",
+            "eval/baseline/psf/overall/hellinger",
+            "eval_10s/window_vs_long_psf_max_l1",
+            "eval_10s/phase/phase_rms_rad",
+            "eval_10s/phase/abs_piston_rad",
+            "eval_10s/phase/signed_piston_rad",
+            "eval_10s/psf/overall/hellinger",
+            "eval_10s/psf/j/radial_dex_super_nyquist_wings",
+            "eval_10s/psf/k/mtf_rel_error",
+            "eval_10s/outer_field/j/hellinger_super_nyquist_wings",
+            "eval_10s/baseline/psf/overall/hellinger",
+        ):
+            assert req_s in s_tags, f"Missing {req_s} on {head}"
+            evs = ea.Scalars(req_s)
+            assert len(evs) == 1 and evs[0].step == 2 and math.isfinite(float(evs[0].value))
+
+        assert EVAL_WIDEFIELD_FIGURE_TAG in i_tags
+        assert EVAL_WIDEFIELD_10S_FIGURE_TAG in i_tags
+        assert EVAL_PROBE_10S_FIGURE_TAG in i_tags
+
+        if head == "pixel_softmax":
+            assert EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG not in i_tags
+            assert not any(t.startswith("eval_10s/polychromatic/") for t in s_tags)
+            assert "eval_10s/phase/veran_phase_rms_rad" not in s_tags
+            assert "veran_phase_rms_rad" not in summary["long_exposure_10s"]["model"]["phase"]
+            with np.load(out_dir / "metrics_10s.npz", allow_pickle=False) as m10_pix:
+                assert "veran_phase_rms_rad" not in m10_pix.files
+        else:
+            assert EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG in i_tags
+            assert "eval_10s/phase/veran_phase_rms_rad" in s_tags
+            long_phase_sec = summary["long_exposure_10s"]["model"]["phase"]
+            assert "veran_phase_rms_rad" in long_phase_sec
+            assert "veran_phase_rms_rad_mean" in summary["long_exposure_10s"]["model"]["by_run_id"]["dispersion"]
+            for camp_sec in summary["long_exposure_10s"]["by_campaign"].values():
+                assert "veran_phase_rms_rad" in camp_sec["phase"]
+            if head == "unified_otf":
+                assert ea.Scalars("eval_10s/phase/veran_phase_rms_rad")[0].value == pytest.approx(
+                    ea.Scalars("eval_10s/phase/phase_rms_rad")[0].value, abs=1e-6
+                )
+            for p_pref in ("overall", "ircs_j", "ircs_h", "ircs_kp"):
+                for p_k in (
+                    "hellinger",
+                    "hellinger_super_nyquist_wings",
+                    "radial_dex_core",
+                    "radial_dex_ao_control",
+                    "radial_dex_super_nyquist_wings",
+                    "mtf_rel_error",
+                    "flux_abs_error",
+                    "centroid_error_mas",
+                    "strehl",
+                    "fwhm_mas",
+                    "ee50_mas",
+                ):
+                    t_full = f"eval_10s/polychromatic/{p_pref}/{p_k}"
+                    assert t_full in s_tags, f"Missing {t_full} on {head}"
+                    assert math.isfinite(float(ea.Scalars(t_full)[0].value))
+            for img_t in (
+                EVAL_WIDEFIELD_FIGURE_TAG,
+                EVAL_WIDEFIELD_10S_FIGURE_TAG,
+                EVAL_PROBE_10S_FIGURE_TAG,
+                EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+            ):
+                imgs = ea.Images(img_t)
+                assert len(imgs) == 1 and imgs[0].step == 2 and len(imgs[0].encoded_image_string) > 100
+
+            # Verify add_figure exception leak safety across all 4 figure emissions!
+            with (
+                np.load(out_dir / "metrics.npz", allow_pickle=False) as m02,
+                np.load(out_dir / "metrics_10s.npz", allow_pickle=False) as m10,
+                np.load(out_dir / "probe_10s.npz", allow_pickle=False) as p10,
+            ):
+                m02_d = {k: m02[k] for k in m02.files}
+                m10_d = {k: m10[k] for k in m10.files}
+                p10_d = {k: p10[k] for k in p10.files}
+            assert m10_d["veran_phase_rms_rad"].shape == (2,)
+            assert ea.Scalars("eval_10s/phase/veran_phase_rms_rad")[0].value == pytest.approx(
+                float(np.mean(m10_d["veran_phase_rms_rad"])), abs=1e-6
+            )
+            for fail_on_call in (1, 2, 3, 4):
+                seen_figs = 0
+
+                class _FailNthFigWriter:
+                    def add_scalar(self, *_a: object, **_kw: object) -> None:
+                        return None
+
+                    def add_figure(self, *_a: object, **_kw: object) -> None:
+                        nonlocal seen_figs
+                        seen_figs += 1
+                        if seen_figs == fail_on_call:
+                            raise RuntimeError(f"fail figure {fail_on_call}")
+
+                with pytest.raises(RuntimeError, match=f"fail figure {fail_on_call}"):
+                    log_psfr_eval_to_tensorboard(
+                        _FailNthFigWriter(),
+                        summary,
+                        m02_d,
+                        npz_payload_10s=m10_d,
+                        probe_10s_payload=p10_d,
+                        step_idx=2,
+                    )
+                assert set(plt.get_fignums()) == figs_before
+
+    # Simulated non-zero DDP rank (rank=1, world_size=2) must write zero event files!
+    tb_rank1 = tmp_path / "tb_nonzero_rank1"
+
+    class _FakeRank1Dist:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def is_initialized() -> bool:
+            return True
+
+        @staticmethod
+        def barrier() -> None:
+            return None
+
+        @staticmethod
+        def all_gather_object(out_list: list[object], obj: object) -> None:
+            out_list[0] = obj
+            out_list[1] = obj
+
+    monkeypatch.setattr(psfr_eval_mod, "setup_distributed", lambda _d: (True, 1, 1, 2, torch.device("cpu")))
+    monkeypatch.setattr(psfr_eval_mod, "cleanup_distributed", lambda _d: None)
+    monkeypatch.setattr(psfr_eval_mod, "dist", _FakeRank1Dist)
+    _ = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=tmp_path / "tb10_veran_otf.pt",
+            output_dir=tmp_path / "out_rank1_noop",
+            baseline_cache=base_cache,
+            tb_logdir=tb_rank1,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    assert not tb_rank1.exists()
+
 
 
 

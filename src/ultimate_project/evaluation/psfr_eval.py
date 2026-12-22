@@ -1962,6 +1962,7 @@ def _build_stratified_psf_report(
     run_wings_dex: list[float] = []
     run_mtf_err: list[float] = []
     run_phase_rms: list[float] = []
+    run_veran_phase_rms: list[float] = []
 
     for rid in unique_runs:
         exp_sel = np.array([r == rid for r in run_ids], dtype=bool)
@@ -1986,6 +1987,15 @@ def _build_stratified_psf_report(
                 "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in sel_phases])),
                 "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in sel_phases])),
             }
+            sel_veran = [
+                float(p["veran_phase_rms_rad"])
+                for p in sel_phases
+                if p.get("veran_phase_rms_rad") is not None and math.isfinite(float(p["veran_phase_rms_rad"]))
+            ]
+            if sel_veran:
+                v_rms = float(np.mean(sel_veran))
+                entry["phase"]["veran_phase_rms_rad"] = v_rms
+                run_veran_phase_rms.append(v_rms)
             run_phase_rms.append(p_rms)
 
         runs_summary[rid] = entry
@@ -2008,6 +2018,9 @@ def _build_stratified_psf_report(
     if run_phase_rms:
         dispersion["phase_rms_rad_mean"] = float(np.mean(run_phase_rms))
         dispersion["phase_rms_rad_std"] = float(np.std(run_phase_rms))
+    if run_veran_phase_rms:
+        dispersion["veran_phase_rms_rad_mean"] = float(np.mean(run_veran_phase_rms))
+        dispersion["veran_phase_rms_rad_std"] = float(np.std(run_veran_phase_rms))
 
     camp_list = campaigns if campaigns is not None else ["unknown"] * n_exp
     by_campaign: dict[str, Any] = {}
@@ -2041,6 +2054,13 @@ def _build_stratified_psf_report(
                 "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in sel_phases_c])),
                 "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in sel_phases_c])),
             }
+            sel_veran_c = [
+                float(p["veran_phase_rms_rad"])
+                for p in sel_phases_c
+                if p.get("veran_phase_rms_rad") is not None and math.isfinite(float(p["veran_phase_rms_rad"]))
+            ]
+            if sel_veran_c:
+                c_entry["phase"]["veran_phase_rms_rad"] = float(np.mean(sel_veran_c))
         by_campaign[camp] = c_entry
 
     report: dict[str, Any] = {
@@ -2062,6 +2082,13 @@ def _build_stratified_psf_report(
             "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in phase_per_exp])),
             "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in phase_per_exp])),
         }
+        all_veran = [
+            float(p["veran_phase_rms_rad"])
+            for p in phase_per_exp
+            if p.get("veran_phase_rms_rad") is not None and math.isfinite(float(p["veran_phase_rms_rad"]))
+        ]
+        if all_veran:
+            report["phase"]["veran_phase_rms_rad"] = float(np.mean(all_veran))
     return report
 
 
@@ -2974,6 +3001,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     if acc.sum_veran_phase_rms_rad is not None
                     else None
                 )
+                if veran_rms_10s is not None and math.isfinite(veran_rms_10s):
+                    obs_phase_metrics["veran_phase_rms_rad"] = float(veran_rms_10s)
                 obs_item["phase_metrics"] = obs_phase_metrics
                 obs_item["model_psf"] = _pack_exposure_psf_metrics(
                     evaluate_psf_stamp_batch(
@@ -3824,6 +3853,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 npz_payload_10s["abs_piston_rad"] = np.array(
                     [p["abs_piston_rad"] for p in phase_list_10s], dtype=np.float64
                 )
+                if all(
+                    p.get("veran_phase_rms_rad") is not None and math.isfinite(float(p["veran_phase_rms_rad"]))
+                    for p in phase_list_10s
+                ):
+                    npz_payload_10s["veran_phase_rms_rad"] = np.array(
+                        [float(p["veran_phase_rms_rad"]) for p in phase_list_10s], dtype=np.float64
+                    )
                 for k in npz_export_keys:
                     npz_payload_10s[f"model_{k}"] = model_cube_10s[k].astype(np.float32)
                 for k, arr in model_curves_10s.items():
@@ -3884,6 +3920,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     tb_writer,
                     summary,
                     npz_payload,
+                    npz_payload_10s=npz_payload_10s,
+                    probe_10s_payload=probe_10s_payload,
                     step_idx=ckpt_global_step,
                 )
                 tb_writer.flush()

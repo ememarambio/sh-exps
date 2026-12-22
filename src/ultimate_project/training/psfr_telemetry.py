@@ -51,6 +51,9 @@ SUPERVISED_PROBE_FIGURE_TAG: str = "probes/phase_psf_mtf"
 PRETRAIN_PROBE_FIGURE_TAG: str = "probes/multimae_spots_and_dm"
 PRETRAIN_EVAL_MODAL_FIGURE_TAG: str = "eval/dm_mode_rmse_nm"
 EVAL_WIDEFIELD_FIGURE_TAG: str = "eval/widefield_wing_and_mtf"
+EVAL_WIDEFIELD_10S_FIGURE_TAG: str = "eval/widefield_wing_and_mtf_10s"
+EVAL_PROBE_10S_FIGURE_TAG: str = "eval/probe_10s_phase_psf_mtf"
+EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG: str = "eval/polychromatic_ircs_10s"
 
 _SUPERVISED_PROBE_SCALAR_KEYS: tuple[tuple[str, str], ...] = (
     ("probe/phase_rms_rad", "phase_rms_rad"),
@@ -822,12 +825,17 @@ def _as_float32_array(arr: Any, *, name: str) -> np.ndarray:
 
 
 def _scalar_float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
     arr = np.asarray(value)
     if arr.ndim != 0:
         if arr.size != 1:
             return None
         arr = arr.reshape(())
-    val = float(arr.item())
+    raw_item = arr.item()
+    if raw_item is None or isinstance(raw_item, bool):
+        return None
+    val = float(raw_item)
     return val if math.isfinite(val) else None
 
 
@@ -862,8 +870,10 @@ def render_supervised_probe_figure(
     probe: Mapping[str, Any],
     *,
     dpi: int = PSFR_TB_FIGURE_DPI,
+    suptitle_override: str | None = None,
+    long_exposure_10s: bool = False,
 ) -> Any:
-    """Render an ``Agg``-safe 2x3 Matplotlib figure for ``probes/phase_psf_mtf``.
+    """Render an ``Agg``-safe 2x3 Matplotlib figure for ``probes/phase_psf_mtf`` or ``eval/probe_10s_phase_psf_mtf``.
 
     Casts all ``float16`` arrays to ``float32``, clamps PSF intensities at
     ``eps = 1e-12`` before ``log10``, labels exact physical units (``1250 nm``,
@@ -1089,13 +1099,35 @@ def render_supervised_probe_figure(
             axes[1, 2].grid(True, alpha=0.25, linewidth=0.5)
             axes[1, 2].legend(loc="upper right", frameon=False)
 
-            suptitle = (
-                "PSF-Reconstruction Transformer WSD Probe | "
-                f"step {step_idx} (epoch {epoch}, {sched_phase}, lr={lr_val:.2e}) | "
-                f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f}"
-            )
-            if veran_rms is not None:
-                suptitle += f" | R_coh RMS={veran_rms:.3f} rad"
+            if suptitle_override is not None:
+                suptitle = str(suptitle_override)
+            elif long_exposure_10s:
+                run_id_str = str(np.asarray(probe.get("run_id", "obs_0")).item())
+                n_frames_10s = int(np.asarray(probe.get("n_frames", 0)).item())
+                num_win_10s = int(np.asarray(probe.get("num_windows", 0)).item())
+                dur_s = _scalar_float_or_none(probe.get("exposure_duration_s"))
+                dur_label = f"{dur_s:.1f} s" if dur_s is not None else "10.0 s"
+                if n_frames_10s > 0 and num_win_10s > 0:
+                    stack_detail = f"{dur_label}, {n_frames_10s} frames/{num_win_10s} windows"
+                elif n_frames_10s > 0:
+                    stack_detail = f"{dur_label}, {n_frames_10s} frames"
+                else:
+                    stack_detail = dur_label
+                suptitle = (
+                    f"PSF-Reconstruction Transformer Long-Exposure Eval Probe ({stack_detail}) | "
+                    f"run_id={run_id_str} (step {step_idx}) | "
+                    f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f} | Phase RMS={phase_rms:.3f} rad"
+                )
+                if veran_rms is not None:
+                    suptitle += f" | R_coh RMS={veran_rms:.3f} rad"
+            else:
+                suptitle = (
+                    "PSF-Reconstruction Transformer WSD Probe | "
+                    f"step {step_idx} (epoch {epoch}, {sched_phase}, lr={lr_val:.2e}) | "
+                    f"Hellinger J/K={hell_j:.4f}/{hell_k:.4f}"
+                )
+                if veran_rms is not None:
+                    suptitle += f" | R_coh RMS={veran_rms:.3f} rad"
             fig.suptitle(
                 suptitle,
                 fontsize=9.0,
@@ -1432,8 +1464,10 @@ def render_psfr_eval_figure(
     npz_payload: Mapping[str, Any],
     *,
     dpi: int = PSFR_TB_FIGURE_DPI,
+    suptitle_override: str | None = None,
+    long_exposure_10s: bool = False,
 ) -> Any:
-    """Render a compact 1x2 headless ``Agg`` figure for ``eval/widefield_wing_and_mtf``.
+    """Render a compact 1x2 headless ``Agg`` figure for ``eval/widefield_wing_and_mtf`` (or ``_10s``).
 
     Panel 1 plots wide-field (``all`` zone) J/K 1D radial PSF profile ``dex`` error vs. angular radius
     (``lam/D``) with ``2.44 lam/D`` core and ``16.0 lam/D`` AO Nyquist vertical markers, overlaying
@@ -1605,16 +1639,220 @@ def render_psfr_eval_figure(
                 ax_mtf.grid(True, axis="y", alpha=0.25, linewidth=0.5)
                 ax_mtf.legend(loc="upper right", frameon=False)
 
-            title_bits = [f"PSF-Reconstruction Transformer Wide-Field Eval (N={n_exp} exposures)"]
-            if isinstance(summary.get("model"), Mapping):
-                m_psf = summary["model"].get("psf", {}).get("overall", {})
-                h_val = _scalar_float_or_none(m_psf.get("hellinger"))
-                p_rms = _scalar_float_or_none(summary["model"].get("phase", {}).get("phase_rms_rad"))
-                if h_val is not None:
-                    title_bits.append(f"Hellinger={h_val:.4f}")
-                if p_rms is not None:
-                    title_bits.append(f"Phase RMS={p_rms:.3f} rad")
-            fig.suptitle(" | ".join(title_bits), fontsize=9.0, fontweight="bold")
+            if suptitle_override is not None:
+                suptitle_str = str(suptitle_override)
+            else:
+                if long_exposure_10s:
+                    n_obs = int(summary.get("num_observations", n_exp))
+                    dur_s = _scalar_float_or_none(summary.get("exposure_duration_s"))
+                    tot_frames = int(summary.get("total_frames_per_observation", 0))
+                    dur_str = f"{dur_s:.1f} s" if dur_s is not None else "10.0 s"
+                    frames_tag = f", {tot_frames} frames/obs" if tot_frames > 0 else ""
+                    title_bits = [
+                        f"PSF-Reconstruction Transformer Long-Exposure Wide-Field Eval "
+                        f"({dur_str}, N={n_obs} observations{frames_tag})"
+                    ]
+                else:
+                    title_bits = [f"PSF-Reconstruction Transformer Wide-Field Eval (N={n_exp} exposures)"]
+                if isinstance(summary.get("model"), Mapping):
+                    m_psf = summary["model"].get("psf", {}).get("overall", {})
+                    h_val = _scalar_float_or_none(m_psf.get("hellinger"))
+                    p_rms = _scalar_float_or_none(summary["model"].get("phase", {}).get("phase_rms_rad"))
+                    if h_val is not None:
+                        title_bits.append(f"Hellinger={h_val:.4f}")
+                    if p_rms is not None:
+                        title_bits.append(f"Phase RMS={p_rms:.3f} rad")
+                suptitle_str = " | ".join(title_bits)
+            fig.suptitle(suptitle_str, fontsize=9.0, fontweight="bold")
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def render_polychromatic_ircs_eval_figure(
+    summary_block: Mapping[str, Any],
+    npz_payload: Mapping[str, Any],
+    *,
+    dpi: int = PSFR_TB_FIGURE_DPI,
+    suptitle_override: str | None = None,
+) -> Any:
+    """Render a 1x2 headless ``Agg`` figure for ``eval/polychromatic_ircs_10s``.
+
+    Masks ``NaN``-padded variable-bin rows per filter via ``np.isfinite(...)`` so
+    ``IRCS_J``, ``IRCS_H``, ``IRCS_Kp``, and custom ``--filter-curve`` bands plot on
+    exact physical ``lam/D`` and ``u/(D/lam)`` coordinates without leaking figure handles.
+    """
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    required_keys = (
+        "polychromatic_filter_names",
+        "polychromatic_effective_wavelength_nm",
+        "polychromatic_pixel_scale_mas",
+        "polychromatic_radial_bin_centers_lam_d_by_filter",
+        "polychromatic_radial_dex_by_filter",
+        "polychromatic_mtf_bin_centers_u_norm_by_filter",
+        "polychromatic_mtf_pred_radial_by_filter",
+        "polychromatic_mtf_true_radial_by_filter",
+        "polychromatic_mtf_rel_error_curve_by_filter",
+    )
+    missing = [k for k in required_keys if k not in npz_payload]
+    if missing:
+        raise ValueError(f"Missing required polychromatic NPZ arrays for IRCS figure: {missing}")
+
+    filt_names = [str(x) for x in np.asarray(npz_payload["polychromatic_filter_names"]).reshape(-1).tolist()]
+    n_filt = len(filt_names)
+    if n_filt < 1:
+        raise ValueError("Expected at least one polychromatic filter in polychromatic_filter_names")
+
+    eff_wls = np.asarray(npz_payload["polychromatic_effective_wavelength_nm"], dtype=np.float64).reshape(-1)
+    px_scales = np.asarray(npz_payload["polychromatic_pixel_scale_mas"], dtype=np.float64).reshape(-1)
+    if eff_wls.shape != (n_filt,) or px_scales.shape != (n_filt,):
+        raise ValueError(
+            f"Expected [{n_filt}] wavelength/pixel-scale vectors, got {eff_wls.shape} and {px_scales.shape}"
+        )
+
+    rad_centers_mat = np.asarray(npz_payload["polychromatic_radial_bin_centers_lam_d_by_filter"], dtype=np.float64)
+    rad_dex_mat = np.asarray(npz_payload["polychromatic_radial_dex_by_filter"], dtype=np.float64)
+    mtf_centers_mat = np.asarray(npz_payload["polychromatic_mtf_bin_centers_u_norm_by_filter"], dtype=np.float64)
+    mtf_pred_mat = np.asarray(npz_payload["polychromatic_mtf_pred_radial_by_filter"], dtype=np.float64)
+    mtf_true_mat = np.asarray(npz_payload["polychromatic_mtf_true_radial_by_filter"], dtype=np.float64)
+    mtf_err_mat = np.asarray(npz_payload["polychromatic_mtf_rel_error_curve_by_filter"], dtype=np.float64)
+
+    if rad_centers_mat.ndim != 2 or rad_centers_mat.shape[0] != n_filt or rad_dex_mat.shape != rad_centers_mat.shape:
+        raise ValueError(
+            f"Mismatched polychromatic radial curve shapes: {rad_centers_mat.shape} vs {rad_dex_mat.shape}"
+        )
+    if (
+        mtf_centers_mat.ndim != 2
+        or mtf_centers_mat.shape[0] != n_filt
+        or mtf_pred_mat.shape != mtf_centers_mat.shape
+        or mtf_true_mat.shape != mtf_centers_mat.shape
+        or mtf_err_mat.shape != mtf_centers_mat.shape
+    ):
+        raise ValueError(
+            f"Mismatched polychromatic MTF curve shapes: centers={mtf_centers_mat.shape}, "
+            f"pred={mtf_pred_mat.shape}, true={mtf_true_mat.shape}, err={mtf_err_mat.shape}"
+        )
+
+    opt_geom = (
+        summary_block.get("optical_geometry", {})
+        if isinstance(summary_block.get("optical_geometry"), Mapping)
+        else {}
+    )
+    core_r = float(opt_geom.get("core_radius_lam_d", 2.44))
+    nyq_r = float(opt_geom.get("ao_nyquist_radius_lam_d", 16.0))
+    diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+
+    palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52", "#48B0DA")
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.8,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.5,
+        "ytick.labelsize": 7.5,
+        "legend.fontsize": 6.8,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(11.2, 4.6), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(1, 2)
+        try:
+            ax_dex, ax_mtf = axes[0], axes[1]
+            max_u_seen = 1.15
+            for f_idx, fname in enumerate(filt_names):
+                col = palette[f_idx % len(palette)]
+                lam_nm = float(eff_wls[f_idx])
+                px_mas = float(px_scales[f_idx])
+
+                rad_valid = np.isfinite(rad_centers_mat[f_idx]) & np.isfinite(rad_dex_mat[f_idx])
+                if not rad_valid.any():
+                    raise ValueError(f"Filter {fname!r} has zero finite radial dex bins")
+                r_f = rad_centers_mat[f_idx, rad_valid].astype(np.float32)
+                dex_f = rad_dex_mat[f_idx, rad_valid].astype(np.float32)
+                ax_dex.plot(
+                    r_f,
+                    dex_f,
+                    color=col,
+                    linewidth=1.55,
+                    label=f"{fname} ({lam_nm:.0f} nm, {px_mas:.2f} mas/px)",
+                )
+
+                mtf_valid = (
+                    np.isfinite(mtf_centers_mat[f_idx])
+                    & np.isfinite(mtf_true_mat[f_idx])
+                    & np.isfinite(mtf_pred_mat[f_idx])
+                    & np.isfinite(mtf_err_mat[f_idx])
+                )
+                if not mtf_valid.any():
+                    raise ValueError(f"Filter {fname!r} has zero finite MTF bins")
+                u_f = mtf_centers_mat[f_idx, mtf_valid].astype(np.float32)
+                mtf_t_f = mtf_true_mat[f_idx, mtf_valid].astype(np.float32)
+                mtf_p_f = mtf_pred_mat[f_idx, mtf_valid].astype(np.float32)
+                mtf_e_f = np.clip(mtf_err_mat[f_idx, mtf_valid], 0.0, 1.5).astype(np.float32)
+                max_u_seen = max(max_u_seen, float(np.max(u_f)) * 1.02)
+
+                ax_mtf.plot(u_f, mtf_t_f, color=col, linestyle="-", linewidth=1.45, alpha=0.9, label=f"GT MTF {fname}")
+                ax_mtf.plot(u_f, mtf_p_f, color=col, linestyle="--", linewidth=1.4, label=f"PSFR MTF {fname}")
+                ax_mtf.plot(u_f, mtf_e_f, color=col, linestyle=":", linewidth=1.2, label=f"|dMTF|/MTF {fname}")
+
+            ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
+            ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
+            ax_dex.set_xlabel("Angular radius (lam/D)")
+            ax_dex.set_ylabel("On-axis 1D radial error (dex)")
+            ax_dex.set_title("On-Axis Broadband IRCS Radial Wing Profile Error (dex)")
+            ax_dex.grid(True, alpha=0.25, linewidth=0.5)
+            ax_dex.legend(loc="upper right", frameon=False)
+
+            ax_mtf.axvline(1.0, color="#697276", linestyle="--", linewidth=0.9, label="u = D/lam cutoff")
+            ax_mtf.set_xlim(0.0, max_u_seen)
+            ax_mtf.set_ylim(-0.02, 1.18)
+            ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+            ax_mtf.set_ylabel("Broadband radial MTF / relative error")
+            ax_mtf.set_title("On-Axis Broadband IRCS Radial MTF & Relative Error")
+            ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
+            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+
+            if suptitle_override is not None:
+                suptitle_poly = str(suptitle_override)
+            else:
+                is_10s = "num_observations" in summary_block or "exposure_duration_s" in summary_block
+                if is_10s:
+                    n_obs = int(summary_block.get("num_observations", summary_block.get("num_exposures", 0)))
+                    dur_s = _scalar_float_or_none(summary_block.get("exposure_duration_s"))
+                    tot_frames = int(summary_block.get("total_frames_per_observation", 0))
+                    dur_str = f"{dur_s:.1f} s" if dur_s is not None else "10.0 s"
+                    frames_tag = f", {tot_frames} frames/obs" if tot_frames > 0 else ""
+                    header_bits = [
+                        f"PSF-Reconstruction Transformer On-Axis Broadband IRCS Eval "
+                        f"({dur_str}, N={n_obs} observations{frames_tag})"
+                    ]
+                else:
+                    n_exp_b = int(summary_block.get("num_exposures", 0))
+                    header_bits = [
+                        f"PSF-Reconstruction Transformer On-Axis Broadband IRCS Eval (N={n_exp_b} exposures)"
+                    ]
+                poly_sec = (
+                    summary_block["polychromatic_on_axis"]
+                    if isinstance(summary_block.get("polychromatic_on_axis"), Mapping)
+                    else summary_block
+                )
+                poly_ov = poly_sec.get("overall", {}) if isinstance(poly_sec, Mapping) else {}
+                if isinstance(poly_ov, Mapping):
+                    h_ov = _scalar_float_or_none(poly_ov.get("hellinger"))
+                    m_ov = _scalar_float_or_none(poly_ov.get("mtf_rel_error"))
+                    if h_ov is not None:
+                        header_bits.append(f"Hellinger={h_ov:.4f}")
+                    if m_ov is not None:
+                        header_bits.append(f"MTF err={m_ov:.3f}")
+                suptitle_poly = " | ".join(header_bits)
+            fig.suptitle(suptitle_poly, fontsize=9.0, fontweight="bold")
             return fig
         except Exception:
             plt.close(fig)
@@ -1626,10 +1864,12 @@ def log_psfr_eval_to_tensorboard(
     summary: Mapping[str, Any],
     npz_payload: Mapping[str, Any],
     *,
+    npz_payload_10s: Mapping[str, Any] | None = None,
+    probe_10s_payload: Mapping[str, Any] | None = None,
     step_idx: int = 0,
     dpi: int = PSFR_TB_FIGURE_DPI,
 ) -> None:
-    """Log rank-0 wide-field ``psfr eval`` scalars and ``eval/widefield_wing_and_mtf`` figure."""
+    """Log rank-0 wide-field ``0.2 s`` and stacked ``10.0 s`` ``psfr eval`` scalars and diagnostic figures."""
     if writer is None:
         return
     step = int(step_idx)
@@ -1716,25 +1956,31 @@ def log_psfr_eval_to_tensorboard(
                     if val is not None:
                         writer.add_scalar(f"eval/gt_propagation/{band_tag}/{key}", float(val), global_step=step)
 
-    poly_sec = summary.get("polychromatic_on_axis")
-    if isinstance(poly_sec, Mapping):
-        poly_keys = (
-            "hellinger",
-            "hellinger_super_nyquist_wings",
-            "radial_dex_core",
-            "radial_dex_ao_control",
-            "radial_dex_super_nyquist_wings",
-            "mtf_rel_error",
-            "flux_abs_error",
-            "centroid_error_mas",
-        )
-        poly_overall = poly_sec.get("overall")
+    poly_keys = (
+        "hellinger",
+        "hellinger_super_nyquist_wings",
+        "radial_dex_core",
+        "radial_dex_ao_control",
+        "radial_dex_super_nyquist_wings",
+        "mtf_rel_error",
+        "flux_abs_error",
+        "centroid_error_mas",
+        "strehl",
+        "strehl_abs_error",
+        "fwhm_mas",
+        "fwhm_over_dl",
+        "ee50_mas",
+        "ee50_over_dl",
+    )
+
+    def _log_polychromatic_section(prefix: str, poly_block: Mapping[str, Any]) -> None:
+        poly_overall = poly_block.get("overall")
         if isinstance(poly_overall, Mapping):
             for key in poly_keys:
                 val = _scalar_float_or_none(poly_overall.get(key))
                 if val is not None:
-                    writer.add_scalar(f"eval/polychromatic/overall/{key}", float(val), global_step=step)
-        poly_by_filter = poly_sec.get("by_filter")
+                    writer.add_scalar(f"{prefix}/polychromatic/overall/{key}", float(val), global_step=step)
+        poly_by_filter = poly_block.get("by_filter")
         if isinstance(poly_by_filter, Mapping):
             for filt_name, f_sec in poly_by_filter.items():
                 if not isinstance(f_sec, Mapping):
@@ -1743,7 +1989,11 @@ def log_psfr_eval_to_tensorboard(
                 for key in poly_keys:
                     val = _scalar_float_or_none(f_sec.get(key))
                     if val is not None:
-                        writer.add_scalar(f"eval/polychromatic/{tag}/{key}", float(val), global_step=step)
+                        writer.add_scalar(f"{prefix}/polychromatic/{tag}/{key}", float(val), global_step=step)
+
+    poly_sec = summary.get("polychromatic_on_axis")
+    if isinstance(poly_sec, Mapping):
+        _log_polychromatic_section("eval", poly_sec)
 
     _, _, _, plt = _import_agg_figure_tools()
     fig = render_psfr_eval_figure(summary, npz_payload, dpi=dpi)
@@ -1751,3 +2001,77 @@ def log_psfr_eval_to_tensorboard(
         writer.add_figure(EVAL_WIDEFIELD_FIGURE_TAG, fig, global_step=step, close=True)
     finally:
         plt.close(fig)
+
+    long_sec = summary.get("long_exposure_10s")
+    if isinstance(long_sec, Mapping):
+        l1_val = _scalar_float_or_none(long_sec.get("window_vs_long_psf_max_l1"))
+        if l1_val is not None:
+            writer.add_scalar("eval_10s/window_vs_long_psf_max_l1", float(l1_val), global_step=step)
+
+        logged_veran_10s = False
+        long_model = long_sec.get("model")
+        if isinstance(long_model, Mapping):
+            long_phase = long_model.get("phase")
+            if isinstance(long_phase, Mapping):
+                for key in ("phase_rms_rad", "abs_piston_rad", "signed_piston_rad", "veran_phase_rms_rad"):
+                    val = _scalar_float_or_none(long_phase.get(key))
+                    if val is not None:
+                        writer.add_scalar(f"eval_10s/phase/{key}", float(val), global_step=step)
+                        if key == "veran_phase_rms_rad":
+                            logged_veran_10s = True
+            _log_psf_report("eval_10s", long_model)
+
+        if (
+            not logged_veran_10s
+            and isinstance(probe_10s_payload, Mapping)
+            and "veran_phase_rms_rad" in probe_10s_payload
+        ):
+            v_rms_10s = _scalar_float_or_none(probe_10s_payload.get("veran_phase_rms_rad"))
+            if v_rms_10s is not None:
+                writer.add_scalar("eval_10s/phase/veran_phase_rms_rad", float(v_rms_10s), global_step=step)
+
+        long_base = long_sec.get("baseline")
+        if isinstance(long_base, Mapping):
+            _log_psf_report("eval_10s/baseline", long_base)
+
+        long_poly = long_sec.get("polychromatic_on_axis")
+        if isinstance(long_poly, Mapping):
+            _log_polychromatic_section("eval_10s", long_poly)
+
+        if isinstance(npz_payload_10s, Mapping) and "radial_bin_centers_lam_d" in npz_payload_10s:
+            fig_10s = render_psfr_eval_figure(
+                long_sec,
+                npz_payload_10s,
+                dpi=dpi,
+                long_exposure_10s=True,
+            )
+            try:
+                writer.add_figure(EVAL_WIDEFIELD_10S_FIGURE_TAG, fig_10s, global_step=step, close=True)
+            finally:
+                plt.close(fig_10s)
+
+        if isinstance(probe_10s_payload, Mapping):
+            fig_probe_10s = render_supervised_probe_figure(
+                probe_10s_payload,
+                dpi=dpi,
+                long_exposure_10s=True,
+            )
+            try:
+                writer.add_figure(EVAL_PROBE_10S_FIGURE_TAG, fig_probe_10s, global_step=step, close=True)
+            finally:
+                plt.close(fig_probe_10s)
+
+        if (
+            isinstance(long_poly, Mapping)
+            and isinstance(npz_payload_10s, Mapping)
+            and "polychromatic_filter_names" in npz_payload_10s
+        ):
+            fig_poly_10s = render_polychromatic_ircs_eval_figure(
+                long_sec,
+                npz_payload_10s,
+                dpi=dpi,
+            )
+            try:
+                writer.add_figure(EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG, fig_poly_10s, global_step=step, close=True)
+            finally:
+                plt.close(fig_poly_10s)
