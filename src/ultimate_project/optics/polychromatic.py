@@ -14,6 +14,13 @@ import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from ultimate_project.optics.ircs_filters import (
+    IRCS_20MAS_PIXEL_SCALE_MAS,
+    IRCS_52MAS_PIXEL_SCALE_MAS,
+    ircs_h_filter,
+    ircs_j_filter,
+    ircs_kp_filter,
+)
 from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 
 _RAD_TO_MAS: float = 180.0 * 3600.0 * 1000.0 / math.pi
@@ -2365,6 +2372,8 @@ def integrated_polychromatic_on_axis_psf(
 
 
 __all__ = [
+    "IRCS_20MAS_PIXEL_SCALE_MAS",
+    "IRCS_52MAS_PIXEL_SCALE_MAS",
     "SpectralFilter",
     "all_anisotropic_hann_psd_from_logits",
     "all_anisotropic_uncertainty_logit_dim",
@@ -2383,6 +2392,9 @@ __all__ = [
     "fit_exposure_mean_tilt",
     "integrated_polychromatic_on_axis_psf",
     "interpolate_chebyshev_otf_slice",
+    "ircs_h_filter",
+    "ircs_j_filter",
+    "ircs_kp_filter",
     "maunakea_ciddor_refractivity",
     "psd_to_structure_function",
     "separable_matrix_dtft",

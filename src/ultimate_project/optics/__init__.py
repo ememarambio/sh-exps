@@ -16,6 +16,8 @@ from ultimate_project.optics.pupil import (
 )
 
 _EXPORTS: dict[str, str] = {
+    "IRCS_20MAS_PIXEL_SCALE_MAS": "ultimate_project.optics.ircs_filters",
+    "IRCS_52MAS_PIXEL_SCALE_MAS": "ultimate_project.optics.ircs_filters",
     "SpectralFilter": "ultimate_project.optics.polychromatic",
     "all_anisotropic_hann_psd_from_logits": "ultimate_project.optics.polychromatic",
     "all_anisotropic_uncertainty_logit_dim": "ultimate_project.optics.polychromatic",
@@ -39,6 +41,9 @@ _EXPORTS: dict[str, str] = {
     "integrated_on_axis_psf": "ultimate_project.optics.propagation",
     "integrated_polychromatic_on_axis_psf": "ultimate_project.optics.polychromatic",
     "interpolate_chebyshev_otf_slice": "ultimate_project.optics.polychromatic",
+    "ircs_h_filter": "ultimate_project.optics.ircs_filters",
+    "ircs_j_filter": "ultimate_project.optics.ircs_filters",
+    "ircs_kp_filter": "ultimate_project.optics.ircs_filters",
     "load_or_generate_pupil": "ultimate_project.optics.pupil",
     "maunakea_ciddor_refractivity": "ultimate_project.optics.polychromatic",
     "psd_to_structure_function": "ultimate_project.optics.polychromatic",
@@ -51,6 +56,8 @@ _EXPORTS: dict[str, str] = {
 
 __all__ = [
     "DEFAULT_PUPIL_GRID",
+    "IRCS_20MAS_PIXEL_SCALE_MAS",
+    "IRCS_52MAS_PIXEL_SCALE_MAS",
     "PUPIL_SUPPORT_EPS",
     "SPIDER_ANGLE_DEG",
     "SPIDER_OFFSET_M",
@@ -80,6 +87,9 @@ __all__ = [
     "integrated_on_axis_psf",
     "integrated_polychromatic_on_axis_psf",
     "interpolate_chebyshev_otf_slice",
+    "ircs_h_filter",
+    "ircs_j_filter",
+    "ircs_kp_filter",
     "load_or_generate_pupil",
     "maunakea_ciddor_refractivity",
     "psd_to_structure_function",

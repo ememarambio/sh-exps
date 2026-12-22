@@ -14,6 +14,8 @@ from ultimate_project.evaluation.psfr_eval import (
     compute_stamp_wing_and_mtf_metrics,
 )
 from ultimate_project.optics import (
+    IRCS_20MAS_PIXEL_SCALE_MAS,
+    IRCS_52MAS_PIXEL_SCALE_MAS,
     SUBARU_DIAMETER_M,
     SpectralFilter,
     all_anisotropic_hann_psd_from_logits,
@@ -34,6 +36,9 @@ from ultimate_project.optics import (
     integrated_on_axis_psf,
     integrated_polychromatic_on_axis_psf,
     interpolate_chebyshev_otf_slice,
+    ircs_h_filter,
+    ircs_j_filter,
+    ircs_kp_filter,
     maunakea_ciddor_refractivity,
     psd_to_structure_function,
     separable_matrix_dtft,
@@ -3908,6 +3913,367 @@ def test_unified_otf_4moment_conditioning_2d_rope_hoisted_kv_and_streaming(
             w_tot += float(win["weight"])  # type: ignore[arg-type]
         cube = m32.accumulate_long_exposure_psf_cube((w for w in windows), xy_5[:, :2], sf_h5)
         assert torch.allclose(cube, (ref_acc / w_tot).float(), atol=1e-6)
+
+
+def test_bundled_offline_subaru_ircs_filter_curves_trimming_ripple_and_canonical_invariance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bundled Subaru IRCS J/H/Kp curves construct offline, trim <1e-3*T_max tails, preserve lab ripple, and keep canonical_* intact."""
+    import socket
+    import urllib.request
+
+    import ultimate_project.optics as optics_pkg
+    import ultimate_project.optics.ircs_filters as ircs_mod
+
+    # 1. Re-export identity across ultimate_project.optics, polychromatic, and ircs_filters
+    assert IRCS_20MAS_PIXEL_SCALE_MAS == 20.57 and type(IRCS_20MAS_PIXEL_SCALE_MAS) is float
+    assert IRCS_52MAS_PIXEL_SCALE_MAS == 52.77 and type(IRCS_52MAS_PIXEL_SCALE_MAS) is float
+    for sym in (
+        "IRCS_20MAS_PIXEL_SCALE_MAS",
+        "IRCS_52MAS_PIXEL_SCALE_MAS",
+        "ircs_j_filter",
+        "ircs_h_filter",
+        "ircs_kp_filter",
+    ):
+        assert sym in optics_pkg.__all__
+        assert sym in poly_mod.__all__
+        assert sym in ircs_mod.__all__
+        assert getattr(optics_pkg, sym) is getattr(ircs_mod, sym)
+        assert getattr(poly_mod, sym) is getattr(ircs_mod, sym)
+
+    # 2. Strict network isolation: block socket.socket, socket.create_connection, and urllib.request.urlopen
+    def _forbid_network(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("Bundled Subaru IRCS filters must construct strictly offline without network calls")
+
+    monkeypatch.setattr(socket, "socket", _forbid_network)
+    monkeypatch.setattr(socket, "create_connection", _forbid_network)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
+
+    jf = ircs_j_filter()
+    hf = ircs_h_filter()
+    kpf = ircs_kp_filter()
+
+    # 3. Immutable nm table structure, Angstrom->nm unit sanity, effective wavelengths, unit weights, and measured lab ripple
+    specs = (
+        ("IRCS_J", jf, ircs_j_filter, ircs_mod.IRCS_J_THROUGHPUT_TABLE_NM, 1235.0, 1255.0, 1100.0, 1400.0),
+        ("IRCS_H", hf, ircs_h_filter, ircs_mod.IRCS_H_THROUGHPUT_TABLE_NM, 1610.0, 1645.0, 1400.0, 1850.0),
+        ("IRCS_Kp", kpf, ircs_kp_filter, ircs_mod.IRCS_KP_THROUGHPUT_TABLE_NM, 2085.0, 2135.0, 1850.0, 2360.0),
+    )
+    for exp_name, filt, builder, raw_table, eff_lo, eff_hi, wl_min_bound, wl_max_bound in specs:
+        assert type(raw_table) is tuple and len(raw_table) >= 500
+        assert all(
+            type(row) is tuple and len(row) == 2 and type(row[0]) is float and type(row[1]) is float
+            for row in raw_table
+        )
+        raw_wl = [row[0] for row in raw_table]
+        raw_tr = [row[1] for row in raw_table]
+        assert wl_min_bound < raw_wl[0] < raw_wl[-1] < wl_max_bound  # strictly nanometers, never Angstroms
+        assert all(raw_wl[i + 1] > raw_wl[i] for i in range(len(raw_wl) - 1))
+        assert all(0.0 <= t <= 1.0 for t in raw_tr)
+
+        assert filt.name == exp_name
+        assert filt.pixel_scale_mas == IRCS_20MAS_PIXEL_SCALE_MAS
+        assert filt.pixel_integration is True
+        assert filt.reference_spectrum == "raw"
+        assert filt.zenith_angle_deg == 0.0
+        assert filt.parallactic_angle_deg == 0.0
+        assert filt.rel_trim_tol == 1e-3
+        assert filt.diameter_m == SUBARU_DIAMETER_M
+        assert eff_lo <= filt.effective_wavelength_nm <= eff_hi
+        assert bool((filt.weights >= 0.0).all().item())
+        assert math.isclose(float(filt.weights.double().sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+
+        # Blocking-tail trimming (< 1e-3 * T_max): zero sub-threshold points remain, and padded out-of-band
+        # blocking tails (< 1e-3 * T_max) trim identically back to filt.
+        t_max = float(filt.throughput.max().item())
+        assert bool((filt.throughput >= 1e-3 * t_max - 1e-9).all().item())
+        padded_wl = [raw_wl[0] - 40.0, raw_wl[0] - 20.0, raw_wl[0] - 5.0, *raw_wl, raw_wl[-1] + 5.0, raw_wl[-1] + 25.0]
+        padded_tr = [0.0, 2e-4 * t_max, 9e-4 * t_max, *raw_tr, 8e-4 * t_max, 0.0]
+        filt_from_padded = SpectralFilter.from_throughput(
+            padded_wl,
+            padded_tr,
+            pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS,
+            pixel_integration=True,
+            rel_trim_tol=1e-3,
+            diameter_m=SUBARU_DIAMETER_M,
+            name=exp_name,
+        )
+        assert torch.equal(filt_from_padded.wavelengths_nm, filt.wavelengths_nm)
+        assert torch.equal(filt_from_padded.throughput, filt.throughput)
+        assert torch.allclose(filt_from_padded.weights, filt.weights, rtol=1e-12, atol=1e-12)
+
+        # Stricter rel_trim_tol=1e-2 trims outer ~4e-3 blocking-edge rows while preserving interior slices
+        filt_trim_1e2 = builder(rel_trim_tol=1e-2)
+        assert filt_trim_1e2.num_wavelengths < filt.num_wavelengths
+        assert float(filt_trim_1e2.throughput[0].item()) >= 1e-2 * t_max - 1e-9
+        assert float(filt_trim_1e2.throughput[-1].item()) >= 1e-2 * t_max - 1e-9
+
+        # Authentic measured laboratory passband structure (reject smooth top-hat / Gaussian / super-Gaussian):
+        # high-transmission plateau (>= 0.70 * T_max) has non-constant interference ripple with >= 10 local extrema.
+        tr_np = filt.throughput.detach().cpu().double().numpy()
+        plateau = tr_np[tr_np >= 0.70 * t_max]
+        assert plateau.size >= 100
+        assert float(np.std(plateau)) > 0.01
+        d_tr = np.diff(plateau)
+        nz_d = d_tr[np.abs(d_tr) > 1e-9]
+        sign_flips = int(np.sum((nz_d[:-1] * nz_d[1:]) < 0.0))
+        assert sign_flips >= 10, f"{exp_name}: expected measured lab coating ripple (>=10 extrema), got {sign_flips}"
+
+        # Keyword overrides behave identically to SpectralFilter.from_throughput / canonical_*
+        filt_52 = builder(
+            pixel_scale_mas=IRCS_52MAS_PIXEL_SCALE_MAS,
+            max_wavelengths=21,
+            reference_spectrum="photon_flat_flam",
+            zenith_angle_deg=30.0,
+            parallactic_angle_deg=15.0,
+            diameter_m=8.0,
+            name=f"{exp_name}_52",
+        )
+        assert filt_52.pixel_scale_mas == IRCS_52MAS_PIXEL_SCALE_MAS
+        assert filt_52.num_wavelengths == 21
+        assert filt_52.pixel_integration is True
+        assert filt_52.reference_spectrum == "photon_flat_flam"
+        assert filt_52.zenith_angle_deg == 30.0
+        assert filt_52.parallactic_angle_deg == 15.0
+        assert filt_52.diameter_m == 8.0
+        assert filt_52.name == f"{exp_name}_52"
+
+        filt_native = builder(pixel_scale_mas=None, pixel_integration=False, name=None)
+        assert filt_native.pixel_scale_mas is None
+        assert filt_native.pixel_integration is False
+        assert filt_native.name is None
+
+    # K' thermal cutoff keeps IRCS_Kp effective wavelength blueward of canonical Ks (2150 nm)
+    assert kpf.effective_wavelength_nm < canonical_ks_filter().effective_wavelength_nm
+
+    # 4. canonical_{j,h,ks}_filter backward-compatibility invariance
+    for c_filt, c_lo, c_hi, c_mid, c_name in (
+        (canonical_j_filter(), 1170.0, 1330.0, 1250.0, "J"),
+        (canonical_h_filter(), 1490.0, 1780.0, 1635.0, "H"),
+        (canonical_ks_filter(), 1990.0, 2310.0, 2150.0, "Ks"),
+    ):
+        assert c_filt.name == c_name
+        assert c_filt.num_wavelengths == 11
+        assert c_filt.pixel_scale_mas is None
+        assert c_filt.pixel_integration is False
+        assert c_filt.zenith_angle_deg == 0.0
+        assert math.isclose(float(c_filt.wavelengths_nm[0].item()), c_lo, rel_tol=0.0, abs_tol=1e-5)
+        assert math.isclose(float(c_filt.wavelengths_nm[-1].item()), c_hi, rel_tol=0.0, abs_tol=1e-5)
+        assert math.isclose(c_filt.effective_wavelength_nm, c_mid, rel_tol=0.0, abs_tol=1e-5)
+        assert torch.equal(c_filt.throughput, torch.ones((11,), dtype=torch.float32))
+        assert math.isclose(float(c_filt.weights.double().sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_ircs_20mas_pixel_integrated_chebyshev_vs_exact_dtft_parity(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bundled IRCS J/H/Kp at 20.57 mas/px match exact M-slice Matrix DTFT within atol=1e-5 and Hellinger < 1e-6."""
+    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry, evaluate_psf_stamp_batch
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, generate_subaru_pupil
+
+    cfg = _OpticalCfg(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=2)
+    pupil = calibrated_amplitude(generate_subaru_pupil(npix=256, device=device, dtype=torch.float32))
+    illum = pupil > PUPIL_SUPPORT_EPS
+
+    # Synthesize [1, T=4, 256, 256] 1250 nm rad turbulent speckles + off-center tip/tilt on Subaru (D = 7.92223 m)
+    gen = torch.Generator(device="cpu").manual_seed(202612)
+    coords = torch.linspace(-1.0, 1.0, 256, dtype=torch.float32)
+    yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+    frames: list[torch.Tensor] = []
+    for t_i in range(4):
+        ph = torch.zeros((256, 256), dtype=torch.float32)
+        for kx, ky in ((1, 0), (0, 1), (2, 1), (-1, 2), (3, -2), (4, 3), (-5, 2), (7, -4), (-6, -5)):
+            amp = float(torch.randn((), generator=gen).item()) * 0.42
+            ang = float(torch.rand((), generator=gen).item()) * 2.0 * math.pi
+            ph = ph + amp * torch.cos(math.pi * (kx * xx + ky * yy) + ang)
+        # Non-zero exposure-mean tip/tilt + temporal jitter
+        ph = ph + (2.4 + 0.25 * t_i) * xx - (1.8 - 0.20 * t_i) * yy
+        frames.append(ph)
+    phase_gt = torch.stack(frames, dim=0).unsqueeze(0).to(device=device) * illum.to(dtype=torch.float32)
+
+    illum_vals = phase_gt[0][:, illum]
+    rms_rad = float((illum_vals - illum_vals.mean(dim=-1, keepdim=True)).square().mean().sqrt().item())
+    assert rms_rad > 0.6
+
+    piston = torch.tensor([2.5, -6.75, 9.1, -3.4], device=device, dtype=torch.float32)[None, :, None, None]
+    phase_piston = (phase_gt + piston) * illum.to(dtype=torch.float32)
+
+    orig_coh = poly_mod.coherent_pupil_lag_otf
+    with torch.no_grad():
+        for filt in (ircs_j_filter(), ircs_h_filter(), ircs_kp_filter()):
+            fname = str(filt.name)
+            called_nodes: list[int] = []
+
+            def _spy_coh(*c_args: object, **c_kwargs: object) -> object:
+                wl_arg = c_args[2] if len(c_args) >= 3 else c_kwargs["wavelength_nm"]
+                n_wl = int(wl_arg.numel()) if torch.is_tensor(wl_arg) else 1
+                called_nodes.append(n_wl)
+                return orig_coh(*c_args, **c_kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(poly_mod, "coherent_pupil_lag_otf", _spy_coh)
+            psf_cheb = integrated_polychromatic_on_axis_psf(phase_gt, pupil, filt, cfg, use_chebyshev=True)
+            monkeypatch.setattr(poly_mod, "coherent_pupil_lag_otf", orig_coh)
+
+            # Strictly O(P) << M Chebyshev nodes (P = 7..8 vs M = 748..1065)
+            assert len(called_nodes) == 1 and 3 <= called_nodes[0] <= 12 < filt.num_wavelengths
+
+            psf_exact = integrated_polychromatic_on_axis_psf(phase_gt, pupil, filt, cfg, use_chebyshev=False)
+            psf_piston = integrated_polychromatic_on_axis_psf(phase_piston, pupil, filt, cfg, use_chebyshev=True)
+
+            assert psf_cheb.shape == (1, 128, 128)
+            assert torch.isfinite(psf_cheb).all(), f"{fname}: non-finite Chebyshev stamp"
+            assert bool((psf_cheb >= 0.0).all().item()), f"{fname}: negative Chebyshev pixels"
+
+            cheb_f64 = psf_cheb[0].detach().cpu().double()
+            exact_f64 = psf_exact[0].detach().cpu().double()
+            flux = float(cheb_f64.sum().item())
+            assert 0.0 < flux <= 1.0 + 1e-5, f"{fname}: Parseval stamp flux {flux} outside (0, 1 + 1e-5]"
+
+            # Confirm off-center tip/tilt genuinely displaced the PSF centroid away from (0, 0)
+            cx_px, cy_px = _psf_centroid_xy(cheb_f64)
+            assert math.hypot(cx_px, cy_px) > 1.0
+
+            max_abs = float((cheb_f64 - exact_f64).abs().max().item())
+            assert max_abs <= 1e-5, f"{fname}: Chebyshev vs exact max_abs={max_abs} > 1e-5"
+
+            p_norm = cheb_f64 / cheb_f64.sum()
+            q_norm = exact_f64 / exact_f64.sum()
+            hell_direct = float(torch.sqrt(0.5 * (torch.sqrt(p_norm) - torch.sqrt(q_norm)).square().sum()).item())
+            assert hell_direct < 1e-6, f"{fname}: direct Hellinger={hell_direct} >= 1e-6"
+
+            ref_px = analytical_pixel_scale_mas(
+                filt.effective_wavelength_nm,
+                pupil_diameter_px=256,
+                fft_size=512,
+                diameter_m=SUBARU_DIAMETER_M,
+            )
+            geom = build_stamp_grid_geometry(
+                128,
+                pupil_diameter_px=256,
+                fft_size=512,
+                patch_grid=32,
+                scale_lam_d_per_px=(IRCS_20MAS_PIXEL_SCALE_MAS / ref_px) * (256.0 / 512.0),
+                mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+            )
+            ev = evaluate_psf_stamp_batch(
+                psf_cheb[0],
+                psf_exact[0],
+                pixel_scales_mas=IRCS_20MAS_PIXEL_SCALE_MAS,
+                geometry=geom,
+                pupil=pupil,
+                device=device,
+            )
+            assert float(ev["hellinger"]) < 1e-6, f"{fname}: eval Hellinger={float(ev['hellinger'])} >= 1e-6"
+
+            piston_diff = float((psf_cheb - psf_piston).abs().max().cpu().item())
+            assert piston_diff <= 1e-6, f"{fname}: piston invariance diff={piston_diff} > 1e-6"
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_ircs_20mas_subpixel_strehl_fwhm_and_ee50_invariance(
+    device: torch.device,
+) -> None:
+    """Flat-wavefront IRCS J (undersampled) and H/Kp (Nyquist) at 20.57 mas/px hold Strehl/FWHM/EE50 == 1.00 +- 0.015 across sub-pixel shifts."""
+    from ultimate_project.evaluation.psfr_eval import (
+        PolychromaticDLReference,
+        build_stamp_grid_geometry,
+        evaluate_psf_stamp_batch,
+    )
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+
+    cfg = _OpticalCfg(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=1)
+    pupil = calibrated_amplitude(generate_subaru_pupil(npix=256, device=device, dtype=torch.float32))
+
+    yy_px, xx_px = torch.meshgrid(
+        torch.arange(256, device=device, dtype=torch.float32) - 128.0,
+        torch.arange(256, device=device, dtype=torch.float32) - 128.0,
+        indexing="ij",
+    )
+    gamma_ref_20 = IRCS_20MAS_PIXEL_SCALE_MAS / analytical_pixel_scale_mas(
+        1250.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M
+    )
+    g_per_px_20 = (2.0 * math.pi * gamma_ref_20) / 512.0
+    shifts = ((0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (0.5, 0.5))
+
+    expected_sampling = (
+        (ircs_j_filter(), True, 0.635),
+        (ircs_h_filter(), False, 0.485),
+        (ircs_kp_filter(), False, 0.373),
+    )
+
+    with torch.no_grad():
+        for filt, exp_undersampled, approx_lam_d_per_px in expected_sampling:
+            fname = str(filt.name)
+            assert filt.pixel_scale_mas == IRCS_20MAS_PIXEL_SCALE_MAS
+            assert filt.pixel_integration is True
+            assert filt.zenith_angle_deg == 0.0
+
+            ref_px_mas = analytical_pixel_scale_mas(
+                filt.effective_wavelength_nm,
+                pupil_diameter_px=256,
+                fft_size=512,
+                diameter_m=SUBARU_DIAMETER_M,
+            )
+            scale_lam_d_per_px = (IRCS_20MAS_PIXEL_SCALE_MAS / ref_px_mas) * (256.0 / 512.0)
+            geom = build_stamp_grid_geometry(
+                128,
+                pupil_diameter_px=256,
+                fft_size=512,
+                patch_grid=32,
+                scale_lam_d_per_px=scale_lam_d_per_px,
+                mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+            )
+            dl_ref = PolychromaticDLReference(
+                pupil,
+                filt,
+                cfg,
+                geom=geom,
+                pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS,
+                device=device,
+            )
+
+            assert math.isclose(geom.scale_lam_d_per_px, approx_lam_d_per_px, abs_tol=0.015)
+            if exp_undersampled:
+                assert geom.scale_lam_d_per_px > 0.5
+                assert dl_ref.undersampled is True
+            else:
+                assert geom.scale_lam_d_per_px <= 0.5
+                assert dl_ref.undersampled is False
+
+            for sy, sx in shifts:
+                if sy == 0.0 and sx == 0.0:
+                    phase_shift = torch.zeros((1, 1, 256, 256), device=device, dtype=torch.float32)
+                else:
+                    phase_shift = ((g_per_px_20 * sy) * yy_px + (g_per_px_20 * sx) * xx_px)[None, None]
+                stamp = integrated_polychromatic_on_axis_psf(
+                    phase_shift, pupil, filt, cfg, use_chebyshev=True
+                )[0]
+                flux = float(stamp.detach().cpu().double().sum().item())
+                assert 0.0 < flux <= 1.0 + 1e-5
+
+                dl_peak, dl_fwhm_mas, dl_ee50_mas = dl_ref.reference_for_stamp(stamp)
+                ev = evaluate_psf_stamp_batch(
+                    stamp,
+                    stamp,
+                    pixel_scales_mas=IRCS_20MAS_PIXEL_SCALE_MAS,
+                    geometry=geom,
+                    dl_peaks=dl_peak,
+                    device=device,
+                )
+                strehl_pred = float(ev["strehl_pred"])
+                fwhm_over_dl = float(ev["fwhm_pred_mas"]) / dl_fwhm_mas
+                ee50_over_dl = float(ev["ee50_pred_mas"]) / dl_ee50_mas
+                ee50_mas = float(ev["ee50_pred_mas"])
+
+                assert abs(strehl_pred - 1.0) <= 0.015, f"{fname} shift=({sy},{sx}) strehl={strehl_pred}"
+                assert abs(fwhm_over_dl - 1.0) <= 0.015, f"{fname} shift=({sy},{sx}) fwhm/dl={fwhm_over_dl}"
+                assert abs(ee50_over_dl - 1.0) <= 0.015, f"{fname} shift=({sy},{sx}) ee50/dl={ee50_over_dl}"
+                assert math.isfinite(ee50_mas) and ee50_mas >= 20.0, f"{fname} shift=({sy},{sx}) ee50_mas={ee50_mas}"
+
 
 
 
