@@ -3545,6 +3545,34 @@ class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
             run_id = _resolve_run_id_from_ref_and_meta(ref, meta) or ref.name
             campaign = _resolve_campaign_from_ref_and_meta(ref, meta) or "unknown"
 
+            # 6b. Raw underlying DM per-mode sum-of-squares (invariant to command_mode='zero').
+            dm_total_sum_sq_nm2 = 0.0
+            dm_ho_sum_sq_nm2 = 0.0
+            has_raw_dm = False
+            if (
+                ref.index_file is not None
+                and ref.index_sample_idx is not None
+                and ref.index_file.is_file()
+            ):
+                idx_data = _load_index_npz(ref.index_file)
+                idx_raw = idx_data["raw"]
+                win_dm_sq = idx_raw.get("window_dm_sum_sq")
+                win_dm_cnt = idx_raw.get("window_dm_frame_count")
+                if (
+                    win_dm_sq is not None
+                    and win_dm_cnt is not None
+                    and int(win_dm_cnt[ref.index_sample_idx]) == n_frames
+                ):
+                    per_mode_sq = np.asarray(win_dm_sq[ref.index_sample_idx], dtype=np.float64)
+                    if per_mode_sq.ndim == 1 and per_mode_sq.size >= 1 and np.isfinite(per_mode_sq).all():
+                        dm_total_sum_sq_nm2 = float(np.sum(per_mode_sq, dtype=np.float64))
+                        dm_ho_sum_sq_nm2 = (
+                            float(np.sum(per_mode_sq[2:], dtype=np.float64))
+                            if per_mode_sq.shape[0] > 2
+                            else 0.0
+                        )
+                        has_raw_dm = True
+
             sample: dict[str, Any] = {
                 "exp_idx": exp_idx,
                 "exp_dir": str(ref),
@@ -3560,6 +3588,9 @@ class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
                 "field_ids": torch.from_numpy(field_ids),
                 "field_xy": torch.from_numpy(field_xy),
                 "true_stamps": true_stamps,
+                "dm_total_sum_sq_nm2": dm_total_sum_sq_nm2,
+                "dm_ho_sum_sq_nm2": dm_ho_sum_sq_nm2,
+                "has_raw_dm": has_raw_dm,
             }
 
             # 7. Optional model inputs: SHWFS frames, single-read time_ticks, DM commands, auxiliary telemetry
@@ -3617,6 +3648,15 @@ class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
                     )
                 if not np.isfinite(commands_raw).all():
                     raise ValueError(f"Nonfinite dm measurements in {ref}")
+                if not has_raw_dm:
+                    dm_f64 = np.asarray(commands_raw, dtype=np.float64)
+                    sample["dm_total_sum_sq_nm2"] = float(np.sum(dm_f64 * dm_f64, dtype=np.float64))
+                    sample["dm_ho_sum_sq_nm2"] = (
+                        float(np.sum(dm_f64[:, 2:] * dm_f64[:, 2:], dtype=np.float64))
+                        if dm_f64.shape[1] > 2
+                        else 0.0
+                    )
+                    sample["has_raw_dm"] = True
                 commands = batch_tensor(commands_raw, "cpu")
                 if self.command_mode == "zero":
                     commands = torch.zeros_like(commands)
@@ -3639,6 +3679,16 @@ class SpeculaEvalDataset(torch.utils.data.Dataset[dict[str, Any]]):
                 sample["frames"] = torch.from_numpy(frames_arr)[None]
                 sample["commands"] = commands
                 sample["telemetry"] = telemetry
+            elif not has_raw_dm and _has_member(ref, "dm_commands.npy"):
+                dm_f64 = _read_member_npy(ref, "dm_commands.npy", out_dtype=np.float64, fh=fh)
+                if dm_f64.ndim == 2 and dm_f64.shape[0] == n_frames and dm_f64.shape[1] >= 1 and np.isfinite(dm_f64).all():
+                    sample["dm_total_sum_sq_nm2"] = float(np.sum(dm_f64 * dm_f64, dtype=np.float64))
+                    sample["dm_ho_sum_sq_nm2"] = (
+                        float(np.sum(dm_f64[:, 2:] * dm_f64[:, 2:], dtype=np.float64))
+                        if dm_f64.shape[1] > 2
+                        else 0.0
+                    )
+                    sample["has_raw_dm"] = True
 
         return sample
 

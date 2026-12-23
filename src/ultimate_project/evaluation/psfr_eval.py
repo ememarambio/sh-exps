@@ -90,6 +90,7 @@ FIELD_ZONES: tuple[str, str, str, str, str] = (
     "outer_field",
 )
 BAND_NAMES: tuple[str, str] = ("J", "K")
+TURBULENCE_REGIMES: tuple[str, str, str] = ("weak", "moderate", "strong")
 RADIAL_SIGNIFICANCE_FACTOR: float = 10.0  # 10 * eps == 1e-11 annular signal floor
 
 
@@ -2201,6 +2202,123 @@ class _EvalRunGroup:
     exp_indices: tuple[int, ...]
 
 
+def _summarize_psf_stratified_subset(
+    metrics_cube: dict[str, np.ndarray],
+    zone_masks_1d: dict[str, np.ndarray],
+    exp_sel: np.ndarray,
+) -> dict[str, Any]:
+    """Summarize ``[N_obs, N_fields, 2]`` PSF metrics over boolean observation subset ``exp_sel``."""
+    n_obs, n_fields, _ = metrics_cube["hellinger"].shape
+    sel_3d = np.broadcast_to(exp_sel[:, None, None], (n_obs, n_fields, 2))
+    overall = _summarize_psf_slice(metrics_cube, sel_3d)
+    by_band: dict[str, Any] = {}
+    for b_idx, b_name in enumerate(BAND_NAMES):
+        b_mask = np.zeros((n_obs, n_fields, 2), dtype=bool)
+        b_mask[exp_sel, :, b_idx] = True
+        by_band[b_name] = _summarize_psf_slice(metrics_cube, b_mask)
+    by_zone: dict[str, Any] = {}
+    for z_name in FIELD_ZONES:
+        z_mask = np.zeros((n_obs, n_fields, 2), dtype=bool)
+        z_mask[np.ix_(exp_sel, zone_masks_1d[z_name], np.arange(2))] = True
+        by_zone[z_name] = _summarize_psf_slice(metrics_cube, z_mask)
+    by_band_and_zone: dict[str, dict[str, Any]] = {b_name: {} for b_name in BAND_NAMES}
+    for b_idx, b_name in enumerate(BAND_NAMES):
+        for z_name in FIELD_ZONES:
+            bz_mask = np.zeros((n_obs, n_fields, 2), dtype=bool)
+            bz_mask[np.ix_(exp_sel, zone_masks_1d[z_name], np.array([b_idx]))] = True
+            by_band_and_zone[b_name][z_name] = _summarize_psf_slice(metrics_cube, bz_mask)
+    return {
+        "overall": overall,
+        "by_band": by_band,
+        "by_zone": by_zone,
+        "by_band_and_zone": by_band_and_zone,
+    }
+
+
+def _parse_finite_optional_float(value: Any, *, nonnegative: bool = False) -> float:
+    if value is None or isinstance(value, (bool, np.bool_)):
+        return float("nan")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+    if not math.isfinite(out) or (nonnegative and out < 0.0):
+        return float("nan")
+    return out
+
+
+def _parse_wind_speed_mps(raw: Any) -> float:
+    if raw is None or isinstance(raw, (bool, np.bool_)):
+        return float("nan")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        vals = [_parse_finite_optional_float(w, nonnegative=True) for w in raw]
+        vals = [v for v in vals if math.isfinite(v)]
+        return float(max(vals)) if vals else float("nan")
+    return _parse_finite_optional_float(raw, nonnegative=True)
+
+
+def _resolve_obs_turbulence_metadata(ref: ExposureSampleRef) -> dict[str, Any]:
+    """Resolve ``max_wind_mps`` and opportunistic ``<obs_dir>/observation.json`` metadata."""
+    max_wind_mps = _parse_finite_optional_float(ref.max_wind_mps, nonnegative=True)
+    zenith_angle_deg = float("nan")
+    wind_speed_scale = float("nan")
+    interpolation_alpha = float("nan")
+    profile_label = ""
+
+    obs_data: Mapping[str, Any] | None = None
+    anchor = ref.exposure_dir if ref.kind == "dir" else ref.tar_path
+    if anchor is not None:
+        for parent in (anchor, *list(anchor.parents)[:4]):
+            obs_json = parent / "observation.json"
+            if obs_json.is_file():
+                try:
+                    loaded = json.loads(obs_json.read_text(encoding="utf-8"))
+                except Exception:
+                    loaded = None
+                if isinstance(loaded, Mapping):
+                    obs_data = loaded
+                break
+
+    if obs_data is not None:
+        zenith_angle_deg = _parse_finite_optional_float(obs_data.get("zenith_angle_deg"))
+        wind_speed_scale = _parse_finite_optional_float(obs_data.get("wind_speed_scale"))
+        interpolation_alpha = _parse_finite_optional_float(obs_data.get("interpolation_alpha"))
+        raw_plabel = obs_data.get("profile_label")
+        if isinstance(raw_plabel, str) and raw_plabel.strip():
+            profile_label = raw_plabel.strip()
+        else:
+            raw_pids = obs_data.get("profile_ids")
+            if isinstance(raw_pids, str) and raw_pids.strip():
+                profile_label = raw_pids.strip()
+            elif isinstance(raw_pids, Sequence) and not isinstance(raw_pids, (str, bytes)):
+                parts = [str(p).strip() for p in raw_pids if p is not None and str(p).strip()]
+                if parts:
+                    profile_label = "+".join(parts)
+        if not math.isfinite(max_wind_mps):
+            cand_w = _parse_wind_speed_mps(obs_data.get("wind_speed_m_s"))
+            if not math.isfinite(cand_w):
+                cand_w = _parse_wind_speed_mps(obs_data.get("max_wind_mps"))
+            if math.isfinite(cand_w):
+                max_wind_mps = cand_w
+
+    if not math.isfinite(max_wind_mps):
+        meta = exposure_meta(ref)
+        if meta:
+            cand_w = _parse_wind_speed_mps(meta.get("max_wind_mps"))
+            if not math.isfinite(cand_w):
+                cand_w = _parse_wind_speed_mps(meta.get("wind_speed_m_s"))
+            if math.isfinite(cand_w):
+                max_wind_mps = cand_w
+
+    return {
+        "max_wind_mps": max_wind_mps,
+        "zenith_angle_deg": zenith_angle_deg,
+        "wind_speed_scale": wind_speed_scale,
+        "interpolation_alpha": interpolation_alpha,
+        "profile_label": profile_label,
+    }
+
+
 @dataclass
 class _ActiveRunAccumulator:
     """Single-run ``O(1)`` ``float64`` accumulator freed immediately when its ``run_id`` finishes."""
@@ -2226,6 +2344,15 @@ class _ActiveRunAccumulator:
     sum_signed_piston_rad: float = 0.0
     sum_abs_piston_rad: float = 0.0
     sum_veran_phase_rms_rad: float | None = None
+    sum_target_phase_rms_rad: float = 0.0
+    sum_dm_total_sq_nm2: float = 0.0
+    sum_dm_ho_sq_nm2: float = 0.0
+    dm_frames_seen: int = 0
+    max_wind_mps: float = float("nan")
+    zenith_angle_deg: float = float("nan")
+    wind_speed_scale: float = float("nan")
+    interpolation_alpha: float = float("nan")
+    profile_label: str = ""
     poly_pred_sum: dict[str, torch.Tensor] | None = None
     poly_gt_sum: dict[str, torch.Tensor] | None = None
     phase_pred_mid_j_rad: np.ndarray | None = None
@@ -3206,6 +3333,16 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             ).reshape(-1)
             obs_zones = _field_zone_masks(acc.field_ids, acc.field_xy)
 
+            target_phase_rms_rad_obs = acc.sum_target_phase_rms_rad * inv_frames
+            residual_opd_nm_obs = target_phase_rms_rad_obs * (float(cfg.ref_nm) / (2.0 * math.pi))
+            if acc.dm_frames_seen == acc.total_frames and acc.total_frames > 0:
+                target_dm_opd_rms_nm_obs = math.sqrt(max(acc.sum_dm_total_sq_nm2 * inv_frames, 0.0))
+                dm_ho_rms_nm_obs = math.sqrt(max(acc.sum_dm_ho_sq_nm2 * inv_frames, 0.0))
+            else:
+                target_dm_opd_rms_nm_obs = float("nan")
+                dm_ho_rms_nm_obs = 0.0
+            target_ho_openloop_rms_nm_obs = math.hypot(dm_ho_rms_nm_obs, residual_opd_nm_obs)
+
             obs_item: dict[str, Any] = {
                 "obs_idx": acc.obs_idx,
                 "exp_dir": str(acc.long_ref),
@@ -3217,6 +3354,14 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 "field_ids": acc.field_ids,
                 "field_xy": acc.field_xy,
                 "bands_nm": acc.bands_nm,
+                "target_phase_rms_rad": float(target_phase_rms_rad_obs),
+                "target_dm_opd_rms_nm": float(target_dm_opd_rms_nm_obs),
+                "target_ho_openloop_rms_nm": float(target_ho_openloop_rms_nm_obs),
+                "max_wind_mps": float(acc.max_wind_mps),
+                "zenith_angle_deg": float(acc.zenith_angle_deg),
+                "wind_speed_scale": float(acc.wind_speed_scale),
+                "interpolation_alpha": float(acc.interpolation_alpha),
+                "profile_label": str(acc.profile_label),
             }
 
             if model is not None:
@@ -3354,11 +3499,13 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         "radial_dex_super_nyquist_wings_j": np.float32(np.mean(dex_wings_arr[:, 0])),
                         "mtf_rel_error_passband_j": np.float32(np.mean(mtf_err_arr[:, 0])),
                         "radial_bin_centers_lam_d": geom.radial_centers_lam_d.astype(np.float32),
+                        "radial_bin_counts": geom.radial_bin_counts,
                         "radial_dex_j": rad_dex[:, 0, :].mean(axis=0).astype(np.float32),
                         "radial_dex_k": rad_dex[:, 1, :].mean(axis=0).astype(np.float32),
                         "radial_pred_on_axis_j": rad_pred[0, 0, :].astype(np.float32),
                         "radial_true_on_axis_j": rad_true[0, 0, :].astype(np.float32),
                         "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm.astype(np.float32),
+                        "mtf_bin_counts": geom.mtf_bin_counts,
                         "mtf_passband_mask": geom.mtf_passband_mask,
                         "mtf_rel_error_j": mtf_rel[:, 0, :].mean(axis=0).astype(np.float32),
                         "mtf_rel_error_k": mtf_rel[:, 1, :].mean(axis=0).astype(np.float32),
@@ -3462,6 +3609,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 active_acc = None
                             grp = run_groups[obs_idx]
                             long_ref_obs, n_frames_long_obs = long_psf_plan[obs_idx]
+                            obs_turb_meta = _resolve_obs_turbulence_metadata(eval_refs[grp.exp_indices[0]])
                             active_acc = _ActiveRunAccumulator(
                                 obs_idx=obs_idx,
                                 run_id=grp.run_id if grp.has_explicit_run_id else run_id,
@@ -3480,6 +3628,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 sum_pred_stamps=(
                                     torch.zeros_like(true_stamps_t) if model is not None else None
                                 ),
+                                max_wind_mps=float(obs_turb_meta["max_wind_mps"]),
+                                zenith_angle_deg=float(obs_turb_meta["zenith_angle_deg"]),
+                                wind_speed_scale=float(obs_turb_meta["wind_speed_scale"]),
+                                interpolation_alpha=float(obs_turb_meta["interpolation_alpha"]),
+                                profile_label=str(obs_turb_meta["profile_label"]),
                                 poly_pred_sum=(
                                     {
                                         fname: torch.zeros(
@@ -3506,6 +3659,16 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 ),
                             )
                         active_acc.sum_true_stamps.add_(true_stamps_t, alpha=float(n_frames_w))
+                        targ_i_w = np.asarray(phase_gt[:, illum_pupil_mask], dtype=np.float64)
+                        targ_zero_w = targ_i_w - targ_i_w.mean(axis=-1, keepdims=True)
+                        target_phase_rms_w = float(
+                            np.mean(np.sqrt(np.mean(targ_zero_w * targ_zero_w, axis=-1)))
+                        )
+                        active_acc.sum_target_phase_rms_rad += float(n_frames_w) * target_phase_rms_w
+                        if bool(batch.get("has_raw_dm", False)):
+                            active_acc.sum_dm_total_sq_nm2 += float(batch["dm_total_sum_sq_nm2"])
+                            active_acc.sum_dm_ho_sq_nm2 += float(batch["dm_ho_sum_sq_nm2"])
+                            active_acc.dm_frames_seen += n_frames_w
 
                     item: dict[str, Any] = {
                         "exp_idx": exp_idx,
@@ -4099,11 +4262,47 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 "mtf_passband_mask": geom.mtf_passband_mask,
             }
             target_export_10s: dict[str, np.ndarray] | None = None
+            model_cube_10s: dict[str, np.ndarray] | None = None
+            phase_list_10s: list[dict[str, float]] | None = None
+            base_cube_10s: dict[str, np.ndarray] | None = None
+
+            ho_rms_10s_f64 = np.asarray(
+                [float(entry["target_ho_openloop_rms_nm"]) for entry in ordered_10s], dtype=np.float64
+            )
+            dm_opd_10s_f64 = np.asarray(
+                [float(entry["target_dm_opd_rms_nm"]) for entry in ordered_10s], dtype=np.float64
+            )
+            targ_phase_rms_10s_f64 = np.asarray(
+                [float(entry["target_phase_rms_rad"]) for entry in ordered_10s], dtype=np.float64
+            )
+            max_wind_10s_f64 = np.asarray(
+                [float(entry["max_wind_mps"]) for entry in ordered_10s], dtype=np.float64
+            )
+            zenith_10s_f64 = np.asarray(
+                [float(entry["zenith_angle_deg"]) for entry in ordered_10s], dtype=np.float64
+            )
+            wind_scale_10s_f64 = np.asarray(
+                [float(entry["wind_speed_scale"]) for entry in ordered_10s], dtype=np.float64
+            )
+            interp_alpha_10s_f64 = np.asarray(
+                [float(entry["interpolation_alpha"]) for entry in ordered_10s], dtype=np.float64
+            )
+            profile_labels_10s = [str(entry["profile_label"]) for entry in ordered_10s]
+
+            npz_payload_10s["target_ho_openloop_rms_nm"] = ho_rms_10s_f64.astype(np.float32)
+            npz_payload_10s["target_dm_opd_rms_nm"] = dm_opd_10s_f64.astype(np.float32)
+            npz_payload_10s["target_phase_rms_rad"] = targ_phase_rms_10s_f64.astype(np.float32)
+            npz_payload_10s["max_wind_mps"] = max_wind_10s_f64.astype(np.float32)
+            npz_payload_10s["zenith_angle_deg"] = zenith_10s_f64.astype(np.float32)
+            npz_payload_10s["wind_speed_scale"] = wind_scale_10s_f64.astype(np.float32)
+            npz_payload_10s["interpolation_alpha"] = interp_alpha_10s_f64.astype(np.float32)
+            npz_payload_10s["profile_label"] = np.asarray(profile_labels_10s)
 
             if model is not None:
                 phase_list_10s = [entry["phase_metrics"] for entry in ordered_10s]
                 model_cube_10s, model_curves_10s = _collate_psf_cubes(
                     [entry["model_psf"] for entry in ordered_10s],
+                    include_per_exp_curves=True,
                 )
                 target_export_10s = model_cube_10s
                 model_report_10s = _build_stratified_psf_report(
@@ -4125,6 +4324,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         poly_filter_meta=poly_filter_meta,
                         stamp=cfg.stamp,
                         patch_grid=cfg.patch_grid,
+                        include_per_obs_curves=True,
                     )
                     model_report_10s["polychromatic_on_axis"] = poly_report_10s
                     long_summary["polychromatic_on_axis"] = poly_report_10s
@@ -4156,6 +4356,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             if baseline_stamps is not None:
                 base_cube_10s, base_curves_10s = _collate_psf_cubes(
                     [entry["baseline_psf"] for entry in ordered_10s],
+                    include_per_exp_curves=True,
                 )
                 if target_export_10s is None:
                     target_export_10s = base_cube_10s
@@ -4178,6 +4379,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         patch_grid=cfg.patch_grid,
                         entry_key="baseline_polychromatic_on_axis",
                         array_prefix="baseline_polychromatic_",
+                        include_per_obs_curves=True,
                     )
                     base_report_10s["polychromatic_on_axis"] = base_poly_report_10s
                     npz_payload_10s.update(base_poly_arrays_10s)
@@ -4186,6 +4388,87 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     npz_payload_10s[f"baseline_{k}"] = base_cube_10s[k].astype(np.float32)
                 for k, arr in base_curves_10s.items():
                     npz_payload_10s[f"baseline_{k}"] = arr
+
+            # Turbulence-regime tertiles (weak / moderate / strong) ordered by target_ho_openloop_rms_nm.
+            n_obs_10s = len(ordered_10s)
+            turb_order = np.argsort(ho_rms_10s_f64, kind="mergesort")
+            turb_splits = np.array_split(turb_order, len(TURBULENCE_REGIMES))
+            regime_labels_10s = [""] * n_obs_10s
+            by_turbulence_regime: dict[str, Any] = {}
+            for reg_name, idx_arr in zip(TURBULENCE_REGIMES, turb_splits):
+                if idx_arr.size == 0:
+                    continue
+                idx_list = [int(i) for i in idx_arr.tolist()]
+                for obs_i in idx_list:
+                    regime_labels_10s[obs_i] = reg_name
+                reg_sel = np.zeros(n_obs_10s, dtype=bool)
+                reg_sel[idx_arr] = True
+                reg_ordered = [ordered_10s[i] for i in idx_list]
+                reg_campaigns = [campaigns_10s[i] for i in idx_list]
+                reg_entry: dict[str, Any] = {
+                    "count": len(idx_list),
+                    "run_ids": [run_ids_10s[i] for i in idx_list],
+                    "ho_openloop_rms_nm_min": float(np.min(ho_rms_10s_f64[idx_arr])),
+                    "ho_openloop_rms_nm_max": float(np.max(ho_rms_10s_f64[idx_arr])),
+                    "ho_openloop_rms_nm_mean": float(np.mean(ho_rms_10s_f64[idx_arr])),
+                    "target_phase_rms_rad_mean": float(np.mean(targ_phase_rms_10s_f64[idx_arr])),
+                    "max_wind_mps_mean": _safe_nanmean(max_wind_10s_f64[idx_arr]),
+                }
+                if model_cube_10s is not None and phase_list_10s is not None:
+                    reg_phases = [phase_list_10s[i] for i in idx_list]
+                    reg_phase_summary: dict[str, float] = {
+                        "phase_rms_rad": float(np.mean([p["phase_rms_rad"] for p in reg_phases])),
+                        "signed_piston_rad": float(np.mean([p["signed_piston_rad"] for p in reg_phases])),
+                        "abs_piston_rad": float(np.mean([p["abs_piston_rad"] for p in reg_phases])),
+                    }
+                    reg_veran = [
+                        float(p["veran_phase_rms_rad"])
+                        for p in reg_phases
+                        if p.get("veran_phase_rms_rad") is not None
+                        and math.isfinite(float(p["veran_phase_rms_rad"]))
+                    ]
+                    if reg_veran:
+                        reg_phase_summary["veran_phase_rms_rad"] = float(np.mean(reg_veran))
+                    reg_model_sec: dict[str, Any] = {
+                        "phase": reg_phase_summary,
+                        "psf": _summarize_psf_stratified_subset(model_cube_10s, zone_masks_1d, reg_sel),
+                    }
+                    if run_poly_on_axis:
+                        reg_poly_rep, _ = _summarize_polychromatic_on_axis(
+                            reg_ordered,
+                            poly_filters,
+                            campaigns=reg_campaigns,
+                            pupil_diameter_px=int(pupil_np.shape[0]),
+                            fft_size=cfg.fft_size,
+                            poly_filter_meta=poly_filter_meta,
+                            stamp=cfg.stamp,
+                            patch_grid=cfg.patch_grid,
+                        )
+                        reg_model_sec["polychromatic_on_axis"] = reg_poly_rep
+                    reg_entry["model"] = reg_model_sec
+                if base_cube_10s is not None:
+                    reg_base_sec: dict[str, Any] = {
+                        "psf": _summarize_psf_stratified_subset(base_cube_10s, zone_masks_1d, reg_sel),
+                    }
+                    if run_poly_on_axis and baseline_poly_filters:
+                        reg_base_poly_rep, _ = _summarize_polychromatic_on_axis(
+                            reg_ordered,
+                            baseline_poly_filters,
+                            campaigns=reg_campaigns,
+                            pupil_diameter_px=int(pupil_np.shape[0]),
+                            fft_size=cfg.fft_size,
+                            poly_filter_meta=poly_filter_meta,
+                            stamp=cfg.stamp,
+                            patch_grid=cfg.patch_grid,
+                            entry_key="baseline_polychromatic_on_axis",
+                            array_prefix="baseline_polychromatic_",
+                        )
+                        reg_base_sec["polychromatic_on_axis"] = reg_base_poly_rep
+                    reg_entry["baseline"] = reg_base_sec
+                by_turbulence_regime[reg_name] = reg_entry
+
+            long_summary["by_turbulence_regime"] = by_turbulence_regime
+            npz_payload_10s["turbulence_regime_labels"] = np.asarray(regime_labels_10s)
 
             if target_export_10s is not None:
                 for tk, out_name in (
@@ -4271,6 +4554,8 @@ def _pack_exposure_psf_metrics(
 
 def _collate_psf_cubes(
     per_exp: list[dict[str, Any]],
+    *,
+    include_per_exp_curves: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Stack scalar ``[N_exp, N_fields, 2]`` cubes and average ``[2, len(FIELD_ZONES), B]`` curves over exposures."""
     curve_keys = (
@@ -4289,6 +4574,11 @@ def _collate_psf_cubes(
     curves_out: dict[str, np.ndarray] = {}
     for ck in curve_keys:
         curves_out[f"{ck}_by_band_zone"] = np.mean([d[ck] for d in per_exp], axis=0)
+    if include_per_exp_curves:
+        for ck in ("radial_dex", "mtf_rel_error_curve"):
+            curves_out[f"{ck}_by_obs_band_zone"] = np.stack([d[ck] for d in per_exp], axis=0).astype(
+                np.float32
+            )
     return scalar_cubes, curves_out
 
 
@@ -4534,6 +4824,7 @@ def _summarize_polychromatic_on_axis(
     patch_grid: int = 32,
     entry_key: str = "polychromatic_on_axis",
     array_prefix: str = "polychromatic_",
+    include_per_obs_curves: bool = False,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Aggregate zero-shot on-axis polychromatic filter metrics across exposures and campaigns."""
     mean_keys = (
@@ -4758,6 +5049,19 @@ def _summarize_polychromatic_on_axis(
     }
     for k in npz_keys:
         arrays[f"{array_prefix}{k}"] = stacked[k].astype(np.float32)
+    if include_per_obs_curves:
+        max_rad_len = max((int(a.shape[0]) for a in rad_centers_by_filt), default=0)
+        max_mtf_len = max((int(a.shape[0]) for a in mtf_centers_by_filt), default=0)
+        rad_dex_by_obs = np.full((n_exp, n_filt, max_rad_len), np.nan, dtype=np.float32)
+        mtf_rel_by_obs = np.full((n_exp, n_filt, max_mtf_len), np.nan, dtype=np.float32)
+        for f_idx, (fname, _filt) in enumerate(poly_filters):
+            for e_idx, entry in enumerate(ordered):
+                r_curve = np.asarray(entry[entry_key][fname]["radial_dex"], dtype=np.float32)
+                m_curve = np.asarray(entry[entry_key][fname]["mtf_rel_error_curve"], dtype=np.float32)
+                rad_dex_by_obs[e_idx, f_idx, : r_curve.shape[0]] = r_curve
+                mtf_rel_by_obs[e_idx, f_idx, : m_curve.shape[0]] = m_curve
+        arrays[f"{array_prefix}radial_dex_by_obs_filter"] = rad_dex_by_obs
+        arrays[f"{array_prefix}mtf_rel_error_curve_by_obs_filter"] = mtf_rel_by_obs
     return report, arrays
 
 
@@ -4767,6 +5071,7 @@ __all__ = [
     "PolychromaticDLReference",
     "RADIAL_ZONES",
     "StampGridGeometry",
+    "TURBULENCE_REGIMES",
     "accumulate_mean_polychromatic_baseline_shard",
     "analytical_pixel_scale_mas",
     "build_stamp_grid_geometry",

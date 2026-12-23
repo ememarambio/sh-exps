@@ -20914,6 +20914,631 @@ def test_psfr_eval_polychromatic_baseline_two_rank_gloo_ddp_parity(tmp_path: Pat
                 np.testing.assert_allclose(m2[k], m1[k], rtol=1e-6, atol=1e-7)
 
 
+def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_counts(
+    tmp_path: Path,
+) -> None:
+    """Task 2.1: Analytical tip-tilt & command-mode zero invariance of target_ho_openloop_rms_nm, tertiles, per-obs curves, and probe bin counts."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import (
+        exposure_pupil,
+        exposure_residual_phase,
+        read_supervised_exposures,
+    )
+    from ultimate_project.evaluation.psfr_eval import evaluate_phase_window, run_psfr_eval
+    from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer
+    from ultimate_project.training import run_psfr_train
+    from ultimate_project.training.psfr_telemetry import _capture_supervised_probe
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for 10s turbulence coordinate test")
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    pupil_f32 = pupil_f64.astype(np.float32)
+
+    # 1. Build 4 loose-directory observations (1 train + 3 val) with distinct high-order DM amplitudes & wind speeds.
+    def _write_loose_obs(
+        obs_dir: Path,
+        *,
+        run_id: str,
+        campaign: str,
+        ho_amp_nm: float,
+        tt_offset_nm: tuple[float, float],
+        max_wind: float | None,
+        zenith_deg: float,
+        wind_scale: float,
+        interp_alpha: float | None,
+        profile_ids: list[str],
+        seed: int,
+        write_obs_json: bool = True,
+    ) -> list[Path]:
+        rng = np.random.default_rng(seed)
+        ds_dir = obs_dir / "dataset"
+        win_dirs: list[Path] = []
+        n_win = 2
+        t_steps = 2
+        modes = 702
+        cum_j: np.ndarray | None = None
+        cum_k: np.ndarray | None = None
+        for w_i in range(n_win):
+            w_dir = ds_dir / f"window_{w_i:04d}"
+            _write_mini_supervised_specula_exposure(
+                w_dir,
+                torch.from_numpy(pupil_f32),
+                seed=seed + 10 * w_i,
+                run_id=run_id,
+                t_steps=t_steps,
+                n_fields=8,
+                with_probe=False,
+            )
+            # Overwrite dm_commands.npy with controlled tip-tilt (m in {0, 1}) and HO (m >= 2) amplitudes.
+            dm = np.zeros((t_steps, modes), dtype=np.float32)
+            dm[:, 0] = float(tt_offset_nm[0]) + rng.normal(0.0, 5.0, size=t_steps).astype(np.float32)
+            dm[:, 1] = float(tt_offset_nm[1]) + rng.normal(0.0, 5.0, size=t_steps).astype(np.float32)
+            dm[:, 2:] = rng.normal(0.0, ho_amp_nm / math.sqrt(modes - 2), size=(t_steps, modes - 2)).astype(
+                np.float32
+            )
+            np.save(w_dir / "dm_commands.npy", dm)
+            meta_w = json.loads((w_dir / "meta.json").read_text(encoding="utf-8"))
+            meta_w["campaign"] = campaign
+            (w_dir / "meta.json").write_text(json.dumps(meta_w), encoding="utf-8")
+
+            j_w = np.load(w_dir / "psf_j.npy").astype(np.float64)
+            k_w = np.load(w_dir / "psf_k.npy").astype(np.float64)
+            cum_j = j_w.copy() if cum_j is None else (cum_j + j_w)
+            cum_k = k_w.copy() if cum_k is None else (cum_k + k_w)
+            win_dirs.append(w_dir)
+
+        assert cum_j is not None and cum_k is not None
+        long_dir = ds_dir / "long_exposures"
+        long_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("field_ids.npy", "field_xy_arcsec.npy", "pupil.npy"):
+            np.save(long_dir / fn, np.load(win_dirs[0] / fn))
+        np.save(long_dir / "psf_j.npy", (cum_j / float(n_win)).astype(np.float32))
+        np.save(long_dir / "psf_k.npy", (cum_k / float(n_win)).astype(np.float32))
+        (long_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "campaign": campaign,
+                    "sample_kind": "long_psf",
+                    "n_frames": n_win * t_steps,
+                }
+            ),
+            encoding="utf-8",
+        )
+        if write_obs_json:
+            obs_meta: dict[str, object] = {
+                "campaign": campaign,
+                "profile_ids": profile_ids,
+                "zenith_angle_deg": zenith_deg,
+                "wind_speed_scale": wind_scale,
+                "interpolation_alpha": interp_alpha,
+            }
+            if max_wind is not None:
+                obs_meta["wind_speed_m_s"] = [0.5 * max_wind, max_wind]
+            (obs_dir / "observation.json").write_text(json.dumps(obs_meta), encoding="utf-8")
+        return win_dirs
+
+    tr_wins = _write_loose_obs(
+        tmp_path / "obs_tr_0",
+        run_id="turb_tr_0",
+        campaign="reference_profile",
+        ho_amp_nm=40.0,
+        tt_offset_nm=(20.0, -15.0),
+        max_wind=9.0,
+        zenith_deg=0.0,
+        wind_scale=1.0,
+        interp_alpha=None,
+        profile_ids=["good"],
+        seed=8100,
+    )
+    # Intentionally order val observations non-monotonically (moderate, strong, weak) to exercise mergesort tertiles!
+    val_specs = (
+        ("turb_va_mod", "intermediate_profile", 85.0, (30.0, -25.0), 14.0, 30.0, 1.0, 0.35, ["good", "moderate"], 8200),
+        ("turb_va_str", "reference_profile", 220.0, (15.0, 40.0), 21.0, 60.0, 2.0, None, ["bad"], 8300),
+        ("turb_va_wk", "reference_profile", 20.0, (50.0, -10.0), 6.0, 0.0, 0.5, None, ["good"], 8400),
+    )
+    val_wins_by_obs: list[list[Path]] = []
+    for i, (rid, camp, ho_nm, tt_nm, wind, zen, wscale, alpha, pids, seed) in enumerate(val_specs):
+        val_wins_by_obs.append(
+            _write_loose_obs(
+                tmp_path / f"obs_va_{i}",
+                run_id=rid,
+                campaign=camp,
+                ho_amp_nm=ho_nm,
+                tt_offset_nm=tt_nm,
+                max_wind=wind,
+                zenith_deg=zen,
+                wind_scale=wscale,
+                interp_alpha=alpha,
+                profile_ids=pids,
+                seed=seed,
+            )
+        )
+
+    train_csv = tmp_path / "train.csv"
+    val_csv = tmp_path / "val.csv"
+    train_csv.write_text("\n".join(["exposure_dir"] + [str(p) for p in tr_wins]) + "\n", encoding="utf-8")
+    val_csv.write_text(
+        "\n".join(["exposure_dir"] + [str(p) for wins in val_wins_by_obs for p in wins]) + "\n",
+        encoding="utf-8",
+    )
+
+    ckpt_real = tmp_path / "unified_turb_real.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt_real,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=47,
+        )
+    )
+    # Create a tiny pixel_softmax checkpoint (and its --command-mode zero clone) for fast invariance checks.
+    ckpt_pix_real = tmp_path / "pix_turb_real.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt_pix_real,
+            no_probes=True,
+            psf_head="pixel_softmax",
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=48,
+        )
+    )
+    ckpt_zero = tmp_path / "pix_turb_zero.pt"
+    saved_pix = torch.load(ckpt_pix_real, map_location="cpu", weights_only=True)
+    saved_zero = dict(saved_pix)
+    saved_zero["settings"] = dict(saved_pix["settings"])
+    saved_zero["settings"]["command_mode"] = "zero"
+    torch.save(saved_zero, ckpt_zero)
+
+    # Verify in-training _capture_supervised_probe exports exact int64 radial_bin_counts & mtf_bin_counts.
+    saved_real = torch.load(ckpt_real, map_location="cpu", weights_only=True)
+    probe_cfg = ExposureConfig(**saved_real["settings"]["config"])
+    probe_model = PSFReconstructionTransformer(pupil_f32, probe_cfg).eval()
+    probe_model.load_state_dict(saved_real["model"], strict=True)
+    train_probe = _capture_supervised_probe(
+        probe_model,
+        val_wins_by_obs[0][0],
+        pupil_f32,
+        [],
+        probe_cfg.modes,
+        cadence_s=0.002,
+        command_delay_steps=1,
+        command_mode="real",
+        step_idx=1,
+        epoch_one_based=1,
+        lr=1e-4,
+        schedule_phase="stable",
+        device=torch.device("cpu"),
+    )
+    assert train_probe["radial_bin_counts"].dtype == np.int64
+    assert int(train_probe["radial_bin_counts"].sum()) == 128 * 128
+    assert train_probe["mtf_bin_counts"].dtype == np.int64
+    assert int(train_probe["mtf_bin_counts"].sum()) == 128 * 128 - 1
+
+    # 2. Evaluate under command_mode="real" with wide-field + polychromatic baseline.
+    out_real = tmp_path / "eval_real"
+    sum_real = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt_real,
+            output_dir=out_real,
+            train_manifest=train_csv,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    # Strict RFC 8259 JSON check (rejects NaN / Infinity tokens).
+    def _reject_nonfinite(tok: str) -> None:
+        raise AssertionError(f"Non-RFC8259 JSON constant found: {tok}")
+
+    parsed_json = json.loads((out_real / "summary.json").read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+    assert "by_turbulence_regime" in parsed_json["long_exposure_10s"]
+
+    # Check probe_10s.npz bin counts.
+    with np.load(out_real / "probe_10s.npz", allow_pickle=False) as p10:
+        assert p10["radial_bin_counts"].dtype == np.int64
+        assert int(p10["radial_bin_counts"].sum()) == 128 * 128
+        assert p10["mtf_bin_counts"].dtype == np.int64
+        assert int(p10["mtf_bin_counts"].sum()) == 128 * 128 - 1
+
+    # Compute exact analytical ground-truth DM & phase coordinates for all 3 val observations.
+    exp_dm_all: list[float] = []
+    exp_dm_ho: list[float] = []
+    exp_phase_rms: list[float] = []
+    exp_ho_ol: list[float] = []
+    for wins in val_wins_by_obs:
+        tot_sq = 0.0
+        ho_sq = 0.0
+        ph_sum = 0.0
+        tot_f = 0
+        for w_dir in wins:
+            dm_w = np.load(w_dir / "dm_commands.npy").astype(np.float64)
+            ph_w = exposure_residual_phase(w_dir, dtype=np.float32)
+            t_w = int(len(ph_w))
+            tot_sq += float(np.sum(dm_w * dm_w))
+            ho_sq += float(np.sum(dm_w[:, 2:] * dm_w[:, 2:]))
+            ph_sum += float(t_w) * evaluate_phase_window(np.zeros_like(ph_w), ph_w, pupil_f32)["phase_rms_rad"]
+            tot_f += t_w
+        dm_all_v = math.sqrt(tot_sq / float(tot_f))
+        dm_ho_v = math.sqrt(ho_sq / float(tot_f))
+        ph_v = ph_sum / float(tot_f)
+        ho_ol_v = math.hypot(dm_ho_v, ph_v * (1250.0 / (2.0 * math.pi)))
+        exp_dm_all.append(dm_all_v)
+        exp_dm_ho.append(dm_ho_v)
+        exp_phase_rms.append(ph_v)
+        exp_ho_ol.append(ho_ol_v)
+
+    with np.load(out_real / "metrics_10s.npz", allow_pickle=False) as m10:
+        ho_real = m10["target_ho_openloop_rms_nm"].copy()
+        dm_real = m10["target_dm_opd_rms_nm"].copy()
+        ph_real = m10["target_phase_rms_rad"].copy()
+        assert ho_real.dtype == np.float32 and dm_real.dtype == np.float32 and ph_real.dtype == np.float32
+        np.testing.assert_allclose(ho_real, np.asarray(exp_ho_ol, dtype=np.float32), rtol=1e-6, atol=1e-5)
+        np.testing.assert_allclose(dm_real, np.asarray(exp_dm_all, dtype=np.float32), rtol=1e-6, atol=1e-5)
+        np.testing.assert_allclose(ph_real, np.asarray(exp_phase_rms, dtype=np.float32), rtol=1e-6, atol=1e-6)
+
+        np.testing.assert_allclose(m10["max_wind_mps"], np.array([14.0, 21.0, 6.0], dtype=np.float32), atol=1e-6)
+        np.testing.assert_allclose(m10["zenith_angle_deg"], np.array([30.0, 60.0, 0.0], dtype=np.float32), atol=1e-6)
+        np.testing.assert_allclose(m10["wind_speed_scale"], np.array([1.0, 2.0, 0.5], dtype=np.float32), atol=1e-6)
+        assert math.isclose(float(m10["interpolation_alpha"][0]), 0.35, abs_tol=1e-6)
+        assert math.isnan(float(m10["interpolation_alpha"][1]))
+        assert math.isnan(float(m10["interpolation_alpha"][2]))
+        assert list(m10["profile_label"].tolist()) == ["good+moderate", "bad", "good"]
+        assert list(m10["turbulence_regime_labels"].tolist()) == ["moderate", "strong", "weak"]
+
+        # Per-observation [N_obs, ...] wide-field and polychromatic curve mean parity.
+        for prefix in ("model", "baseline"):
+            rad_obs = m10[f"{prefix}_radial_dex_by_obs_band_zone"]
+            mtf_obs = m10[f"{prefix}_mtf_rel_error_curve_by_obs_band_zone"]
+            assert rad_obs.dtype == np.float32 and rad_obs.shape == (3, 2, 5, 47)
+            assert mtf_obs.dtype == np.float32 and mtf_obs.shape[:3] == (3, 2, 5)
+            np.testing.assert_allclose(
+                np.mean(rad_obs, axis=0), m10[f"{prefix}_radial_dex_by_band_zone"], rtol=1e-5, atol=1e-6
+            )
+            np.testing.assert_allclose(
+                np.mean(mtf_obs, axis=0), m10[f"{prefix}_mtf_rel_error_curve_by_band_zone"], rtol=1e-5, atol=1e-6
+            )
+
+        for p_pref in ("polychromatic_", "baseline_polychromatic_"):
+            p_rad_obs = m10[f"{p_pref}radial_dex_by_obs_filter"]
+            p_mtf_obs = m10[f"{p_pref}mtf_rel_error_curve_by_obs_filter"]
+            assert p_rad_obs.dtype == np.float32 and p_rad_obs.shape[:2] == (3, 3)
+            assert p_mtf_obs.dtype == np.float32 and p_mtf_obs.shape[:2] == (3, 3)
+            p_rad_ref = m10[f"{p_pref}radial_dex_by_filter"]
+            p_mtf_ref = m10[f"{p_pref}mtf_rel_error_curve_by_filter"]
+            valid_r = np.isfinite(p_rad_ref)
+            valid_m = np.isfinite(p_mtf_ref)
+            np.testing.assert_allclose(np.mean(p_rad_obs, axis=0)[valid_r], p_rad_ref[valid_r], rtol=1e-5, atol=1e-6)
+            np.testing.assert_allclose(np.mean(p_mtf_obs, axis=0)[valid_m], p_mtf_ref[valid_m], rtol=1e-5, atol=1e-6)
+            assert bool(np.isnan(p_rad_obs[:, ~valid_r]).all()) or bool(valid_r.all())
+
+    # Check monotonic non-overlapping tertile bounds & full regime structure.
+    regimes = sum_real["long_exposure_10s"]["by_turbulence_regime"]
+    assert list(regimes.keys()) == ["weak", "moderate", "strong"]
+    assert regimes["weak"]["run_ids"] == ["turb_va_wk"]
+    assert regimes["moderate"]["run_ids"] == ["turb_va_mod"]
+    assert regimes["strong"]["run_ids"] == ["turb_va_str"]
+    assert regimes["weak"]["ho_openloop_rms_nm_min"] <= regimes["weak"]["ho_openloop_rms_nm_max"]
+    assert regimes["weak"]["ho_openloop_rms_nm_max"] < regimes["moderate"]["ho_openloop_rms_nm_min"]
+    assert regimes["moderate"]["ho_openloop_rms_nm_max"] < regimes["strong"]["ho_openloop_rms_nm_min"]
+    for rname in ("weak", "moderate", "strong"):
+        rsec = regimes[rname]
+        assert rsec["count"] == 1
+        assert math.isfinite(rsec["ho_openloop_rms_nm_mean"])
+        assert math.isfinite(rsec["target_phase_rms_rad_mean"])
+        assert math.isfinite(rsec["max_wind_mps_mean"])
+        assert "phase" in rsec["model"] and "psf" in rsec["model"] and "polychromatic_on_axis" in rsec["model"]
+        assert "psf" in rsec["baseline"] and "polychromatic_on_axis" in rsec["baseline"]
+
+    # 3. Exact invariance of target_ho_openloop_rms_nm & target_dm_opd_rms_nm under --command-mode zero.
+    out_zero = tmp_path / "eval_zero"
+    run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt_zero,
+            output_dir=out_zero,
+            train_manifest=None,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    with np.load(out_zero / "metrics_10s.npz", allow_pickle=False) as m10_z:
+        np.testing.assert_array_equal(m10_z["target_ho_openloop_rms_nm"], ho_real)
+        np.testing.assert_array_equal(m10_z["target_dm_opd_rms_nm"], dm_real)
+        np.testing.assert_array_equal(m10_z["target_phase_rms_rad"], ph_real)
+
+    # 4. Analytical invariance to huge tip-tilt DM mode perturbations (m in {0, 1}) while target_dm_opd_rms_nm increases analytically!
+    delta_tt_0, delta_tt_1 = 900.0, -600.0
+    expected_dm_perturbed: list[float] = []
+    for obs_i, wins in enumerate(val_wins_by_obs):
+        tot_sq_p = 0.0
+        tot_f_p = 0
+        for w_dir in wins:
+            dm_w = np.load(w_dir / "dm_commands.npy").astype(np.float32)
+            dm_w[:, 0] = dm_w[:, 0] + float(delta_tt_0)
+            dm_w[:, 1] = dm_w[:, 1] + float(delta_tt_1)
+            np.save(w_dir / "dm_commands.npy", dm_w)
+            dm_64 = dm_w.astype(np.float64)
+            tot_sq_p += float(np.sum(dm_64 * dm_64))
+            tot_f_p += int(dm_w.shape[0])
+        expected_dm_perturbed.append(math.sqrt(tot_sq_p / float(tot_f_p)))
+
+    out_tt = tmp_path / "eval_tt_perturbed"
+    sum_tt = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt_pix_real,
+            output_dir=out_tt,
+            train_manifest=None,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    with np.load(out_tt / "metrics_10s.npz", allow_pickle=False) as m10_tt:
+        # Strict invariance (atol=1e-7) of target_ho_openloop_rms_nm!
+        np.testing.assert_allclose(m10_tt["target_ho_openloop_rms_nm"], ho_real, rtol=0.0, atol=1e-7)
+        # Strict analytical quadrature increase of target_dm_opd_rms_nm!
+        assert bool((m10_tt["target_dm_opd_rms_nm"] > dm_real + 500.0).all())
+        np.testing.assert_allclose(
+            m10_tt["target_dm_opd_rms_nm"],
+            np.asarray(expected_dm_perturbed, dtype=np.float32),
+            rtol=1e-6,
+            atol=1e-4,
+        )
+    for rname in ("weak", "moderate", "strong"):
+        assert sum_tt["long_exposure_10s"]["by_turbulence_regime"][rname]["ho_openloop_rms_nm_mean"] == pytest.approx(
+            regimes[rname]["ho_openloop_rms_nm_mean"], rel=0.0, abs=1e-7
+        )
+
+    # 5. Missing observation.json / max_wind_mps fallback: NaN in NPZ, None in JSON (valid RFC 8259), N_obs < 3 omits empty regimes.
+    nowind_wins = _write_loose_obs(
+        tmp_path / "obs_nowind",
+        run_id="turb_nowind_0",
+        campaign="reference_profile",
+        ho_amp_nm=50.0,
+        tt_offset_nm=(10.0, 10.0),
+        max_wind=None,
+        zenith_deg=0.0,
+        wind_scale=1.0,
+        interp_alpha=None,
+        profile_ids=["good"],
+        seed=8500,
+        write_obs_json=False,
+    )
+    nowind_csv = tmp_path / "nowind.csv"
+    nowind_csv.write_text("\n".join(["exposure_dir"] + [str(p) for p in nowind_wins]) + "\n", encoding="utf-8")
+    out_nowind = tmp_path / "eval_nowind"
+    sum_nw = run_psfr_eval(
+        SimpleNamespace(
+            manifest=nowind_csv,
+            checkpoint=ckpt_pix_real,
+            output_dir=out_nowind,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    json.loads((out_nowind / "summary.json").read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
+    nw_reg = sum_nw["long_exposure_10s"]["by_turbulence_regime"]
+    assert list(nw_reg.keys()) == ["weak"]
+    assert nw_reg["weak"]["max_wind_mps_mean"] is None
+    with np.load(out_nowind / "metrics_10s.npz", allow_pickle=False) as m10_nw:
+        assert math.isnan(float(m10_nw["max_wind_mps"][0]))
+        assert math.isnan(float(m10_nw["zenith_angle_deg"][0]))
+        assert str(m10_nw["profile_label"][0]) == ""
+
+    # 6. Indexed .tar path (obs_stats_and_offsets.npz["window_dm_sum_sq"]) parity with raw dm_commands.npy & command_mode='zero'.
+    from ultimate_project.data.specula import SpeculaEvalDataset, _load_index_npz, coerce_exposure_ref
+
+    idx_obs_root = tmp_path / "obs_idx_dm"
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            idx_obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"idxdm_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good", "moderate", "bad"][k : k + 1],
+            observation_index=k,
+            zenith_angle_deg=float(15 * k),
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[7.0 + 4.0 * k],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=8600 + k,
+            include_long_exposures=True,
+        )
+    idx_out = tmp_path / "idx_dm_out"
+    assert cli_main(["psfr", "index", str(idx_obs_root), "--output-dir", str(idx_out)]) == 0
+    idx_val_recs = read_supervised_exposures(idx_out / "val.csv")
+    idx_ref0 = coerce_exposure_ref(idx_val_recs[0])
+    assert idx_ref0.index_file is not None and idx_ref0.index_sample_idx is not None
+    idx_raw_dm_sq = np.asarray(
+        _load_index_npz(idx_ref0.index_file)["raw"]["window_dm_sum_sq"][idx_ref0.index_sample_idx],
+        dtype=np.float64,
+    )
+    ds_idx_real = SpeculaEvalDataset(idx_val_recs, pupil_f32, modes=702, command_mode="real")
+    ds_idx_zero = SpeculaEvalDataset(idx_val_recs, pupil_f32, modes=702, command_mode="zero")
+    s_real = ds_idx_real[0]
+    s_zero = ds_idx_zero[0]
+    assert bool(s_real["has_raw_dm"]) and bool(s_zero["has_raw_dm"])
+    assert math.isclose(s_real["dm_total_sum_sq_nm2"], float(np.sum(idx_raw_dm_sq)), rel_tol=1e-12, abs_tol=1e-12)
+    assert math.isclose(s_real["dm_ho_sum_sq_nm2"], float(np.sum(idx_raw_dm_sq[2:])), rel_tol=1e-12, abs_tol=1e-12)
+    assert s_zero["dm_total_sum_sq_nm2"] == s_real["dm_total_sum_sq_nm2"]
+    assert s_zero["dm_ho_sum_sq_nm2"] == s_real["dm_ho_sum_sq_nm2"]
+    assert float(s_zero["commands"].abs().max().item()) == 0.0
+
+
+@pytest.mark.ddp
+def test_psfr_eval_10s_turbulence_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
+    """Task 2.1: 1-rank vs 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for 10s turbulence coords, curves, and tertiles."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for 10s turbulence DDP parity test")
+
+    port = _require_loopback_tcp_port()
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_root = tmp_path / "obs_turb_ddp"
+    for k in range(5):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"turbddp_run_{k}",
+            campaign="reference_profile" if k < 4 else "intermediate_profile",
+            profile_ids=["good", "moderate", "bad", "good", "moderate"][k : k + 1],
+            observation_index=k,
+            zenith_angle_deg=float(15 * (k % 4)),
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[6.0 + 3.0 * k],
+            interpolation_alpha=(None if k < 4 else 0.4),
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=8700 + k,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_turb_ddp"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+
+    ckpt = tmp_path / "unified_turb_ddp.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=51,
+        )
+    )
+
+    out_1r = tmp_path / "eval_1r"
+    tb_1r = tmp_path / "tb_1r"
+    sum_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            tb_logdir=tb_1r,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "eval_2r"
+    tb_2r_root = tmp_path / "tb_2r"
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=train_csv,
+        require_long_exposures=True,
+        query_chunk=8,
+        frame_chunk=2,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r_root), nprocs=2, join=True)
+
+    sum_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    reg_1r = sum_1r["long_exposure_10s"]["by_turbulence_regime"]
+    reg_2r = sum_2r["long_exposure_10s"]["by_turbulence_regime"]
+    assert list(reg_1r.keys()) == list(reg_2r.keys())
+    for rname in reg_1r:
+        assert reg_2r[rname]["run_ids"] == reg_1r[rname]["run_ids"]
+        for k in ("ho_openloop_rms_nm_min", "ho_openloop_rms_nm_max", "ho_openloop_rms_nm_mean", "target_phase_rms_rad_mean"):
+            assert reg_2r[rname][k] == pytest.approx(reg_1r[rname][k], rel=1e-6, abs=1e-7)
+        assert reg_2r[rname]["model"]["psf"]["overall"]["hellinger"] == pytest.approx(
+            reg_1r[rname]["model"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+        )
+        assert reg_2r[rname]["baseline"]["psf"]["overall"]["hellinger"] == pytest.approx(
+            reg_1r[rname]["baseline"]["psf"]["overall"]["hellinger"], rel=1e-6, abs=1e-7
+        )
+
+    with np.load(out_1r / "metrics_10s.npz", allow_pickle=False) as m1, np.load(
+        out_2r / "metrics_10s.npz", allow_pickle=False
+    ) as m2:
+        for k in (
+            "target_ho_openloop_rms_nm",
+            "target_dm_opd_rms_nm",
+            "target_phase_rms_rad",
+            "max_wind_mps",
+            "model_radial_dex_by_obs_band_zone",
+            "model_mtf_rel_error_curve_by_obs_band_zone",
+            "baseline_radial_dex_by_obs_band_zone",
+            "baseline_mtf_rel_error_curve_by_obs_band_zone",
+            "polychromatic_radial_dex_by_obs_filter",
+            "polychromatic_mtf_rel_error_curve_by_obs_filter",
+            "baseline_polychromatic_radial_dex_by_obs_filter",
+            "baseline_polychromatic_mtf_rel_error_curve_by_obs_filter",
+        ):
+            np.testing.assert_allclose(m2[k], m1[k], rtol=1e-6, atol=1e-7, equal_nan=True)
+
+
+
 
 
 
