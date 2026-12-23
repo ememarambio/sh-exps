@@ -4496,6 +4496,15 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 _atomic_write_npz(npz_payload_10s, output_dir / "metrics_10s.npz")
             if probe_10s_payload is not None:
                 _atomic_write_npz(probe_10s_payload, output_dir / "probe_10s.npz")
+            if npz_payload_10s is not None and isinstance(summary.get("long_exposure_10s"), Mapping):
+                from ultimate_project.training.psfr_telemetry import save_psfr_eval_10s_figures
+
+                save_psfr_eval_10s_figures(
+                    output_dir,
+                    summary["long_exposure_10s"],
+                    npz_payload_10s,
+                    probe_10s_payload=probe_10s_payload,
+                )
             if tb_logdir is not None:
                 from ultimate_project.training.psfr_telemetry import (
                     create_psfr_summary_writer,

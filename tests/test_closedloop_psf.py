@@ -16716,7 +16716,7 @@ def test_veran_coherent_phase_probe_piston_invariance_tensorboard_and_resume(
         fignums_before = list(plt.get_fignums())
         fig_v = render_supervised_probe_figure(loaded_veran_npz)
         try:
-            assert len(fig_v.axes) == 10  # 2x3 main subplots (6) + 4 colorbars, unchanged geometry!
+            assert len(fig_v.axes) == 12  # 2x3 main subplots (6) + 4 colorbars + 2 muted twinx() sample-count overlays
             assert "PSFR Pred Phase (1250 nm, rad)" == fig_v.axes[1].get_title()
             st_v = fig_v._suptitle.get_text()
             assert f" | R_coh RMS={closed_form_rms:.3f} rad" in st_v
@@ -18386,7 +18386,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
     import numpy as np
     from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
     from ultimate_project.cli import main as cli_main, parse_args
-    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry, run_psfr_eval
+    from ultimate_project.evaluation.psfr_eval import analytical_pixel_scale_mas, build_stamp_grid_geometry, run_psfr_eval
     from ultimate_project.models.psfr import UnifiedVeranFieldPSFDecoder
     from ultimate_project.training.psfr_runners import run_psfr_train
     from ultimate_project.training.psfr_sweep import run_psfr_lr_range, run_psfr_sobol_sweep
@@ -19986,20 +19986,30 @@ def test_render_polychromatic_ircs_eval_figure_and_10s_probe_figure_titles_and_l
     fig_poly = render_polychromatic_ircs_eval_figure(poly_summary_10s, poly_npz)
     try:
         assert isinstance(fig_poly.canvas, FigureCanvasAgg)
-        assert len(fig_poly.axes) == 2
-        ax_dex, ax_mtf = fig_poly.axes[0], fig_poly.axes[1]
-        # 4 filter radial curves + 2 vertical markers (2.44 core, 16.0 Nyquist) = 6 Line2D artists
+        # Reconstructed IRCS_J/H/Kp bin counts enable GridSpec(2, 2) with N_px(r) & N_uv(u) strips
+        assert len(fig_poly.axes) == 4
+        ax_dex, ax_mtf, ax_npx, ax_nuv = fig_poly.axes[0], fig_poly.axes[1], fig_poly.axes[2], fig_poly.axes[3]
+        # 4 unclipped filter radial curves + 2 vertical markers (2.44 core, 16.0 Nyquist) = 6 Line2D artists
         dex_lines = ax_dex.get_lines()
         assert len(dex_lines) == 6
         assert [len(ln.get_xdata()) for ln in dex_lines[:4]] == list(rad_counts)
         for ln in dex_lines[:4]:
             assert np.all(np.isfinite(ln.get_xdata())) and np.all(np.isfinite(ln.get_ydata()))
-        # 4 filters x 3 curves (GT, PSFR, |dMTF|/MTF) + 1 cutoff vertical line = 13 Line2D artists
+        # 4 filters x (3 passband-masked curves: GT, PSFR, |dMTF|/MTF + 1 filter-colored u_cut line) = 16 Line2D artists
         mtf_lines = ax_mtf.get_lines()
-        assert len(mtf_lines) == 13
-        assert [len(mtf_lines[3 * i].get_xdata()) for i in range(4)] == list(mtf_counts)
-        for ln in mtf_lines[:12]:
-            assert np.all(np.isfinite(ln.get_xdata())) and np.all(np.isfinite(ln.get_ydata()))
+        assert len(mtf_lines) == 16
+        expected_u_cuts = (1248.38 / 1143.8, 1629.83 / 1443.4, 2112.52 / 1887.4, 1.0)
+        for f_i, u_cut_expected in enumerate(expected_u_cuts):
+            for sub_j in range(3):
+                ln = mtf_lines[4 * f_i + sub_j]
+                xd = np.asarray(ln.get_xdata(), dtype=np.float64)
+                yd = np.asarray(ln.get_ydata(), dtype=np.float64)
+                assert xd.size > 0 and xd.size <= mtf_counts[f_i]
+                assert np.all(np.isfinite(xd)) and np.all(np.isfinite(yd))
+                assert float(np.max(xd)) <= u_cut_expected + 0.02
+        # Bottom count strips carry the 3 matched IRCS filters (NB_1644 has unmatched synthetic counts)
+        assert len(ax_npx.get_lines()) == 5  # 3 IRCS step curves + 2 vertical markers (core, Nyquist)
+        assert len(ax_nuv.get_lines()) == 7  # 3 IRCS step curves + 4 filter u_cut markers
 
         poly_text = _collect_fig_strings(fig_poly)
         for tok in (
@@ -20019,6 +20029,8 @@ def test_render_polychromatic_ircs_eval_figure_and_10s_probe_figure_titles_and_l
             "u/(D/lam)",
             "7.92223",
             "|dMTF|/MTF",
+            "N_px(r)",
+            "N_uv(u)",
         ):
             assert tok in poly_text, f"Missing expected token {tok!r} in IRCS polychromatic figure"
         assert "SPECULA" not in poly_text
@@ -20152,6 +20164,7 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
     from ultimate_project.training import (
         EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
         EVAL_PROBE_10S_FIGURE_TAG,
+        EVAL_TURBULENCE_10S_FIGURE_TAG,
         EVAL_WIDEFIELD_10S_FIGURE_TAG,
         EVAL_WIDEFIELD_FIGURE_TAG,
         log_psfr_eval_to_tensorboard,
@@ -20280,9 +20293,17 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
         assert EVAL_WIDEFIELD_FIGURE_TAG in i_tags
         assert EVAL_WIDEFIELD_10S_FIGURE_TAG in i_tags
         assert EVAL_PROBE_10S_FIGURE_TAG in i_tags
+        assert EVAL_TURBULENCE_10S_FIGURE_TAG in i_tags
+
+        # Standalone rank-0 PNG and Type-42 PDF 10s figures exported into --output-dir
+        for fig_stem in ("widefield_wing_and_mtf_10s", "turbulence_10s", "probe_10s_phase_psf_mtf"):
+            assert (out_dir / f"{fig_stem}.png").is_file()
+            assert (out_dir / f"{fig_stem}.pdf").is_file()
 
         if head == "pixel_softmax":
             assert EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG not in i_tags
+            assert not (out_dir / "polychromatic_ircs_10s.png").exists()
+            assert not (out_dir / "polychromatic_ircs_10s.pdf").exists()
             assert not any(t.startswith("eval_10s/polychromatic/") for t in s_tags)
             assert "eval_10s/phase/veran_phase_rms_rad" not in s_tags
             assert "veran_phase_rms_rad" not in summary["long_exposure_10s"]["model"]["phase"]
@@ -20290,6 +20311,8 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
                 assert "veran_phase_rms_rad" not in m10_pix.files
         else:
             assert EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG in i_tags
+            assert (out_dir / "polychromatic_ircs_10s.png").is_file()
+            assert (out_dir / "polychromatic_ircs_10s.pdf").is_file()
             assert "eval_10s/phase/veran_phase_rms_rad" in s_tags
             long_phase_sec = summary["long_exposure_10s"]["model"]["phase"]
             assert "veran_phase_rms_rad" in long_phase_sec
@@ -20322,11 +20345,12 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
                 EVAL_WIDEFIELD_10S_FIGURE_TAG,
                 EVAL_PROBE_10S_FIGURE_TAG,
                 EVAL_POLYCHROMATIC_IRCS_10S_FIGURE_TAG,
+                EVAL_TURBULENCE_10S_FIGURE_TAG,
             ):
                 imgs = ea.Images(img_t)
                 assert len(imgs) == 1 and imgs[0].step == 2 and len(imgs[0].encoded_image_string) > 100
 
-            # Verify add_figure exception leak safety across all 4 figure emissions!
+            # Verify add_figure exception leak safety across all 5 figure emissions!
             with (
                 np.load(out_dir / "metrics.npz", allow_pickle=False) as m02,
                 np.load(out_dir / "metrics_10s.npz", allow_pickle=False) as m10,
@@ -20339,7 +20363,7 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
             assert ea.Scalars("eval_10s/phase/veran_phase_rms_rad")[0].value == pytest.approx(
                 float(np.mean(m10_d["veran_phase_rms_rad"])), abs=1e-6
             )
-            for fail_on_call in (1, 2, 3, 4):
+            for fail_on_call in (1, 2, 3, 4, 5):
                 seen_figs = 0
 
                 class _FailNthFigWriter:
@@ -20401,6 +20425,9 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
         )
     )
     assert not tb_rank1.exists()
+    out_rank1_dir = tmp_path / "out_rank1_noop"
+    assert not out_rank1_dir.exists() or list(out_rank1_dir.glob("*.png")) == []
+    assert not out_rank1_dir.exists() or list(out_rank1_dir.glob("*.pdf")) == []
 
 
 def test_stamp_grid_geometry_bin_counts_partition_of_unity_and_ircs_grids() -> None:
@@ -21536,6 +21563,586 @@ def test_psfr_eval_10s_turbulence_two_rank_gloo_ddp_parity(tmp_path: Path) -> No
             "baseline_polychromatic_mtf_rel_error_curve_by_obs_filter",
         ):
             np.testing.assert_allclose(m2[k], m1[k], rtol=1e-6, atol=1e-7, equal_nan=True)
+
+
+def test_task31_passband_mtf_spike_masking_unclipped_dex_sample_counts_and_miniature_fallback() -> None:
+    """Task 3.1: Strict MTF passband masking, unclipped corner dex(r), N_px/N_uv alignment, tertile regimes, and miniature fallback."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import analytical_pixel_scale_mas, build_stamp_grid_geometry
+    from ultimate_project.optics import (
+        IRCS_20MAS_PIXEL_SCALE_MAS,
+        SUBARU_DIAMETER_M,
+        ircs_h_filter,
+        ircs_j_filter,
+        ircs_kp_filter,
+    )
+    from ultimate_project.training import (
+        render_polychromatic_ircs_eval_figure,
+        render_psfr_eval_figure,
+        render_supervised_probe_figure,
+    )
+
+    fignums_before = list(plt.get_fignums())
+
+    # 1. Wide-field render_psfr_eval_figure: unclipped 47-bin dex(r), strict u <= 1.0 MTF masking
+    # with 1e6 out-of-band spikes injected, Weak/Moderate/Strong tertiles + Mean-PSF (<= 10 data curves/panel),
+    # and exact bottom N_px(r) / N_uv(u) sample-count alignment.
+    geom_wf = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    n_obs = 6
+    n_rad = int(geom_wf.radial_centers_lam_d.shape[0])
+    n_mtf = int(geom_wf.mtf_centers_u_norm.shape[0])
+    assert n_rad == 47
+    assert bool((geom_wf.mtf_centers_u_norm > 1.0).any())
+
+    ho_rms = np.asarray([120.0, 145.0, 210.0, 240.0, 320.0, 380.0], dtype=np.float32)
+    dex_obs = np.linspace(0.02, 0.14, n_obs, dtype=np.float32)[:, None, None, None] + np.linspace(
+        0.0, 0.05, n_rad, dtype=np.float32
+    )[None, None, None, :]
+    dex_obs = np.broadcast_to(dex_obs, (n_obs, 2, 5, n_rad)).copy()
+    dex_obs[:, 1] *= 0.85
+
+    mtf_rel_obs = np.full((n_obs, 2, 5, n_mtf), 0.06, dtype=np.float32)
+    mtf_rel_obs[:, :, :, ~geom_wf.mtf_passband_mask] = 1.0e6  # Huge out-of-band noise spike!
+    mtf_true = np.full((2, 5, n_mtf), 0.45, dtype=np.float32)
+    mtf_true[:, :, ~geom_wf.mtf_passband_mask] = 1.0e6
+    mtf_pred = np.full((2, 5, n_mtf), 0.43, dtype=np.float32)
+    mtf_pred[:, :, ~geom_wf.mtf_passband_mask] = 1.0e6
+    b_mtf_rel = np.full((2, 5, n_mtf), 0.18, dtype=np.float32)
+    b_mtf_rel[:, :, ~geom_wf.mtf_passband_mask] = 1.0e6
+
+    wf_npz = {
+        "radial_bin_centers_lam_d": geom_wf.radial_centers_lam_d.astype(np.float64),
+        "mtf_bin_centers_u_norm": geom_wf.mtf_centers_u_norm.astype(np.float64),
+        "mtf_passband_mask": geom_wf.mtf_passband_mask.astype(bool),
+        "radial_bin_counts": geom_wf.radial_bin_counts.astype(np.int64),
+        "mtf_bin_counts": geom_wf.mtf_bin_counts.astype(np.int64),
+        "bands_nm": np.asarray([1250.0, 2200.0], dtype=np.float64),
+        "target_ho_openloop_rms_nm": ho_rms,
+        "model_radial_dex_by_band_zone": np.mean(dex_obs, axis=0),
+        "model_radial_dex_by_obs_band_zone": dex_obs,
+        "model_mtf_true_radial_by_band_zone": mtf_true,
+        "model_mtf_pred_radial_by_band_zone": mtf_pred,
+        "model_mtf_rel_error_curve_by_band_zone": np.mean(mtf_rel_obs, axis=0),
+        "model_mtf_rel_error_curve_by_obs_band_zone": mtf_rel_obs,
+        "baseline_radial_dex_by_band_zone": np.full((2, 5, n_rad), 0.22, dtype=np.float32),
+        "baseline_mtf_rel_error_curve_by_band_zone": b_mtf_rel,
+    }
+    wf_sum = {
+        "num_observations": n_obs,
+        "total_frames_per_observation": 5000,
+        "exposure_duration_s": 10.0,
+        "optical_geometry": {
+            "stamp_size": 128,
+            "pupil_diameter_px": 256,
+            "fft_size": 512,
+            "patch_grid": 32,
+            "core_radius_lam_d": 2.44,
+            "ao_nyquist_radius_lam_d": 16.0,
+            "diameter_m": SUBARU_DIAMETER_M,
+        },
+        "model": {"psf": {"overall": {"hellinger": 0.021}}, "phase": {"phase_rms_rad": 0.29}},
+    }
+
+    fig_wf = render_psfr_eval_figure(wf_sum, wf_npz, long_exposure_10s=True)
+    try:
+        assert len(fig_wf.axes) == 4
+        ax_dex, ax_mtf, ax_npx, ax_nuv = fig_wf.axes
+        # 6 tertile curves (J/K x W/M/S) + 2 Mean-PSF = 8 data curves (<= 10) + 2 vertical markers = 10 Line2D
+        dex_data_lines = [ln for ln in ax_dex.get_lines() if len(ln.get_xdata()) > 2]
+        assert len(dex_data_lines) == 8 <= 10
+        for ln in dex_data_lines:
+            xd = np.asarray(ln.get_xdata(), dtype=np.float64)
+            assert xd.shape == (47,)
+            assert float(xd[-1]) == pytest.approx(float(geom_wf.radial_centers_lam_d[-1]), abs=1e-4)
+
+        # 2 GT MTF + 6 tertile |dMTF|/MTF + 2 Mean-PSF = 10 data curves (<= 10) + 1 vertical u=1.0 marker
+        mtf_data_lines = [ln for ln in ax_mtf.get_lines() if len(ln.get_xdata()) > 2]
+        assert len(mtf_data_lines) == 10
+        expected_pb_n = int(geom_wf.mtf_passband_mask.sum())
+        for ln in mtf_data_lines:
+            xd = np.asarray(ln.get_xdata(), dtype=np.float64)
+            yd = np.asarray(ln.get_ydata(), dtype=np.float64)
+            assert xd.shape == (expected_pb_n,)
+            assert float(np.max(xd)) <= 1.0 + 1e-6
+            assert float(np.max(yd)) < 2.0  # 1e6 out-of-band spikes strictly masked!
+        assert ax_mtf.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-6)
+
+        # Exact N_px(r) and passband N_uv(u) sample-count strip alignment
+        npx_step = [ln for ln in ax_npx.get_lines() if len(ln.get_xdata()) > 2][0]
+        np.testing.assert_allclose(npx_step.get_ydata(), geom_wf.radial_bin_counts, rtol=0.0, atol=0.0)
+        nuv_step = [ln for ln in ax_nuv.get_lines() if len(ln.get_xdata()) > 2][0]
+        np.testing.assert_allclose(
+            nuv_step.get_ydata(), geom_wf.mtf_bin_counts[geom_wf.mtf_passband_mask], rtol=0.0, atol=0.0
+        )
+        labels_wf = [ln.get_label() for ln in dex_data_lines]
+        assert any("Weak" in s for s in labels_wf)
+        assert any("Moderate" in s for s in labels_wf)
+        assert any("Strong" in s for s in labels_wf)
+        assert any("Mean-PSF" in s for s in labels_wf)
+    finally:
+        plt.close(fig_wf)
+
+    # 2. Polychromatic IRCS render_polychromatic_ircs_eval_figure: unclipped 59/45/35 bins,
+    # per-filter u_cut passband masking with 1e6 spikes injected, tertiles + Mean-PSF, and N_px/N_uv strips.
+    filters = [ircs_j_filter(), ircs_h_filter(), ircs_kp_filter()]
+    geoms_ircs = []
+    u_cuts = []
+    for flt in filters:
+        u_cut = float(flt.effective_wavelength_nm / float(flt.wavelengths_nm.min().item()))
+        u_cuts.append(u_cut)
+        lam_over_d_mas = 2.0 * analytical_pixel_scale_mas(
+            float(flt.effective_wavelength_nm),
+            diameter_m=SUBARU_DIAMETER_M,
+            pupil_diameter_px=256,
+            fft_size=512,
+        )
+        geoms_ircs.append(
+            build_stamp_grid_geometry(
+                128,
+                pupil_diameter_px=256,
+                fft_size=512,
+                patch_grid=32,
+                scale_lam_d_per_px=IRCS_20MAS_PIXEL_SCALE_MAS / lam_over_d_mas,
+                mtf_cutoff_u_norm=u_cut,
+            )
+        )
+    max_r_b = max(int(g.radial_centers_lam_d.shape[0]) for g in geoms_ircs)
+    max_m_b = max(int(g.mtf_centers_u_norm.shape[0]) for g in geoms_ircs)
+    n_f = len(filters)
+
+    r_cen = np.full((n_f, max_r_b), np.nan, dtype=np.float64)
+    r_cnt = np.full((n_f, max_r_b), -1, dtype=np.int64)
+    r_dex_obs = np.full((n_obs, n_f, max_r_b), np.nan, dtype=np.float64)
+    b_r_dex = np.full((n_f, max_r_b), np.nan, dtype=np.float64)
+
+    m_cen = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+    m_cnt = np.full((n_f, max_m_b), -1, dtype=np.int64)
+    m_pb = np.zeros((n_f, max_m_b), dtype=bool)
+    m_true = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+    m_pred = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+    m_err_obs = np.full((n_obs, n_f, max_m_b), np.nan, dtype=np.float64)
+    b_m_err = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+
+    for fi, g in enumerate(geoms_ircs):
+        rb = int(g.radial_centers_lam_d.shape[0])
+        mb = int(g.mtf_centers_u_norm.shape[0])
+        r_cen[fi, :rb] = g.radial_centers_lam_d
+        r_cnt[fi, :rb] = g.radial_bin_counts
+        r_dex_obs[:, fi, :rb] = 0.03 + 0.01 * fi + 0.005 * np.arange(n_obs)[:, None]
+        b_r_dex[fi, :rb] = 0.16 + 0.02 * fi
+
+        m_cen[fi, :mb] = g.mtf_centers_u_norm
+        m_cnt[fi, :mb] = g.mtf_bin_counts
+        m_pb[fi, :mb] = g.mtf_passband_mask
+        m_true[fi, :mb] = np.where(g.mtf_passband_mask, 0.5, 1.0e6)
+        m_pred[fi, :mb] = np.where(g.mtf_passband_mask, 0.48, 1.0e6)
+        m_err_obs[:, fi, :mb] = np.where(g.mtf_passband_mask, 0.05 + 0.01 * fi, 1.0e6)
+        b_m_err[fi, :mb] = np.where(g.mtf_passband_mask, 0.22 + 0.01 * fi, 1.0e6)
+
+    ircs_npz = {
+        "target_ho_openloop_rms_nm": ho_rms,
+        "polychromatic_filter_names": np.asarray([f.name for f in filters]),
+        "polychromatic_effective_wavelength_nm": np.asarray([f.effective_wavelength_nm for f in filters], dtype=np.float64),
+        "polychromatic_pixel_scale_mas": np.asarray([IRCS_20MAS_PIXEL_SCALE_MAS] * n_f, dtype=np.float64),
+        "polychromatic_radial_bin_centers_lam_d_by_filter": r_cen,
+        "polychromatic_radial_bin_counts_by_filter": r_cnt,
+        "polychromatic_radial_dex_by_filter": np.mean(r_dex_obs, axis=0),
+        "polychromatic_radial_dex_by_obs_filter": r_dex_obs,
+        "polychromatic_mtf_bin_centers_u_norm_by_filter": m_cen,
+        "polychromatic_mtf_bin_counts_by_filter": m_cnt,
+        "polychromatic_mtf_passband_mask_by_filter": m_pb,
+        "polychromatic_mtf_cutoff_u_norm": np.asarray(u_cuts, dtype=np.float64),
+        "polychromatic_mtf_true_radial_by_filter": m_true,
+        "polychromatic_mtf_pred_radial_by_filter": m_pred,
+        "polychromatic_mtf_rel_error_curve_by_filter": np.mean(m_err_obs, axis=0),
+        "polychromatic_mtf_rel_error_curve_by_obs_filter": m_err_obs,
+        "baseline_polychromatic_filter_names": np.asarray([f.name for f in filters]),
+        "baseline_polychromatic_radial_bin_centers_lam_d_by_filter": r_cen,
+        "baseline_polychromatic_radial_dex_by_filter": b_r_dex,
+        "baseline_polychromatic_mtf_bin_centers_u_norm_by_filter": m_cen,
+        "baseline_polychromatic_mtf_passband_mask_by_filter": m_pb,
+        "baseline_polychromatic_mtf_rel_error_curve_by_filter": b_m_err,
+    }
+    ircs_sum = {
+        "num_observations": n_obs,
+        "total_frames_per_observation": 5000,
+        "exposure_duration_s": 10.0,
+        "optical_geometry": {"core_radius_lam_d": 2.44, "ao_nyquist_radius_lam_d": 16.0, "diameter_m": SUBARU_DIAMETER_M},
+        "polychromatic_on_axis": {"overall": {"hellinger": 0.015, "mtf_rel_error": 0.04}},
+    }
+
+    fig_ircs = render_polychromatic_ircs_eval_figure(ircs_sum, ircs_npz)
+    try:
+        assert len(fig_ircs.axes) == 4
+        ax_d, ax_m, ax_nr, ax_nm = fig_ircs.axes
+        assert ax_m.get_xlim() == pytest.approx((0.0, 1.03 * max(u_cuts)), abs=1e-5)
+        for ln in ax_m.get_lines():
+            if len(ln.get_xdata()) > 2:
+                xd = np.asarray(ln.get_xdata(), dtype=np.float64)
+                yd = np.asarray(ln.get_ydata(), dtype=np.float64)
+                assert float(np.max(xd)) <= max(u_cuts) + 1e-6
+                assert float(np.max(yd)) < 2.0  # 1e6 out-of-band spikes strictly masked!
+        nr_steps = [ln for ln in ax_nr.get_lines() if len(ln.get_xdata()) > 2]
+        nm_steps = [ln for ln in ax_nm.get_lines() if len(ln.get_xdata()) > 2]
+        assert [len(ln.get_xdata()) for ln in nr_steps] == [59, 45, 35]
+        for fi, g in enumerate(geoms_ircs):
+            np.testing.assert_allclose(nr_steps[fi].get_ydata(), g.radial_bin_counts, rtol=0.0, atol=0.0)
+            np.testing.assert_allclose(
+                nm_steps[fi].get_ydata(), g.mtf_bin_counts[g.mtf_passband_mask], rtol=0.0, atol=0.0
+            )
+        ircs_labels = [ln.get_label() for ln in ax_d.get_lines()]
+        assert any("Weak" in s for s in ircs_labels) and any("Mean-PSF IRCS_H" in s for s in ircs_labels)
+    finally:
+        plt.close(fig_ircs)
+
+    # 3. Supervised probe figure: strict mtf_passband_mask clipping (with 1e6 spikes out to u=1.39) + twinx() counts.
+    probe_full = {
+        "global_step": np.int64(100),
+        "epoch": np.int64(1),
+        "lr": np.float32(1e-4),
+        "schedule_phase": np.asarray("eval_10s"),
+        "bands_nm": np.asarray([1250.0, 2200.0], dtype=np.float32),
+        "phase_true_mid_j_rad": np.zeros((16, 16), dtype=np.float16),
+        "phase_pred_mid_j_rad": np.full((16, 16), 0.1, dtype=np.float16),
+        "psf_true_panel": np.full((2, 2, 16, 16), 1e-3, dtype=np.float32),
+        "psf_pred_panel": np.full((2, 2, 16, 16), 1e-3, dtype=np.float32),
+        "radial_bin_centers_lam_d": geom_wf.radial_centers_lam_d.astype(np.float32),
+        "radial_bin_counts": geom_wf.radial_bin_counts.astype(np.int64),
+        "radial_dex_j": np.full(47, 0.03, dtype=np.float32),
+        "radial_dex_k": np.full(47, 0.02, dtype=np.float32),
+        "mtf_bin_centers_u_norm": geom_wf.mtf_centers_u_norm.astype(np.float32),
+        "mtf_bin_counts": geom_wf.mtf_bin_counts.astype(np.int64),
+        "mtf_passband_mask": geom_wf.mtf_passband_mask.astype(bool),
+        "mtf_true_on_axis_j": np.where(geom_wf.mtf_passband_mask, 0.5, 1.0e6).astype(np.float32),
+        "mtf_pred_on_axis_j": np.where(geom_wf.mtf_passband_mask, 0.48, 1.0e6).astype(np.float32),
+        "mtf_rel_error_j": np.where(geom_wf.mtf_passband_mask, 0.04, 1.0e6).astype(np.float32),
+    }
+    fig_pr = render_supervised_probe_figure(probe_full, long_exposure_10s=True)
+    try:
+        # 2x3 main subplots (6) + 4 colorbars + 2 muted twinx() overlays = 12 axes
+        assert len(fig_pr.axes) == 12
+        ax_pr_dex = fig_pr.axes[4]
+        ax_pr_mtf = fig_pr.axes[5]
+        assert len(ax_pr_dex.get_lines()[0].get_xdata()) == 47
+        assert ax_pr_mtf.get_xlim() == pytest.approx((0.0, 1.05), abs=1e-6)
+        for ln in ax_pr_mtf.get_lines()[:3]:
+            xd = np.asarray(ln.get_xdata(), dtype=np.float64)
+            yd = np.asarray(ln.get_ydata(), dtype=np.float64)
+            assert xd.shape == (int(geom_wf.mtf_passband_mask.sum()),)
+            assert float(np.max(xd)) <= 1.0 + 1e-6
+            assert float(np.max(yd)) < 2.0
+    finally:
+        plt.close(fig_pr)
+
+    # 4. Miniature 8-bin synthetic dict fallback across all 3 renderers (gracefully omits strips/twinx)
+    mini_wf_npz = {
+        "radial_bin_centers_lam_d": np.linspace(0.5, 20.0, 8, dtype=np.float64),
+        "mtf_bin_centers_u_norm": np.linspace(0.1, 1.2, 8, dtype=np.float64),
+        "model_radial_dex_by_band_zone": np.full((2, 5, 8), 0.04, dtype=np.float64),
+        "model_mtf_true_radial_by_band_zone": np.full((2, 5, 8), 0.5, dtype=np.float64),
+        "model_mtf_pred_radial_by_band_zone": np.full((2, 5, 8), 0.48, dtype=np.float64),
+        "model_mtf_rel_error_curve_by_band_zone": np.full((2, 5, 8), 0.04, dtype=np.float64),
+    }
+    fig_mini_wf = render_psfr_eval_figure({"num_exposures": 2}, mini_wf_npz)
+    try:
+        assert len(fig_mini_wf.axes) == 2
+    finally:
+        plt.close(fig_mini_wf)
+
+    mini_poly_npz = {
+        "polychromatic_filter_names": np.asarray(["CUSTOM_8"]),
+        "polychromatic_effective_wavelength_nm": np.asarray([1600.0], dtype=np.float64),
+        "polychromatic_pixel_scale_mas": np.asarray([25.0], dtype=np.float64),
+        "polychromatic_radial_bin_centers_lam_d_by_filter": np.linspace(0.5, 20.0, 8)[None, :],
+        "polychromatic_radial_dex_by_filter": np.full((1, 8), 0.04),
+        "polychromatic_mtf_bin_centers_u_norm_by_filter": np.linspace(0.1, 1.2, 8)[None, :],
+        "polychromatic_mtf_true_radial_by_filter": np.full((1, 8), 0.5),
+        "polychromatic_mtf_pred_radial_by_filter": np.full((1, 8), 0.48),
+        "polychromatic_mtf_rel_error_curve_by_filter": np.full((1, 8), 0.04),
+    }
+    fig_mini_poly = render_polychromatic_ircs_eval_figure({"num_exposures": 2}, mini_poly_npz)
+    try:
+        assert len(fig_mini_poly.axes) == 2
+    finally:
+        plt.close(fig_mini_poly)
+
+    mini_probe = dict(probe_full)
+    mini_probe.pop("radial_bin_counts")
+    mini_probe.pop("mtf_bin_counts")
+    mini_probe.pop("mtf_passband_mask")
+    mini_probe["radial_bin_centers_lam_d"] = np.linspace(0.5, 20.0, 8, dtype=np.float32)
+    mini_probe["radial_dex_j"] = np.full(8, 0.04, dtype=np.float32)
+    mini_probe["radial_dex_k"] = np.full(8, 0.03, dtype=np.float32)
+    mini_probe["mtf_bin_centers_u_norm"] = np.linspace(0.1, 1.2, 8, dtype=np.float32)
+    mini_probe["mtf_true_on_axis_j"] = np.full(8, 0.5, dtype=np.float32)
+    mini_probe["mtf_pred_on_axis_j"] = np.full(8, 0.48, dtype=np.float32)
+    mini_probe["mtf_rel_error_j"] = np.full(8, 0.04, dtype=np.float32)
+    fig_mini_pr = render_supervised_probe_figure(mini_probe)
+    try:
+        assert len(fig_mini_pr.axes) == 10  # 2x3 + 4 colorbars, no twinx() on 8-bin miniature probe
+    finally:
+        plt.close(fig_mini_pr)
+    assert list(plt.get_fignums()) == fignums_before
+
+
+def test_task31_turbulence_figure_modes_and_standalone_png_pdf_exports_without_tb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 3.1: render_turbulence_eval_figure modes + standalone Type-42 PDF/PNG export without tensorboard and omitted on 0.2s-only."""
+    import sys
+    from types import SimpleNamespace
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    from matplotlib.figure import Figure
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import (
+        EVAL_TURBULENCE_10S_FIGURE_TAG,
+        render_turbulence_eval_figure,
+        run_psfr_train,
+    )
+
+    assert EVAL_TURBULENCE_10S_FIGURE_TAG == "eval/turbulence_10s"
+    fignums_before = list(plt.get_fignums())
+
+    def _collect_strings(fig: Any) -> str:
+        chunks: list[str] = []
+        if getattr(fig, "_suptitle", None) is not None:
+            chunks.append(fig._suptitle.get_text())
+        for ax in fig.axes:
+            chunks.append(ax.get_title())
+            chunks.append(ax.get_xlabel())
+            chunks.append(ax.get_ylabel())
+            leg = ax.get_legend()
+            if leg is not None:
+                chunks.extend(t.get_text() for t in leg.get_texts())
+        return "\n".join(chunks)
+
+    n_obs = 6
+    base_turb_npz = {
+        "target_ho_openloop_rms_nm": np.asarray([110.0, 150.0, 210.0, 260.0, 340.0, 410.0], dtype=np.float32),
+        "target_phase_rms_rad": np.asarray([0.30, 0.36, 0.44, 0.52, 0.65, 0.78], dtype=np.float32),
+        "phase_rms_rad": np.asarray([0.14, 0.17, 0.21, 0.25, 0.32, 0.40], dtype=np.float32),
+        "max_wind_mps": np.asarray([6.5, 10.0, 14.0, 18.0, 22.0, 26.0], dtype=np.float32),
+        "model_hellinger": np.full((n_obs, 2, 8), 0.02, dtype=np.float32),
+        "baseline_hellinger": np.full((n_obs, 2, 8), 0.08, dtype=np.float32),
+        "model_radial_dex_core": np.full((n_obs, 2, 8), 0.025, dtype=np.float32),
+        "model_radial_dex_super_nyquist_wings": np.full((n_obs, 2, 8), 0.04, dtype=np.float32),
+        "baseline_radial_dex_core": np.full((n_obs, 2, 8), 0.10, dtype=np.float32),
+        "baseline_radial_dex_super_nyquist_wings": np.full((n_obs, 2, 8), 0.15, dtype=np.float32),
+        "model_mtf_rel_error": np.full((n_obs, 2, 8), 0.05, dtype=np.float32),
+        "baseline_mtf_rel_error": np.full((n_obs, 2, 8), 0.18, dtype=np.float32),
+    }
+    turb_sum = {
+        "exposure_duration_s": 10.0,
+        "total_frames_per_observation": 5000,
+        "model": {"psf_head": "unified_otf"},
+    }
+
+    # 1a. OTF-head mode with finite wind speeds (2x2 + 1 colorbar = 5 axes)
+    otf_turb_npz = {
+        **base_turb_npz,
+        "polychromatic_filter_names": np.asarray(["IRCS_J", "IRCS_H", "IRCS_Kp"]),
+        "polychromatic_strehl_abs_error": np.full((n_obs, 3), 0.015, dtype=np.float32),
+        "baseline_polychromatic_filter_names": np.asarray(["IRCS_J", "IRCS_H", "IRCS_Kp"]),
+        "baseline_polychromatic_strehl_abs_error": np.full((n_obs, 3), 0.09, dtype=np.float32),
+    }
+    fig_otf = render_turbulence_eval_figure(turb_sum, otf_turb_npz)
+    try:
+        assert len(fig_otf.axes) == 5
+        txt_otf = _collect_strings(fig_otf)
+        for tok in ("Max wind speed (m/s)", "On-axis IRCS |dStrehl|", "Mean-PSF IRCS_H", "HO open-loop OPD RMS (nm"):
+            assert tok in txt_otf
+    finally:
+        plt.close(fig_otf)
+
+    # 1b. pixel_softmax mode (no polychromatic) with all-NaN wind speeds (2x2, no colorbar = 4 axes)
+    pix_turb_npz = {
+        **base_turb_npz,
+        "max_wind_mps": np.full((n_obs,), np.nan, dtype=np.float32),
+    }
+    fig_pix = render_turbulence_eval_figure({**turb_sum, "model": {"psf_head": "pixel_softmax"}}, pix_turb_npz)
+    try:
+        assert len(fig_pix.axes) == 4
+        txt_pix = _collect_strings(fig_pix)
+        assert "Zero-phase baseline (sigma_phi,true)" in txt_pix
+        assert "Max wind speed (m/s)" not in txt_pix
+    finally:
+        plt.close(fig_pix)
+
+    # 1c. Validation + exception leak safety
+    with pytest.raises(ValueError, match="dpi"):
+        render_turbulence_eval_figure(turb_sum, otf_turb_npz, dpi=24)
+    with pytest.raises(ValueError, match="target_ho_openloop_rms_nm"):
+        render_turbulence_eval_figure(turb_sum, {"model_hellinger": base_turb_npz["model_hellinger"]})
+
+    def _boom(_self: object, *_a: object, **_k: object) -> None:
+        raise RuntimeError("simulated turbulence suptitle error")
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(Figure, "suptitle", _boom)
+        with pytest.raises(RuntimeError, match="simulated turbulence suptitle error"):
+            render_turbulence_eval_figure(turb_sum, otf_turb_npz)
+    assert list(plt.get_fignums()) == fignums_before
+
+    # 2. Standalone PNG + Type-42 PDF export in run_psfr_eval WITHOUT --tb-logdir and WITH tensorboard blocked!
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for standalone export test")
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_10s = tmp_path / "obs_notb_10s"
+    obs_02s = tmp_path / "obs_notb_02s"
+    for idx in range(4):
+        _write_synthetic_specula_obs_tree(
+            obs_10s / "reference" / f"obs_{idx:06d}",
+            pupil_f64,
+            run_id=f"notb10_run_{idx}",
+            campaign="reference_profile",
+            profile_ids=["good"],
+            observation_index=idx,
+            zenith_angle_deg=10.0 * idx,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[8.0 + 3.0 * idx, 12.0 + 3.0 * idx],
+            num_windows=1,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=9910 + idx,
+            include_long_exposures=True,
+        )
+    _write_synthetic_specula_obs_tree(
+        obs_02s / "reference" / "obs_000000",
+        pupil_f64,
+        run_id="notb02_run_0",
+        campaign="reference_profile",
+        profile_ids=["good"],
+        observation_index=0,
+        zenith_angle_deg=0.0,
+        wind_speed_scale=1.0,
+        wind_speed_m_s=[10.0],
+        num_windows=1,
+        t_steps=2,
+        modes=702,
+        n_fields=8,
+        seed=9950,
+        include_long_exposures=False,
+    )
+
+    idx_10s = tmp_path / "idx_notb_10s"
+    idx_02s = tmp_path / "idx_notb_02s"
+    assert cli_main(["psfr", "index", str(obs_10s), "--output-dir", str(idx_10s)]) == 0
+    assert cli_main(["psfr", "index", str(obs_02s), "--output-dir", str(idx_02s)]) == 0
+
+    import csv
+
+    def _split_manifest(idx_d: Path, train_ids: set[str], eval_ids: set[str]) -> tuple[Path, Path]:
+        rows: list[dict[str, str]] = []
+        cols: list[str] = []
+        for sp in ("train.csv", "val.csv", "test.csv"):
+            p = idx_d / sp
+            if p.is_file():
+                with p.open(newline="", encoding="utf-8") as fh:
+                    rd = csv.DictReader(fh)
+                    if not cols and rd.fieldnames:
+                        cols = list(rd.fieldnames)
+                    rows.extend(list(rd))
+        tr_p = idx_d / "disjoint_train.csv"
+        ev_p = idx_d / "disjoint_eval.csv"
+        for dest, keep in ((tr_p, train_ids), (ev_p, eval_ids)):
+            with dest.open("w", newline="", encoding="utf-8") as fh:
+                wr = csv.DictWriter(fh, fieldnames=cols)
+                wr.writeheader()
+                wr.writerows([r for r in rows if r["run_id"] in keep])
+        return tr_p, ev_p
+
+    train_10s, eval_10s = _split_manifest(
+        idx_10s, {"notb10_run_0"}, {"notb10_run_1", "notb10_run_2", "notb10_run_3"}
+    )
+    _, eval_02s = _split_manifest(idx_02s, set(), {"notb02_run_0"})
+    ckpt = tmp_path / "notb_unified.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_10s,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=2,
+            device="cpu",
+            seed=97,
+        )
+    )
+
+    rc_pdf_before = matplotlib.rcParams["pdf.fonttype"]
+    out_10s = tmp_path / "out_notb_10s"
+    out_02s = tmp_path / "out_notb_02s"
+    with monkeypatch.context() as mp_no_tb:
+        mp_no_tb.setitem(sys.modules, "tensorboard", None)
+        _ = run_psfr_eval(
+            SimpleNamespace(
+                manifest=eval_10s,
+                checkpoint=ckpt,
+                output_dir=out_10s,
+                train_manifest=train_10s,
+                tb_logdir=None,
+                require_long_exposures=True,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+        _ = run_psfr_eval(
+            SimpleNamespace(
+                manifest=eval_02s,
+                checkpoint=ckpt,
+                output_dir=out_02s,
+                train_manifest=None,
+                tb_logdir=None,
+                query_chunk=8,
+                frame_chunk=2,
+                device="cpu",
+            )
+        )
+
+    assert matplotlib.rcParams["pdf.fonttype"] == rc_pdf_before
+    assert list(plt.get_fignums()) == fignums_before
+
+    # All 4 10s PNG + Type-42 PDF pairs exist and have valid headers (Type-42 embeds CIDFontType2/FontFile2, never Type3)
+    for stem in (
+        "widefield_wing_and_mtf_10s",
+        "turbulence_10s",
+        "probe_10s_phase_psf_mtf",
+        "polychromatic_ircs_10s",
+    ):
+        png_p = out_10s / f"{stem}.png"
+        pdf_p = out_10s / f"{stem}.pdf"
+        assert png_p.is_file() and png_p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        pdf_bytes = pdf_p.read_bytes()
+        assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 500
+        assert b"/FontFile2" in pdf_bytes and b"/CIDFontType2" in pdf_bytes and b"/Type3" not in pdf_bytes
+
+    # 0.2s-only fixture must write ZERO standalone .png or .pdf files
+    assert list(out_02s.glob("*.png")) == []
+    assert list(out_02s.glob("*.pdf")) == []
+
 
 
 
