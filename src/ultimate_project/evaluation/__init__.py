@@ -28,6 +28,7 @@ _EXPORTS: dict[str, str] = {
     "reduce_sum_count": "ultimate_project.evaluation.metrics",
     "resolve_exposure_pixel_scales_mas": "ultimate_project.evaluation.psfr_eval",
     "run_evaluation": "ultimate_project.evaluation.runners",
+    "run_psfr_compare_eval": "ultimate_project.evaluation.psfr_eval",
     "run_psfr_eval": "ultimate_project.evaluation.psfr_eval",
 }
 

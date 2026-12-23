@@ -22144,6 +22144,445 @@ def test_task31_turbulence_figure_modes_and_standalone_png_pdf_exports_without_t
     assert list(out_02s.glob("*.pdf")) == []
 
 
+def test_psfr_compare_eval_alignment_paired_deltas_modes_figures_and_validation(tmp_path: Path) -> None:
+    """Task 4.1: Cross-ablation psfr compare-eval alignment, paired Delta M cancellation, modes, figures, and validation."""
+    import json
+    from types import SimpleNamespace
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+        run_psfr_compare_eval,
+    )
+    from ultimate_project.optics import (
+        IRCS_20MAS_PIXEL_SCALE_MAS,
+        SUBARU_DIAMETER_M,
+        ircs_h_filter,
+        ircs_j_filter,
+        ircs_kp_filter,
+    )
+    from ultimate_project.training.psfr_telemetry import (
+        _render_compare_polychromatic_figure,
+        _render_compare_turbulence_figure,
+        _render_compare_widefield_figure,
+    )
+
+    fignums_before = list(plt.get_fignums())
+
+    geom_wf = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    n_rad = int(geom_wf.radial_centers_lam_d.shape[0])
+    n_mtf = int(geom_wf.mtf_centers_u_norm.shape[0])
+    assert n_rad == 47
+
+    filters = [ircs_j_filter(), ircs_h_filter(), ircs_kp_filter()]
+    geoms_ircs = []
+    u_cuts = []
+    for flt in filters:
+        u_cut = float(flt.effective_wavelength_nm / float(flt.wavelengths_nm.min().item()))
+        u_cuts.append(u_cut)
+        lam_over_d_mas = 2.0 * analytical_pixel_scale_mas(
+            float(flt.effective_wavelength_nm),
+            diameter_m=SUBARU_DIAMETER_M,
+            pupil_diameter_px=256,
+            fft_size=512,
+        )
+        geoms_ircs.append(
+            build_stamp_grid_geometry(
+                128,
+                pupil_diameter_px=256,
+                fft_size=512,
+                patch_grid=32,
+                scale_lam_d_per_px=IRCS_20MAS_PIXEL_SCALE_MAS / lam_over_d_mas,
+                mtf_cutoff_u_norm=u_cut,
+            )
+        )
+    max_r_b = max(int(g.radial_centers_lam_d.shape[0]) for g in geoms_ircs)
+    max_m_b = max(int(g.mtf_centers_u_norm.shape[0]) for g in geoms_ircs)
+
+    n_obs = 9
+    canon_rids = [f"obs_{i:03d}" for i in range(n_obs)]
+    ho_true = np.asarray([110.0, 130.0, 155.0, 200.0, 235.0, 270.0, 325.0, 370.0, 420.0], dtype=np.float64)
+    ph_true = np.asarray([0.24, 0.28, 0.33, 0.41, 0.48, 0.54, 0.63, 0.71, 0.80], dtype=np.float64)
+    wind_true = np.asarray([7.0, 14.0, 21.0, 8.0, 15.0, 22.0, 9.0, 16.0, 24.0], dtype=np.float64)
+    # Strong shared observation-level difficulty offset b(obs) across observations (must cancel identically in Delta M!)
+    b_obs = np.asarray([0.000, 0.055, 0.110, 0.010, 0.065, 0.125, 0.020, 0.080, 0.140], dtype=np.float64)
+    assert float(np.std(b_obs)) > 0.04
+
+    def _write_eval_dir(
+        dest: Path,
+        *,
+        psf_head: str,
+        perm: list[int],
+        metric_shift: float,
+        include_poly: bool,
+        include_baseline: bool = True,
+        rids_override: list[str] | None = None,
+        write_metrics_10s: bool = True,
+    ) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p_idx = np.asarray(perm, dtype=np.int64)
+        rids = rids_override if rids_override is not None else [canon_rids[i] for i in perm]
+        sum_payload = {
+            "optical_geometry": {
+                "stamp": 128,
+                "pupil_diameter_px": 256,
+                "fft_size": 512,
+                "patch_grid": 32,
+                "core_radius_lam_d": 2.44,
+                "ao_nyquist_radius_lam_d": 16.0,
+                "diameter_m": SUBARU_DIAMETER_M,
+            },
+            "long_exposure_10s": {
+                "num_observations": len(rids),
+                "optical_geometry": {
+                    "stamp": 128,
+                    "pupil_diameter_px": 256,
+                    "fft_size": 512,
+                    "patch_grid": 32,
+                    "core_radius_lam_d": 2.44,
+                    "ao_nyquist_radius_lam_d": 16.0,
+                    "diameter_m": SUBARU_DIAMETER_M,
+                },
+                "model": {"psf_head": psf_head},
+            },
+        }
+        (dest / "summary.json").write_text(json.dumps(sum_payload, indent=2), encoding="utf-8")
+        if not write_metrics_10s:
+            return dest
+
+        m_hell = (0.040 + metric_shift + b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+        m_wing = (0.050 + metric_shift + 0.8 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+        m_mtf = (0.060 + metric_shift + 0.6 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+        m_str = (0.030 + metric_shift + 0.5 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+        m_ee50 = np.full((len(rids), 2, 4), 12.0, dtype=np.float64)
+        m_ee50[0, :, :] = np.nan  # Deliberate NaN to verify RFC 8259 sanitization!
+
+        dex_obs = np.full((len(rids), 2, 5, n_rad), 0.04 + metric_shift, dtype=np.float64)
+        mtf_err_obs = np.where(geom_wf.mtf_passband_mask, 0.05 + metric_shift, 1.0e6)
+        mtf_err_obs = np.broadcast_to(mtf_err_obs, (len(rids), 2, 5, n_mtf)).copy()
+        mtf_true = np.where(geom_wf.mtf_passband_mask, 0.50, 1.0e6)
+        mtf_true = np.broadcast_to(mtf_true, (2, 5, n_mtf)).copy()
+
+        npz_d: dict[str, np.ndarray] = {
+            "run_ids": np.asarray(rids),
+            "target_ho_openloop_rms_nm": ho_true[p_idx].astype(np.float64),
+            "target_phase_rms_rad": ph_true[p_idx].astype(np.float64),
+            "max_wind_mps": wind_true[p_idx].astype(np.float64),
+            "bands_nm": np.asarray([1250.0, 2200.0], dtype=np.float64),
+            "radial_bin_centers_lam_d": geom_wf.radial_centers_lam_d.astype(np.float64),
+            "radial_bin_counts": geom_wf.radial_bin_counts.astype(np.int64),
+            "mtf_bin_centers_u_norm": geom_wf.mtf_centers_u_norm.astype(np.float64),
+            "mtf_bin_counts": geom_wf.mtf_bin_counts.astype(np.int64),
+            "mtf_passband_mask": geom_wf.mtf_passband_mask.astype(bool),
+            "model_hellinger": m_hell,
+            "model_radial_dex_super_nyquist_wings": m_wing,
+            "model_mtf_rel_error": m_mtf,
+            "model_strehl_abs_error": m_str,
+            "model_ee50_abs_error_mas": m_ee50,
+            "model_radial_dex_by_band_zone": np.mean(dex_obs, axis=0),
+            "model_radial_dex_by_obs_band_zone": dex_obs,
+            "model_mtf_true_radial_by_band_zone": mtf_true,
+            "model_mtf_rel_error_curve_by_band_zone": np.mean(mtf_err_obs, axis=0),
+            "model_mtf_rel_error_curve_by_obs_band_zone": mtf_err_obs,
+        }
+        if include_baseline:
+            npz_d["baseline_hellinger"] = (0.35 + b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+            npz_d["baseline_radial_dex_super_nyquist_wings"] = (0.45 + 0.8 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+            npz_d["baseline_mtf_rel_error"] = (0.50 + 0.6 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+            npz_d["baseline_strehl_abs_error"] = (0.30 + 0.5 * b_obs[p_idx])[:, None, None] * np.ones((1, 2, 4), dtype=np.float64)
+            npz_d["baseline_radial_dex_by_band_zone"] = np.full((2, 5, n_rad), 0.30, dtype=np.float64)
+            npz_d["baseline_mtf_rel_error_curve_by_band_zone"] = np.broadcast_to(
+                np.where(geom_wf.mtf_passband_mask, 0.35, 1.0e6), (2, 5, n_mtf)
+            ).copy()
+
+        if include_poly:
+            n_f = len(filters)
+            r_cen = np.full((n_f, max_r_b), np.nan, dtype=np.float64)
+            r_cnt = np.full((n_f, max_r_b), np.nan, dtype=np.float64)
+            r_dex_obs = np.full((len(rids), n_f, max_r_b), np.nan, dtype=np.float64)
+            m_cen = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+            m_cnt = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+            m_pb = np.zeros((n_f, max_m_b), dtype=bool)
+            m_t = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+            m_e_obs = np.full((len(rids), n_f, max_m_b), np.nan, dtype=np.float64)
+            b_r_d = np.full((n_f, max_r_b), np.nan, dtype=np.float64)
+            b_m_e = np.full((n_f, max_m_b), np.nan, dtype=np.float64)
+
+            for fi, g in enumerate(geoms_ircs):
+                rb = int(g.radial_centers_lam_d.shape[0])
+                mb = int(g.mtf_centers_u_norm.shape[0])
+                r_cen[fi, :rb] = g.radial_centers_lam_d
+                r_cnt[fi, :rb] = g.radial_bin_counts
+                r_dex_obs[:, fi, :rb] = 0.03 + 0.01 * fi + metric_shift
+                b_r_d[fi, :rb] = 0.25 + 0.02 * fi
+                m_cen[fi, :mb] = g.mtf_centers_u_norm
+                m_cnt[fi, :mb] = g.mtf_bin_counts
+                m_pb[fi, :mb] = g.mtf_passband_mask
+                m_t[fi, :mb] = np.where(g.mtf_passband_mask, 0.55, 1.0e6)
+                m_e_obs[:, fi, :mb] = np.where(g.mtf_passband_mask, 0.06 + metric_shift, 1.0e6)
+                b_m_e[fi, :mb] = np.where(g.mtf_passband_mask, 0.32, 1.0e6)
+
+            npz_d.update(
+                {
+                    "polychromatic_filter_names": np.asarray([f.name for f in filters]),
+                    "polychromatic_effective_wavelength_nm": np.asarray([f.effective_wavelength_nm for f in filters], dtype=np.float64),
+                    "polychromatic_pixel_scale_mas": np.asarray([IRCS_20MAS_PIXEL_SCALE_MAS] * n_f, dtype=np.float64),
+                    "polychromatic_radial_bin_centers_lam_d_by_filter": r_cen,
+                    "polychromatic_radial_bin_counts_by_filter": r_cnt,
+                    "polychromatic_radial_dex_by_filter": np.mean(r_dex_obs, axis=0),
+                    "polychromatic_radial_dex_by_obs_filter": r_dex_obs,
+                    "polychromatic_mtf_bin_centers_u_norm_by_filter": m_cen,
+                    "polychromatic_mtf_bin_counts_by_filter": m_cnt,
+                    "polychromatic_mtf_passband_mask_by_filter": m_pb,
+                    "polychromatic_mtf_cutoff_u_norm": np.asarray(u_cuts, dtype=np.float64),
+                    "polychromatic_mtf_true_radial_by_filter": m_t,
+                    "polychromatic_mtf_rel_error_curve_by_filter": np.mean(m_e_obs, axis=0),
+                    "polychromatic_mtf_rel_error_curve_by_obs_filter": m_e_obs,
+                }
+            )
+            if include_baseline:
+                npz_d.update(
+                    {
+                        "baseline_polychromatic_filter_names": np.asarray([f.name for f in filters]),
+                        "baseline_polychromatic_radial_bin_centers_lam_d_by_filter": r_cen,
+                        "baseline_polychromatic_radial_dex_by_filter": b_r_d,
+                        "baseline_polychromatic_mtf_bin_centers_u_norm_by_filter": m_cen,
+                        "baseline_polychromatic_mtf_rel_error_curve_by_filter": b_m_e,
+                    }
+                )
+
+        np.savez_compressed(dest / "metrics_10s.npz", **npz_d)
+        return dest
+
+    # Create 3 valid directories with deliberately permuted run_id orders (1 pixel_softmax + 2 OTF heads)
+    d_pix = _write_eval_dir(tmp_path / "eval_pixel", psf_head="pixel_softmax", perm=list(range(n_obs)), metric_shift=0.0, include_poly=False)
+    d_veran = _write_eval_dir(tmp_path / "eval_veran", psf_head="veran_otf", perm=list(reversed(range(n_obs))), metric_shift=-0.010, include_poly=True)
+    d_uni = _write_eval_dir(tmp_path / "eval_unified", psf_head="unified_otf", perm=[4, 0, 7, 2, 8, 1, 5, 3, 6], metric_shift=-0.020, include_poly=True)
+
+    # Create invalid directories: missing metrics_10s.npz, mismatched run_ids, and baseline-less pair
+    d_missing = _write_eval_dir(tmp_path / "eval_missing", psf_head="pixel_softmax", perm=list(range(n_obs)), metric_shift=0.0, include_poly=False, write_metrics_10s=False)
+    d_mismatch = _write_eval_dir(
+        tmp_path / "eval_mismatch",
+        psf_head="pixel_softmax",
+        perm=list(range(n_obs)),
+        metric_shift=0.0,
+        include_poly=False,
+        rids_override=[f"other_{i:03d}" for i in range(n_obs)],
+    )
+    d_nobase_a = _write_eval_dir(tmp_path / "eval_nobase_a", psf_head="pixel_softmax", perm=list(range(n_obs)), metric_shift=0.0, include_poly=False, include_baseline=False)
+    d_nobase_b = _write_eval_dir(tmp_path / "eval_nobase_b", psf_head="pixel_softmax", perm=list(reversed(range(n_obs))), metric_shift=-0.005, include_poly=False, include_baseline=False)
+
+    # 1. Fail-fast ValueError BEFORE writing any file or rendering figures
+    out_err = tmp_path / "out_should_not_exist"
+    with pytest.raises(ValueError, match="metrics_10s.npz"):
+        run_psfr_compare_eval(SimpleNamespace(eval_dirs=[d_pix, d_missing], output_dir=out_err))
+    assert not out_err.exists()
+    with pytest.raises(ValueError, match="Mismatched run_ids"):
+        run_psfr_compare_eval(SimpleNamespace(eval_dirs=[d_pix, d_mismatch], output_dir=out_err))
+    assert not out_err.exists()
+    with pytest.raises(ValueError, match="baseline"):
+        run_psfr_compare_eval(SimpleNamespace(eval_dirs=[d_nobase_a, d_nobase_b], output_dir=out_err, ref="mean-psf"))
+    assert not out_err.exists()
+    assert list(plt.get_fignums()) == fignums_before
+
+    # 2. Default run (--x-axis ho_openloop, --ref default 0 = Pixel, --show-mean-psf=False)
+    out_def = tmp_path / "out_compare_default"
+    comp_def = run_psfr_compare_eval(
+        SimpleNamespace(
+            eval_dirs=[d_pix, d_veran, d_uni],
+            output_dir=out_def,
+            labels=["Pixel", "Veran", "Unified"],
+            ref=None,
+            x_axis="ho_openloop",
+            show_mean_psf=False,
+            dpi=120,
+        )
+    )
+    assert list(plt.get_fignums()) == fignums_before
+
+    # Strict RFC 8259 JSON check (zero NaN/Infinity tokens)
+    raw_json = (out_def / "comparison_summary.json").read_text(encoding="utf-8")
+    assert "NaN" not in raw_json and "Infinity" not in raw_json
+    parsed_json = json.loads(
+        raw_json,
+        parse_constant=lambda c: (_ for _ in ()).throw(AssertionError(f"Illegal JSON constant {c}")),
+    )
+    assert parsed_json["run_ids"] == canon_rids
+    assert parsed_json["reference"] == {"kind": "model", "index": 0, "label": "Pixel"}
+    assert parsed_json["overall"]["rankings"]["hellinger"] == ["Unified", "Veran", "Pixel"]
+
+    # Self-reference Delta M == 0.0 (atol=0) and exact shared-offset b(obs) cancellation (atol=1e-12)!
+    per_h_del = parsed_json["per_observation"]["metrics"]["hellinger"]["delta_vs_ref"]
+    assert all(v == 0.0 for v in per_h_del["Pixel"])
+    np.testing.assert_allclose(per_h_del["Veran"], np.full(n_obs, -0.010), rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(per_h_del["Unified"], np.full(n_obs, -0.020), rtol=0.0, atol=1e-12)
+
+    ov_h = parsed_json["overall"]["metrics"]["hellinger"]["models"]
+    assert ov_h["Pixel"]["delta_vs_ref_mean"] == 0.0 and ov_h["Pixel"]["delta_vs_ref_std"] == 0.0
+    assert ov_h["Unified"]["std"] > 0.04  # Large inter-observation variance from b(obs)
+    assert ov_h["Unified"]["delta_vs_ref_std"] == pytest.approx(0.0, abs=1e-12)  # Identical cancellation!
+    assert ov_h["Unified"]["delta_vs_ref_mean"] == pytest.approx(-0.020, abs=1e-12)
+    for reg_name in ("weak", "moderate", "strong"):
+        reg_h = parsed_json["by_turbulence_regime"][reg_name]["metrics"]["hellinger"]["models"]
+        assert reg_h["Unified"]["std"] > 0.03
+        assert reg_h["Unified"]["delta_vs_ref_std"] == pytest.approx(0.0, abs=1e-12)
+        assert reg_h["Unified"]["delta_vs_ref_mean"] == pytest.approx(-0.020, abs=1e-12)
+        assert parsed_json["by_turbulence_regime"][reg_name]["rankings"]["hellinger"] == ["Unified", "Veran", "Pixel"]
+
+    # All 3 PNG + Type-42 PDF pairs created (because 2 OTF directories have polychromatic data)
+    for stem in ("compare_turbulence_10s", "compare_widefield_wing_and_mtf_10s", "compare_polychromatic_ircs_10s"):
+        png_p = out_def / f"{stem}.png"
+        pdf_p = out_def / f"{stem}.pdf"
+        assert png_p.is_file() and png_p.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        pdf_b = pdf_p.read_bytes()
+        assert pdf_b.startswith(b"%PDF-") and b"/FontFile2" in pdf_b and b"/CIDFontType2" in pdf_b and b"/Type3" not in pdf_b
+
+    # 3. Secondary mode: --x-axis residual_phase + --ref mean-psf + --show-mean-psf
+    out_ph = tmp_path / "out_compare_phase_meanpsf"
+    comp_ph = run_psfr_compare_eval(
+        SimpleNamespace(
+            eval_dirs=[d_pix, d_veran, d_uni],
+            output_dir=out_ph,
+            labels=["Pixel", "Veran", "Unified"],
+            ref="mean-psf",
+            x_axis="residual_phase",
+            show_mean_psf=True,
+            dpi=120,
+        )
+    )
+    assert comp_ph["x_axis"] == "residual_phase"
+    assert comp_ph["reference"]["kind"] == "mean_psf"
+    assert comp_ph["overall"]["metrics"]["hellinger"]["baseline"]["delta_vs_ref_mean"] == 0.0
+    assert comp_ph["overall"]["metrics"]["hellinger"]["models"]["Unified"]["delta_vs_ref_mean"] == pytest.approx(-0.33, abs=1e-12)
+    assert comp_ph["overall"]["metrics"]["hellinger"]["models"]["Unified"]["delta_vs_ref_std"] == pytest.approx(0.0, abs=1e-12)
+
+    # 4. Direct figure artist/limit verification: top-row zoom vs --show-mean-psf, unclipped 47-bin dex,
+    # strict MTF passband spike suppression (max(y) < 2.0), and N_px/N_uv strip alignment!
+    m_hell_mat = np.stack([0.04 + b_obs, 0.03 + b_obs, 0.02 + b_obs], axis=0)
+    bundle_base = {
+        "labels": ["Pixel", "Veran", "Unified"],
+        "x_axis": "ho_openloop",
+        "x_values": ho_true,
+        "ref_kind": "model",
+        "ref_idx": 0,
+        "ref_label": "Pixel",
+        "show_mean_psf": False,
+        "optical_geometry": {"core_radius_lam_d": 2.44, "ao_nyquist_radius_lam_d": 16.0, "diameter_m": SUBARU_DIAMETER_M},
+        "widefield_metrics": {
+            k: {
+                "models": m_hell_mat,
+                "deltas": m_hell_mat - m_hell_mat[0:1],
+                "baseline": 0.45 + b_obs,
+            }
+            for k in ("hellinger", "radial_dex_super_nyquist_wings", "mtf_rel_error", "strehl_abs_error")
+        },
+        "widefield_curves": {
+            "r_lam_d": geom_wf.radial_centers_lam_d,
+            "radial_bin_counts": geom_wf.radial_bin_counts,
+            "u_norm": geom_wf.mtf_centers_u_norm,
+            "mtf_bin_counts": geom_wf.mtf_bin_counts,
+            "mtf_passband_mask": geom_wf.mtf_passband_mask,
+            "bands_nm": np.asarray([1250.0, 2200.0]),
+            "gt_mtf": np.broadcast_to(np.where(geom_wf.mtf_passband_mask, 0.5, 1.0e6), (2, n_mtf)),
+            "model_dex": [np.full((2, n_rad), 0.04), np.full((2, n_rad), 0.03), np.full((2, n_rad), 0.02)],
+            "model_mtf_err": [
+                np.broadcast_to(np.where(geom_wf.mtf_passband_mask, 0.06, 1.0e6), (2, n_mtf)) for _ in range(3)
+            ],
+            "baseline_dex": np.full((2, n_rad), 0.30),
+            "baseline_mtf_err": np.broadcast_to(np.where(geom_wf.mtf_passband_mask, 0.35, 1.0e6), (2, n_mtf)),
+        },
+        "polychromatic": {
+            "model_indices": [1, 2],
+            "model_labels": ["Veran", "Unified"],
+            "filter_names": [f.name for f in filters],
+            "u_cutoffs": u_cuts,
+            "rad_centers": [g.radial_centers_lam_d for g in geoms_ircs],
+            "rad_counts": [g.radial_bin_counts for g in geoms_ircs],
+            "mtf_centers": [g.mtf_centers_u_norm for g in geoms_ircs],
+            "mtf_counts": [g.mtf_bin_counts for g in geoms_ircs],
+            "mtf_pb_masks": [g.mtf_passband_mask for g in geoms_ircs],
+            "gt_mtf": [np.where(g.mtf_passband_mask, 0.55, 1.0e6) for g in geoms_ircs],
+            "model_dex": [
+                [np.full(g.radial_centers_lam_d.shape, 0.04) for g in geoms_ircs],
+                [np.full(g.radial_centers_lam_d.shape, 0.02) for g in geoms_ircs],
+            ],
+            "model_mtf_err": [
+                [np.where(g.mtf_passband_mask, 0.07, 1.0e6) for g in geoms_ircs],
+                [np.where(g.mtf_passband_mask, 0.04, 1.0e6) for g in geoms_ircs],
+            ],
+            "baseline_dex": [np.full(g.radial_centers_lam_d.shape, 0.25) for g in geoms_ircs],
+            "baseline_mtf_err": [np.where(g.mtf_passband_mask, 0.35, 1.0e6) for g in geoms_ircs],
+        },
+    }
+
+    fig_t_zoom = _render_compare_turbulence_figure(bundle_base, dpi=100)
+    fig_t_base = _render_compare_turbulence_figure({**bundle_base, "show_mean_psf": True}, dpi=100)
+    try:
+        assert len(fig_t_zoom.axes) == 8
+        # Top-row y-max stays zoomed around trained models (<= 0.25) without --show-mean-psf,
+        # and expands above 0.45 when --show-mean-psf overlays Mean-PSF!
+        assert fig_t_zoom.axes[0].get_ylim()[1] < 0.25
+        assert fig_t_base.axes[0].get_ylim()[1] > 0.45
+    finally:
+        plt.close(fig_t_zoom)
+        plt.close(fig_t_base)
+
+    fig_wf_c = _render_compare_widefield_figure(bundle_base, dpi=100)
+    try:
+        assert len(fig_wf_c.axes) == 4
+        ax_d, ax_m, ax_nr, ax_nm = fig_wf_c.axes
+        assert ax_m.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-6)
+        for ln in ax_d.get_lines():
+            if len(ln.get_xdata()) > 2:
+                assert len(ln.get_xdata()) == 47
+        for ln in ax_m.get_lines():
+            if len(ln.get_xdata()) > 2:
+                assert float(np.max(ln.get_xdata())) <= 1.0 + 1e-6
+                assert float(np.max(ln.get_ydata())) < 2.0
+        np.testing.assert_allclose(
+            [ln for ln in ax_nr.get_lines() if len(ln.get_xdata()) > 2][0].get_ydata(),
+            geom_wf.radial_bin_counts,
+            atol=0.0,
+        )
+        np.testing.assert_allclose(
+            [ln for ln in ax_nm.get_lines() if len(ln.get_xdata()) > 2][0].get_ydata(),
+            geom_wf.mtf_bin_counts[geom_wf.mtf_passband_mask],
+            atol=0.0,
+        )
+    finally:
+        plt.close(fig_wf_c)
+
+    fig_poly_c = _render_compare_polychromatic_figure(bundle_base, dpi=100)
+    try:
+        assert len(fig_poly_c.axes) == 4
+        ax_pd, ax_pm, ax_pnr, ax_pnm = fig_poly_c.axes
+        assert ax_pm.get_xlim() == pytest.approx((0.0, 1.03 * max(u_cuts)), abs=1e-5)
+        for ln in ax_pm.get_lines():
+            if len(ln.get_xdata()) > 2:
+                assert float(np.max(ln.get_xdata())) <= max(u_cuts) + 1e-6
+                assert float(np.max(ln.get_ydata())) < 2.0
+        assert [len(ln.get_xdata()) for ln in ax_pnr.get_lines() if len(ln.get_xdata()) > 2] == [59, 45, 35]
+    finally:
+        plt.close(fig_poly_c)
+
+    # 5. pixel_softmax-only pair omits compare_polychromatic_ircs_10s cleanly
+    out_pix_only = tmp_path / "out_compare_pix_only"
+    comp_pix = run_psfr_compare_eval(
+        SimpleNamespace(eval_dirs=[d_nobase_a, d_nobase_b], output_dir=out_pix_only, dpi=100)
+    )
+    assert comp_pix["polychromatic_on_axis"] is None
+    assert (out_pix_only / "compare_turbulence_10s.png").is_file()
+    assert (out_pix_only / "compare_widefield_wing_and_mtf_10s.png").is_file()
+    assert not (out_pix_only / "compare_polychromatic_ircs_10s.png").exists()
+    assert not (out_pix_only / "compare_polychromatic_ircs_10s.pdf").exists()
+    assert list(plt.get_fignums()) == fignums_before
+
+
+
 
 
 

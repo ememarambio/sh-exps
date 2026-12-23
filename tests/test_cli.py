@@ -3445,3 +3445,248 @@ def test_ltao_glao_roadmap_links_and_unified_otf_todo_checklist() -> None:
         assert required_term in readme_txt
     assert "+alpha_h * theta_xy" in doc02_txt and "- [ ]" in doc02_txt
     assert "R_total" in doc03_txt and "- [ ]" in doc03_txt
+
+
+def test_cli_psfr_compare_eval_parse_validation_optional_dep_isolation_and_06_eval_slurm_freshness(
+    tmp_path: Path,
+) -> None:
+    """Task 4.1: psfr compare-eval CLI typing/parse/exit-2 validation, optional-dep isolation, and 06_eval.slurm freshness guard."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import typing
+    import numpy as np
+    import ultimate_project.cli as cli_mod
+    from ultimate_project.evaluation.psfr_eval import build_stamp_grid_geometry, run_psfr_compare_eval
+    from ultimate_project.optics import SUBARU_DIAMETER_M
+
+    # 1. typing.get_type_hints resolves public CLI callables and run_psfr_compare_eval cleanly
+    for fn in (cli_mod.build_parser, cli_mod.parse_args, cli_mod.main, run_psfr_compare_eval):
+        hints = typing.get_type_hints(fn)
+        assert isinstance(hints, dict)
+
+    # 2. Valid psfr compare-eval flag combinations
+    ns_def = parse_args(["psfr", "compare-eval", "dir_a", "dir_b"])
+    assert ns_def.command == "psfr" and ns_def.psfr_command == "compare-eval"
+    assert ns_def.eval_dirs == [Path("dir_a"), Path("dir_b")]
+    assert ns_def.output_dir == Path("psfr_compare_eval")
+    assert ns_def.labels is None
+    assert ns_def.ref is None
+    assert ns_def.x_axis == "ho_openloop"
+    assert ns_def.show_mean_psf is False
+    assert ns_def.dpi == 150
+
+    ns_full = parse_args(
+        [
+            "psfr",
+            "compare-eval",
+            "dir_a",
+            "dir_b",
+            "dir_c",
+            "--labels",
+            "Pix",
+            "Veran",
+            "--labels",
+            "Unified",
+            "--ref",
+            "Veran",
+            "--x-axis",
+            "residual_phase",
+            "--show-mean-psf",
+            "--dpi",
+            "200",
+            "--output-dir",
+            str(tmp_path / "cmp_out"),
+        ]
+    )
+    assert ns_full.labels == ["Pix", "Veran", "Unified"]
+    assert ns_full.ref == "Veran"
+    assert ns_full.x_axis == "residual_phase"
+    assert ns_full.show_mean_psf is True
+    assert ns_full.dpi == 200
+    assert parse_args(["psfr", "compare-eval", "dir_a", "dir_b", "--ref", "mean-psf"]).ref == "mean-psf"
+    assert parse_args(["psfr", "compare-eval", "dir_a", "dir_b", "--ref", "1"]).ref == "1"
+    assert parse_args(["psfr", "compare-eval", "dir_a", "dir_b", "--ref", "dir_b"]).ref == "dir_b"
+
+    # 3. Fail-fast SystemExit(2) parse validation
+    bad_argvs = [
+        ["psfr", "compare-eval", "only_one_dir"],
+        ["psfr", "compare-eval", "d1", "d2", "--labels", "A", "B", "C"],
+        ["psfr", "compare-eval", "d1", "d2", "--labels", "A", "A"],
+        ["psfr", "compare-eval", "d1", "d2", "--labels", "A", "mean-psf"],
+        ["psfr", "compare-eval", "d1", "d2", "--labels", "A", "   "],
+        ["psfr", "compare-eval", "d1", "d2", "--x-axis", "bogus"],
+        ["psfr", "compare-eval", "d1", "d2", "--dpi", "24"],
+        ["psfr", "compare-eval", "d1", "d2", "--ref", "5"],
+        ["psfr", "compare-eval", "d1", "d2", "--ref", "-1"],
+        ["psfr", "compare-eval", "d1", "d2", "--ref", "nonexistent"],
+        ["psfr", "compare-eval", "d1", "d2", "--ref", "   "],
+    ]
+    for argv in bad_argvs:
+        with pytest.raises(SystemExit) as exc_info:
+            parse_args(argv)
+        assert exc_info.value.code == 2, f"Expected exit code 2 for {argv}"
+
+    # 4. Isolated subprocess execution with marimo, imageio-ffmpeg, webdataset, poppy, and tensorboard blocked
+    geom = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    n_rad = int(geom.radial_centers_lam_d.shape[0])
+    n_mtf = int(geom.mtf_centers_u_norm.shape[0])
+    for d_name, shift in (("iso_a", 0.0), ("iso_b", -0.01)):
+        dd = tmp_path / d_name
+        dd.mkdir()
+        (dd / "summary.json").write_text(
+            json.dumps({"long_exposure_10s": {"optical_geometry": {"diameter_m": SUBARU_DIAMETER_M}, "model": {"psf_head": "pixel_softmax"}}}),
+            encoding="utf-8",
+        )
+        np.savez_compressed(
+            dd / "metrics_10s.npz",
+            run_ids=np.asarray(["r0", "r1", "r2"]),
+            target_ho_openloop_rms_nm=np.asarray([120.0, 220.0, 360.0], dtype=np.float32),
+            target_phase_rms_rad=np.asarray([0.3, 0.5, 0.7], dtype=np.float32),
+            radial_bin_centers_lam_d=geom.radial_centers_lam_d,
+            radial_bin_counts=geom.radial_bin_counts,
+            mtf_bin_centers_u_norm=geom.mtf_centers_u_norm,
+            mtf_bin_counts=geom.mtf_bin_counts,
+            mtf_passband_mask=geom.mtf_passband_mask,
+            model_hellinger=np.full((3, 2, 2), 0.05 + shift, dtype=np.float32),
+            model_radial_dex_super_nyquist_wings=np.full((3, 2, 2), 0.06 + shift, dtype=np.float32),
+            model_mtf_rel_error=np.full((3, 2, 2), 0.07 + shift, dtype=np.float32),
+            model_strehl_abs_error=np.full((3, 2, 2), 0.04 + shift, dtype=np.float32),
+            model_radial_dex_by_band_zone=np.full((2, 5, n_rad), 0.05 + shift, dtype=np.float32),
+            model_mtf_true_radial_by_band_zone=np.full((2, 5, n_mtf), 0.5, dtype=np.float32),
+            model_mtf_rel_error_curve_by_band_zone=np.full((2, 5, n_mtf), 0.06 + shift, dtype=np.float32),
+        )
+
+    iso_out = tmp_path / "iso_cmp_out"
+    repo_root = Path(__file__).resolve().parents[1]
+    iso_script = (
+        "import sys\n"
+        "for mod in ('marimo', 'imageio', 'imageio_ffmpeg', 'webdataset', 'poppy', 'tensorboard'):\n"
+        "    sys.modules[mod] = None\n"
+        "from ultimate_project.cli import main\n"
+        f"rc = main(['psfr', 'compare-eval', {str(tmp_path / 'iso_a')!r}, {str(tmp_path / 'iso_b')!r}, "
+        f"'--labels', 'A', 'B', '--output-dir', {str(iso_out)!r}, '--dpi', '96'])\n"
+        "assert rc == 0\n"
+    )
+    iso_env = {**os.environ, "PYTHONPATH": str(repo_root / "src"), "MPLCONFIGDIR": str(tmp_path / "mpl_iso")}
+    iso_proc = subprocess.run(
+        [sys.executable, "-c", iso_script],
+        cwd=repo_root,
+        env=iso_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert iso_proc.returncode == 0, iso_proc.stderr
+    assert (iso_out / "comparison_summary.json").is_file()
+    assert (iso_out / "compare_turbulence_10s.png").is_file()
+    assert (iso_out / "compare_turbulence_10s.pdf").is_file()
+    assert (iso_out / "compare_widefield_wing_and_mtf_10s.png").is_file()
+    assert (iso_out / "compare_widefield_wing_and_mtf_10s.pdf").is_file()
+
+    # 5. slurm/06_eval.slurm SKIP_EVAL_IF_FRESH=1 guard checks metrics_10s.npz iff LONG_PSF_DIR exists
+    eval_script = repo_root / "slurm" / "06_eval.slurm"
+    if not eval_script.is_file():
+        pytest.skip("Optional gitignored slurm/06_eval.slurm absent in this checkout")
+
+    mock_bin = tmp_path / "mock_bin"
+    mock_bin.mkdir()
+    record_jsonl = tmp_path / "apptainer_calls.jsonl"
+    mock_apptainer = mock_bin / "apptainer"
+    mock_apptainer.write_text(
+        f"#!/usr/bin/env python3\n"
+        f"import json, sys\n"
+        f"with open({str(record_jsonl)!r}, 'a', encoding='utf-8') as fh:\n"
+        f"    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    mock_apptainer.chmod(0o755)
+
+    sif_file = tmp_path / "mock.sif"
+    sif_file.write_bytes(b"sif")
+    data_root = tmp_path / "data"
+    runs_root = data_root / "runs"
+    man_dir = data_root / "manifests" / "specula_600obs"
+    tar_dir = data_root / "obs0" / "dataset"
+    eval_out = runs_root / "eval_fresh_test"
+    for p in (runs_root, man_dir, tar_dir, eval_out):
+        p.mkdir(parents=True, exist_ok=True)
+    tar_path = tar_dir / "data-000000.tar"
+    tar_path.write_bytes(b"tar")
+    (man_dir / "val.csv").write_text(f"sample_id,tar_path\n0,{tar_path}\n", encoding="utf-8")
+    (man_dir / "train.csv").write_text(f"sample_id,tar_path\n0,{tar_path}\n", encoding="utf-8")
+
+    ckpt = runs_root / "supervised_interleaved_real_unified_otf.best.pt"
+    ckpt.write_bytes(b"ckpt")
+    summary_p = eval_out / "summary.json"
+    metrics_p = eval_out / "metrics.npz"
+    metrics_10s_p = eval_out / "metrics_10s.npz"
+    summary_p.write_text("{}", encoding="utf-8")
+    metrics_p.write_bytes(b"npz")
+
+    t_old = 1_700_000_000.0
+    t_ckpt = t_old + 100.0
+    t_fresh = t_ckpt + 100.0
+    os.utime(ckpt, (t_ckpt, t_ckpt))
+    os.utime(summary_p, (t_fresh, t_fresh))
+    os.utime(metrics_p, (t_fresh, t_fresh))
+
+    base_slurm_env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ.get('PATH', '')}",
+        "DATA_ROOT": str(data_root),
+        "RUNS_ROOT": str(runs_root),
+        "MANIFEST_DIR": str(man_dir),
+        "SIF": str(sif_file),
+        "CKPT": str(ckpt),
+        "EVAL_OUT": str(eval_out),
+        "PROBES_OUT": str(runs_root / "probes_fresh_test"),
+        "PSF_HEAD": "unified_otf",
+        "SKIP_EVAL_IF_FRESH": "1",
+        "ENABLE_TB": "0",
+        "NPROC": "1",
+    }
+
+    def _run_eval_slurm() -> list[list[str]]:
+        record_jsonl.write_text("", encoding="utf-8")
+        # macOS /bin/bash is Bash 3.2, which treats empty "${ARR[@]}" as unbound under `set -u`.
+        runner = (
+            'set() { local a=(); local x; for x in "$@"; do '
+            'if [[ "$x" == "-euo" ]]; then a+=("-eo"); else a+=("$x"); fi; '
+            'done; builtin set "${a[@]}"; }; source "$1"'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", runner, "_", str(eval_script)],
+            cwd=tmp_path,
+            env=base_slurm_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return [json.loads(ln) for ln in record_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    # Case (a): LONG_PSF_DIR absent -> skips psfr eval (only 1 call: psfr probes)
+    calls_a = _run_eval_slurm()
+    assert len(calls_a) == 1 and "probes" in calls_a[0]
+
+    # Case (b): LONG_PSF_DIR exists, metrics_10s.npz missing -> MUST re-run psfr eval (2 calls: eval + probes)
+    long_dir = tar_dir / "long_exposures"
+    long_dir.mkdir()
+    calls_b = _run_eval_slurm()
+    assert len(calls_b) == 2 and "eval" in calls_b[0] and "probes" in calls_b[1]
+
+    # Case (c): LONG_PSF_DIR exists, metrics_10s.npz stale (older than CKPT) -> MUST re-run psfr eval
+    metrics_10s_p.write_bytes(b"stale")
+    os.utime(metrics_10s_p, (t_old, t_old))
+    calls_c = _run_eval_slurm()
+    assert len(calls_c) == 2 and "eval" in calls_c[0] and "probes" in calls_c[1]
+
+    # Case (d): LONG_PSF_DIR exists, metrics_10s.npz non-empty & fresh -> skips psfr eval (1 call: probes only)
+    os.utime(metrics_10s_p, (t_fresh, t_fresh))
+    calls_d = _run_eval_slurm()
+    assert len(calls_d) == 1 and "probes" in calls_d[0]
+

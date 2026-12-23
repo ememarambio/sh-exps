@@ -20,6 +20,7 @@ EVAL_MODES = ("rmse", "klvariance")
 COMMAND_MODE_CHOICES = ("real", "zero")
 PSF_HEAD_CHOICES = ("pixel_softmax", "veran_otf", "unified_otf")
 PSFR_OBJECTIVE_CHOICES = ("supervised", "pretrain")
+COMPARE_EVAL_X_AXIS_CHOICES = ("ho_openloop", "residual_phase")
 NSUBAP_CHOICES = (8, 16, 20, 32)
 PRECISION_CHOICES = ("fp32", "fp16", "bf16")
 
@@ -868,6 +869,55 @@ def _configure_psfr_parser(parser: argparse.ArgumentParser) -> None:
         help="Compute device: auto, cpu, mps, or cuda[:idx] (default: auto).",
     )
 
+    psfr_compare_eval = psfr_sub.add_parser(
+        "compare-eval",
+        help="Compare 2..N psfr eval 10.0 s output directories on CPU without checkpoints or manifests.",
+    )
+    psfr_compare_eval.add_argument(
+        "eval_dirs",
+        nargs="+",
+        type=Path,
+        help="Two or more psfr eval output directories containing summary.json and metrics_10s.npz.",
+    )
+    psfr_compare_eval.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("psfr_compare_eval"),
+        help="Directory for comparison_summary.json and .png/.pdf figures (default: psfr_compare_eval).",
+    )
+    psfr_compare_eval.add_argument(
+        "--labels",
+        action="extend",
+        nargs="+",
+        type=str,
+        default=None,
+        help="Optional display labels matching eval_dirs 1-to-1 (supports --labels A B or repeatable --labels A --labels B).",
+    )
+    psfr_compare_eval.add_argument(
+        "--ref",
+        type=str,
+        default=None,
+        help="Reference for paired Delta M(obs): 0-based index, model label/directory name, or 'mean-psf' (default: 0).",
+    )
+    psfr_compare_eval.add_argument(
+        "--x-axis",
+        choices=COMPARE_EVAL_X_AXIS_CHOICES,
+        default="ho_openloop",
+        help="Turbulence horizontal axis: ho_openloop (nm OPD, default) or residual_phase (1250 nm rad).",
+    )
+    psfr_compare_eval.add_argument(
+        "--show-mean-psf",
+        action="store_true",
+        default=False,
+        help="Overlay Mean-PSF baseline curves on top-row absolute panels (omitted by default to keep trained models zoomed).",
+    )
+    psfr_compare_eval.add_argument(
+        "--dpi",
+        type=int,
+        default=150,
+        help="PNG export resolution in DPI (>= 36, default: 150).",
+    )
+
     profile = psfr_sub.add_parser(
         "profile",
         help="Profile one closed-loop SPECULA exposure per device (CPU, MPS BF16, or CUDA).",
@@ -1480,6 +1530,60 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _validate_psfr_parsed_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Enforce post-parse validation rules for ``ultimate-project psfr`` subcommands."""
+    if args.psfr_command == "compare-eval":
+        eval_dirs = list(args.eval_dirs or [])
+        if len(eval_dirs) < 2:
+            parser.error("psfr compare-eval requires at least 2 evaluation directories")
+        for d_path in eval_dirs:
+            if not str(d_path).strip():
+                parser.error("eval_dirs entries must be non-empty paths")
+        if args.output_dir is None or not str(args.output_dir).strip():
+            parser.error("--output-dir must be a non-empty path")
+        if int(args.dpi) < 36:
+            parser.error("--dpi must be >= 36")
+        stripped_labels: list[str] | None = None
+        if args.labels is not None:
+            if len(args.labels) != len(eval_dirs):
+                parser.error(
+                    f"--labels count ({len(args.labels)}) must match eval_dirs count ({len(eval_dirs)})"
+                )
+            stripped_labels = []
+            for raw_lbl in args.labels:
+                lbl = str(raw_lbl).strip()
+                if not lbl:
+                    parser.error("--labels entries must be non-empty")
+                if lbl.lower() in {"mean-psf", "mean_psf"}:
+                    parser.error(f"--labels entry {lbl!r} collides with reserved 'mean-psf' reference")
+                stripped_labels.append(lbl)
+            if len(set(stripped_labels)) != len(stripped_labels):
+                parser.error("--labels entries must be unique")
+            args.labels = stripped_labels
+        if args.ref is not None:
+            ref_s = str(args.ref).strip()
+            if not ref_s:
+                parser.error("--ref must be non-empty when provided")
+            dir_names = {d.name for d in eval_dirs}
+            label_set = set(stripped_labels) if stripped_labels is not None else set()
+            if ref_s.lower() not in {"mean-psf", "mean_psf"}:
+                is_int_literal = (
+                    ref_s.isdigit() or (len(ref_s) > 1 and ref_s[0] in "+-" and ref_s[1:].isdigit())
+                )
+                if is_int_literal and ref_s not in label_set and ref_s not in dir_names:
+                    ref_idx = int(ref_s)
+                    if not (0 <= ref_idx < len(eval_dirs)):
+                        parser.error(
+                            f"--ref index {ref_idx} out of range for {len(eval_dirs)} evaluation directories"
+                        )
+                else:
+                    valid_refs = {str(i) for i in range(len(eval_dirs))} | dir_names | label_set
+                    if ref_s not in valid_refs:
+                        parser.error(
+                            f"--ref {ref_s!r} does not match 'mean-psf', 0..{len(eval_dirs) - 1}, "
+                            f"any label, or any evaluation directory name"
+                        )
+            args.ref = ref_s
+        return
+
     if args.psfr_command == "index":
         if not math.isfinite(args.cadence_s) or args.cadence_s <= 0.0:
             parser.error("--cadence-s must be positive")
@@ -2072,6 +2176,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ultimate_project.evaluation.psfr_eval import run_psfr_eval
 
             run_psfr_eval(args)
+            return 0
+        if args.psfr_command == "compare-eval":
+            from ultimate_project.evaluation.psfr_eval import run_psfr_compare_eval
+
+            run_psfr_compare_eval(args)
             return 0
         if args.psfr_command == "calibrate-flux":
             from ultimate_project.training.psfr_runners import run_psfr_calibrate_flux

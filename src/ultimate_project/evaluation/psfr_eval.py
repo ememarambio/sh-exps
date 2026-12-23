@@ -5074,6 +5074,717 @@ def _summarize_polychromatic_on_axis(
     return report, arrays
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively convert NumPy/Path objects and replace non-finite floats with ``None`` for RFC 8259 JSON."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        return _sanitize_json_value(value.item())
+    if isinstance(value, np.ndarray):
+        return [_sanitize_json_value(x) for x in value.tolist()]
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(x) for x in value]
+    return value
+
+
+def _reduce_obs_metric_f64(arr: np.ndarray, perm: np.ndarray, *, name: str) -> np.ndarray:
+    """Align ``[N_obs, ...]`` metric array by ``perm`` and mean-reduce trailing dimensions in ``float64``."""
+    a = np.asarray(arr, dtype=np.float64)
+    n_obs = int(perm.shape[0])
+    if a.ndim < 1 or a.shape[0] != n_obs:
+        raise ValueError(f"Expected {name!r} with leading axis N_obs={n_obs}, got shape {a.shape}")
+    aligned = a[perm]
+    if aligned.ndim == 1:
+        return aligned.copy()
+    flat = aligned.reshape(n_obs, -1)
+    fin = np.isfinite(flat)
+    counts = fin.sum(axis=-1)
+    sums = np.where(fin, flat, 0.0).sum(axis=-1)
+    return np.where(counts > 0, sums / np.maximum(counts, 1), np.nan)
+
+
+def _finite_mean_std(vals: np.ndarray) -> tuple[float | None, float | None]:
+    fin = np.isfinite(vals)
+    if not fin.any():
+        return None, None
+    v = vals[fin]
+    return float(np.mean(v)), float(np.std(v))
+
+
+def run_psfr_compare_eval(args: Any) -> dict[str, Any]:
+    """Compare ``2..N`` ``psfr eval`` ``10.0 s`` output directories on CPU without checkpoints or manifests.
+
+    Validates all directories and aligns observations strictly by ``run_id`` before writing any
+    artifact, computes ``float64`` paired per-observation differences ``Delta M_k(obs) = M_k(obs) - M_ref(obs)``
+    overall and across deterministic ``Weak / Moderate / Strong`` turbulence tertiles, writes RFC 8259
+    ``comparison_summary.json`` (``allow_nan=False``), and exports standalone ``.png`` and Type-42 ``.pdf``
+    cross-ablation figures into ``--output-dir``.
+    """
+    eval_dirs = [Path(p) for p in list(getattr(args, "eval_dirs", []))]
+    if len(eval_dirs) < 2:
+        raise ValueError(f"psfr compare-eval requires at least 2 evaluation directories, got {len(eval_dirs)}")
+    output_dir = Path(getattr(args, "output_dir", Path("psfr_compare_eval")))
+    raw_labels = getattr(args, "labels", None)
+    ref_arg = getattr(args, "ref", None)
+    x_axis = str(getattr(args, "x_axis", "ho_openloop"))
+    if x_axis not in ("ho_openloop", "residual_phase"):
+        raise ValueError(f"Unsupported --x-axis={x_axis!r}; expected 'ho_openloop' or 'residual_phase'")
+    show_mean_psf = bool(getattr(args, "show_mean_psf", False))
+    dpi = int(getattr(args, "dpi", 150))
+    if dpi < 36:
+        raise ValueError(f"--dpi must be >= 36, got {dpi}")
+
+    # Build unique display labels matching eval_dirs 1-to-1.
+    if raw_labels is not None:
+        if len(raw_labels) != len(eval_dirs):
+            raise ValueError(
+                f"--labels count ({len(raw_labels)}) must match eval_dirs count ({len(eval_dirs)})"
+            )
+        labels: list[str] = []
+        for raw_lbl in raw_labels:
+            lbl = str(raw_lbl).strip()
+            if not lbl:
+                raise ValueError("--labels entries must be non-empty")
+            if lbl.lower() in {"mean-psf", "mean_psf"}:
+                raise ValueError(f"--labels entry {lbl!r} collides with reserved 'mean-psf' reference")
+            labels.append(lbl)
+        if len(set(labels)) != len(labels):
+            raise ValueError(f"--labels entries must be unique, got {labels}")
+    else:
+        base_names = [d.name for d in eval_dirs]
+        counts: dict[str, int] = {}
+        for nm in base_names:
+            counts[nm] = counts.get(nm, 0) + 1
+        labels = []
+        seen_auto: set[str] = set()
+        for idx, (d, nm) in enumerate(zip(eval_dirs, base_names, strict=True)):
+            cand = nm if (counts[nm] == 1 and nm.lower() not in {"mean-psf", "mean_psf"}) else f"{nm}_{idx}"
+            while cand in seen_auto or cand.lower() in {"mean-psf", "mean_psf"}:
+                cand = f"{nm}_{idx}"
+                idx += 1
+            seen_auto.add(cand)
+            labels.append(cand)
+
+    # 1. Load and validate all directories upfront BEFORE writing any file or rendering any figure.
+    loaded_summaries: list[dict[str, Any]] = []
+    loaded_npz: list[dict[str, np.ndarray]] = []
+    raw_run_id_lists: list[list[str]] = []
+    for d in eval_dirs:
+        sum_path = d / "summary.json"
+        npz_path = d / "metrics_10s.npz"
+        if not sum_path.is_file():
+            raise ValueError(f"Missing required summary.json in evaluation directory: {d}")
+        if not npz_path.is_file():
+            raise ValueError(f"Missing required metrics_10s.npz in evaluation directory: {d}")
+        sum_obj = json.loads(sum_path.read_text(encoding="utf-8"))
+        if not isinstance(sum_obj, dict):
+            raise ValueError(f"Invalid summary.json root in {d}: expected JSON object")
+        with np.load(npz_path, allow_pickle=False) as z:
+            data = {k: z[k] for k in z.files}
+        if "run_ids" not in data:
+            raise ValueError(f"Missing required 'run_ids' array in {npz_path}")
+        rids = [str(x) for x in np.asarray(data["run_ids"]).reshape(-1).tolist()]
+        if len(rids) < 1:
+            raise ValueError(f"Empty 'run_ids' in {npz_path}")
+        if any(not r.strip() for r in rids):
+            raise ValueError(f"Blank run_id encountered in {npz_path}")
+        if len(set(rids)) != len(rids):
+            raise ValueError(f"Duplicate run_ids encountered in {npz_path}")
+        loaded_summaries.append(sum_obj)
+        loaded_npz.append(data)
+        raw_run_id_lists.append(rids)
+
+    ref_rid_set = set(raw_run_id_lists[0])
+    for d, rids in zip(eval_dirs[1:], raw_run_id_lists[1:], strict=True):
+        if set(rids) != ref_rid_set:
+            missing_in_d = sorted(ref_rid_set - set(rids))
+            extra_in_d = sorted(set(rids) - ref_rid_set)
+            raise ValueError(
+                f"Mismatched run_ids between {eval_dirs[0]} and {d}: "
+                f"missing={missing_in_d[:5]}, extra={extra_in_d[:5]}"
+            )
+
+    canonical_run_ids = sorted(ref_rid_set)
+    n_obs = len(canonical_run_ids)
+    perms: list[np.ndarray] = []
+    for rids in raw_run_id_lists:
+        pos_map = {r: idx for idx, r in enumerate(rids)}
+        perms.append(np.asarray([pos_map[r] for r in canonical_run_ids], dtype=np.int64))
+
+    # Validate turbulence x-axis coordinates across all directories after run_id alignment.
+    ho_aligned_list: list[np.ndarray] = []
+    phase_aligned_list: list[np.ndarray | None] = []
+    wind_aligned_list: list[np.ndarray | None] = []
+    for d, data, perm in zip(eval_dirs, loaded_npz, perms, strict=True):
+        if "target_ho_openloop_rms_nm" not in data:
+            raise ValueError(f"Missing required 'target_ho_openloop_rms_nm' in {d / 'metrics_10s.npz'}")
+        ho_arr = np.asarray(data["target_ho_openloop_rms_nm"], dtype=np.float64).reshape(-1)
+        if ho_arr.shape != (n_obs,):
+            raise ValueError(f"Expected [{n_obs}] target_ho_openloop_rms_nm in {d}, got {ho_arr.shape}")
+        ho_al = ho_arr[perm]
+        if not bool(np.isfinite(ho_al).all()):
+            raise ValueError(f"Non-finite target_ho_openloop_rms_nm values in {d}")
+        ho_aligned_list.append(ho_al)
+
+        if "target_phase_rms_rad" in data:
+            ph_arr = np.asarray(data["target_phase_rms_rad"], dtype=np.float64).reshape(-1)
+            if ph_arr.shape != (n_obs,):
+                raise ValueError(f"Expected [{n_obs}] target_phase_rms_rad in {d}, got {ph_arr.shape}")
+            ph_al = ph_arr[perm]
+            if x_axis == "residual_phase" and not bool(np.isfinite(ph_al).all()):
+                raise ValueError(f"Non-finite target_phase_rms_rad values in {d} for --x-axis residual_phase")
+            phase_aligned_list.append(ph_al)
+        else:
+            if x_axis == "residual_phase":
+                raise ValueError(f"Missing required 'target_phase_rms_rad' in {d} for --x-axis residual_phase")
+            phase_aligned_list.append(None)
+
+        if "max_wind_mps" in data:
+            w_arr = np.asarray(data["max_wind_mps"], dtype=np.float64).reshape(-1)
+            wind_aligned_list.append(w_arr[perm] if w_arr.shape == (n_obs,) else None)
+        else:
+            wind_aligned_list.append(None)
+
+    ho_rms_f64 = ho_aligned_list[0]
+    for d, ho_k in zip(eval_dirs[1:], ho_aligned_list[1:], strict=True):
+        if not np.allclose(ho_k, ho_rms_f64, rtol=1e-4, atol=1e-3):
+            raise ValueError(
+                f"Inconsistent target_ho_openloop_rms_nm after run_id alignment between {eval_dirs[0]} and {d}"
+            )
+    targ_phase_f64 = phase_aligned_list[0]
+    if targ_phase_f64 is not None:
+        for d, ph_k in zip(eval_dirs[1:], phase_aligned_list[1:], strict=True):
+            if ph_k is not None and bool(np.isfinite(targ_phase_f64).all()) and bool(np.isfinite(ph_k).all()):
+                if not np.allclose(ph_k, targ_phase_f64, rtol=1e-4, atol=1e-4):
+                    raise ValueError(
+                        f"Inconsistent target_phase_rms_rad after run_id alignment between {eval_dirs[0]} and {d}"
+                    )
+    x_coord_f64 = ho_rms_f64 if x_axis == "ho_openloop" else targ_phase_f64
+    assert x_coord_f64 is not None
+    max_wind_f64 = next((w for w in wind_aligned_list if w is not None), None)
+
+    # Extract per-observation wide-field metrics for all K models and optional Mean-PSF baseline.
+    core_wf_keys = (
+        "hellinger",
+        "radial_dex_super_nyquist_wings",
+        "mtf_rel_error",
+        "strehl_abs_error",
+    )
+    extra_wf_keys = (
+        "radial_dex_core",
+        "hellinger_super_nyquist_wings",
+        "fwhm_abs_error_mas",
+        "ee50_abs_error_mas",
+    )
+    all_wf_keys = core_wf_keys + extra_wf_keys
+
+    wf_model_arrays: dict[str, np.ndarray] = {}
+    wf_base_arrays: dict[str, np.ndarray | None] = {}
+    for m_key in all_wf_keys:
+        model_key = f"model_{m_key}"
+        base_key = f"baseline_{m_key}"
+        if all(model_key in d for d in loaded_npz):
+            wf_model_arrays[m_key] = np.stack(
+                [_reduce_obs_metric_f64(d[model_key], perm, name=model_key) for d, perm in zip(loaded_npz, perms, strict=True)],
+                axis=0,
+            )
+        elif m_key in core_wf_keys:
+            missing_dirs = [str(ed) for ed, d in zip(eval_dirs, loaded_npz, strict=True) if model_key not in d]
+            raise ValueError(f"Missing required wide-field metric {model_key!r} in: {missing_dirs}")
+        else:
+            continue
+
+        base_cand: np.ndarray | None = None
+        for d, perm in zip(loaded_npz, perms, strict=True):
+            if base_key in d:
+                base_cand = _reduce_obs_metric_f64(d[base_key], perm, name=base_key)
+                break
+        wf_base_arrays[m_key] = base_cand
+
+    if all("phase_rms_rad" in d for d in loaded_npz):
+        wf_model_arrays["phase_rms_rad"] = np.stack(
+            [_reduce_obs_metric_f64(d["phase_rms_rad"], perm, name="phase_rms_rad") for d, perm in zip(loaded_npz, perms, strict=True)],
+            axis=0,
+        )
+        wf_base_arrays["phase_rms_rad"] = targ_phase_f64.copy() if targ_phase_f64 is not None else None
+
+    # Resolve --ref strictly BEFORE creating any output directories or figures.
+    dir_names_list = [d.name for d in eval_dirs]
+    if ref_arg is None:
+        ref_kind = "model"
+        ref_idx: int | None = 0
+        ref_label = labels[0]
+    else:
+        ref_s = str(ref_arg).strip()
+        if not ref_s:
+            raise ValueError("--ref must be non-empty when provided")
+        if ref_s.lower() in {"mean-psf", "mean_psf"}:
+            missing_base = [k for k in core_wf_keys if wf_base_arrays.get(k) is None]
+            if missing_base:
+                raise ValueError(
+                    f"--ref mean-psf requested, but baseline wide-field metrics {missing_base} are absent from metrics_10s.npz"
+                )
+            ref_kind = "mean_psf"
+            ref_idx = None
+            ref_label = "Mean-PSF"
+        elif ref_s in labels:
+            ref_kind = "model"
+            ref_idx = labels.index(ref_s)
+            ref_label = labels[ref_idx]
+        elif ref_s in dir_names_list:
+            ref_kind = "model"
+            ref_idx = dir_names_list.index(ref_s)
+            ref_label = labels[ref_idx]
+        else:
+            try:
+                parsed_idx = int(ref_s)
+            except ValueError as exc:
+                raise ValueError(f"Could not resolve --ref={ref_s!r} against labels={labels}") from exc
+            if not (0 <= parsed_idx < len(eval_dirs)):
+                raise ValueError(f"--ref index {parsed_idx} out of range for {len(eval_dirs)} evaluation directories")
+            ref_kind = "model"
+            ref_idx = parsed_idx
+            ref_label = labels[ref_idx]
+
+    # Compute paired per-observation differences Delta M_k(obs) = M_k(obs) - M_ref(obs) in float64.
+    wf_delta_arrays: dict[str, np.ndarray] = {}
+    for m_key, m_mat in wf_model_arrays.items():
+        if ref_kind == "model":
+            assert ref_idx is not None
+            ref_vec = m_mat[ref_idx]
+            deltas = m_mat - ref_vec[None, :]
+            deltas[ref_idx] = 0.0  # Exact self-reference zero (atol=0)
+        else:
+            ref_base = wf_base_arrays.get(m_key)
+            if ref_base is not None:
+                deltas = m_mat - ref_base[None, :]
+            else:
+                deltas = np.full_like(m_mat, np.nan)
+        wf_delta_arrays[m_key] = deltas
+
+    # Wide-field 1D radial & MTF curves (aligned by perm when [N_obs, 2, 5, B] present).
+    d0 = loaded_npz[0]
+    if "radial_bin_centers_lam_d" not in d0 or "mtf_bin_centers_u_norm" not in d0:
+        raise ValueError(f"Missing wide-field radial/MTF bin centers in {eval_dirs[0] / 'metrics_10s.npz'}")
+    r_lam_d = np.asarray(d0["radial_bin_centers_lam_d"], dtype=np.float64).reshape(-1)
+    u_norm = np.asarray(d0["mtf_bin_centers_u_norm"], dtype=np.float64).reshape(-1)
+    bands_nm = np.asarray(d0.get("bands_nm", [1250.0, 2200.0]), dtype=np.float64).reshape(-1)
+
+    opt_geom_ref: dict[str, Any] = {}
+    long_sum_0 = loaded_summaries[0].get("long_exposure_10s")
+    if isinstance(long_sum_0, Mapping) and isinstance(long_sum_0.get("optical_geometry"), Mapping):
+        opt_geom_ref = dict(long_sum_0["optical_geometry"])
+    elif isinstance(loaded_summaries[0].get("optical_geometry"), Mapping):
+        opt_geom_ref = dict(loaded_summaries[0]["optical_geometry"])
+
+    if "mtf_passband_mask" in d0 and np.asarray(d0["mtf_passband_mask"]).reshape(-1).shape == u_norm.shape:
+        wf_pass_mask = np.asarray(d0["mtf_passband_mask"], dtype=bool).reshape(-1)
+    else:
+        wf_pass_mask = (u_norm > 0.0) & (u_norm <= 1.0 + 1e-6)
+        if not wf_pass_mask.any():
+            wf_pass_mask = np.ones(u_norm.shape, dtype=bool)
+
+    wf_rad_counts: np.ndarray | None = None
+    wf_mtf_counts: np.ndarray | None = None
+    if "radial_bin_counts" in d0 and "mtf_bin_counts" in d0:
+        rc0 = np.asarray(d0["radial_bin_counts"], dtype=np.int64).reshape(-1)
+        mc0 = np.asarray(d0["mtf_bin_counts"], dtype=np.int64).reshape(-1)
+        if rc0.shape == r_lam_d.shape and mc0.shape == u_norm.shape:
+            wf_rad_counts, wf_mtf_counts = rc0, mc0
+    if wf_rad_counts is None or wf_mtf_counts is None:
+        try:
+            g_fb = build_stamp_grid_geometry(
+                int(opt_geom_ref.get("stamp", opt_geom_ref.get("stamp_size", 128))),
+                pupil_diameter_px=int(opt_geom_ref.get("pupil_diameter_px", 256)),
+                fft_size=int(opt_geom_ref.get("fft_size", 512)),
+                patch_grid=int(opt_geom_ref.get("patch_grid", 32)),
+            )
+            if g_fb.radial_bin_counts.shape == r_lam_d.shape and g_fb.mtf_bin_counts.shape == u_norm.shape:
+                wf_rad_counts, wf_mtf_counts = g_fb.radial_bin_counts, g_fb.mtf_bin_counts
+        except Exception:
+            pass
+
+    wf_model_dex_list: list[np.ndarray] = []
+    wf_model_mtf_err_list: list[np.ndarray] = []
+    wf_gt_mtf: np.ndarray | None = None
+    wf_base_dex: np.ndarray | None = None
+    wf_base_mtf_err: np.ndarray | None = None
+    for d_path, data, perm in zip(eval_dirs, loaded_npz, perms, strict=True):
+        if "model_radial_dex_by_obs_band_zone" in data:
+            md_obs = np.asarray(data["model_radial_dex_by_obs_band_zone"], dtype=np.float64)[perm]
+            wf_model_dex_list.append(np.mean(md_obs[:, :2, 0, :], axis=0))
+        elif "model_radial_dex_by_band_zone" in data:
+            wf_model_dex_list.append(np.asarray(data["model_radial_dex_by_band_zone"], dtype=np.float64)[:2, 0, :])
+        else:
+            raise ValueError(f"Missing model radial dex curves in {d_path / 'metrics_10s.npz'}")
+
+        if "model_mtf_rel_error_curve_by_obs_band_zone" in data:
+            me_obs = np.asarray(data["model_mtf_rel_error_curve_by_obs_band_zone"], dtype=np.float64)[perm]
+            wf_model_mtf_err_list.append(np.mean(me_obs[:, :2, 0, :], axis=0))
+        elif "model_mtf_rel_error_curve_by_band_zone" in data:
+            wf_model_mtf_err_list.append(
+                np.asarray(data["model_mtf_rel_error_curve_by_band_zone"], dtype=np.float64)[:2, 0, :]
+            )
+        else:
+            raise ValueError(f"Missing model MTF relative error curves in {d_path / 'metrics_10s.npz'}")
+
+        if wf_gt_mtf is None and "model_mtf_true_radial_by_band_zone" in data:
+            wf_gt_mtf = np.asarray(data["model_mtf_true_radial_by_band_zone"], dtype=np.float64)[:2, 0, :]
+        if wf_base_dex is None:
+            if "baseline_radial_dex_by_obs_band_zone" in data:
+                wf_base_dex = np.mean(
+                    np.asarray(data["baseline_radial_dex_by_obs_band_zone"], dtype=np.float64)[perm][:, :2, 0, :],
+                    axis=0,
+                )
+            elif "baseline_radial_dex_by_band_zone" in data:
+                wf_base_dex = np.asarray(data["baseline_radial_dex_by_band_zone"], dtype=np.float64)[:2, 0, :]
+        if wf_base_mtf_err is None:
+            if "baseline_mtf_rel_error_curve_by_obs_band_zone" in data:
+                wf_base_mtf_err = np.mean(
+                    np.asarray(data["baseline_mtf_rel_error_curve_by_obs_band_zone"], dtype=np.float64)[perm][:, :2, 0, :],
+                    axis=0,
+                )
+            elif "baseline_mtf_rel_error_curve_by_band_zone" in data:
+                wf_base_mtf_err = np.asarray(data["baseline_mtf_rel_error_curve_by_band_zone"], dtype=np.float64)[:2, 0, :]
+
+    # Polychromatic on-axis subset (>= 1 OTF-capable directory).
+    poly_indices = [
+        idx
+        for idx, data in enumerate(loaded_npz)
+        if "polychromatic_filter_names" in data
+        and "polychromatic_radial_bin_centers_lam_d_by_filter" in data
+        and "polychromatic_radial_dex_by_filter" in data
+        and "polychromatic_mtf_bin_centers_u_norm_by_filter" in data
+        and "polychromatic_mtf_rel_error_curve_by_filter" in data
+    ]
+    poly_bundle: dict[str, Any] | None = None
+    poly_summary_section: dict[str, Any] | None = None
+    if poly_indices:
+        p0 = loaded_npz[poly_indices[0]]
+        f_names_0 = [str(x) for x in np.asarray(p0["polychromatic_filter_names"]).reshape(-1).tolist()]
+        eff_wls_0 = np.asarray(p0.get("polychromatic_effective_wavelength_nm", [1250.0] * len(f_names_0)), dtype=np.float64).reshape(-1)
+        px_sc_0 = np.asarray(p0.get("polychromatic_pixel_scale_mas", [20.57] * len(f_names_0)), dtype=np.float64).reshape(-1)
+        rc_mat_0 = np.asarray(p0["polychromatic_radial_bin_centers_lam_d_by_filter"], dtype=np.float64)
+        mc_mat_0 = np.asarray(p0["polychromatic_mtf_bin_centers_u_norm_by_filter"], dtype=np.float64)
+        mt_mat_0 = (
+            np.asarray(p0["polychromatic_mtf_true_radial_by_filter"], dtype=np.float64)
+            if "polychromatic_mtf_true_radial_by_filter" in p0
+            else None
+        )
+        rcnt_mat_0 = (
+            np.asarray(p0["polychromatic_radial_bin_counts_by_filter"], dtype=np.float64)
+            if "polychromatic_radial_bin_counts_by_filter" in p0
+            else None
+        )
+        mcnt_mat_0 = (
+            np.asarray(p0["polychromatic_mtf_bin_counts_by_filter"], dtype=np.float64)
+            if "polychromatic_mtf_bin_counts_by_filter" in p0
+            else None
+        )
+        mpb_mat_0 = (
+            np.asarray(p0["polychromatic_mtf_passband_mask_by_filter"], dtype=bool)
+            if "polychromatic_mtf_passband_mask_by_filter" in p0
+            else None
+        )
+        ucut_arr_0 = (
+            np.asarray(p0["polychromatic_mtf_cutoff_u_norm"], dtype=np.float64).reshape(-1)
+            if "polychromatic_mtf_cutoff_u_norm" in p0
+            else None
+        )
+
+        p_rad_centers: list[np.ndarray] = []
+        p_rad_counts: list[np.ndarray | None] = []
+        p_mtf_centers: list[np.ndarray] = []
+        p_mtf_counts: list[np.ndarray | None] = []
+        p_mtf_pb: list[np.ndarray] = []
+        p_u_cuts: list[float] = []
+        p_gt_mtf: list[np.ndarray | None] = []
+
+        for fi, fname in enumerate(f_names_0):
+            r_v = np.isfinite(rc_mat_0[fi])
+            m_v = np.isfinite(mc_mat_0[fi])
+            r_f = rc_mat_0[fi, r_v]
+            u_f = mc_mat_0[fi, m_v]
+            p_rad_centers.append(r_f)
+            p_mtf_centers.append(u_f)
+            u_cut_f = float(ucut_arr_0[fi]) if (ucut_arr_0 is not None and fi < ucut_arr_0.size and math.isfinite(float(ucut_arr_0[fi]))) else 1.0
+            p_u_cuts.append(u_cut_f)
+            if mpb_mat_0 is not None and mpb_mat_0.shape == mc_mat_0.shape:
+                pb_f = mpb_mat_0[fi, m_v]
+            else:
+                pb_f = (u_f > 0.0) & (u_f <= u_cut_f + 1e-6)
+            if not pb_f.any():
+                pb_f = np.ones(u_f.shape, dtype=bool)
+            p_mtf_pb.append(pb_f)
+
+            rc_f: np.ndarray | None = None
+            if rcnt_mat_0 is not None and rcnt_mat_0.shape == rc_mat_0.shape:
+                cand = rcnt_mat_0[fi, r_v]
+                if bool(np.isfinite(cand).all()) and bool((cand >= 1).all()):
+                    rc_f = np.rint(cand).astype(np.int64)
+            mc_f: np.ndarray | None = None
+            if mcnt_mat_0 is not None and mcnt_mat_0.shape == mc_mat_0.shape:
+                cand_m = mcnt_mat_0[fi, m_v]
+                if bool(np.isfinite(cand_m).all()) and bool((cand_m >= 1).all()):
+                    mc_f = np.rint(cand_m).astype(np.int64)
+            p_rad_counts.append(rc_f)
+            p_mtf_counts.append(mc_f)
+            p_gt_mtf.append(mt_mat_0[fi, m_v] if (mt_mat_0 is not None and mt_mat_0.shape == mc_mat_0.shape) else None)
+
+        p_model_dex: list[list[np.ndarray | None]] = []
+        p_model_mtf_err: list[list[np.ndarray | None]] = []
+        p_base_dex: list[np.ndarray | None] = [None] * len(f_names_0)
+        p_base_mtf_err: list[np.ndarray | None] = [None] * len(f_names_0)
+
+        for m_idx in poly_indices:
+            pdata = loaded_npz[m_idx]
+            perm = perms[m_idx]
+            pf_names = [str(x) for x in np.asarray(pdata["polychromatic_filter_names"]).reshape(-1).tolist()]
+            pf_map = {fn: i for i, fn in enumerate(pf_names)}
+            m_dex_per_f: list[np.ndarray | None] = []
+            m_err_per_f: list[np.ndarray | None] = []
+            for fi, fname in enumerate(f_names_0):
+                if fname not in pf_map:
+                    m_dex_per_f.append(None)
+                    m_err_per_f.append(None)
+                    continue
+                j_f = pf_map[fname]
+                rc_j = np.asarray(pdata["polychromatic_radial_bin_centers_lam_d_by_filter"], dtype=np.float64)[j_f]
+                r_vj = np.isfinite(rc_j)
+                if "polychromatic_radial_dex_by_obs_filter" in pdata:
+                    dex_j = np.mean(
+                        np.asarray(pdata["polychromatic_radial_dex_by_obs_filter"], dtype=np.float64)[perm, j_f, :][:, r_vj],
+                        axis=0,
+                    )
+                else:
+                    dex_j = np.asarray(pdata["polychromatic_radial_dex_by_filter"], dtype=np.float64)[j_f, r_vj]
+                m_dex_per_f.append(dex_j if dex_j.shape == p_rad_centers[fi].shape else None)
+
+                mc_j = np.asarray(pdata["polychromatic_mtf_bin_centers_u_norm_by_filter"], dtype=np.float64)[j_f]
+                m_vj = np.isfinite(mc_j)
+                if "polychromatic_mtf_rel_error_curve_by_obs_filter" in pdata:
+                    err_j = np.mean(
+                        np.asarray(pdata["polychromatic_mtf_rel_error_curve_by_obs_filter"], dtype=np.float64)[perm, j_f, :][:, m_vj],
+                        axis=0,
+                    )
+                else:
+                    err_j = np.asarray(pdata["polychromatic_mtf_rel_error_curve_by_filter"], dtype=np.float64)[j_f, m_vj]
+                m_err_per_f.append(err_j if err_j.shape == p_mtf_centers[fi].shape else None)
+            p_model_dex.append(m_dex_per_f)
+            p_model_mtf_err.append(m_err_per_f)
+
+            if "baseline_polychromatic_filter_names" in pdata:
+                bf_names = [str(x) for x in np.asarray(pdata["baseline_polychromatic_filter_names"]).reshape(-1).tolist()]
+                bf_map = {fn: i for i, fn in enumerate(bf_names)}
+                for fi, fname in enumerate(f_names_0):
+                    if fname not in bf_map:
+                        continue
+                    bj = bf_map[fname]
+                    if p_base_dex[fi] is None and "baseline_polychromatic_radial_dex_by_filter" in pdata:
+                        brc = np.asarray(pdata["baseline_polychromatic_radial_bin_centers_lam_d_by_filter"], dtype=np.float64)[bj]
+                        bv = np.isfinite(brc)
+                        bd_j = np.asarray(pdata["baseline_polychromatic_radial_dex_by_filter"], dtype=np.float64)[bj, bv]
+                        if bd_j.shape == p_rad_centers[fi].shape:
+                            p_base_dex[fi] = bd_j
+                    if p_base_mtf_err[fi] is None and "baseline_polychromatic_mtf_rel_error_curve_by_filter" in pdata:
+                        bmc = np.asarray(pdata["baseline_polychromatic_mtf_bin_centers_u_norm_by_filter"], dtype=np.float64)[bj]
+                        bmv = np.isfinite(bmc)
+                        be_j = np.asarray(pdata["baseline_polychromatic_mtf_rel_error_curve_by_filter"], dtype=np.float64)[bj, bmv]
+                        if be_j.shape == p_mtf_centers[fi].shape:
+                            p_base_mtf_err[fi] = be_j
+
+        poly_bundle = {
+            "model_indices": poly_indices,
+            "model_labels": [labels[i] for i in poly_indices],
+            "filter_names": f_names_0,
+            "eff_wavelengths_nm": eff_wls_0,
+            "pixel_scales_mas": px_sc_0,
+            "u_cutoffs": p_u_cuts,
+            "rad_centers": p_rad_centers,
+            "rad_counts": p_rad_counts,
+            "mtf_centers": p_mtf_centers,
+            "mtf_counts": p_mtf_counts,
+            "mtf_pb_masks": p_mtf_pb,
+            "gt_mtf": p_gt_mtf,
+            "model_dex": p_model_dex,
+            "model_mtf_err": p_model_mtf_err,
+            "baseline_dex": p_base_dex,
+            "baseline_mtf_err": p_base_mtf_err,
+        }
+        poly_summary_section = {
+            "models": [labels[i] for i in poly_indices],
+            "filters": f_names_0,
+            "mtf_cutoff_u_norm": {fn: float(uc) for fn, uc in zip(f_names_0, p_u_cuts, strict=True)},
+        }
+
+    # Deterministic tertiles ordered by target_ho_openloop_rms_nm (matching single-model psfr eval).
+    turb_order = np.argsort(ho_rms_f64, kind="mergesort")
+    turb_splits = np.array_split(turb_order, len(TURBULENCE_REGIMES))
+    obs_regime_labels = [""] * n_obs
+
+    def _summarize_slice(idx_arr: np.ndarray) -> dict[str, Any]:
+        metrics_out: dict[str, Any] = {}
+        rankings_out: dict[str, list[str]] = {}
+        for m_key, m_mat in wf_model_arrays.items():
+            d_mat = wf_delta_arrays[m_key]
+            m_stats: dict[str, Any] = {}
+            rank_pairs: list[tuple[float, int, str]] = []
+            for k_i, lbl in enumerate(labels):
+                mean_v, std_v = _finite_mean_std(m_mat[k_i, idx_arr])
+                dmean_v, dstd_v = _finite_mean_std(d_mat[k_i, idx_arr])
+                m_stats[lbl] = {
+                    "mean": mean_v,
+                    "std": std_v,
+                    "delta_vs_ref_mean": dmean_v,
+                    "delta_vs_ref_std": dstd_v,
+                }
+                rank_pairs.append((float("inf") if mean_v is None else mean_v, k_i, lbl))
+            base_arr = wf_base_arrays.get(m_key)
+            base_stats: dict[str, Any] | None = None
+            if base_arr is not None:
+                bmean_v, bstd_v = _finite_mean_std(base_arr[idx_arr])
+                if ref_kind == "mean_psf":
+                    bd_mean, bd_std = 0.0, 0.0
+                else:
+                    assert ref_idx is not None
+                    bd_mean, bd_std = _finite_mean_std((base_arr - m_mat[ref_idx])[idx_arr])
+                base_stats = {
+                    "mean": bmean_v,
+                    "std": bstd_v,
+                    "delta_vs_ref_mean": bd_mean,
+                    "delta_vs_ref_std": bd_std,
+                }
+            metrics_out[m_key] = {"models": m_stats, "baseline": base_stats}
+            rank_pairs.sort(key=lambda t: (t[0], t[1]))
+            rankings_out[m_key] = [t[2] for t in rank_pairs]
+        return {"metrics": metrics_out, "rankings": rankings_out}
+
+    all_idx = np.arange(n_obs, dtype=np.int64)
+    overall_section = _summarize_slice(all_idx)
+
+    by_turbulence_regime: dict[str, Any] = {}
+    for reg_name, idx_arr in zip(TURBULENCE_REGIMES, turb_splits, strict=True):
+        if idx_arr.size == 0:
+            continue
+        idx_int = idx_arr.astype(np.int64)
+        for oi in idx_int.tolist():
+            obs_regime_labels[oi] = reg_name
+        reg_ho = ho_rms_f64[idx_int]
+        reg_summary = _summarize_slice(idx_int)
+        reg_entry: dict[str, Any] = {
+            "count": int(idx_int.size),
+            "run_ids": [canonical_run_ids[oi] for oi in idx_int.tolist()],
+            "ho_openloop_rms_nm_min": float(np.min(reg_ho)),
+            "ho_openloop_rms_nm_max": float(np.max(reg_ho)),
+            "ho_openloop_rms_nm_mean": float(np.mean(reg_ho)),
+            **reg_summary,
+        }
+        if targ_phase_f64 is not None:
+            reg_entry["target_phase_rms_rad_mean"] = _finite_mean_std(targ_phase_f64[idx_int])[0]
+        by_turbulence_regime[reg_name] = reg_entry
+
+    per_obs_metrics: dict[str, Any] = {}
+    for m_key, m_mat in wf_model_arrays.items():
+        d_mat = wf_delta_arrays[m_key]
+        base_arr = wf_base_arrays.get(m_key)
+        per_obs_metrics[m_key] = {
+            "models": {lbl: m_mat[k_i].tolist() for k_i, lbl in enumerate(labels)},
+            "delta_vs_ref": {lbl: d_mat[k_i].tolist() for k_i, lbl in enumerate(labels)},
+            "baseline": (base_arr.tolist() if base_arr is not None else None),
+        }
+
+    # Build figure bundle and render PNG + Type-42 PDF twins into output_dir.
+    comparison_bundle: dict[str, Any] = {
+        "labels": labels,
+        "x_axis": x_axis,
+        "x_values": x_coord_f64,
+        "ho_openloop_rms_nm": ho_rms_f64,
+        "target_phase_rms_rad": targ_phase_f64,
+        "ref_kind": ref_kind,
+        "ref_idx": ref_idx,
+        "ref_label": ref_label,
+        "show_mean_psf": show_mean_psf,
+        "optical_geometry": opt_geom_ref,
+        "widefield_metrics": {
+            m_key: {
+                "models": wf_model_arrays[m_key],
+                "deltas": wf_delta_arrays[m_key],
+                "baseline": wf_base_arrays.get(m_key),
+            }
+            for m_key in core_wf_keys
+        },
+        "widefield_curves": {
+            "r_lam_d": r_lam_d,
+            "radial_bin_counts": wf_rad_counts,
+            "u_norm": u_norm,
+            "mtf_bin_counts": wf_mtf_counts,
+            "mtf_passband_mask": wf_pass_mask,
+            "bands_nm": bands_nm,
+            "gt_mtf": wf_gt_mtf,
+            "model_dex": wf_model_dex_list,
+            "model_mtf_err": wf_model_mtf_err_list,
+            "baseline_dex": wf_base_dex,
+            "baseline_mtf_err": wf_base_mtf_err,
+        },
+        "polychromatic": poly_bundle,
+    }
+
+    from ultimate_project.training.psfr_telemetry import render_psfr_compare_eval_figures
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written_figs = render_psfr_compare_eval_figures(output_dir, comparison_bundle, dpi=dpi)
+
+    models_meta: list[dict[str, Any]] = []
+    for k_i, (d, lbl, sum_obj) in enumerate(zip(eval_dirs, labels, loaded_summaries, strict=True)):
+        l10 = sum_obj.get("long_exposure_10s", {})
+        m10 = l10.get("model", {}) if isinstance(l10, Mapping) else {}
+        models_meta.append(
+            {
+                "index": k_i,
+                "label": lbl,
+                "eval_dir": str(d),
+                "psf_head": m10.get("psf_head") if isinstance(m10, Mapping) else None,
+                "has_polychromatic": k_i in poly_indices,
+            }
+        )
+
+    comparison_summary: dict[str, Any] = _sanitize_json_value(
+        {
+            "schema_version": 1,
+            "num_observations": n_obs,
+            "x_axis": x_axis,
+            "show_mean_psf": show_mean_psf,
+            "reference": {
+                "kind": ref_kind,
+                "index": ref_idx,
+                "label": ref_label,
+            },
+            "models": models_meta,
+            "run_ids": canonical_run_ids,
+            "overall": overall_section,
+            "by_turbulence_regime": by_turbulence_regime,
+            "polychromatic_on_axis": poly_summary_section,
+            "per_observation": {
+                "run_ids": canonical_run_ids,
+                "turbulence_regime": obs_regime_labels,
+                "target_ho_openloop_rms_nm": ho_rms_f64.tolist(),
+                "target_phase_rms_rad": (targ_phase_f64.tolist() if targ_phase_f64 is not None else None),
+                "max_wind_mps": (max_wind_f64.tolist() if max_wind_f64 is not None else None),
+                "metrics": per_obs_metrics,
+            },
+            "figures": [p.name for p in written_figs],
+        }
+    )
+    _atomic_write_json(comparison_summary, output_dir / "comparison_summary.json")
+    return comparison_summary
+
+
 __all__ = [
     "BAND_NAMES",
     "FIELD_ZONES",
@@ -5089,5 +5800,6 @@ __all__ = [
     "evaluate_psf_stamp_batch",
     "load_filter_curve",
     "resolve_exposure_pixel_scales_mas",
+    "run_psfr_compare_eval",
     "run_psfr_eval",
 ]

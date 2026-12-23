@@ -3184,3 +3184,551 @@ def log_psfr_eval_to_tensorboard(
                 writer.add_figure(EVAL_TURBULENCE_10S_FIGURE_TAG, fig_turb_10s, global_step=step, close=True)
             finally:
                 plt.close(fig_turb_10s)
+
+
+def _render_compare_turbulence_figure(
+    comparison_bundle: Mapping[str, Any],
+    *,
+    dpi: int = 150,
+) -> Any:
+    """Render the 2x4 cross-ablation turbulence comparison figure (absolute top row + paired Delta M bottom row)."""
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    labels = [str(x) for x in comparison_bundle["labels"]]
+    n_models = len(labels)
+    x_axis = str(comparison_bundle["x_axis"])
+    x_vals = np.asarray(comparison_bundle["x_values"], dtype=np.float64).reshape(-1)
+    n_obs = int(x_vals.shape[0])
+    ref_label = str(comparison_bundle["ref_label"])
+    show_mean_psf = bool(comparison_bundle.get("show_mean_psf", False))
+    opt_geom = (
+        comparison_bundle.get("optical_geometry", {})
+        if isinstance(comparison_bundle.get("optical_geometry"), Mapping)
+        else {}
+    )
+    diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+    wf_metrics = comparison_bundle["widefield_metrics"]
+
+    panel_specs = (
+        ("hellinger", "10.0 s Wide-Field Hellinger", "Hellinger"),
+        ("radial_dex_super_nyquist_wings", "Super-Nyquist Wing (>16 lam/D)", "Wing error (dex)"),
+        ("mtf_rel_error", "Passband MTF Error (u <= D/lam)", "|dMTF|/MTF"),
+        ("strehl_abs_error", "Wide-Field |dStrehl|", "|dStrehl|"),
+    )
+    x_label = (
+        "Incoming HO open-loop OPD RMS (nm, m >= 2)"
+        if x_axis == "ho_openloop"
+        else "Post-AO residual phase RMS (1250 nm rad)"
+    )
+
+    palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52", "#48B0DA", "#8C564B", "#E377C2")
+    markers = ("o", "s", "^", "D", "v", "P", "X", "*")
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.6,
+        "axes.labelsize": 7.8,
+        "xtick.labelsize": 7.2,
+        "ytick.labelsize": 7.2,
+        "legend.fontsize": 6.6,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(figsize=(15.6, 6.8), dpi=int(dpi), constrained_layout=True)
+        FigureCanvasAgg(fig)
+        axes = fig.subplots(2, 4, sharex="col")
+        try:
+            for col_i, (m_key, m_title, m_ylabel) in enumerate(panel_specs):
+                ax_top = axes[0, col_i]
+                ax_bot = axes[1, col_i]
+                entry = wf_metrics.get(m_key)
+                if not isinstance(entry, Mapping):
+                    ax_top.set_title(m_title)
+                    ax_top.text(0.5, 0.5, "N/A", ha="center", va="center", transform=ax_top.transAxes)
+                    ax_bot.axhline(0.0, color="#19272E", linestyle="--", linewidth=0.9)
+                    ax_bot.set_xlabel(x_label)
+                    continue
+
+                models_mat = np.asarray(entry["models"], dtype=np.float64)
+                deltas_mat = np.asarray(entry["deltas"], dtype=np.float64)
+                base_vec = entry.get("baseline")
+
+                for m_i in range(n_models):
+                    col = palette[m_i % len(palette)]
+                    mk = markers[m_i % len(markers)]
+                    lbl = labels[m_i]
+                    y_abs = models_mat[m_i]
+                    y_del = deltas_mat[m_i]
+                    fin_abs = np.isfinite(x_vals) & np.isfinite(y_abs)
+                    if fin_abs.any():
+                        ax_top.scatter(x_vals[fin_abs], y_abs[fin_abs], color=col, marker=mk, s=16, alpha=0.32, zorder=2)
+                    tx, ty = _tertile_trend_xy(x_vals, y_abs)
+                    if tx.size >= 1:
+                        ax_top.plot(tx, ty, color=col, marker=mk, markersize=4.5, linewidth=1.7, zorder=4, label=lbl)
+
+                    fin_del = np.isfinite(x_vals) & np.isfinite(y_del)
+                    if fin_del.any():
+                        ax_bot.scatter(x_vals[fin_del], y_del[fin_del], color=col, marker=mk, s=16, alpha=0.32, zorder=2)
+                    dtx, dty = _tertile_trend_xy(x_vals, y_del)
+                    if dtx.size >= 1:
+                        ax_bot.plot(dtx, dty, color=col, marker=mk, markersize=4.5, linewidth=1.7, zorder=4, label=lbl)
+
+                if show_mean_psf and base_vec is not None:
+                    b_arr = np.asarray(base_vec, dtype=np.float64).reshape(-1)
+                    btx, bty = _tertile_trend_xy(x_vals, b_arr)
+                    if btx.size >= 1:
+                        ax_top.plot(
+                            btx,
+                            bty,
+                            color="#697276",
+                            linestyle="--",
+                            marker="x",
+                            markersize=4.5,
+                            linewidth=1.35,
+                            zorder=3,
+                            label="Mean-PSF",
+                        )
+
+                ax_top.set_title(m_title)
+                ax_top.set_ylabel(m_ylabel)
+                ax_top.grid(True, alpha=0.25, linewidth=0.5)
+                if col_i == 0:
+                    ax_top.legend(loc="upper left", frameon=False)
+
+                ax_bot.axhline(0.0, color="#19272E", linestyle="--", linewidth=0.9, zorder=1)
+                ax_bot.set_xlabel(x_label)
+                ax_bot.set_ylabel(f"Delta {m_ylabel} vs {ref_label}")
+                ax_bot.grid(True, alpha=0.25, linewidth=0.5)
+
+            fig.suptitle(
+                f"PSF-Reconstruction Transformer Cross-Ablation 10.0 s Turbulence Comparison "
+                f"(N={n_obs} observations, K={n_models} models, ref={ref_label}, x={x_axis}, D={diam_m:.5f} m)",
+                fontsize=9.2,
+                fontweight="bold",
+            )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def _render_compare_widefield_figure(
+    comparison_bundle: Mapping[str, Any],
+    *,
+    dpi: int = 150,
+) -> Any:
+    """Render cross-ablation wide-field unclipped dex(r) & passband MTF with N_px(r)/N_uv(u) strips."""
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    labels = [str(x) for x in comparison_bundle["labels"]]
+    n_models = len(labels)
+    show_mean_psf = bool(comparison_bundle.get("show_mean_psf", False))
+    opt_geom = (
+        comparison_bundle.get("optical_geometry", {})
+        if isinstance(comparison_bundle.get("optical_geometry"), Mapping)
+        else {}
+    )
+    core_r = float(opt_geom.get("core_radius_lam_d", 2.44))
+    nyq_r = float(opt_geom.get("ao_nyquist_radius_lam_d", 16.0))
+    diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+
+    wf = comparison_bundle["widefield_curves"]
+    r_lam_d = np.asarray(wf["r_lam_d"], dtype=np.float64).reshape(-1)
+    u_norm = np.asarray(wf["u_norm"], dtype=np.float64).reshape(-1)
+    pass_mask = np.asarray(wf["mtf_passband_mask"], dtype=bool).reshape(-1)
+    if pass_mask.shape != u_norm.shape or not pass_mask.any():
+        pass_mask = (u_norm > 0.0) & (u_norm <= 1.0 + 1e-6)
+        if not pass_mask.any():
+            pass_mask = np.ones(u_norm.shape, dtype=bool)
+    u_plot = u_norm[pass_mask]
+
+    rad_counts = wf.get("radial_bin_counts")
+    mtf_counts = wf.get("mtf_bin_counts")
+    if rad_counts is not None:
+        rad_counts = np.asarray(rad_counts, dtype=np.int64).reshape(-1)
+        if rad_counts.shape != r_lam_d.shape:
+            rad_counts = None
+    if mtf_counts is not None:
+        mtf_counts = np.asarray(mtf_counts, dtype=np.int64).reshape(-1)
+        if mtf_counts.shape != u_norm.shape:
+            mtf_counts = None
+    use_count_strips = (rad_counts is not None) and (mtf_counts is not None)
+
+    bands_nm = np.asarray(wf.get("bands_nm", [1250.0, 2200.0]), dtype=np.float64).reshape(-1)
+    j_nm = float(bands_nm[0]) if bands_nm.size >= 1 else 1250.0
+    k_nm = float(bands_nm[1]) if bands_nm.size >= 2 else 2200.0
+    palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52", "#48B0DA", "#8C564B", "#E377C2")
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.8,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.4,
+        "ytick.labelsize": 7.4,
+        "legend.fontsize": 6.5,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(
+            figsize=(11.6, 5.9) if use_count_strips else (11.2, 4.6),
+            dpi=int(dpi),
+            constrained_layout=True,
+        )
+        FigureCanvasAgg(fig)
+        if use_count_strips:
+            gs = fig.add_gridspec(2, 2, height_ratios=[3.6, 1.0], hspace=0.06)
+            ax_dex = fig.add_subplot(gs[0, 0])
+            ax_mtf = fig.add_subplot(gs[0, 1])
+            ax_npx = fig.add_subplot(gs[1, 0], sharex=ax_dex)
+            ax_nuv = fig.add_subplot(gs[1, 1], sharex=ax_mtf)
+            ax_dex.tick_params(axis="x", labelbottom=False)
+            ax_mtf.tick_params(axis="x", labelbottom=False)
+        else:
+            axes = fig.subplots(1, 2)
+            ax_dex, ax_mtf = axes[0], axes[1]
+            ax_npx = None
+            ax_nuv = None
+
+        try:
+            gt_mtf = wf.get("gt_mtf")
+            if gt_mtf is not None:
+                gt_arr = np.asarray(gt_mtf, dtype=np.float64)
+                ax_mtf.plot(u_plot, gt_arr[0][pass_mask], color="#19272E", linewidth=1.35, label=f"GT MTF J ({j_nm:.0f} nm)")
+                ax_mtf.plot(u_plot, gt_arr[1][pass_mask], color="#697276", linestyle="-.", linewidth=1.2, label=f"GT MTF K ({k_nm:.0f} nm)")
+
+            model_dex_list = wf["model_dex"]
+            model_mtf_err_list = wf["model_mtf_err"]
+            for m_i in range(n_models):
+                col = palette[m_i % len(palette)]
+                lbl = labels[m_i]
+                md = np.asarray(model_dex_list[m_i], dtype=np.float64)
+                me = np.asarray(model_mtf_err_list[m_i], dtype=np.float64)
+                ax_dex.plot(r_lam_d, md[0], color=col, linestyle="-", linewidth=1.55, label=f"{lbl} J")
+                ax_dex.plot(r_lam_d, md[1], color=col, linestyle="--", linewidth=1.25, alpha=0.85, label=f"{lbl} K")
+                ax_mtf.plot(u_plot, np.clip(me[0][pass_mask], 0.0, 1.5), color=col, linestyle="-", linewidth=1.5, label=f"{lbl} |dMTF|/MTF J")
+                ax_mtf.plot(u_plot, np.clip(me[1][pass_mask], 0.0, 1.5), color=col, linestyle="--", linewidth=1.2, alpha=0.85, label=f"{lbl} |dMTF|/MTF K")
+
+            if show_mean_psf:
+                b_dex = wf.get("baseline_dex")
+                b_me = wf.get("baseline_mtf_err")
+                if b_dex is not None:
+                    bd = np.asarray(b_dex, dtype=np.float64)
+                    ax_dex.plot(r_lam_d, bd[0], color="#697276", linestyle="-.", linewidth=1.25, label="Mean-PSF J")
+                    ax_dex.plot(r_lam_d, bd[1], color="#697276", linestyle=":", linewidth=1.25, label="Mean-PSF K")
+                if b_me is not None:
+                    bm = np.asarray(b_me, dtype=np.float64)
+                    ax_mtf.plot(u_plot, np.clip(bm[0][pass_mask], 0.0, 1.5), color="#697276", linestyle="-.", linewidth=1.2, label="Mean-PSF |dMTF|/MTF J")
+                    ax_mtf.plot(u_plot, np.clip(bm[1][pass_mask], 0.0, 1.5), color="#697276", linestyle=":", linewidth=1.2, label="Mean-PSF |dMTF|/MTF K")
+
+            ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
+            ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
+            ax_dex.set_xlim(0.0, max(float(np.max(r_lam_d)) * 1.02, 1.0))
+            if not use_count_strips:
+                ax_dex.set_xlabel("Angular radius (lam/D)")
+            ax_dex.set_ylabel("Wide-field 1D radial error (dex)")
+            ax_dex.set_title("Cross-Ablation Wide-Field J/K Radial Wing Error (dex)")
+            ax_dex.grid(True, alpha=0.25, linewidth=0.5)
+            ax_dex.legend(loc="upper right", frameon=False, ncol=2)
+
+            ax_mtf.axvline(1.0, color="#697276", linestyle="--", linewidth=0.9, label="u = D/lam cutoff")
+            ax_mtf.set_xlim(0.0, 1.03)
+            ax_mtf.set_ylim(-0.02, 1.15)
+            if not use_count_strips:
+                ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+            ax_mtf.set_ylabel("Radial MTF / relative error")
+            ax_mtf.set_title("Cross-Ablation Wide-Field J/K Passband MTF Error")
+            ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
+            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+
+            if use_count_strips and ax_npx is not None and ax_nuv is not None:
+                assert rad_counts is not None and mtf_counts is not None
+                ax_npx.set_yscale("log")
+                ax_npx.step(r_lam_d, rad_counts, where="mid", color="#193D51", linewidth=1.1)
+                ax_npx.fill_between(r_lam_d, 0.8, rad_counts, step="mid", color="#48B0DA", alpha=0.24)
+                ax_npx.axvline(core_r, color="#697276", linestyle="--", linewidth=0.8)
+                ax_npx.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=0.9)
+                ax_npx.set_ylim(0.8, max(2500.0, float(np.max(rad_counts)) * 1.6))
+                ax_npx.set_ylabel("N_px(r)")
+                ax_npx.set_xlabel("Angular radius (lam/D)")
+                ax_npx.grid(True, which="both", alpha=0.2, linewidth=0.5)
+
+                mtf_cnt_pb = mtf_counts[pass_mask]
+                ax_nuv.set_yscale("log")
+                ax_nuv.step(u_plot, mtf_cnt_pb, where="mid", color="#193D51", linewidth=1.1)
+                ax_nuv.fill_between(u_plot, 0.8, mtf_cnt_pb, step="mid", color="#48B0DA", alpha=0.24)
+                ax_nuv.axvline(1.0, color="#697276", linestyle="--", linewidth=0.8)
+                ax_nuv.set_ylim(0.8, max(2500.0, float(np.max(mtf_cnt_pb)) * 1.6))
+                ax_nuv.set_ylabel("N_uv(u)")
+                ax_nuv.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_nuv.grid(True, which="both", alpha=0.2, linewidth=0.5)
+
+            fig.suptitle(
+                f"PSF-Reconstruction Transformer Cross-Ablation 10.0 s Wide-Field Wing & MTF "
+                f"(K={n_models} models, D={diam_m:.5f} m)",
+                fontsize=9.0,
+                fontweight="bold",
+            )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def _render_compare_polychromatic_figure(
+    comparison_bundle: Mapping[str, Any],
+    *,
+    dpi: int = 150,
+) -> Any:
+    """Render cross-ablation on-axis broadband IRCS unclipped dex(r) & passband MTF with per-filter strips."""
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+
+    poly = comparison_bundle["polychromatic"]
+    if not isinstance(poly, Mapping):
+        raise ValueError("Polychromatic comparison data is absent")
+
+    model_labels = [str(x) for x in poly["model_labels"]]
+    filt_names = [str(x) for x in poly["filter_names"]]
+    u_cuts = [float(x) for x in poly["u_cutoffs"]]
+    rad_centers = poly["rad_centers"]
+    rad_counts = poly["rad_counts"]
+    mtf_centers = poly["mtf_centers"]
+    mtf_counts = poly["mtf_counts"]
+    mtf_pb_masks = poly["mtf_pb_masks"]
+    gt_mtf = poly["gt_mtf"]
+    model_dex = poly["model_dex"]
+    model_mtf_err = poly["model_mtf_err"]
+    base_dex = poly.get("baseline_dex")
+    base_mtf_err = poly.get("baseline_mtf_err")
+    show_mean_psf = bool(comparison_bundle.get("show_mean_psf", False))
+
+    opt_geom = (
+        comparison_bundle.get("optical_geometry", {})
+        if isinstance(comparison_bundle.get("optical_geometry"), Mapping)
+        else {}
+    )
+    core_r = float(opt_geom.get("core_radius_lam_d", 2.44))
+    nyq_r = float(opt_geom.get("ao_nyquist_radius_lam_d", 16.0))
+    diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+
+    use_count_strips = any(rc is not None for rc in rad_counts) and any(mc is not None for mc in mtf_counts)
+    filt_palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52", "#48B0DA")
+    model_styles = ("-", "--", ":", "-.")
+
+    matplotlib, Figure, FigureCanvasAgg, plt = _import_agg_figure_tools()
+    rc = {
+        "font.family": "sans-serif",
+        "font.sans-serif": ["DejaVu Sans", "Arial"],
+        "font.size": 8.0,
+        "axes.titlesize": 8.8,
+        "axes.labelsize": 8.0,
+        "xtick.labelsize": 7.4,
+        "ytick.labelsize": 7.4,
+        "legend.fontsize": 6.2,
+        "figure.facecolor": "#FFFFFF",
+        "axes.facecolor": "#FFFFFF",
+    }
+    with matplotlib.rc_context(rc):
+        fig = Figure(
+            figsize=(11.6, 5.9) if use_count_strips else (11.2, 4.6),
+            dpi=int(dpi),
+            constrained_layout=True,
+        )
+        FigureCanvasAgg(fig)
+        if use_count_strips:
+            gs = fig.add_gridspec(2, 2, height_ratios=[3.6, 1.0], hspace=0.06)
+            ax_dex = fig.add_subplot(gs[0, 0])
+            ax_mtf = fig.add_subplot(gs[0, 1])
+            ax_npx = fig.add_subplot(gs[1, 0], sharex=ax_dex)
+            ax_nuv = fig.add_subplot(gs[1, 1], sharex=ax_mtf)
+            ax_dex.tick_params(axis="x", labelbottom=False)
+            ax_mtf.tick_params(axis="x", labelbottom=False)
+        else:
+            axes = fig.subplots(1, 2)
+            ax_dex, ax_mtf = axes[0], axes[1]
+            ax_npx = None
+            ax_nuv = None
+
+        try:
+            max_r_seen = 1.0
+            max_u_cut = max(u_cuts) if u_cuts else 1.0
+            max_rad_cnt = 1.0
+            max_mtf_cnt = 1.0
+
+            for f_i, fname in enumerate(filt_names):
+                col = filt_palette[f_i % len(filt_palette)]
+                r_f = np.asarray(rad_centers[f_i], dtype=np.float64).reshape(-1)
+                u_f_all = np.asarray(mtf_centers[f_i], dtype=np.float64).reshape(-1)
+                pb_f = np.asarray(mtf_pb_masks[f_i], dtype=bool).reshape(-1)
+                u_cut_f = u_cuts[f_i]
+                if pb_f.shape != u_f_all.shape or not pb_f.any():
+                    pb_f = (u_f_all > 0.0) & (u_f_all <= u_cut_f + 1e-6)
+                    if not pb_f.any():
+                        pb_f = np.ones(u_f_all.shape, dtype=bool)
+                u_f = u_f_all[pb_f]
+                max_r_seen = max(max_r_seen, float(np.max(r_f)))
+
+                gt_f = gt_mtf[f_i]
+                if gt_f is not None:
+                    ax_mtf.plot(
+                        u_f,
+                        np.asarray(gt_f, dtype=np.float64)[pb_f],
+                        color=col,
+                        linestyle="-",
+                        linewidth=1.1,
+                        alpha=0.55,
+                        label=f"GT MTF {fname}",
+                    )
+
+                for m_i, mlbl in enumerate(model_labels):
+                    ls = model_styles[m_i % len(model_styles)]
+                    lw = 1.65 if m_i == 0 else 1.35
+                    md_f = model_dex[m_i][f_i]
+                    if md_f is not None:
+                        ax_dex.plot(r_f, np.asarray(md_f, dtype=np.float64), color=col, linestyle=ls, linewidth=lw, label=f"{mlbl} {fname}")
+                    me_f = model_mtf_err[m_i][f_i]
+                    if me_f is not None:
+                        ax_mtf.plot(
+                            u_f,
+                            np.clip(np.asarray(me_f, dtype=np.float64)[pb_f], 0.0, 1.5),
+                            color=col,
+                            linestyle=ls,
+                            linewidth=lw,
+                            label=f"{mlbl} |dMTF|/MTF {fname}",
+                        )
+
+                if show_mean_psf:
+                    if base_dex is not None and base_dex[f_i] is not None:
+                        ax_dex.plot(
+                            r_f,
+                            np.asarray(base_dex[f_i], dtype=np.float64),
+                            color=col,
+                            linestyle="-.",
+                            linewidth=1.1,
+                            alpha=0.65,
+                            label=f"Mean-PSF {fname}",
+                        )
+                    if base_mtf_err is not None and base_mtf_err[f_i] is not None:
+                        ax_mtf.plot(
+                            u_f,
+                            np.clip(np.asarray(base_mtf_err[f_i], dtype=np.float64)[pb_f], 0.0, 1.5),
+                            color=col,
+                            linestyle="-.",
+                            linewidth=1.05,
+                            alpha=0.65,
+                            label=f"Mean-PSF |dMTF|/MTF {fname}",
+                        )
+
+                ax_mtf.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.8, alpha=0.75)
+
+                if use_count_strips and ax_npx is not None and ax_nuv is not None:
+                    rc_f = rad_counts[f_i]
+                    if rc_f is not None:
+                        rc_arr = np.asarray(rc_f, dtype=np.int64).reshape(-1)
+                        if rc_arr.shape == r_f.shape:
+                            max_rad_cnt = max(max_rad_cnt, float(np.max(rc_arr)))
+                            ax_npx.step(r_f, rc_arr, where="mid", color=col, linewidth=1.05, alpha=0.9, label=fname)
+                            ax_npx.fill_between(r_f, 0.8, rc_arr, step="mid", color=col, alpha=0.12)
+                    mc_f = mtf_counts[f_i]
+                    if mc_f is not None:
+                        mc_arr = np.asarray(mc_f, dtype=np.int64).reshape(-1)
+                        if mc_arr.shape == u_f_all.shape:
+                            mc_pb = mc_arr[pb_f]
+                            if mc_pb.size > 0:
+                                max_mtf_cnt = max(max_mtf_cnt, float(np.max(mc_pb)))
+                                ax_nuv.step(u_f, mc_pb, where="mid", color=col, linewidth=1.05, alpha=0.9, label=fname)
+                                ax_nuv.fill_between(u_f, 0.8, mc_pb, step="mid", color=col, alpha=0.12)
+                    ax_nuv.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.75, alpha=0.7)
+
+            ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
+            ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
+            ax_dex.set_xlim(0.0, max_r_seen * 1.02)
+            if not use_count_strips:
+                ax_dex.set_xlabel("Angular radius (lam/D)")
+            ax_dex.set_ylabel("On-axis 1D radial error (dex)")
+            ax_dex.set_title("Cross-Ablation Broadband IRCS Radial Wing Error (dex)")
+            ax_dex.grid(True, alpha=0.25, linewidth=0.5)
+            ax_dex.legend(loc="upper right", frameon=False, ncol=2)
+
+            ax_mtf.set_xlim(0.0, 1.03 * max_u_cut)
+            ax_mtf.set_ylim(-0.02, 1.18)
+            if not use_count_strips:
+                ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+            ax_mtf.set_ylabel("Broadband radial MTF / relative error")
+            ax_mtf.set_title("Cross-Ablation Broadband IRCS Passband MTF Error")
+            ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
+            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+
+            if use_count_strips and ax_npx is not None and ax_nuv is not None:
+                ax_npx.set_yscale("log")
+                ax_npx.axvline(core_r, color="#697276", linestyle="--", linewidth=0.8)
+                ax_npx.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=0.9)
+                ax_npx.set_ylim(0.8, max(2500.0, max_rad_cnt * 1.6))
+                ax_npx.set_ylabel("N_px(r)")
+                ax_npx.set_xlabel("Angular radius (lam/D)")
+                ax_npx.grid(True, which="both", alpha=0.2, linewidth=0.5)
+
+                ax_nuv.set_yscale("log")
+                ax_nuv.set_ylim(0.8, max(2500.0, max_mtf_cnt * 1.6))
+                ax_nuv.set_ylabel("N_uv(u)")
+                ax_nuv.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_nuv.grid(True, which="both", alpha=0.2, linewidth=0.5)
+
+            fig.suptitle(
+                f"PSF-Reconstruction Transformer Cross-Ablation 10.0 s On-Axis Broadband IRCS "
+                f"(K_otf={len(model_labels)} models, D={diam_m:.5f} m)",
+                fontsize=9.0,
+                fontweight="bold",
+            )
+            return fig
+        except Exception:
+            plt.close(fig)
+            raise
+
+
+def render_psfr_compare_eval_figures(
+    output_dir: Path,
+    comparison_bundle: Mapping[str, Any],
+    *,
+    dpi: int = 150,
+) -> list[Path]:
+    """Atomically write cross-ablation ``.png`` and Type-42 ``.pdf`` comparison figures into ``output_dir``."""
+    if int(dpi) < 36:
+        raise ValueError("dpi must be >= 36")
+    _, _, _, plt = _import_agg_figure_tools()
+    written: list[Path] = []
+
+    fig_turb = _render_compare_turbulence_figure(comparison_bundle, dpi=int(dpi))
+    try:
+        written.extend(_atomic_save_figure_png_pdf(fig_turb, output_dir, "compare_turbulence_10s", dpi=int(dpi)))
+    finally:
+        plt.close(fig_turb)
+
+    fig_wf = _render_compare_widefield_figure(comparison_bundle, dpi=int(dpi))
+    try:
+        written.extend(
+            _atomic_save_figure_png_pdf(fig_wf, output_dir, "compare_widefield_wing_and_mtf_10s", dpi=int(dpi))
+        )
+    finally:
+        plt.close(fig_wf)
+
+    if isinstance(comparison_bundle.get("polychromatic"), Mapping):
+        fig_poly = _render_compare_polychromatic_figure(comparison_bundle, dpi=int(dpi))
+        try:
+            written.extend(
+                _atomic_save_figure_png_pdf(fig_poly, output_dir, "compare_polychromatic_ircs_10s", dpi=int(dpi))
+            )
+        finally:
+            plt.close(fig_poly)
+
+    return written

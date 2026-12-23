@@ -77,6 +77,7 @@ _EXPORTS: dict[str, str] = {
     "render_polychromatic_ircs_eval_figure": "ultimate_project.training.psfr_telemetry",
     "render_pretrain_eval_modal_figure": "ultimate_project.training.psfr_telemetry",
     "render_pretrain_probe_figure": "ultimate_project.training.psfr_telemetry",
+    "render_psfr_compare_eval_figures": "ultimate_project.training.psfr_telemetry",
     "render_psfr_eval_figure": "ultimate_project.training.psfr_telemetry",
     "render_supervised_probe_figure": "ultimate_project.training.psfr_telemetry",
     "render_turbulence_eval_figure": "ultimate_project.training.psfr_telemetry",
