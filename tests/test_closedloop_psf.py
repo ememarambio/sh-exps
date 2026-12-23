@@ -20403,6 +20403,518 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
     assert not tb_rank1.exists()
 
 
+def test_stamp_grid_geometry_bin_counts_partition_of_unity_and_ircs_grids() -> None:
+    """StampGridGeometry radial/MTF bin counts partition stamp^2 and stamp^2 - 1 identically across native and IRCS grids."""
+    import numpy as np
+    from ultimate_project.evaluation.psfr_eval import (
+        analytical_pixel_scale_mas,
+        build_stamp_grid_geometry,
+    )
+    from ultimate_project.optics import (
+        IRCS_20MAS_PIXEL_SCALE_MAS,
+        SUBARU_DIAMETER_M,
+        ircs_h_filter,
+        ircs_j_filter,
+        ircs_kp_filter,
+    )
+
+    # 1. Native 128x128 0.5 lam/D grid exact counts.
+    geom_128 = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+    assert geom_128.radial_bin_counts.dtype == np.int64
+    assert geom_128.mtf_bin_counts.dtype == np.int64
+    assert geom_128.radial_bin_counts.shape == (47,)
+    assert int(geom_128.radial_bin_counts.sum()) == 128 * 128 == 16384
+    assert int(geom_128.radial_bin_counts[0]) == 13
+    assert int(geom_128.radial_bin_counts[32]) == 790
+    assert int(geom_128.radial_bin_counts[46]) == 1
+    assert int(geom_128.mtf_bin_counts.sum()) == 128 * 128 - 1 == 16383
+    np.testing.assert_allclose(
+        1.0 / geom_128.radial_proj.max(axis=0),
+        geom_128.radial_bin_counts,
+        rtol=0.0,
+        atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        1.0 / geom_128.mtf_proj.max(axis=0),
+        geom_128.mtf_bin_counts,
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    # 2. All three 20.57 mas/px IRCS filter grids (IRCS_J, IRCS_H, IRCS_Kp).
+    for filt in (ircs_j_filter(), ircs_h_filter(), ircs_kp_filter()):
+        ref_px = analytical_pixel_scale_mas(
+            filt.effective_wavelength_nm,
+            pupil_diameter_px=256,
+            fft_size=512,
+            diameter_m=SUBARU_DIAMETER_M,
+        )
+        g_f = build_stamp_grid_geometry(
+            128,
+            pupil_diameter_px=256,
+            fft_size=512,
+            patch_grid=32,
+            scale_lam_d_per_px=(IRCS_20MAS_PIXEL_SCALE_MAS / ref_px) * (256.0 / 512.0),
+            mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+        )
+        assert g_f.radial_bin_counts.dtype == np.int64
+        assert g_f.mtf_bin_counts.dtype == np.int64
+        assert int(g_f.radial_bin_counts.sum()) == 16384
+        assert int(g_f.mtf_bin_counts.sum()) == 16383
+        assert (g_f.radial_bin_counts > 0).all()
+        assert (g_f.mtf_bin_counts > 0).all()
+        np.testing.assert_allclose(1.0 / g_f.radial_proj.max(axis=0), g_f.radial_bin_counts, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(1.0 / g_f.mtf_proj.max(axis=0), g_f.mtf_bin_counts, rtol=0.0, atol=1e-12)
+
+    # 3. General even and odd stamp sizes.
+    for stamp_side in (8, 16, 31, 64, 128):
+        g_s = build_stamp_grid_geometry(stamp_side, pupil_diameter_px=256, fft_size=512, patch_grid=32)
+        assert g_s.radial_bin_counts.dtype == np.int64
+        assert g_s.mtf_bin_counts.dtype == np.int64
+        assert int(g_s.radial_bin_counts.sum()) == stamp_side * stamp_side
+        assert int(g_s.mtf_bin_counts.sum()) == stamp_side * stamp_side - 1
+        np.testing.assert_allclose(1.0 / g_s.radial_proj.max(axis=0), g_s.radial_bin_counts, rtol=0.0, atol=1e-12)
+        np.testing.assert_allclose(1.0 / g_s.mtf_proj.max(axis=0), g_s.mtf_bin_counts, rtol=0.0, atol=1e-12)
+
+
+def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 1.2: Incremental v2 cache upgrade (zero psf_j/k rescan), legacy omit, custom filters, and 0.2s/10s exports."""
+    import numpy as np
+    from types import SimpleNamespace
+    import ultimate_project.data.specula as specula_mod
+    import ultimate_project.evaluation.psfr_eval as psfr_eval_mod
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.data.specula import (
+        coerce_exposure_ref,
+        exposure_field_catalog,
+        exposure_residual_phase,
+        read_supervised_exposures,
+        streaming_mean_psf_baseline,
+    )
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.optics import (
+        IRCS_20MAS_PIXEL_SCALE_MAS,
+        integrated_polychromatic_on_axis_psf,
+        ircs_h_filter,
+        ircs_j_filter,
+        ircs_kp_filter,
+    )
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for polychromatic baseline cache upgrade test")
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_root = tmp_path / "obs_poly_base"
+    for k in range(3):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"polybase_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good", "moderate", "bad"][k : k + 1],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[8.0 + 3.0 * k],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=7100 + k,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_poly_base"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+    train_records = read_supervised_exposures(train_csv)
+    assert len(train_records) >= 2
+
+    ckpt = tmp_path / "unified_poly_base.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=41,
+        )
+    )
+
+    custom_csv = tmp_path / "custom_nb.csv"
+    custom_csv.write_text("wavelength_nm,throughput\n1580.0,0.4\n1640.0,1.0\n1700.0,0.4\n", encoding="utf-8")
+
+    # Build a legacy v2 monochromatic-only baseline cache (NO mean_polychromatic_on_axis_stamps).
+    expected_wf_base = streaming_mean_psf_baseline(train_records, field_chunk=4)
+    ref_ids, ref_xy = exposure_field_catalog(train_records[0])
+    legacy_cache = tmp_path / "legacy_v2_cache.npz"
+    np.savez_compressed(
+        legacy_cache,
+        mean_psf_stamps=expected_wf_base.astype(np.float64),
+        field_ids=np.asarray(ref_ids, dtype=np.int64),
+        field_xy=np.asarray(ref_xy, dtype=np.float32),
+        pupil=pupil_f64.astype(np.float32),
+        num_exposures=np.asarray(len(train_records), dtype=np.int64),
+        flux_normalization_version=np.asarray(2, dtype=np.int64),
+    )
+
+    # 1. Legacy monochromatic-only cache WITHOUT --train-manifest: succeeds and gracefully omits poly baseline.
+    out_legacy = tmp_path / "eval_legacy_no_train"
+    sum_legacy = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_legacy,
+            train_manifest=None,
+            baseline_cache=legacy_cache,
+            filter_curve=[custom_csv],
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    assert "baseline" in sum_legacy
+    assert "polychromatic_on_axis" not in sum_legacy["baseline"]
+    assert "polychromatic_on_axis" not in sum_legacy["long_exposure_10s"]["baseline"]
+
+    # Check Task 1.2 NPZ geometry counts & polychromatic GT/error/cutoff exports on both 0.2s and 10s.
+    for npz_name in ("metrics.npz", "metrics_10s.npz"):
+        with np.load(out_legacy / npz_name, allow_pickle=False) as mz:
+            assert "baseline_polychromatic_filter_names" not in mz.files
+            assert mz["radial_bin_counts"].dtype == np.int64
+            assert int(mz["radial_bin_counts"].sum()) == 128 * 128
+            assert mz["mtf_bin_counts"].dtype == np.int64
+            assert int(mz["mtf_bin_counts"].sum()) == 128 * 128 - 1
+            for req_key in (
+                "polychromatic_strehl_true",
+                "polychromatic_strehl_abs_error",
+                "polychromatic_fwhm_true_mas",
+                "polychromatic_fwhm_abs_error_mas",
+                "polychromatic_ee50_true_mas",
+                "polychromatic_ee50_abs_error_mas",
+                "polychromatic_radial_bin_counts_by_filter",
+                "polychromatic_mtf_bin_counts_by_filter",
+                "polychromatic_mtf_passband_mask_by_filter",
+                "polychromatic_mtf_cutoff_u_norm",
+            ):
+                assert req_key in mz.files, f"{npz_name} missing {req_key}"
+            rad_cnts = mz["polychromatic_radial_bin_counts_by_filter"]
+            mtf_cnts = mz["polychromatic_mtf_bin_counts_by_filter"]
+            pb_masks = mz["polychromatic_mtf_passband_mask_by_filter"]
+            cutoffs = mz["polychromatic_mtf_cutoff_u_norm"]
+            assert pb_masks.dtype == bool
+            assert cutoffs.shape == (4,)
+            for f_i, filt in enumerate((ircs_j_filter(), ircs_h_filter(), ircs_kp_filter())):
+                assert math.isclose(
+                    float(cutoffs[f_i]),
+                    float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+                    rel_tol=1e-6,
+                    abs_tol=1e-6,
+                )
+            for f_i in range(4):
+                assert math.isclose(float(np.nansum(rad_cnts[f_i])), 16384.0, abs_tol=1e-9)
+                assert math.isclose(float(np.nansum(mtf_cnts[f_i])), 16383.0, abs_tol=1e-9)
+                valid_m = np.isfinite(mz["polychromatic_mtf_bin_centers_u_norm_by_filter"][f_i])
+                assert not bool(pb_masks[f_i, ~valid_m].any())
+                assert bool(pb_masks[f_i, valid_m].any())
+
+    # 2. Incremental v2 cache upgrade WITH --train-manifest: ZERO rescan of psf_j/k.npy on train records!
+    train_tar_paths = {str(coerce_exposure_ref(r).tar_path or coerce_exposure_ref(r).directory) for r in train_records}
+    orig_exp_psf_stamps = specula_mod.exposure_psf_stamps
+
+    def _forbid_train_psf_rescan(directory, *a, **kw):  # type: ignore[no-untyped-def]
+        ref_check = coerce_exposure_ref(directory)
+        loc = str(ref_check.tar_path or ref_check.directory)
+        if loc in train_tar_paths:
+            raise AssertionError(f"Incremental v2 upgrade must NOT rescan train psf_j/k.npy: {loc}")
+        return orig_exp_psf_stamps(directory, *a, **kw)
+
+    def _forbid_wf_shard(*_a, **_kw):  # type: ignore[no-untyped-def]
+        raise AssertionError("Incremental v2 upgrade must NOT call accumulate_mean_psf_baseline_shard")
+
+    monkeypatch.setattr(psfr_eval_mod, "accumulate_mean_psf_baseline_shard", _forbid_wf_shard)
+    monkeypatch.setattr(psfr_eval_mod, "exposure_psf_stamps", _forbid_train_psf_rescan)
+    monkeypatch.setattr(specula_mod, "exposure_psf_stamps", _forbid_train_psf_rescan)
+
+    out_upgraded = tmp_path / "eval_upgraded"
+    sum_upgraded = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_upgraded,
+            train_manifest=train_csv,
+            baseline_cache=legacy_cache,
+            filter_curve=[custom_csv],
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    monkeypatch.setattr(psfr_eval_mod, "exposure_psf_stamps", orig_exp_psf_stamps)
+    monkeypatch.setattr(specula_mod, "exposure_psf_stamps", orig_exp_psf_stamps)
+
+    # Upgraded cache preserves wide-field mean_psf_stamps verbatim and populates [3, 128, 128] IRCS Mean-PSF!
+    with np.load(legacy_cache, allow_pickle=False) as c_up:
+        np.testing.assert_array_equal(c_up["mean_psf_stamps"], expected_wf_base)
+        assert list(c_up["mean_polychromatic_filter_names"].tolist()) == ["IRCS_J", "IRCS_H", "IRCS_Kp"]
+        assert c_up["mean_polychromatic_on_axis_stamps"].shape == (3, 128, 128)
+        assert c_up["mean_polychromatic_on_axis_stamps"].dtype == np.float64
+        np.testing.assert_allclose(
+            c_up["mean_polychromatic_pixel_scale_mas"],
+            np.full((3,), IRCS_20MAS_PIXEL_SCALE_MAS, dtype=np.float64),
+            rtol=1e-6,
+            atol=1e-6,
+        )
+        cached_poly_stamps = c_up["mean_polychromatic_on_axis_stamps"].copy()
+
+    # Verify cached stamps match exact frame-weighted window-by-window integrated_polychromatic_on_axis_psf average.
+    pupil_t = torch.from_numpy(pupil_f64.astype(np.float32))
+    opt_cfg = SimpleNamespace(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=2)
+    with torch.inference_mode():
+        for f_i, filt in enumerate((ircs_j_filter(), ircs_h_filter(), ircs_kp_filter())):
+            ref_sum = torch.zeros((128, 128), dtype=torch.float64)
+            tot_f = 0
+            for rec in train_records:
+                ph = torch.from_numpy(exposure_residual_phase(rec, dtype=np.float32))
+                t_w = int(ph.shape[0])
+                psf_w = integrated_polychromatic_on_axis_psf(
+                    ph.unsqueeze(0), pupil_t, filt, opt_cfg, use_chebyshev=True
+                )[0].double()
+                ref_sum = ref_sum + float(t_w) * psf_w
+                tot_f += t_w
+            ref_mean_np = (ref_sum / float(tot_f)).numpy()
+            assert float(np.max(np.abs(cached_poly_stamps[f_i] - ref_mean_np))) <= 1e-5
+            p_n = cached_poly_stamps[f_i] / cached_poly_stamps[f_i].sum()
+            q_n = ref_mean_np / ref_mean_np.sum()
+            hell = float(np.sqrt(0.5 * np.sum((np.sqrt(p_n) - np.sqrt(q_n)) ** 2)))
+            assert hell < 1e-6
+
+    # Both 0.2s and 10.0s summaries + NPZ arrays contain baseline["polychromatic_on_axis"] for all 4 filters!
+    for sec in (sum_upgraded["baseline"], sum_upgraded["long_exposure_10s"]["baseline"]):
+        bp = sec["polychromatic_on_axis"]
+        assert bp["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp", "custom_nb"]
+        for fname in bp["filters"]:
+            assert math.isfinite(float(bp["by_filter"][fname]["hellinger"]))
+            assert math.isfinite(float(bp["by_filter"][fname]["strehl_abs_error"]))
+    for npz_name in ("metrics.npz", "metrics_10s.npz"):
+        with np.load(out_upgraded / npz_name, allow_pickle=False) as mz:
+            assert list(mz["baseline_polychromatic_filter_names"].tolist()) == [
+                "IRCS_J",
+                "IRCS_H",
+                "IRCS_Kp",
+                "custom_nb",
+            ]
+            assert mz["baseline_polychromatic_hellinger"].shape[1] == 4
+            assert mz["baseline_polychromatic_strehl_abs_error"].shape[1] == 4
+            assert mz["baseline_polychromatic_radial_dex_by_filter"].shape[0] == 4
+
+    # 3. Reuse upgraded cache WITHOUT --train-manifest + custom --filter-curve: zero train rescan, skips custom baseline cleanly!
+    def _forbid_poly_shard(*_a, **_kw):  # type: ignore[no-untyped-def]
+        raise AssertionError("Upgraded cache reuse must NOT call accumulate_mean_polychromatic_baseline_shard")
+
+    monkeypatch.setattr(psfr_eval_mod, "accumulate_mean_polychromatic_baseline_shard", _forbid_poly_shard)
+    out_reuse = tmp_path / "eval_reused_upgraded"
+    sum_reuse = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_reuse,
+            train_manifest=None,
+            baseline_cache=legacy_cache,
+            filter_curve=[custom_csv],
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+    assert sum_reuse["polychromatic_on_axis"]["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp", "custom_nb"]
+    assert sum_reuse["baseline"]["polychromatic_on_axis"]["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp"]
+    assert sum_reuse["long_exposure_10s"]["baseline"]["polychromatic_on_axis"]["filters"] == [
+        "IRCS_J",
+        "IRCS_H",
+        "IRCS_Kp",
+    ]
+    for fname in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
+        assert sum_reuse["baseline"]["polychromatic_on_axis"]["by_filter"][fname]["hellinger"] == pytest.approx(
+            sum_upgraded["baseline"]["polychromatic_on_axis"]["by_filter"][fname]["hellinger"],
+            rel=1e-12,
+            abs=1e-12,
+        )
+        assert sum_reuse["long_exposure_10s"]["baseline"]["polychromatic_on_axis"]["by_filter"][fname][
+            "hellinger"
+        ] == pytest.approx(
+            sum_upgraded["long_exposure_10s"]["baseline"]["polychromatic_on_axis"]["by_filter"][fname]["hellinger"],
+            rel=1e-12,
+            abs=1e-12,
+        )
+
+
+@pytest.mark.ddp
+def test_psfr_eval_polychromatic_baseline_two_rank_gloo_ddp_parity(tmp_path: Path) -> None:
+    """Task 1.2: 1-rank vs 2-rank gloo DDP parity (rtol=1e-6, atol=1e-7) for polychromatic Mean-PSF baseline (0.2s & 10s)."""
+    import json
+    from types import SimpleNamespace
+    import numpy as np
+    import torch.multiprocessing as mp
+    from ultimate_project.cli import main as cli_main
+    from ultimate_project.evaluation.psfr_eval import run_psfr_eval
+    from ultimate_project.training import run_psfr_train
+
+    if not hasattr(torch.optim, "Muon"):
+        pytest.skip("torch.optim.Muon is required for polychromatic baseline DDP parity test")
+
+    port = _require_loopback_tcp_port()
+
+    pupil_f64 = np.zeros((256, 256), dtype=np.float64)
+    pupil_f64[0:16, 0:16] = 1.0
+    obs_root = tmp_path / "obs_poly_ddp"
+    for k in range(4):
+        _write_synthetic_specula_obs_tree(
+            obs_root / "reference" / f"obs_{k:06d}",
+            pupil_f64,
+            run_id=f"polyddp_run_{k}",
+            campaign="reference_profile",
+            profile_ids=["good", "moderate", "bad", "good"][k : k + 1],
+            observation_index=k,
+            zenith_angle_deg=0.0,
+            wind_speed_scale=1.0,
+            wind_speed_m_s=[7.0 + 2.5 * k],
+            num_windows=2,
+            t_steps=2,
+            modes=702,
+            n_fields=8,
+            seed=7400 + k,
+            include_long_exposures=True,
+        )
+    idx_dir = tmp_path / "idx_poly_ddp"
+    assert cli_main(["psfr", "index", str(obs_root), "--output-dir", str(idx_dir)]) == 0
+    train_csv = idx_dir / "train.csv"
+    val_csv = idx_dir / "val.csv"
+
+    ckpt = tmp_path / "unified_poly_ddp.pt"
+    run_psfr_train(
+        SimpleNamespace(
+            manifest=train_csv,
+            val_manifest=None,
+            checkpoint=ckpt,
+            no_probes=True,
+            psf_head="unified_otf",
+            coherent_fourier_max_cycles=16,
+            uncert_polar_rings=5,
+            dim=16,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            psf_depth=1,
+            frame_chunk=2,
+            grad_accum=1,
+            max_steps=1,
+            device="cpu",
+            seed=43,
+        )
+    )
+
+    out_1r = tmp_path / "eval_1r"
+    cache_1r = tmp_path / "cache_1r.npz"
+    tb_1r = tmp_path / "tb_1r"
+    sum_1r = run_psfr_eval(
+        SimpleNamespace(
+            manifest=val_csv,
+            checkpoint=ckpt,
+            output_dir=out_1r,
+            train_manifest=train_csv,
+            baseline_cache=cache_1r,
+            tb_logdir=tb_1r,
+            require_long_exposures=True,
+            query_chunk=8,
+            frame_chunk=2,
+            device="cpu",
+        )
+    )
+
+    out_2r = tmp_path / "eval_2r"
+    cache_2r = tmp_path / "cache_2r.npz"
+    tb_2r_root = tmp_path / "tb_2r"
+    ddp_args: dict[str, object] = dict(
+        manifest=val_csv,
+        checkpoint=ckpt,
+        output_dir=out_2r,
+        train_manifest=train_csv,
+        baseline_cache=cache_2r,
+        require_long_exposures=True,
+        query_chunk=8,
+        frame_chunk=2,
+        device="cpu",
+    )
+    mp.spawn(_ddp_psfr_eval_tb_worker, args=(2, port, ddp_args, tb_2r_root), nprocs=2, join=True)
+
+    sum_2r = json.loads((out_2r / "summary.json").read_text(encoding="utf-8"))
+    with np.load(cache_1r, allow_pickle=False) as c1, np.load(cache_2r, allow_pickle=False) as c2:
+        np.testing.assert_allclose(c2["mean_psf_stamps"], c1["mean_psf_stamps"], rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(
+            c2["mean_polychromatic_on_axis_stamps"],
+            c1["mean_polychromatic_on_axis_stamps"],
+            rtol=1e-6,
+            atol=1e-7,
+        )
+
+    for sec_1r, sec_2r in (
+        (sum_1r["baseline"]["polychromatic_on_axis"], sum_2r["baseline"]["polychromatic_on_axis"]),
+        (
+            sum_1r["long_exposure_10s"]["baseline"]["polychromatic_on_axis"],
+            sum_2r["long_exposure_10s"]["baseline"]["polychromatic_on_axis"],
+        ),
+    ):
+        for fname in ("IRCS_J", "IRCS_H", "IRCS_Kp"):
+            for k in (
+                "hellinger",
+                "radial_dex_core",
+                "radial_dex_super_nyquist_wings",
+                "mtf_rel_error",
+                "strehl",
+                "strehl_true",
+                "strehl_abs_error",
+                "fwhm_mas",
+                "fwhm_true_mas",
+                "fwhm_abs_error_mas",
+            ):
+                assert sec_2r["by_filter"][fname][k] == pytest.approx(
+                    sec_1r["by_filter"][fname][k], rel=1e-6, abs=1e-7
+                )
+
+    for npz_name in ("metrics.npz", "metrics_10s.npz"):
+        with np.load(out_1r / npz_name, allow_pickle=False) as m1, np.load(
+            out_2r / npz_name, allow_pickle=False
+        ) as m2:
+            for k in (
+                "baseline_polychromatic_hellinger",
+                "baseline_polychromatic_strehl_abs_error",
+                "baseline_polychromatic_radial_dex_by_filter",
+                "baseline_polychromatic_mtf_rel_error_curve_by_filter",
+            ):
+                np.testing.assert_allclose(m2[k], m1[k], rtol=1e-6, atol=1e-7)
+
+
+
 
 
 

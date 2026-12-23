@@ -18,6 +18,7 @@ from ultimate_project.optics.pupil import (
 _EXPORTS: dict[str, str] = {
     "IRCS_20MAS_PIXEL_SCALE_MAS": "ultimate_project.optics.ircs_filters",
     "IRCS_52MAS_PIXEL_SCALE_MAS": "ultimate_project.optics.ircs_filters",
+    "PolychromaticMeanOTFAccumulator": "ultimate_project.optics.polychromatic",
     "SpectralFilter": "ultimate_project.optics.polychromatic",
     "all_anisotropic_hann_psd_from_logits": "ultimate_project.optics.polychromatic",
     "all_anisotropic_uncertainty_logit_dim": "ultimate_project.optics.polychromatic",
@@ -64,6 +65,7 @@ __all__ = [
     "SPIDER_THICK_M",
     "SUBARU_DIAMETER_M",
     "SUBARU_SECONDARY_M",
+    "PolychromaticMeanOTFAccumulator",
     "SpectralFilter",
     "all_anisotropic_hann_psd_from_logits",
     "all_anisotropic_uncertainty_logit_dim",

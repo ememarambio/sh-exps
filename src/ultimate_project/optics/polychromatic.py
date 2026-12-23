@@ -6,11 +6,12 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import math
 import threading
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 import weakref
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
@@ -969,7 +970,7 @@ def canonical_ks_filter(
 def _coherent_chunk_power_sum(
     chunk_phase: torch.Tensor,
     pupil_fp: torch.Tensor,
-    scale: float,
+    scale: float | torch.Tensor,
     n_pad: int,
     real_dtype: torch.dtype,
 ) -> torch.Tensor:
@@ -2371,9 +2372,307 @@ def integrated_polychromatic_on_axis_psf(
         return out
 
 
+class PolychromaticMeanOTFAccumulator:
+    """Linear frame-weighted Chebyshev coherent-OTF / focal-power accumulator for polychromatic Mean-PSF synthesis.
+
+    Accumulates frame-weighted focal power ``sum_{w,t} |FFT2(pupil * exp(i * s_p * phi_{w,t}))|^2``
+    in ``float64`` across per-filter Chebyshev wavelength nodes
+    ``P_F = min(M_F, max(16, ceil(4 + 35 * delta_s_F)))`` while keeping tip/tilt inside the complex
+    coherent OTF so both Chebyshev interpolation and ``separable_matrix_dtft`` are strictly
+    window-invariant linear operators. After optional DDP ``all_reduce_``, runs a single
+    ``fftshift(ifft2(...))`` per node to obtain dataset-mean OTF nodes ``R_bar_coh`` (cast to
+    ``torch.complex64`` for consistent 24-bit IEEE ``float32`` MFT GEMMs across ``cpu``/``mps``/``cuda``)
+    and synthesizes all filters in one chunk-batched ``separable_matrix_dtft`` pass accumulated in
+    ``float64``.
+    """
+
+    def __init__(
+        self,
+        pupil: torch.Tensor,
+        filters: Sequence[SpectralFilter],
+        *,
+        ref_nm: float = 1250.0,
+        fft_size: int = 512,
+        stamp: int = 128,
+        frame_chunk: int = 4,
+        node_chunk: int = 8,
+        device: str | torch.device | None = None,
+    ) -> None:
+        _validate_pupil(pupil)
+        if not filters:
+            raise ValueError("Supply at least one SpectralFilter to PolychromaticMeanOTFAccumulator")
+        for filt in filters:
+            if not isinstance(filt, SpectralFilter):
+                raise TypeError(f"Expected SpectralFilter instances, got {type(filt).__name__}")
+
+        self.ref_nm = _validate_positive_float(ref_nm, "ref_nm")
+        self.fft_size = _validate_positive_int(fft_size, "fft_size")
+        self.stamp = _validate_positive_int(stamp, "stamp")
+        self.frame_chunk = _validate_positive_int(frame_chunk, "frame_chunk")
+        self.node_chunk = _validate_positive_int(node_chunk, "node_chunk")
+
+        h_p, w_p = int(pupil.shape[0]), int(pupil.shape[1])
+        if self.fft_size < max(h_p, w_p):
+            raise ValueError("fft_size must contain the full pupil")
+        self.pupil_shape: tuple[int, int] = (h_p, w_p)
+        self.n_fft_otf: int = (
+            max(self.fft_size, 2 * h_p, 2 * w_p)
+            if self.fft_size < max(2 * h_p - 1, 2 * w_p - 1)
+            else self.fft_size
+        )
+
+        self.device = pupil.device if device is None else torch.device(device)
+        self.accum_device = torch.device("cpu") if self.device.type == "mps" else self.device
+        # Split dtype/device casts to avoid MPS float64 conversion errors in either direction.
+        self.pupil_fp32 = pupil.detach().to(dtype=torch.float32).to(device=self.device)
+        pupil_f64_cpu = pupil.detach().to(device="cpu").to(dtype=torch.float64)
+        self.pupil_energy_f64 = float(pupil_f64_cpu.square().sum().item())
+
+        self._filters: tuple[SpectralFilter, ...] = tuple(filters)
+        self._filter_plans: list[tuple[SpectralFilter, slice, torch.Tensor, torch.Tensor]] = []
+        all_scales: list[float] = []
+        nodes_per_filter: list[int] = []
+
+        offset = 0
+        for filt in self._filters:
+            wl_f64 = filt._wavelengths_nm_f64
+            m_f = int(wl_f64.shape[0])
+            s_m_f64 = self.ref_nm / wl_f64
+            delta_s = float((s_m_f64.max() - s_m_f64.min()).item())
+            p_f = min(m_f, max(16, int(math.ceil(4.0 + 35.0 * delta_s))))
+            if delta_s <= 1e-12 or p_f >= m_f:
+                lam_nodes_f64 = wl_f64.clone()
+                interp_f64 = torch.eye(m_f, dtype=torch.float64)
+                p_f = m_f
+            else:
+                s_nodes_f64, interp_f64 = _chebyshev_nodes_and_interp_matrix(s_m_f64, p_f)
+                lam_nodes_f64 = self.ref_nm / s_nodes_f64
+
+            node_slice = slice(offset, offset + p_f)
+            self._filter_plans.append((filt, node_slice, lam_nodes_f64, interp_f64))
+            all_scales.extend(self.ref_nm / float(lam) for lam in lam_nodes_f64.tolist())
+            nodes_per_filter.append(p_f)
+            offset += p_f
+
+        self._node_scales: tuple[float, ...] = tuple(all_scales)
+        self._node_scales_t = torch.tensor(all_scales, dtype=torch.float32, device=self.device)
+        self._nodes_per_filter: tuple[int, ...] = tuple(nodes_per_filter)
+        self.power_sum = torch.zeros(
+            (offset, self.n_fft_otf, self.n_fft_otf),
+            device=self.accum_device,
+            dtype=torch.float64,
+        )
+        self.total_frames: int = 0
+
+    @property
+    def num_nodes(self) -> int:
+        return len(self._node_scales)
+
+    @property
+    def nodes_per_filter(self) -> tuple[int, ...]:
+        return self._nodes_per_filter
+
+    def add_phase_window(self, phase_ref: torch.Tensor) -> None:
+        """Accumulate a ``[T, H_p, W_p]`` or ``[B, T, H_p, W_p]`` phase window (``ref_nm`` radians)."""
+        if phase_ref.ndim == 4:
+            if phase_ref.shape[0] < 1 or phase_ref.shape[1] < 1:
+                raise ValueError(f"Expected nonempty phase_ref, got shape {tuple(phase_ref.shape)}")
+            phase_3d = phase_ref.reshape(-1, phase_ref.shape[-2], phase_ref.shape[-1])
+        elif phase_ref.ndim == 3:
+            if phase_ref.shape[0] < 1:
+                raise ValueError(f"Expected nonempty phase_ref, got shape {tuple(phase_ref.shape)}")
+            phase_3d = phase_ref
+        else:
+            raise ValueError(
+                f"Expected phase_ref shaped [T, {self.pupil_shape[0]}, {self.pupil_shape[1]}] or "
+                f"[B, T, {self.pupil_shape[0]}, {self.pupil_shape[1]}], got {tuple(phase_ref.shape)}"
+            )
+        if tuple(phase_3d.shape[-2:]) != self.pupil_shape:
+            raise ValueError(
+                f"Expected phase_ref spatial shape {self.pupil_shape}, got {tuple(phase_3d.shape[-2:])}"
+            )
+
+        t_frames = int(phase_3d.shape[0])
+        p_tot = len(self._node_scales)
+        non_blocking = self.device.type == "cuda"
+        with torch.no_grad(), _optical_autocast_disabled(self.device):
+            # Narrow to float32 before moving to self.device (MPS rejects float64 transfer).
+            phase_dev = phase_3d.detach().to(dtype=torch.float32).to(
+                device=self.device, non_blocking=non_blocking
+            )
+            if not bool(torch.isfinite(phase_dev).all().item()):
+                raise ValueError("phase_ref contains non-finite values")
+            chunks = phase_dev.split(self.frame_chunk, dim=0)
+            is_mps = self.device.type == "mps"
+            for n0 in range(0, p_tot, self.node_chunk):
+                n1 = min(n0 + self.node_chunk, p_tot)
+                scales_c = self._node_scales_t[n0:n1, None, None, None]
+                if is_mps:
+                    win_power = torch.zeros(
+                        (n1 - n0, self.n_fft_otf, self.n_fft_otf),
+                        device=self.device,
+                        dtype=torch.float32,
+                    )
+                    for chunk in chunks:
+                        win_power = win_power + _coherent_chunk_power_sum(
+                            chunk.unsqueeze(0), self.pupil_fp32, scales_c, self.n_fft_otf, torch.float32
+                        )
+                    self.power_sum[n0:n1].add_(win_power.to(device="cpu").to(dtype=torch.float64))
+                else:
+                    acc_slice = self.power_sum[n0:n1]
+                    for chunk in chunks:
+                        chunk_power = _coherent_chunk_power_sum(
+                            chunk.unsqueeze(0), self.pupil_fp32, scales_c, self.n_fft_otf, torch.float32
+                        )
+                        acc_slice.add_(chunk_power.to(dtype=torch.float64))
+        self.total_frames += t_frames
+
+    def all_reduce_(self, group: Any = None) -> None:
+        """Sum accumulated focal power and total frame counts across all initialized DDP ranks."""
+        if not (dist.is_available() and dist.is_initialized()):
+            return
+        reduce_dev = self.device if self.device.type == "cuda" else torch.device("cpu")
+        if self.power_sum.device == reduce_dev:
+            p_buf = self.power_sum
+        else:
+            p_buf = self.power_sum.to(device=reduce_dev)
+        cnt_t = torch.tensor([self.total_frames], device=reduce_dev, dtype=torch.int64)
+        dist.all_reduce(p_buf, op=dist.ReduceOp.SUM, group=group)
+        dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM, group=group)
+        if p_buf is not self.power_sum:
+            self.power_sum.copy_(p_buf.to(device=self.accum_device))
+        self.total_frames = int(cnt_t.item())
+
+    def mean_otf_nodes(self) -> list[torch.Tensor]:
+        """Compute per-filter dataset-mean coherent OTF nodes ``R_bar_coh`` (``complex64`` on ``self.device``)."""
+        if self.total_frames <= 0:
+            raise ValueError("Cannot compute mean OTF nodes from zero accumulated frames")
+        h_p, w_p = self.pupil_shape
+        c_y = self.n_fft_otf // 2
+        c_x = self.n_fft_otf // 2
+        row_slice = slice(c_y - (h_p - 1), c_y + h_p)
+        col_slice = slice(c_x - (w_p - 1), c_x + w_p)
+        denom = float(self.total_frames) * self.pupil_energy_f64
+
+        per_filter_nodes: list[torch.Tensor] = []
+        with torch.no_grad(), _optical_autocast_disabled(self.device):
+            for _filt, node_slice, _lam_nodes, _interp in self._filter_plans:
+                power_mean = self.power_sum[node_slice] / denom
+                r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean, dim=(-2, -1)), dim=(-2, -1))
+                r_crop = r_full[:, row_slice, col_slice]
+                # Explicitly cast to complex64 BEFORE moving to self.device (MPS forbids complex128).
+                per_filter_nodes.append(r_crop.to(dtype=torch.complex64).to(device=self.device))
+        return per_filter_nodes
+
+    def synthesize_mean_psfs(self, *, slice_chunk: int = 32) -> torch.Tensor:
+        """Synthesize ``[N_filt, stamp, stamp]`` dataset-mean polychromatic PSFs in IEEE ``float64``."""
+        step = _validate_positive_int(slice_chunk, "slice_chunk")
+        per_filter_nodes = self.mean_otf_nodes()
+        h_p, w_p = self.pupil_shape
+        l_y = 2 * h_p - 1
+        l_x = 2 * w_p - 1
+        pupil_px = max(h_p, w_p)
+        trig_dev = torch.device("cpu") if self.device.type == "mps" else self.device
+        m_1d = torch.arange(self.stamp, device=trig_dev, dtype=torch.float64) - float(self.stamp // 2)
+        ell_y = torch.arange(l_y, device=trig_dev, dtype=torch.float64) - float(l_y // 2)
+        ell_x = torch.arange(l_x, device=trig_dev, dtype=torch.float64) - float(l_x // 2)
+
+        stamps_out: list[torch.Tensor] = []
+        with torch.no_grad(), _optical_autocast_disabled(self.device), _ieee_fp32_matmul_context():
+            for (filt, _node_slice, _lam_nodes, interp_f64), r_nodes_f in zip(
+                self._filter_plans, per_filter_nodes
+            ):
+                m_f = int(filt.num_wavelengths)
+                p_f = int(r_nodes_f.shape[0])
+                gammas_f64 = filt.zoom_factors(
+                    pupil_diameter_px=pupil_px,
+                    fft_size=self.fft_size,
+                    device="cpu",
+                    dtype=torch.float64,
+                )
+                dar_y_f64, dar_x_f64 = filt.dar_shifts_px(
+                    pupil_diameter_px=pupil_px,
+                    fft_size=self.fft_size,
+                    device="cpu",
+                    dtype=torch.float64,
+                )
+                # Move off MPS to CPU before widening to float64.
+                weights_f64 = filt.weights.detach().to(device="cpu").to(dtype=torch.float64)
+                px_integ = bool(filt.pixel_integration)
+                box_half = 0.5 if px_integ else 0.0
+
+                interp_f32 = interp_f64.to(dtype=torch.float32).to(device=self.device)
+                re_flat = r_nodes_f.real.reshape(p_f, l_y * l_x)
+                im_flat = r_nodes_f.imag.reshape(p_f, l_y * l_x)
+                psf_f64 = torch.zeros((self.stamp, self.stamp), device=self.accum_device, dtype=torch.float64)
+
+                for s0 in range(0, m_f, step):
+                    s1 = min(s0 + step, m_f)
+                    c_len = s1 - s0
+                    row_c = interp_f32[s0:s1]
+                    a_c = _ieee_fp32_matmul(row_c, re_flat).reshape(c_len, l_y, l_x)
+                    b_c = _ieee_fp32_matmul(row_c, im_flat).reshape(c_len, l_y, l_x)
+                    r_c = torch.complex(a_c, b_c)
+
+                    g_c = gammas_f64[s0:s1].to(device=trig_dev)
+                    dy_c = dar_y_f64[s0:s1].to(device=trig_dev)
+                    dx_c = dar_x_f64[s0:s1].to(device=trig_dev)
+                    gn = g_c / float(self.fft_size)
+
+                    my_sh = m_1d[None, :] - dy_c[:, None]
+                    ang_y = (2.0 * math.pi) * gn[:, None, None] * (my_sh[:, :, None] * ell_y[None, None, :])
+                    br_y = ((gn[:, None] * (my_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[
+                        :, :, None
+                    ]
+                    cy = torch.cos(ang_y) * br_y
+                    sy = torch.sin(ang_y) * br_y
+                    if px_integ:
+                        sinc_y = torch.sinc(gn[:, None] * ell_y[None, :])[:, None, :]
+                        cy = cy * sinc_y
+                        sy = sy * sinc_y
+                    cy32 = (cy * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
+                    sy32 = (sy * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
+
+                    if l_x == l_y and bool(torch.equal(dy_c, dx_c)):
+                        cx32, sx32 = cy32, sy32
+                    else:
+                        mx_sh = m_1d[None, :] - dx_c[:, None]
+                        ang_x = (2.0 * math.pi) * gn[:, None, None] * (mx_sh[:, :, None] * ell_x[None, None, :])
+                        br_x = ((gn[:, None] * (mx_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[
+                            :, :, None
+                        ]
+                        cx = torch.cos(ang_x) * br_x
+                        sx = torch.sin(ang_x) * br_x
+                        if px_integ:
+                            sinc_x = torch.sinc(gn[:, None] * ell_x[None, :])[:, None, :]
+                            cx = cx * sinc_x
+                            sx = sx * sinc_x
+                        cx32 = (cx * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
+                        sx32 = (sx * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
+
+                    psf_chunk = separable_matrix_dtft(
+                        r_c,
+                        self.stamp,
+                        self.fft_size,
+                        gamma=1.0,
+                        cos_y=cy32,
+                        sin_y=sy32,
+                        cos_x=cx32,
+                        sin_x=sx32,
+                    )
+                    w_c = weights_f64[s0:s1].to(device=self.accum_device)[:, None, None]
+                    psf_chunk_f64 = psf_chunk.to(device=self.accum_device).to(dtype=torch.float64)
+                    psf_f64 = psf_f64 + (w_c * psf_chunk_f64).sum(dim=0)
+
+                stamps_out.append(psf_f64)
+
+        return torch.stack(stamps_out, dim=0)
+
+
 __all__ = [
     "IRCS_20MAS_PIXEL_SCALE_MAS",
     "IRCS_52MAS_PIXEL_SCALE_MAS",
+    "PolychromaticMeanOTFAccumulator",
     "SpectralFilter",
     "all_anisotropic_hann_psd_from_logits",
     "all_anisotropic_uncertainty_logit_dim",

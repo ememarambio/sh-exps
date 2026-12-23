@@ -59,6 +59,7 @@ from ultimate_project.models import (
 )
 from ultimate_project.optics import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 from ultimate_project.optics.polychromatic import (
+    PolychromaticMeanOTFAccumulator,
     SpectralFilter,
     _ieee_fp32_matmul_context,
     _optical_autocast_disabled,
@@ -111,14 +112,16 @@ class StampGridGeometry:
     mask_wings: np.ndarray            # [S, S] bool
     radial_edges_lam_d: np.ndarray    # [B_rad, 2]
     radial_centers_lam_d: np.ndarray  # [B_rad]
+    radial_bin_counts: np.ndarray     # [B_rad] int64 (sum == stamp^2)
     radial_zones: tuple[str, ...]     # length B_rad
     radial_proj: np.ndarray           # [S*S, B_rad] column-normalized annular indicator
     u_norm: np.ndarray                # [S, S] normalized optical frequency u / (D / lambda)
     mtf_edges_u_norm: np.ndarray      # [B_mtf, 2]
     mtf_centers_u_norm: np.ndarray    # [B_mtf]
-    mtf_passband_mask: np.ndarray     # [B_mtf] bool (True on 0 < u_norm <= 1.0)
+    mtf_bin_counts: np.ndarray        # [B_mtf] int64 (sum == stamp^2 - 1 excluding DC)
+    mtf_passband_mask: np.ndarray     # [B_mtf] bool (True on 0 < u_norm <= mtf_cutoff_u_norm)
     mtf_proj: np.ndarray              # [S*S, B_mtf] column-normalized MTF indicator
-    beyond_cutoff_mask: np.ndarray    # [S, S] bool (u_norm > 1.0)
+    beyond_cutoff_mask: np.ndarray    # [S, S] bool (u_norm > mtf_cutoff_u_norm)
 
 
 def _build_non_straddling_radial_edges(
@@ -212,6 +215,7 @@ def build_stamp_grid_geometry(
     r_flat = r_lam_d.reshape(-1)
     rad_edges: list[tuple[float, float]] = []
     rad_centers: list[float] = []
+    rad_counts: list[int] = []
     rad_zones: list[str] = []
     rad_cols: list[np.ndarray] = []
 
@@ -222,6 +226,7 @@ def build_stamp_grid_geometry(
             continue
         rad_edges.append((lo, hi))
         rad_centers.append(float(r_flat[in_bin].mean()))
+        rad_counts.append(cnt)
         rad_zones.append(zone)
         rad_cols.append(in_bin.astype(np.float64) / float(cnt))
 
@@ -264,6 +269,7 @@ def build_stamp_grid_geometry(
 
     mtf_edges: list[tuple[float, float]] = []
     mtf_centers: list[float] = []
+    mtf_counts: list[int] = []
     mtf_passband: list[bool] = []
     mtf_cols: list[np.ndarray] = []
     for lo_nom, hi_nom, knot_lo, knot_hi, is_pass in raw_mtf_bins:
@@ -274,6 +280,7 @@ def build_stamp_grid_geometry(
             continue
         mtf_edges.append((lo_nom, hi_nom))
         mtf_centers.append(float(u_flat[in_bin].mean()))
+        mtf_counts.append(cnt)
         mtf_passband.append(is_pass)
         mtf_cols.append(in_bin.astype(np.float64) / float(cnt))
 
@@ -300,11 +307,13 @@ def build_stamp_grid_geometry(
         mask_wings=mask_wings,
         radial_edges_lam_d=np.asarray(rad_edges, dtype=np.float64),
         radial_centers_lam_d=np.asarray(rad_centers, dtype=np.float64),
+        radial_bin_counts=np.asarray(rad_counts, dtype=np.int64),
         radial_zones=tuple(rad_zones),
         radial_proj=radial_proj,
         u_norm=u_norm,
         mtf_edges_u_norm=np.asarray(mtf_edges, dtype=np.float64),
         mtf_centers_u_norm=np.asarray(mtf_centers, dtype=np.float64),
+        mtf_bin_counts=np.asarray(mtf_counts, dtype=np.int64),
         mtf_passband_mask=np.asarray(mtf_passband, dtype=bool),
         mtf_proj=mtf_proj,
         beyond_cutoff_mask=beyond_cutoff_mask,
@@ -2385,6 +2394,66 @@ def _preflight_long_exposures(
     return validated
 
 
+def accumulate_mean_polychromatic_baseline_shard(
+    records: Sequence[tuple[ExposureLike, float] | ExposureLike],
+    *,
+    pupil_np: np.ndarray,
+    filters: Sequence[SpectralFilter],
+    ref_nm: float = 1250.0,
+    fft_size: int = 512,
+    stamp: int = 128,
+    frame_chunk: int = 4,
+    device: str | torch.device | None = None,
+) -> PolychromaticMeanOTFAccumulator:
+    """Accumulate Chebyshev focal-power nodes across ``records`` scanning ONLY ``residual_phase.npy``."""
+    pupil_t = torch.from_numpy(np.ascontiguousarray(pupil_np, dtype=np.float32))
+    acc = PolychromaticMeanOTFAccumulator(
+        pupil_t,
+        filters,
+        ref_nm=ref_nm,
+        fft_size=fft_size,
+        stamp=stamp,
+        frame_chunk=frame_chunk,
+        device=device,
+    )
+    validated_tar_keys: set[tuple[Path, Path]] = set()
+    with torch.inference_mode():
+        for entry in records:
+            ref = coerce_exposure_ref(entry)
+            if (
+                ref.tar_path is not None
+                and ref.index_file is not None
+                and ref.index_file.is_file()
+                and _has_member(ref, "pupil.npy")
+            ):
+                dedup_key = (ref.tar_path, ref.index_file)
+                if dedup_key not in validated_tar_keys:
+                    tr_p = calibrated_amplitude(exposure_pupil(ref)).numpy()
+                    if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
+                        raise ValueError(f"Training baseline pupil in {ref} differs from evaluation pupil")
+                    validated_tar_keys.add(dedup_key)
+            else:
+                tr_p = calibrated_amplitude(exposure_pupil(ref)).numpy()
+                if tr_p.shape != pupil_np.shape or not np.allclose(tr_p, pupil_np, rtol=0.0, atol=1e-7):
+                    raise ValueError(f"Training baseline pupil in {ref} differs from evaluation pupil")
+
+            phase = exposure_residual_phase(ref, dtype=np.float32)
+            if phase.ndim != 3 or len(phase) < 1 or phase.shape[1:] != pupil_np.shape:
+                raise ValueError(f"Expected [T, {pupil_np.shape[0]}, {pupil_np.shape[1]}] residual_phase in {ref}")
+            meta = exposure_meta(ref)
+            if meta:
+                if "n_frames" in meta and meta["n_frames"] is not None and int(meta["n_frames"]) != int(len(phase)):  # type: ignore[arg-type]
+                    raise ValueError(f"meta.json n_frames={meta['n_frames']} disagrees with {len(phase)} in {ref}")
+                if "phase_wavelength_nm" in meta and meta["phase_wavelength_nm"] is not None:
+                    wl = meta["phase_wavelength_nm"]
+                    if isinstance(wl, bool) or not math.isclose(float(wl), ref_nm, rel_tol=0.0, abs_tol=1e-3):  # type: ignore[arg-type]
+                        raise ValueError(f"Expected residual_phase at {ref_nm} nm in {ref}, got {wl!r}")
+                if "phase_unit" in meta and meta["phase_unit"] is not None and meta["phase_unit"] != "rad":
+                    raise ValueError(f"Expected residual_phase in 'rad' in {ref}, got {meta['phase_unit']!r}")
+            acc.add_phase_window(torch.from_numpy(phase))
+    return acc
+
+
 def _evaluate_single_polychromatic_pair(
     pred_poly_t: torch.Tensor,
     gt_poly_t: torch.Tensor,
@@ -2393,10 +2462,20 @@ def _evaluate_single_polychromatic_pair(
     dl_ref: PolychromaticDLReference,
     px_mas: float,
     metric_device: torch.device,
+    pred_dl_ref: tuple[float, float, float] | None = None,
+    gt_dl_ref: tuple[float, float, float] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one on-axis polychromatic ``(pred, gt)`` stamp pair with sub-pixel ``PolychromaticDLReference``."""
-    dl_peak_p, dl_fwhm_p, dl_ee50_p = dl_ref.reference_for_stamp(pred_poly_t, metric_device=metric_device)
-    dl_peak_t, dl_fwhm_t, dl_ee50_t = dl_ref.reference_for_stamp(gt_poly_t, metric_device=metric_device)
+    dl_peak_p, dl_fwhm_p, dl_ee50_p = (
+        dl_ref.reference_for_stamp(pred_poly_t, metric_device=metric_device)
+        if pred_dl_ref is None
+        else pred_dl_ref
+    )
+    dl_peak_t, dl_fwhm_t, dl_ee50_t = (
+        dl_ref.reference_for_stamp(gt_poly_t, metric_device=metric_device)
+        if gt_dl_ref is None
+        else gt_dl_ref
+    )
     f_metrics = evaluate_psf_stamp_batch(
         pred_poly_t,
         gt_poly_t,
@@ -2579,9 +2658,120 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             device.type == "cuda" and torch.cuda.is_bf16_supported()
         )
 
+        model: PSFReconstructionTransformer | None = None
+        ckpt_global_step = 0
+        cfg: ExposureConfig
+        command_mode = "real"
+        cadence_s = cadence_s_arg
+        command_delay_steps = delay_steps_arg
+        telemetry_names: list[str] = []
+
+        if checkpoint_path is not None:
+            saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+            if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
+                raise ValueError(f"Checkpoint {checkpoint_path} is not a valid supervised PSFR checkpoint")
+            ckpt_pupil = saved["model"]["pupil"].cpu().numpy()
+            if not np.array_equal(ckpt_pupil, pupil_np):
+                raise ValueError("Evaluation manifest pupil differs from checkpoint pupil")
+            saved_settings = dict(saved["settings"])
+            ckpt_cfg_dict = dict(saved_settings["config"])
+            ckpt_cfg_dict.setdefault("num_registers", 4)
+            saved_head = str(ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax"))
+            if ckpt_cfg_dict.get("coherent_fourier_max_cycles") is None:
+                ckpt_cfg_dict["coherent_fourier_max_cycles"] = 64 if saved_head == "unified_otf" else 32
+            ckpt_cfg_dict.setdefault("zernike_max_order", 6)
+            if ckpt_cfg_dict.get("uncert_polar_rings") is None:
+                ckpt_cfg_dict["uncert_polar_rings"] = 9 if saved_head == "unified_otf" else 6
+            ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
+            cfg = ExposureConfig(**ckpt_cfg_dict)
+            if frame_chunk_override is not None:
+                cfg = replace(cfg, frame_chunk=frame_chunk_override)
+            command_mode = str(saved_settings.get("command_mode", "real"))
+            cadence_s = float(saved_settings.get("cadence_s", cadence_s_arg))
+            command_delay_steps = int(saved_settings.get("command_delay_steps", delay_steps_arg))
+            telemetry_features = {
+                str(k): int(v) for k, v in dict(saved_settings.get("telemetry_features", {})).items()
+            }
+            telemetry_names = sorted(telemetry_features)
+            adapters = {
+                name: TelemetryAdapter(telemetry_features[name], cfg.dim)
+                for name in telemetry_names
+            }
+            model = PSFReconstructionTransformer(pupil_np, cfg, telemetry_adapters=adapters)
+            model_sd = dict(saved["model"])
+            model_sd.setdefault(
+                "encoder.spatial.command_scale",
+                torch.ones(cfg.modes, dtype=torch.float32),
+            )
+            model.load_state_dict(model_sd, strict=True)
+            model = model.to(device).eval()
+            ckpt_global_step = int(saved.get("global_step", 0))
+            del saved
+        else:
+            # Infer stamp & fft_size from exposure metadata; never read meta['grid_size'] as patch_grid
+            # because SPECULA meta['grid_size'] is the science-field PSF grid, not the SHWFS subaperture grid!
+            meta0 = exposure_meta(eval_records[0])
+            psf0_j, _ = exposure_psf_stamps(eval_records[0], indices=slice(0, 1), dtype=np.float32)
+            stamp_side = int(meta0.get("stamp_size", psf0_j.shape[1]))  # type: ignore[arg-type]
+            fft_side = int(meta0.get("full_psf_size", max(512, pupil_np.shape[0] * 2)))  # type: ignore[arg-type]
+            grid_subap = patch_grid_arg
+            frame_side = 7 * grid_subap
+            cfg = ExposureConfig(
+                frame_size=frame_side,
+                patch_grid=grid_subap,
+                stamp=stamp_side,
+                fft_size=fft_side,
+            )
+            if frame_chunk_override is not None:
+                cfg = replace(cfg, frame_chunk=frame_chunk_override)
+
+        geom = build_stamp_grid_geometry(
+            cfg.stamp,
+            pupil_diameter_px=int(pupil_np.shape[0]),
+            fft_size=cfg.fft_size,
+            patch_grid=cfg.patch_grid,
+        )
+        metric_device = device if device.type == "cuda" else torch.device("cpu")
+        pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
+        pupil_f64 = np.asarray(pupil_np, dtype=np.float64)
+        dl_peak_native = max(
+            float((pupil_f64.sum() ** 2) / ((float(cfg.fft_size) ** 2) * float(np.square(pupil_f64).sum()))),
+            1e-12,
+        )
+
+        default_poly_filters: list[tuple[str, SpectralFilter]] = [
+            ("IRCS_J", ircs_j_filter(diameter_m=diameter_m)),
+            ("IRCS_H", ircs_h_filter(diameter_m=diameter_m)),
+            ("IRCS_Kp", ircs_kp_filter(diameter_m=diameter_m)),
+        ]
+        poly_filters: list[tuple[str, SpectralFilter]] = [
+            *default_poly_filters,
+            *custom_filters,
+        ]
+        run_poly_on_axis = model is not None and isinstance(
+            model.psf_decoder, (VeranFieldPSFDecoder, UnifiedVeranFieldPSFDecoder)
+        )
+        pupil_px_int = int(pupil_np.shape[0])
+        default_poly_names = [fname for fname, _ in default_poly_filters]
+        default_poly_px_mas = np.asarray(
+            [
+                float(filt.resolve_pixel_scale_mas(pupil_diameter_px=pupil_px_int, fft_size=cfg.fft_size))
+                for _, filt in default_poly_filters
+            ],
+            dtype=np.float64,
+        )
+        default_poly_eff_wl = np.asarray(
+            [float(filt.effective_wavelength_nm) for _, filt in default_poly_filters],
+            dtype=np.float64,
+        )
+
         baseline_stamps: np.ndarray | None = None
         baseline_field_ids: np.ndarray | None = None
         baseline_field_xy: np.ndarray | None = None
+        baseline_num_exposures: int = 0
+        cached_default_poly_stamps: dict[str, np.ndarray] = {}
+        cache_had_valid_widefield = False
+        cache_had_valid_poly = False
         if baseline_cache is not None and baseline_cache.is_file():
             with np.load(baseline_cache, allow_pickle=False) as cached:
                 required_cache_keys = {"mean_psf_stamps", "field_ids", "field_xy", "pupil"}
@@ -2668,6 +2858,56 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         baseline_stamps = None
                         baseline_field_ids = None
                         baseline_field_xy = None
+                if baseline_stamps is not None:
+                    cache_had_valid_widefield = True
+                    baseline_num_exposures = (
+                        int(np.asarray(cached["num_exposures"]).reshape(-1)[0])
+                        if "num_exposures" in cached.files
+                        else 0
+                    )
+                    if "mean_polychromatic_on_axis_stamps" in cached.files:
+                        poly_meta_keys = {
+                            "mean_polychromatic_filter_names",
+                            "mean_polychromatic_pixel_scale_mas",
+                            "mean_polychromatic_effective_wavelength_nm",
+                        }
+                        poly_valid = poly_meta_keys.issubset(set(cached.files))
+                        if poly_valid:
+                            c_poly_stamps = np.asarray(
+                                cached["mean_polychromatic_on_axis_stamps"], dtype=np.float64
+                            )
+                            c_poly_names = [
+                                str(x)
+                                for x in np.asarray(cached["mean_polychromatic_filter_names"]).tolist()
+                            ]
+                            c_poly_px = np.asarray(
+                                cached["mean_polychromatic_pixel_scale_mas"], dtype=np.float64
+                            )
+                            c_poly_wl = np.asarray(
+                                cached["mean_polychromatic_effective_wavelength_nm"], dtype=np.float64
+                            )
+                            poly_valid = (
+                                c_poly_stamps.ndim == 3
+                                and c_poly_stamps.shape == (len(default_poly_filters), cfg.stamp, cfg.stamp)
+                                and bool(np.isfinite(c_poly_stamps).all())
+                                and not bool((c_poly_stamps < 0.0).any())
+                                and bool((c_poly_stamps.sum(axis=(-2, -1)) <= 1.0 + 1e-4).all())
+                                and c_poly_names == default_poly_names
+                                and c_poly_px.shape == default_poly_px_mas.shape
+                                and bool(np.allclose(c_poly_px, default_poly_px_mas, rtol=1e-5, atol=1e-5))
+                                and c_poly_wl.shape == default_poly_eff_wl.shape
+                                and bool(np.allclose(c_poly_wl, default_poly_eff_wl, rtol=1e-5, atol=1e-5))
+                            )
+                        if poly_valid:
+                            cache_had_valid_poly = True
+                            for f_i, fname in enumerate(default_poly_names):
+                                cached_default_poly_stamps[fname] = c_poly_stamps[f_i]
+                        elif train_manifest_path is None:
+                            raise ValueError(
+                                f"Baseline cache {baseline_cache} contains invalid or incompatible "
+                                "mean_polychromatic_on_axis_stamps; supply --train-manifest to regenerate it"
+                            )
+
         if baseline_stamps is None and train_manifest_path is not None:
             assert train_records is not None
             baseline_field_ids, baseline_field_xy = exposure_field_catalog(train_records[0])
@@ -2722,128 +2962,111 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 if total_count <= 0:
                     raise ValueError("Cannot compute mean PSF baseline from zero exposures")
                 baseline_stamps = local_sum / float(total_count)
+            baseline_num_exposures = total_count
 
-            if baseline_cache is not None:
-                if main_process:
-                    _atomic_write_npz(
-                        {
-                            "mean_psf_stamps": baseline_stamps.astype(np.float64, copy=False),
-                            "field_ids": np.asarray(baseline_field_ids, dtype=np.int64),
-                            "field_xy": np.asarray(baseline_field_xy, dtype=np.float32),
-                            "pupil": np.asarray(pupil_np, dtype=np.float32),
-                            "num_exposures": np.asarray(total_count, dtype=np.int64),
-                            "flux_normalization_version": np.asarray(2, dtype=np.int64),
-                        },
-                        baseline_cache,
+        # Polychromatic Mean-PSF baseline (DDP-sharded Chebyshev OTF accumulation scanning ONLY residual_phase.npy).
+        poly_baseline_by_filter: dict[str, np.ndarray] = dict(cached_default_poly_stamps)
+        filters_to_compute: list[tuple[str, SpectralFilter]] = []
+        if train_manifest_path is not None:
+            if not cache_had_valid_poly and (run_poly_on_axis or baseline_cache is not None):
+                filters_to_compute.extend(default_poly_filters)
+            if run_poly_on_axis and custom_filters:
+                filters_to_compute.extend(custom_filters)
+
+        if filters_to_compute:
+            assert train_records is not None
+            local_train_records_poly = train_records[rank::world_size]
+            local_poly_err: str | None = None
+            poly_acc: PolychromaticMeanOTFAccumulator | None = None
+            try:
+                poly_acc = accumulate_mean_polychromatic_baseline_shard(
+                    local_train_records_poly,
+                    pupil_np=pupil_np,
+                    filters=[filt for _, filt in filters_to_compute],
+                    ref_nm=float(cfg.ref_nm),
+                    fft_size=cfg.fft_size,
+                    stamp=cfg.stamp,
+                    frame_chunk=cfg.frame_chunk,
+                    device=device,
+                )
+            except Exception as exc:
+                local_poly_err = f"{type(exc).__name__}: {exc}"
+                if not (distributed and dist.is_available() and dist.is_initialized()):
+                    raise
+
+            if distributed and dist.is_available() and dist.is_initialized():
+                gathered_poly_errs: list[str | None] = [None for _ in range(world_size)]
+                dist.all_gather_object(gathered_poly_errs, local_poly_err)
+                first_poly_err = next((e for e in gathered_poly_errs if e is not None), None)
+                if first_poly_err is not None:
+                    raise ValueError(first_poly_err)
+                assert poly_acc is not None
+                poly_acc.all_reduce_()
+
+            assert poly_acc is not None
+            if poly_acc.total_frames <= 0:
+                raise ValueError("Cannot compute polychromatic mean PSF baseline from zero frames")
+            synth_poly_np = poly_acc.synthesize_mean_psfs().detach().cpu().numpy().astype(np.float64, copy=False)
+            for f_i, (fname, _) in enumerate(filters_to_compute):
+                poly_baseline_by_filter[fname] = synth_poly_np[f_i]
+            del poly_acc
+
+        should_write_baseline_cache = (
+            baseline_cache is not None
+            and baseline_stamps is not None
+            and (
+                not cache_had_valid_widefield
+                or (
+                    not cache_had_valid_poly
+                    and all(fname in poly_baseline_by_filter for fname in default_poly_names)
+                )
+            )
+        )
+        if should_write_baseline_cache:
+            assert (
+                baseline_cache is not None
+                and baseline_stamps is not None
+                and baseline_field_ids is not None
+                and baseline_field_xy is not None
+            )
+            if main_process:
+                cache_payload: dict[str, np.ndarray] = {
+                    "mean_psf_stamps": baseline_stamps.astype(np.float64, copy=False),
+                    "field_ids": np.asarray(baseline_field_ids, dtype=np.int64),
+                    "field_xy": np.asarray(baseline_field_xy, dtype=np.float32),
+                    "pupil": np.asarray(pupil_np, dtype=np.float32),
+                    "num_exposures": np.asarray(int(baseline_num_exposures), dtype=np.int64),
+                    "flux_normalization_version": np.asarray(2, dtype=np.int64),
+                }
+                if all(fname in poly_baseline_by_filter for fname in default_poly_names):
+                    cache_payload["mean_polychromatic_on_axis_stamps"] = np.stack(
+                        [poly_baseline_by_filter[fname].astype(np.float64, copy=False) for fname in default_poly_names],
+                        axis=0,
                     )
-                if distributed:
-                    dist.barrier()
+                    cache_payload["mean_polychromatic_filter_names"] = np.asarray(default_poly_names)
+                    cache_payload["mean_polychromatic_pixel_scale_mas"] = default_poly_px_mas
+                    cache_payload["mean_polychromatic_effective_wavelength_nm"] = default_poly_eff_wl
+                _atomic_write_npz(cache_payload, baseline_cache)
+            if distributed:
+                dist.barrier()
 
-        model: PSFReconstructionTransformer | None = None
-        ckpt_global_step = 0
-        cfg: ExposureConfig
-        command_mode = "real"
-        cadence_s = cadence_s_arg
-        command_delay_steps = delay_steps_arg
-        telemetry_names: list[str] = []
-
-        if checkpoint_path is not None:
-            saved = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-            if not isinstance(saved, dict) or "model" not in saved or "settings" not in saved:
-                raise ValueError(f"Checkpoint {checkpoint_path} is not a valid supervised PSFR checkpoint")
-            ckpt_pupil = saved["model"]["pupil"].cpu().numpy()
-            if not np.array_equal(ckpt_pupil, pupil_np):
-                raise ValueError("Evaluation manifest pupil differs from checkpoint pupil")
-            saved_settings = dict(saved["settings"])
-            ckpt_cfg_dict = dict(saved_settings["config"])
-            ckpt_cfg_dict.setdefault("num_registers", 4)
-            saved_head = str(ckpt_cfg_dict.setdefault("psf_head", "pixel_softmax"))
-            if ckpt_cfg_dict.get("coherent_fourier_max_cycles") is None:
-                ckpt_cfg_dict["coherent_fourier_max_cycles"] = 64 if saved_head == "unified_otf" else 32
-            ckpt_cfg_dict.setdefault("zernike_max_order", 6)
-            if ckpt_cfg_dict.get("uncert_polar_rings") is None:
-                ckpt_cfg_dict["uncert_polar_rings"] = 9 if saved_head == "unified_otf" else 6
-            ckpt_cfg_dict.setdefault("otf_frame_chunk", 4)
-            cfg = ExposureConfig(**ckpt_cfg_dict)
-            if frame_chunk_override is not None:
-                cfg = replace(cfg, frame_chunk=frame_chunk_override)
-            command_mode = str(saved_settings.get("command_mode", "real"))
-            cadence_s = float(saved_settings.get("cadence_s", cadence_s_arg))
-            command_delay_steps = int(saved_settings.get("command_delay_steps", delay_steps_arg))
-            telemetry_features = {
-                str(k): int(v) for k, v in dict(saved_settings.get("telemetry_features", {})).items()
-            }
-            telemetry_names = sorted(telemetry_features)
-            adapters = {
-                name: TelemetryAdapter(telemetry_features[name], cfg.dim)
-                for name in telemetry_names
-            }
-            model = PSFReconstructionTransformer(pupil_np, cfg, telemetry_adapters=adapters)
-            model_sd = dict(saved["model"])
-            model_sd.setdefault(
-                "encoder.spatial.command_scale",
-                torch.ones(cfg.modes, dtype=torch.float32),
-            )
-            model.load_state_dict(model_sd, strict=True)
-            model = model.to(device).eval()
-            ckpt_global_step = int(saved.get("global_step", 0))
-            del saved
-        else:
-            # Infer stamp & fft_size from exposure metadata; never read meta['grid_size'] as patch_grid
-            # because SPECULA meta['grid_size'] is the science-field PSF grid, not the SHWFS subaperture grid!
-            meta0 = exposure_meta(eval_records[0])
-            psf0_j, _ = exposure_psf_stamps(eval_records[0], indices=slice(0, 1), dtype=np.float32)
-            stamp_side = int(meta0.get("stamp_size", psf0_j.shape[1]))  # type: ignore[arg-type]
-            fft_side = int(meta0.get("full_psf_size", max(512, pupil_np.shape[0] * 2)))  # type: ignore[arg-type]
-            grid_subap = patch_grid_arg
-            frame_side = 7 * grid_subap
-            cfg = ExposureConfig(
-                frame_size=frame_side,
-                patch_grid=grid_subap,
-                stamp=stamp_side,
-                fft_size=fft_side,
-            )
-            if frame_chunk_override is not None:
-                cfg = replace(cfg, frame_chunk=frame_chunk_override)
-
-        geom = build_stamp_grid_geometry(
-            cfg.stamp,
-            pupil_diameter_px=int(pupil_np.shape[0]),
-            fft_size=cfg.fft_size,
-            patch_grid=cfg.patch_grid,
-        )
-        metric_device = device if device.type == "cuda" else torch.device("cpu")
-        pupil_poly_t = torch.from_numpy(pupil_np).to(device=device, dtype=torch.float32)
-        pupil_f64 = np.asarray(pupil_np, dtype=np.float64)
-        dl_peak_native = max(
-            float((pupil_f64.sum() ** 2) / ((float(cfg.fft_size) ** 2) * float(np.square(pupil_f64).sum()))),
-            1e-12,
-        )
-
-        poly_filters: list[tuple[str, SpectralFilter]] = [
-            ("IRCS_J", ircs_j_filter(diameter_m=diameter_m)),
-            ("IRCS_H", ircs_h_filter(diameter_m=diameter_m)),
-            ("IRCS_Kp", ircs_kp_filter(diameter_m=diameter_m)),
-            *custom_filters,
-        ]
-        run_poly_on_axis = model is not None and isinstance(
-            model.psf_decoder, (VeranFieldPSFDecoder, UnifiedVeranFieldPSFDecoder)
-        )
         poly_filter_meta: dict[str, tuple[StampGridGeometry, PolychromaticDLReference, float]] = {}
+        poly_baseline_t: dict[str, torch.Tensor] = {}
+        poly_baseline_dl_ref: dict[str, tuple[float, float, float]] = {}
+        baseline_poly_filters: list[tuple[str, SpectralFilter]] = []
         if run_poly_on_axis:
-            pupil_px = int(pupil_np.shape[0])
             with torch.inference_mode():
                 for filt_name, filt in poly_filters:
                     px_mas = float(
                         filt.resolve_pixel_scale_mas(
-                            pupil_diameter_px=pupil_px,
+                            pupil_diameter_px=pupil_px_int,
                             fft_size=cfg.fft_size,
                         )
                     )
                     ref_px_mas = float(
                         analytical_pixel_scale_mas(
                             filt.effective_wavelength_nm,
-                            pupil_diameter_px=pupil_px,
+                            pupil_diameter_px=pupil_px_int,
                             fft_size=cfg.fft_size,
                             diameter_m=filt.diameter_m,
                         )
@@ -2852,10 +3075,10 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                     lam_min = float(filt.wavelengths_nm[0].item())
                     filt_geom = build_stamp_grid_geometry(
                         cfg.stamp,
-                        pupil_diameter_px=pupil_px,
+                        pupil_diameter_px=pupil_px_int,
                         fft_size=cfg.fft_size,
                         patch_grid=cfg.patch_grid,
-                        scale_lam_d_per_px=gamma_eff * float(pupil_px) / float(cfg.fft_size),
+                        scale_lam_d_per_px=gamma_eff * float(pupil_px_int) / float(cfg.fft_size),
                         mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / lam_min,
                     )
                     dl_ref = PolychromaticDLReference(
@@ -2868,6 +3091,15 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                         metric_device=metric_device,
                     )
                     poly_filter_meta[filt_name] = (filt_geom, dl_ref, px_mas)
+                    if filt_name in poly_baseline_by_filter:
+                        b_stamp_t = torch.from_numpy(
+                            np.ascontiguousarray(poly_baseline_by_filter[filt_name], dtype=np.float64)
+                        ).to(device=metric_device, dtype=torch.float64)
+                        poly_baseline_t[filt_name] = b_stamp_t
+                        poly_baseline_dl_ref[filt_name] = dl_ref.reference_for_stamp(
+                            b_stamp_t, metric_device=metric_device
+                        )
+                        baseline_poly_filters.append((filt_name, filt))
 
         if main_process and save_predictions and model is not None:
             (output_dir / "predictions").mkdir(parents=True, exist_ok=True)
@@ -3020,10 +3252,14 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 if run_poly_on_axis:
                     assert acc.poly_pred_sum is not None and acc.poly_gt_sum is not None
                     obs_poly: dict[str, dict[str, Any]] = {}
+                    obs_base_poly: dict[str, dict[str, Any]] = {}
                     for filt_name, _filt in poly_filters:
                         filt_geom, dl_ref, px_mas = poly_filter_meta[filt_name]
                         pred_poly_10s = acc.poly_pred_sum[filt_name] * inv_frames
                         gt_poly_10s = acc.poly_gt_sum[filt_name] * inv_frames
+                        gt_dl_ref_tuple = dl_ref.reference_for_stamp(
+                            gt_poly_10s, metric_device=metric_device
+                        )
                         obs_poly[filt_name] = _evaluate_single_polychromatic_pair(
                             pred_poly_10s,
                             gt_poly_10s,
@@ -3031,8 +3267,22 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                             dl_ref=dl_ref,
                             px_mas=px_mas,
                             metric_device=metric_device,
+                            gt_dl_ref=gt_dl_ref_tuple,
                         )
+                        if filt_name in poly_baseline_t:
+                            obs_base_poly[filt_name] = _evaluate_single_polychromatic_pair(
+                                poly_baseline_t[filt_name],
+                                gt_poly_10s,
+                                filt_geom=filt_geom,
+                                dl_ref=dl_ref,
+                                px_mas=px_mas,
+                                metric_device=metric_device,
+                                pred_dl_ref=poly_baseline_dl_ref[filt_name],
+                                gt_dl_ref=gt_dl_ref_tuple,
+                            )
                     obs_item["polychromatic_on_axis"] = obs_poly
+                    if obs_base_poly:
+                        obs_item["baseline_polychromatic_on_axis"] = obs_base_poly
 
                 if acc.obs_idx == 0:
                     assert acc.phase_pred_mid_j_rad is not None and acc.phase_true_mid_j_rad is not None
@@ -3444,6 +3694,7 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                 device=device, dtype=torch.float32, non_blocking=non_blocking_dev
                             )
                             poly_exp: dict[str, dict[str, Any]] = {}
+                            base_poly_exp: dict[str, dict[str, Any]] = {}
                             for filt_name, filt in poly_filters:
                                 filt_geom, dl_ref, px_mas = poly_filter_meta[filt_name]
                                 with _sdpa_backend_context(device), torch.autocast(
@@ -3459,6 +3710,9 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                     cfg,
                                     use_chebyshev=True,
                                 )[0].float()
+                                gt_dl_ref_tuple = dl_ref.reference_for_stamp(
+                                    gt_poly_t, metric_device=metric_device
+                                )
                                 poly_exp[filt_name] = _evaluate_single_polychromatic_pair(
                                     pred_poly_t,
                                     gt_poly_t,
@@ -3466,7 +3720,19 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                     dl_ref=dl_ref,
                                     px_mas=px_mas,
                                     metric_device=metric_device,
+                                    gt_dl_ref=gt_dl_ref_tuple,
                                 )
+                                if filt_name in poly_baseline_t:
+                                    base_poly_exp[filt_name] = _evaluate_single_polychromatic_pair(
+                                        poly_baseline_t[filt_name],
+                                        gt_poly_t,
+                                        filt_geom=filt_geom,
+                                        dl_ref=dl_ref,
+                                        px_mas=px_mas,
+                                        metric_device=metric_device,
+                                        pred_dl_ref=poly_baseline_dl_ref[filt_name],
+                                        gt_dl_ref=gt_dl_ref_tuple,
+                                    )
                                 if active_acc is not None:
                                     assert active_acc.poly_pred_sum is not None and active_acc.poly_gt_sum is not None
                                     active_acc.poly_pred_sum[filt_name].add_(
@@ -3482,6 +3748,8 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                                         alpha=float(n_frames_w),
                                     )
                             item["polychromatic_on_axis"] = poly_exp
+                            if base_poly_exp:
+                                item["baseline_polychromatic_on_axis"] = base_poly_exp
 
                     if baseline_stamps is not None:
                         assert (
@@ -3653,9 +3921,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             "bands_nm": np.asarray(ordered[0]["bands_nm"], dtype=np.float64),
             "radial_bin_edges_lam_d": geom.radial_edges_lam_d,
             "radial_bin_centers_lam_d": geom.radial_centers_lam_d,
+            "radial_bin_counts": geom.radial_bin_counts,
             "radial_bin_zones": np.asarray(geom.radial_zones),
             "mtf_bin_edges_u_norm": geom.mtf_edges_u_norm,
             "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm,
+            "mtf_bin_counts": geom.mtf_bin_counts,
             "mtf_passband_mask": geom.mtf_passband_mask,
         }
 
@@ -3735,13 +4005,29 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
             )
             if target_export_source is None:
                 target_export_source = base_cube
-            summary["baseline"] = _build_stratified_psf_report(
+            base_report = _build_stratified_psf_report(
                 base_cube,
                 zone_masks_1d,
                 run_ids,
                 campaigns=campaigns,
                 phase_per_exp=None,
             )
+            if run_poly_on_axis and baseline_poly_filters:
+                base_poly_report, base_poly_arrays = _summarize_polychromatic_on_axis(
+                    ordered,
+                    baseline_poly_filters,
+                    campaigns=campaigns,
+                    pupil_diameter_px=int(pupil_np.shape[0]),
+                    fft_size=cfg.fft_size,
+                    poly_filter_meta=poly_filter_meta,
+                    stamp=cfg.stamp,
+                    patch_grid=cfg.patch_grid,
+                    entry_key="baseline_polychromatic_on_axis",
+                    array_prefix="baseline_polychromatic_",
+                )
+                base_report["polychromatic_on_axis"] = base_poly_report
+                npz_payload.update(base_poly_arrays)
+            summary["baseline"] = base_report
             for k in npz_export_keys:
                 npz_payload[f"baseline_{k}"] = base_cube[k].astype(np.float32)
             for k, arr in base_curves.items():
@@ -3805,9 +4091,11 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 "bands_nm": np.asarray(ordered_10s[0]["bands_nm"], dtype=np.float64),
                 "radial_bin_edges_lam_d": geom.radial_edges_lam_d,
                 "radial_bin_centers_lam_d": geom.radial_centers_lam_d,
+                "radial_bin_counts": geom.radial_bin_counts,
                 "radial_bin_zones": np.asarray(geom.radial_zones),
                 "mtf_bin_edges_u_norm": geom.mtf_edges_u_norm,
                 "mtf_bin_centers_u_norm": geom.mtf_centers_u_norm,
+                "mtf_bin_counts": geom.mtf_bin_counts,
                 "mtf_passband_mask": geom.mtf_passband_mask,
             }
             target_export_10s: dict[str, np.ndarray] | None = None
@@ -3871,13 +4159,29 @@ def run_psfr_eval(args: Any) -> dict[str, Any]:
                 )
                 if target_export_10s is None:
                     target_export_10s = base_cube_10s
-                long_summary["baseline"] = _build_stratified_psf_report(
+                base_report_10s = _build_stratified_psf_report(
                     base_cube_10s,
                     zone_masks_1d,
                     run_ids_10s,
                     campaigns=campaigns_10s,
                     phase_per_exp=None,
                 )
+                if run_poly_on_axis and baseline_poly_filters:
+                    base_poly_report_10s, base_poly_arrays_10s = _summarize_polychromatic_on_axis(
+                        ordered_10s,
+                        baseline_poly_filters,
+                        campaigns=campaigns_10s,
+                        pupil_diameter_px=int(pupil_np.shape[0]),
+                        fft_size=cfg.fft_size,
+                        poly_filter_meta=poly_filter_meta,
+                        stamp=cfg.stamp,
+                        patch_grid=cfg.patch_grid,
+                        entry_key="baseline_polychromatic_on_axis",
+                        array_prefix="baseline_polychromatic_",
+                    )
+                    base_report_10s["polychromatic_on_axis"] = base_poly_report_10s
+                    npz_payload_10s.update(base_poly_arrays_10s)
+                long_summary["baseline"] = base_report_10s
                 for k in npz_export_keys:
                     npz_payload_10s[f"baseline_{k}"] = base_cube_10s[k].astype(np.float32)
                 for k, arr in base_curves_10s.items():
@@ -4204,6 +4508,20 @@ def _pad_and_stack_1d(arrays: list[np.ndarray]) -> np.ndarray:
     return out
 
 
+def _pad_and_stack_1d_bool(arrays: list[np.ndarray]) -> np.ndarray:
+    """Stack 1D bool arrays, False-padding on the right only if lengths differ."""
+    if not arrays:
+        return np.zeros((0, 0), dtype=bool)
+    lengths = [int(a.shape[0]) for a in arrays]
+    if len(set(lengths)) == 1:
+        return np.stack([np.asarray(a, dtype=bool) for a in arrays], axis=0)
+    max_len = max(lengths)
+    out = np.zeros((len(arrays), max_len), dtype=bool)
+    for i, arr in enumerate(arrays):
+        out[i, : arr.shape[0]] = np.asarray(arr, dtype=bool)
+    return out
+
+
 def _summarize_polychromatic_on_axis(
     ordered: list[dict[str, Any]],
     poly_filters: list[tuple[str, SpectralFilter]],
@@ -4214,6 +4532,8 @@ def _summarize_polychromatic_on_axis(
     poly_filter_meta: Mapping[str, tuple[StampGridGeometry, PolychromaticDLReference, float]] | None = None,
     stamp: int = 128,
     patch_grid: int = 32,
+    entry_key: str = "polychromatic_on_axis",
+    array_prefix: str = "polychromatic_",
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Aggregate zero-shot on-axis polychromatic filter metrics across exposures and campaigns."""
     mean_keys = (
@@ -4263,28 +4583,35 @@ def _summarize_polychromatic_on_axis(
     mtf_true_by_filt: list[np.ndarray] = []
     mtf_rel_err_by_filt: list[np.ndarray] = []
     rad_centers_by_filt: list[np.ndarray] = []
+    rad_counts_by_filt: list[np.ndarray] = []
     mtf_centers_by_filt: list[np.ndarray] = []
+    mtf_counts_by_filt: list[np.ndarray] = []
+    mtf_passband_by_filt: list[np.ndarray] = []
+    mtf_cutoff_list: list[float] = []
 
     for f_idx, (fname, filt) in enumerate(poly_filters):
         for e_idx, entry in enumerate(ordered):
-            rec = entry["polychromatic_on_axis"][fname]
+            rec = entry[entry_key][fname]
             for k in all_scalar_keys:
                 stacked[k][e_idx, f_idx] = float(rec[k])
         rad_dex_by_filt.append(
-            np.mean([entry["polychromatic_on_axis"][fname]["radial_dex"] for entry in ordered], axis=0)
+            np.mean([entry[entry_key][fname]["radial_dex"] for entry in ordered], axis=0)
         )
         mtf_pred_by_filt.append(
-            np.mean([entry["polychromatic_on_axis"][fname]["mtf_pred_radial"] for entry in ordered], axis=0)
+            np.mean([entry[entry_key][fname]["mtf_pred_radial"] for entry in ordered], axis=0)
         )
         mtf_true_by_filt.append(
-            np.mean([entry["polychromatic_on_axis"][fname]["mtf_true_radial"] for entry in ordered], axis=0)
+            np.mean([entry[entry_key][fname]["mtf_true_radial"] for entry in ordered], axis=0)
         )
         mtf_rel_err_by_filt.append(
             np.mean(
-                [entry["polychromatic_on_axis"][fname]["mtf_rel_error_curve"] for entry in ordered],
+                [entry[entry_key][fname]["mtf_rel_error_curve"] for entry in ordered],
                 axis=0,
             )
         )
+        lam_min = float(filt.wavelengths_nm[0].item())
+        u_cut_f = float(filt.effective_wavelength_nm) / lam_min
+        mtf_cutoff_list.append(u_cut_f)
         if poly_filter_meta is not None and fname in poly_filter_meta:
             f_geom = poly_filter_meta[fname][0]
         else:
@@ -4298,17 +4625,19 @@ def _summarize_polychromatic_on_axis(
                 )
             )
             gamma_eff = px_mas / ref_px_mas
-            lam_min = float(filt.wavelengths_nm[0].item())
             f_geom = build_stamp_grid_geometry(
                 stamp,
                 pupil_diameter_px=pupil_diameter_px,
                 fft_size=fft_size,
                 patch_grid=patch_grid,
                 scale_lam_d_per_px=gamma_eff * float(pupil_diameter_px) / float(fft_size),
-                mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / lam_min,
+                mtf_cutoff_u_norm=u_cut_f,
             )
         rad_centers_by_filt.append(f_geom.radial_centers_lam_d)
+        rad_counts_by_filt.append(f_geom.radial_bin_counts.astype(np.float64))
         mtf_centers_by_filt.append(f_geom.mtf_centers_u_norm)
+        mtf_counts_by_filt.append(f_geom.mtf_bin_counts.astype(np.float64))
+        mtf_passband_by_filt.append(f_geom.mtf_passband_mask)
 
     def _agg(mask: np.ndarray) -> dict[str, float | int | None]:
         count = int(mask.sum())
@@ -4372,6 +4701,7 @@ def _summarize_polychromatic_on_axis(
             "effective_wavelength_nm": eff_wl,
             "num_wavelengths": int(filt.num_wavelengths),
             "pixel_scale_mas": px_mas,
+            "mtf_cutoff_u_norm": mtf_cutoff_list[f_idx],
             "undersampled": is_undersampled,
             **_agg(f_mask),
             "by_campaign": f_by_camp,
@@ -4402,22 +4732,32 @@ def _summarize_polychromatic_on_axis(
         "centroid_error_mas",
         "wing_ellipticity_error",
         "strehl",
+        "strehl_true",
+        "strehl_abs_error",
         "fwhm_mas",
+        "fwhm_true_mas",
+        "fwhm_abs_error_mas",
         "ee50_mas",
+        "ee50_true_mas",
+        "ee50_abs_error_mas",
     )
     arrays: dict[str, np.ndarray] = {
-        "polychromatic_filter_names": np.asarray(filt_names),
-        "polychromatic_effective_wavelength_nm": np.asarray(eff_wl_list, dtype=np.float64),
-        "polychromatic_pixel_scale_mas": np.asarray(px_scale_list, dtype=np.float64),
-        "polychromatic_radial_bin_centers_lam_d_by_filter": _pad_and_stack_1d(rad_centers_by_filt),
-        "polychromatic_radial_dex_by_filter": _pad_and_stack_1d(rad_dex_by_filt),
-        "polychromatic_mtf_bin_centers_u_norm_by_filter": _pad_and_stack_1d(mtf_centers_by_filt),
-        "polychromatic_mtf_pred_radial_by_filter": _pad_and_stack_1d(mtf_pred_by_filt),
-        "polychromatic_mtf_true_radial_by_filter": _pad_and_stack_1d(mtf_true_by_filt),
-        "polychromatic_mtf_rel_error_curve_by_filter": _pad_and_stack_1d(mtf_rel_err_by_filt),
+        f"{array_prefix}filter_names": np.asarray(filt_names),
+        f"{array_prefix}effective_wavelength_nm": np.asarray(eff_wl_list, dtype=np.float64),
+        f"{array_prefix}pixel_scale_mas": np.asarray(px_scale_list, dtype=np.float64),
+        f"{array_prefix}mtf_cutoff_u_norm": np.asarray(mtf_cutoff_list, dtype=np.float64),
+        f"{array_prefix}radial_bin_centers_lam_d_by_filter": _pad_and_stack_1d(rad_centers_by_filt),
+        f"{array_prefix}radial_bin_counts_by_filter": _pad_and_stack_1d(rad_counts_by_filt),
+        f"{array_prefix}radial_dex_by_filter": _pad_and_stack_1d(rad_dex_by_filt),
+        f"{array_prefix}mtf_bin_centers_u_norm_by_filter": _pad_and_stack_1d(mtf_centers_by_filt),
+        f"{array_prefix}mtf_bin_counts_by_filter": _pad_and_stack_1d(mtf_counts_by_filt),
+        f"{array_prefix}mtf_passband_mask_by_filter": _pad_and_stack_1d_bool(mtf_passband_by_filt),
+        f"{array_prefix}mtf_pred_radial_by_filter": _pad_and_stack_1d(mtf_pred_by_filt),
+        f"{array_prefix}mtf_true_radial_by_filter": _pad_and_stack_1d(mtf_true_by_filt),
+        f"{array_prefix}mtf_rel_error_curve_by_filter": _pad_and_stack_1d(mtf_rel_err_by_filt),
     }
     for k in npz_keys:
-        arrays[f"polychromatic_{k}"] = stacked[k].astype(np.float32)
+        arrays[f"{array_prefix}{k}"] = stacked[k].astype(np.float32)
     return report, arrays
 
 
@@ -4427,6 +4767,7 @@ __all__ = [
     "PolychromaticDLReference",
     "RADIAL_ZONES",
     "StampGridGeometry",
+    "accumulate_mean_polychromatic_baseline_shard",
     "analytical_pixel_scale_mas",
     "build_stamp_grid_geometry",
     "compute_stamp_wing_and_mtf_metrics",
