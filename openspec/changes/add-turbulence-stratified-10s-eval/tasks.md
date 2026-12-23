@@ -19,7 +19,7 @@
 
 ## 5. Full-Suite Integration and OpenSpec Validation
 
-- [ ] 5.1 Run the full repository test suite (`HOME=/tmp .venv/bin/pytest -q`, confirming zero `UserWarning`-as-error regressions across `0.2 s`-only and `10.0 s` fixtures and all available `cpu`/`mps`/`cuda` checks) and validate the OpenSpec change (`openspec validate add-turbulence-stratified-10s-eval --strict`).
+- [x] 5.1 Run the full repository test suite (`HOME=/tmp .venv/bin/pytest -q`, confirming zero `UserWarning`-as-error regressions across `0.2 s`-only and `10.0 s` fixtures and all available `cpu`/`mps`/`cuda` checks) and validate the OpenSpec change (`openspec validate add-turbulence-stratified-10s-eval --strict`).
 
 ## Workflow follow-up
 
