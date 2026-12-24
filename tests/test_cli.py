@@ -3690,3 +3690,107 @@ def test_cli_psfr_compare_eval_parse_validation_optional_dep_isolation_and_06_ev
     calls_d = _run_eval_slurm()
     assert len(calls_d) == 1 and "probes" in calls_d[0]
 
+
+def test_conftest_device_selection_policy_and_pyproject_addopts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 3.2: best_test_device (cuda>mps>cpu), configured_test_devices default vs --all-devices/env, and pyproject addopts."""
+    import tomllib
+    import types
+
+    import conftest
+
+    # 1. pyproject.toml retains addopts = "-m 'not slow' --strict-markers", markers, and UserWarning error filter
+    pyproject = tomllib.loads((conftest.REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pytest_ini = pyproject["tool"]["pytest"]["ini_options"]
+    assert pytest_ini["addopts"] == "-m 'not slow' --strict-markers"
+    assert "error::UserWarning:ultimate_project.*" in pytest_ini["filterwarnings"]
+    assert any(m.startswith("ddp:") for m in pytest_ini["markers"])
+    assert any(m.startswith("slow:") for m in pytest_ini["markers"])
+
+    # 2. Verify pytest_addoption registers --all-devices cleanly
+    recorded_opts: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _DummyParser:
+        def addoption(self, *args: object, **kwargs: object) -> None:
+            recorded_opts.append((args, kwargs))
+
+    conftest.pytest_addoption(_DummyParser())  # type: ignore[arg-type]
+    assert len(recorded_opts) == 1
+    assert recorded_opts[0][0] == ("--all-devices",)
+    assert recorded_opts[0][1]["action"] == "store_true"
+    assert recorded_opts[0][1]["default"] is False
+
+    # 3. best_test_device() priority (cuda > mps > cpu) & configured_test_devices() across default / env / CLI modes
+    monkeypatch.setattr(conftest, "_ALL_DEVICES_CLI_FLAG", False)
+    monkeypatch.delenv(conftest.ALL_DEVICES_ENV_VAR, raising=False)
+
+    matrix = (
+        # (cuda_avail, mps_avail, expected_best, expected_all)
+        (False, False, "cpu", ["cpu"]),
+        (False, True, "mps", ["cpu", "mps"]),
+        (True, False, "cuda", ["cpu", "cuda"]),
+        (True, True, "cuda", ["cpu", "mps", "cuda"]),
+    )
+
+    for cuda_ok, mps_ok, exp_best, exp_all in matrix:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda _v=cuda_ok: _v)
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda _v=mps_ok: _v)
+
+        best = conftest.best_test_device()
+        assert isinstance(best, torch.device) and best.type == exp_best
+
+        # Default (unset, "0", "false", "") -> single best device only
+        for off_val in (None, "0", "false", "no", ""):
+            if off_val is None:
+                monkeypatch.delenv(conftest.ALL_DEVICES_ENV_VAR, raising=False)
+            else:
+                monkeypatch.setenv(conftest.ALL_DEVICES_ENV_VAR, off_val)
+            monkeypatch.setattr(conftest, "_ALL_DEVICES_CLI_FLAG", False)
+            assert conftest.configured_test_devices(as_str=True) == [exp_best]
+            devs_t = conftest.configured_test_devices(as_str=False)
+            assert devs_t == [torch.device(exp_best)]
+            assert all(isinstance(d, torch.device) for d in devs_t)
+
+        # ULTIMATE_TEST_ALL_DEVICES truthy variants -> deduplicated ["cpu", ...]
+        for on_val in ("1", "true", "TRUE", "yes", " On "):
+            monkeypatch.setenv(conftest.ALL_DEVICES_ENV_VAR, on_val)
+            monkeypatch.setattr(conftest, "_ALL_DEVICES_CLI_FLAG", False)
+            assert conftest.configured_test_devices(as_str=True) == exp_all
+            assert conftest.configured_test_devices(as_str=False) == [torch.device(d) for d in exp_all]
+
+        # --all-devices CLI flag via pytest_configure overrides unset / "0" env and resets in pytest_unconfigure
+        monkeypatch.setenv(conftest.ALL_DEVICES_ENV_VAR, "0")
+        fake_cfg = types.SimpleNamespace(
+            getoption=lambda name, default=False: True if name == "--all-devices" else default,
+            _tmp_path_factory=None,
+            _env_timeout=None,
+            pluginmanager=types.SimpleNamespace(hasplugin=lambda _n: False),
+        )
+        prev_owned = conftest._SANDBOX_ROOT_OWNED
+        monkeypatch.setattr(conftest, "_SANDBOX_ROOT_OWNED", False)
+        conftest.pytest_configure(fake_cfg)  # type: ignore[arg-type]
+        try:
+            assert conftest._ALL_DEVICES_CLI_FLAG is True
+            assert conftest.configured_test_devices(as_str=True) == exp_all
+            assert conftest.configured_test_devices(as_str=False) == [torch.device(d) for d in exp_all]
+        finally:
+            conftest.pytest_unconfigure(fake_cfg)  # type: ignore[arg-type]
+            monkeypatch.setattr(conftest, "_SANDBOX_ROOT_OWNED", prev_owned)
+        assert conftest._ALL_DEVICES_CLI_FLAG is False
+        assert conftest.configured_test_devices(as_str=True) == [exp_best]
+
+    # 4. Real pytest CLI recognizes --all-devices without usage error
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--help"],
+        cwd=conftest.REPO_ROOT,
+        env=subprocess_env_with_src(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--all-devices" in proc.stdout
+
+

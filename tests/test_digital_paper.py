@@ -30,13 +30,11 @@ from ultimate_project.visualization.psfr_probes import (
 )
 
 
+from conftest import configured_test_devices as _configured_test_devices
+
+
 def _available_devices() -> list[str]:
-    devs = ["cpu"]
-    if torch.backends.mps.is_available():
-        devs.append("mps")
-    if torch.cuda.is_available():
-        devs.append("cuda")
-    return devs
+    return _configured_test_devices(as_str=True)
 
 
 def _write_mini_exposure(

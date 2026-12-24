@@ -63,13 +63,11 @@ class _OpticalCfg:
     frame_chunk: int = 4
 
 
+from conftest import configured_test_devices as _configured_test_devices
+
+
 def _available_devices() -> list[torch.device]:
-    devices = [torch.device("cpu")]
-    if torch.backends.mps.is_available():
-        devices.append(torch.device("mps"))
-    if torch.cuda.is_available():
-        devices.append(torch.device("cuda"))
-    return devices
+    return _configured_test_devices(as_str=False)
 
 
 def _circular_pupil(side: int, *, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:

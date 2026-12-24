@@ -15,6 +15,10 @@ Provides:
 4. A plugin-tolerant per-test timeout (``600 s``) used only when ``pytest-timeout`` is not
    installed, so bare ``pytest`` works offline without unknown-config warnings.
 5. Shared miniature pupil and SPECULA exposure builders.
+6. Centralized device selection (``best_test_device()`` and ``configured_test_devices()``):
+   defaults to the single best available device (``cuda`` > ``mps`` > ``cpu``), expanding to
+   all available devices (``["cpu", ...]``) when ``--all-devices`` or
+   ``ULTIMATE_TEST_ALL_DEVICES=1`` is supplied.
 """
 
 from __future__ import annotations
@@ -34,10 +38,26 @@ import zlib
 import pytest
 
 DEFAULT_TEST_TIMEOUT_S = 600
+ALL_DEVICES_ENV_VAR = "ULTIMATE_TEST_ALL_DEVICES"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_ALL_DEVICES_CLI_FLAG = False
 _SANDBOX_ENV_KEYS = ("MPLCONFIGDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
 _SANDBOX_ENV: dict[str, str] = {}
 _SANDBOX_ROOT: Path | None = None
 _SANDBOX_ROOT_OWNED = False
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    """Register ``--all-devices`` opt-in cross-device test matrix CLI flag."""
+    parser.addoption(
+        "--all-devices",
+        action="store_true",
+        default=False,
+        help=(
+            "Run parametrized device tests across all available devices (CPU + MPS/CUDA) "
+            f"instead of only the single best available device (also enabled by {ALL_DEVICES_ENV_VAR}=1)."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -77,8 +97,9 @@ def _resolve_sandbox_root(config: pytest.Config) -> Path:
 
 @pytest.hookimpl(trylast=True)
 def pytest_configure(config: pytest.Config) -> None:
-    """Redirect non-writable/unset MPLCONFIGDIR and XDG_* before test-module collection."""
-    global _SANDBOX_ROOT
+    """Record ``--all-devices`` and redirect non-writable/unset MPLCONFIGDIR and XDG_* before collection."""
+    global _SANDBOX_ROOT, _ALL_DEVICES_CLI_FLAG
+    _ALL_DEVICES_CLI_FLAG = bool(config.getoption("--all-devices", default=False))
     for key in _SANDBOX_ENV_KEYS:
         current = os.environ.get(key)
         if _is_writable_dir(current):
@@ -103,6 +124,8 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
+    global _ALL_DEVICES_CLI_FLAG
+    _ALL_DEVICES_CLI_FLAG = False
     if _SANDBOX_ROOT_OWNED and _SANDBOX_ROOT is not None:
         shutil.rmtree(_SANDBOX_ROOT, ignore_errors=True)
 
@@ -277,9 +300,57 @@ def subprocess_env_with_src(extra: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
+# ---------------------------------------------------------------------------
+# 6. Centralized single-best-device selection with --all-devices opt-in
+# ---------------------------------------------------------------------------
+
+
+def _all_devices_enabled() -> bool:
+    if _ALL_DEVICES_CLI_FLAG:
+        return True
+    raw = os.environ.get(ALL_DEVICES_ENV_VAR)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
+
+def best_test_device() -> Any:
+    """Return the single best available PyTorch device (``cuda`` > ``mps`` > ``cpu``)."""
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def configured_test_devices(*, as_str: bool = False) -> list[Any]:
+    """Return ``[best_test_device()]`` by default, or deduplicated ``["cpu", ...]`` under ``--all-devices``."""
+    import torch
+
+    best = best_test_device()
+    if not _all_devices_enabled():
+        names = [best.type]
+    else:
+        names = ["cpu"]
+        if torch.backends.mps.is_available() and "mps" not in names:
+            names.append("mps")
+        if torch.cuda.is_available() and "cuda" not in names:
+            names.append("cuda")
+        if best.type not in names:
+            names.append(best.type)
+    if as_str:
+        return list(names)
+    return [torch.device(name) for name in names]
+
+
 __all__ = [
+    "ALL_DEVICES_ENV_VAR",
     "DEFAULT_TEST_TIMEOUT_S",
     "REPO_ROOT",
+    "best_test_device",
+    "configured_test_devices",
     "make_mini_pupil",
     "require_loopback_tcp_port",
     "seed_for_nodeid",

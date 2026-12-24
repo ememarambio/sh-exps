@@ -61,6 +61,8 @@ from ultimate_project.training import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+from conftest import best_test_device as _best_test_device  # noqa: E402
+from conftest import configured_test_devices as _configured_test_devices  # noqa: E402
 from conftest import require_loopback_tcp_port as _require_loopback_tcp_port  # noqa: E402
 from conftest import write_mini_specula_exposure as _write_mini_specula_exposure  # noqa: E402
 
@@ -193,12 +195,7 @@ def run_dev_notebook() -> tuple[list, dict]:
 
 
 def _available_devices() -> list[str]:
-    devices = ["cpu"]
-    if torch.backends.mps.is_available():
-        devices.append("mps")
-    if torch.cuda.is_available():
-        devices.append("cuda")
-    return devices
+    return _configured_test_devices(as_str=True)
 
 
 def _mini_config(**overrides) -> ExposureConfig:
@@ -12667,6 +12664,7 @@ def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path
     train_csv.write_text("\n".join(["exposure_dir", "pf_tr_0", "pf_tr_1"]) + "\n", encoding="utf-8")
     val_csv.write_text("\n".join(["exposure_dir", "pf_va_0", "pf_va_1"]) + "\n", encoding="utf-8")
 
+    eval_dev = str(_best_test_device())
     ckpt = tmp_path / "veran_pf.pt"
     run_psfr_train(
         SimpleNamespace(
@@ -12684,7 +12682,7 @@ def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path
             frame_chunk=2,
             grad_accum=1,
             max_steps=1,
-            device="cpu",
+            device=eval_dev,
             seed=31,
         )
     )
@@ -12703,7 +12701,7 @@ def test_psfr_eval_per_filter_geometry_52mas_and_physical_metrics(tmp_path: Path
             save_predictions=False,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     poly = summary["polychromatic_on_axis"]
@@ -15926,6 +15924,7 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
         pixel_scale_mas=np.array(52.77, dtype=np.float64),
         name=np.array("IRCS_J52"),
     )
+    eval_dev = str(_best_test_device())
     for head in ("pixel_softmax", "veran_otf"):
         ckpt = tmp_path / f"ckpt_{head}.pt"
         run_psfr_train(
@@ -15944,7 +15943,7 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
                 frame_chunk=2,
                 grad_accum=1,
                 max_steps=1,
-                device="cpu",
+                device=eval_dev,
                 seed=42,
             )
         )
@@ -15961,7 +15960,7 @@ def test_group4_2_widefield_eval_strehl_fwhm_ee50_split_guard_and_veran_only_pol
                 filter_curve=[str(ircs_curve)] if head == "veran_otf" else None,
                 query_chunk=8,
                 frame_chunk=2,
-                device="cpu",
+                device=eval_dev,
             )
         )
         on_disk = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
@@ -18474,6 +18473,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
     val_csv.write_text("exposure_dir\nue_va_0\nue_va_1\n", encoding="utf-8")
 
     # 1. psfr lr-range --psf-head unified_otf
+    eval_dev = str(_best_test_device())
     lrr_dir = tmp_path / "u_lrr"
     lrr_tb = tmp_path / "u_lrr_tb"
     lrr_res = run_psfr_lr_range(
@@ -18511,7 +18511,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
                 "--tb-logdir",
                 str(lrr_tb),
                 "--device",
-                "cpu",
+                eval_dev,
             ]
         )
     )
@@ -18565,7 +18565,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
                 "--tb-logdir",
                 str(sobol_tb),
                 "--device",
-                "cpu",
+                eval_dev,
             ]
         )
     )
@@ -18610,7 +18610,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
                 "1",
                 "--no-probes",
                 "--device",
-                "cpu",
+                eval_dev,
             ]
         )
         == 0
@@ -18653,7 +18653,7 @@ def test_unified_otf_lr_range_sobol_sweep_and_polychromatic_eval(
                 save_predictions=True,
                 query_chunk=8,
                 frame_chunk=2,
-                device="cpu",
+                device=eval_dev,
             )
         )
     # Zero extra decode_on_axis_phase pass during run_psfr_eval because (0, 0) is in chunk 0!
@@ -19102,6 +19102,7 @@ def test_psfr_eval_single_pass_10s_stacking_ircs_filters_and_probes_compat(
     dl_peak = float((pupil_np.astype(np.float64).sum() ** 2) / ((512.0 ** 2) * np.square(pupil_np.astype(np.float64)).sum()))
     geom_128 = build_stamp_grid_geometry(128, pupil_diameter_px=256, fft_size=512, patch_grid=32)
 
+    eval_dev = str(_best_test_device())
     orig_encode = PSFReconstructionTransformer.encode
     for head in ("pixel_softmax", "veran_otf", "unified_otf"):
         ckpt = tmp_path / f"ckpt_{head}.pt"
@@ -19123,7 +19124,7 @@ def test_psfr_eval_single_pass_10s_stacking_ircs_filters_and_probes_compat(
                 frame_chunk=2,
                 grad_accum=2,
                 max_steps=1,
-                device="cpu",
+                device=eval_dev,
                 seed=61,
             )
         )
@@ -19151,7 +19152,7 @@ def test_psfr_eval_single_pass_10s_stacking_ircs_filters_and_probes_compat(
                 require_long_exposures=True,
                 query_chunk=16,
                 frame_chunk=2,
-                device="cpu",
+                device=eval_dev,
             )
         )
         monkeypatch.setattr(PSFReconstructionTransformer, "encode", orig_encode)
@@ -19296,7 +19297,7 @@ def test_psfr_eval_single_pass_10s_stacking_ircs_filters_and_probes_compat(
                         "--output-dir",
                         str(probes_out),
                         "--device",
-                        "cpu",
+                        eval_dev,
                     ]
                 )
                 == 0
@@ -20276,6 +20277,7 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
 
     figs_before = set(plt.get_fignums())
     base_cache = tmp_path / "tb10_base.npz"
+    eval_dev = str(_best_test_device())
 
     for head in ("pixel_softmax", "veran_otf", "unified_otf"):
         ckpt = tmp_path / f"tb10_{head}.pt"
@@ -20297,7 +20299,7 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
                 frame_chunk=2,
                 grad_accum=1,
                 max_steps=2,
-                device="cpu",
+                device=eval_dev,
                 seed=95,
             )
         )
@@ -20314,7 +20316,7 @@ def test_psfr_eval_10s_tensorboard_rank0_scalars_and_figures_across_heads(
                 require_long_exposures=True,
                 query_chunk=8,
                 frame_chunk=2,
-                device="cpu",
+                device=eval_dev,
             )
         )
         assert set(plt.get_fignums()) == figs_before
@@ -20642,6 +20644,7 @@ def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_ex
     train_records = read_supervised_exposures(train_csv)
     assert len(train_records) >= 2
 
+    eval_dev = str(_best_test_device())
     ckpt = tmp_path / "unified_poly_base.pt"
     run_psfr_train(
         SimpleNamespace(
@@ -20660,7 +20663,7 @@ def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_ex
             frame_chunk=2,
             grad_accum=1,
             max_steps=1,
-            device="cpu",
+            device=eval_dev,
             seed=41,
         )
     )
@@ -20695,7 +20698,7 @@ def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_ex
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     assert "baseline" in sum_legacy
@@ -20773,7 +20776,7 @@ def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_ex
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     monkeypatch.setattr(psfr_eval_mod, "exposure_psf_stamps", orig_exp_psf_stamps)
@@ -20851,7 +20854,7 @@ def test_psfr_eval_polychromatic_baseline_cache_upgrade_graceful_omit_and_10s_ex
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     assert sum_reuse["polychromatic_on_axis"]["filters"] == ["IRCS_J", "IRCS_H", "IRCS_Kp", "custom_nb"]
@@ -21176,6 +21179,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
         encoding="utf-8",
     )
 
+    eval_dev = str(_best_test_device())
     ckpt_real = tmp_path / "unified_turb_real.pt"
     run_psfr_train(
         SimpleNamespace(
@@ -21194,7 +21198,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             frame_chunk=2,
             grad_accum=1,
             max_steps=1,
-            device="cpu",
+            device=eval_dev,
             seed=47,
         )
     )
@@ -21216,7 +21220,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             frame_chunk=2,
             grad_accum=1,
             max_steps=1,
-            device="cpu",
+            device=eval_dev,
             seed=48,
         )
     )
@@ -21263,7 +21267,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
 
@@ -21381,7 +21385,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     with np.load(out_zero / "metrics_10s.npz", allow_pickle=False) as m10_z:
@@ -21415,7 +21419,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     with np.load(out_tt / "metrics_10s.npz", allow_pickle=False) as m10_tt:
@@ -21460,7 +21464,7 @@ def test_psfr_eval_10s_turbulence_ho_openloop_invariance_regimes_and_probe_count
             require_long_exposures=True,
             query_chunk=8,
             frame_chunk=2,
-            device="cpu",
+            device=eval_dev,
         )
     )
     json.loads((out_nowind / "summary.json").read_text(encoding="utf-8"), parse_constant=_reject_nonfinite)
