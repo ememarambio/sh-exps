@@ -23,12 +23,15 @@ from ultimate_project.optics import (
     all_anisotropic_uncertainty_logit_dim,
     all_anisotropic_uncertainty_structure_function_from_logits,
     analytical_pixel_scale_mas,
+    batched_separable_matrix_dtft,
+    build_batched_dtft_matrices,
     build_compact_hann_psd_templates,
     build_dtft_matrices,
     build_dyadic_octave_hann_psd_templates,
     canonical_h_filter,
     canonical_j_filter,
     canonical_ks_filter,
+    chebyshev_psf_quadrature,
     cholesky_tip_tilt_structure_function,
     coherent_pupil_lag_otf,
     compact_hann_psd_from_logits,
@@ -43,6 +46,7 @@ from ultimate_project.optics import (
     maunakea_ciddor_refractivity,
     psd_to_structure_function,
     separable_matrix_dtft,
+    synthesize_polychromatic_psf_from_otf_nodes,
     uncertainty_logit_dim,
     uncertainty_pupil_lag_otf,
     uncertainty_structure_function_from_logits,
@@ -4628,6 +4632,805 @@ def test_polychromatic_mean_otf_accumulator_float64_inputs_and_split_to_mps_safe
     assert stamps_f64_in.dtype == torch.float64
     assert stamps_f64_in.shape == (2, 16, 16)
     assert torch.allclose(stamps_f64_in, stamps_f32_in, rtol=1e-6, atol=1e-7)
+
+
+def test_chebyshev_psf_quadrature_weights_node_counts_and_exact_small_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1.2: sum(w_cheb)==1.0, exact polynomial moments, Q<M on 300+/IRCS curves, and Q==M when M<=32."""
+    wl_300 = torch.linspace(1490.0, 1780.0, 300, dtype=torch.float64)
+    # Include high-frequency Fabry-Perot coating ripple + interior absorption notch
+    tr_300 = (
+        torch.exp(-0.5 * ((wl_300 - 1635.0) / 85.0).square())
+        * (0.85 + 0.15 * torch.sin(2.0 * math.pi * (wl_300 - 1490.0) / 11.0))
+        * (1.0 - 0.65 * torch.exp(-0.5 * ((wl_300 - 1612.0) / 3.5).square()))
+    )
+    sf_300 = SpectralFilter.from_throughput(wl_300, tr_300, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, name="SVO_H_300")
+    ircs_filters = (ircs_j_filter(), ircs_h_filter(), ircs_kp_filter())
+
+    # 1. Dense M > Q filters: sum(w_cheb)==1.0, row partition of unity, Q < M, Q grows with tilt, exact moments
+    for filt in (sf_300, *ircs_filters):
+        wl_q0, w_q0, b_mat0 = chebyshev_psf_quadrature(
+            filt, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=0.0, ref_nm=1250.0
+        )
+        wl_q25, w_q25, b_mat25 = chebyshev_psf_quadrature(
+            filt, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=25.0, ref_nm=1250.0
+        )
+        assert b_mat0 is not None and b_mat25 is not None
+        q0 = int(wl_q0.shape[0])
+        q25 = int(wl_q25.shape[0])
+        assert 32 <= q0 < filt.num_wavelengths
+        assert q0 < q25 < filt.num_wavelengths
+        assert b_mat0.shape == (filt.num_wavelengths, q0)
+        assert b_mat25.shape == (filt.num_wavelengths, q25)
+        assert torch.allclose(b_mat0.sum(dim=1), torch.ones(filt.num_wavelengths, dtype=torch.float64), atol=1e-12)
+        assert math.isclose(float(w_q0.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+        assert math.isclose(float(w_q25.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+        # Strictly increasing endpoints matching measured filter support identically
+        assert (wl_q0[1:] > wl_q0[:-1]).all()
+        assert math.isclose(float(wl_q0[0].item()), float(filt._wavelengths_nm_f64[0].item()), rel_tol=0.0, abs_tol=1e-12)
+        assert math.isclose(float(wl_q0[-1].item()), float(filt._wavelengths_nm_f64[-1].item()), rel_tol=0.0, abs_tol=1e-12)
+        # Exact preservation of coating-ripple moments in s = 1250 / lambda up to degree 20
+        s_m = 1250.0 / filt._wavelengths_nm_f64
+        s_q = 1250.0 / wl_q0
+        s_mid = 0.5 * (float(s_m.min().item()) + float(s_m.max().item()))
+        s_half = 0.5 * (float(s_m.max().item()) - float(s_m.min().item()))
+        u_m = (s_m - s_mid) / s_half
+        u_q = (s_q - s_mid) / s_half
+        w_m = filt.weights.detach().cpu().double()
+        for deg in range(21):
+            m_exact = float((w_m * u_m.pow(deg)).sum().item())
+            m_cheb = float((w_q0 * u_q.pow(deg)).sum().item())
+            assert math.isclose(m_cheb, m_exact, rel_tol=1e-11, abs_tol=1e-11)
+
+    # 2. Small M <= 32 filters evaluate exact M slices with b_mat is None
+    small_filters = (
+        SpectralFilter.monochromatic(1250.0, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+        canonical_j_filter(11, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+        canonical_h_filter(11, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+        canonical_ks_filter(11, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+        ircs_j_filter(max_wavelengths=21),
+        SpectralFilter.top_hat(1490.0, 1780.0, num_wavelengths=32, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+    )
+    for sf_s in small_filters:
+        wl_s, w_s, b_s = chebyshev_psf_quadrature(
+            sf_s, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=25.0, ref_nm=1250.0
+        )
+        assert b_s is None
+        assert int(wl_s.shape[0]) == sf_s.num_wavelengths
+        assert math.isclose(float(w_s.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+
+    # 2b. Primary-Brillouin step guard: exact M slices when Brillouin enters stamp, O(Q) when strictly inside
+    ircs_j_52 = ircs_j_filter(pixel_scale_mas=IRCS_52MAS_PIXEL_SCALE_MAS)
+    ircs_j_100 = ircs_j_filter(pixel_scale_mas=100.0)
+    # 100.0 mas/px crosses primary Brillouin even at 0 px tilt -> exact M slices (b_mat is None)
+    wl_100, w_100, b_100 = chebyshev_psf_quadrature(
+        ircs_j_100, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=0.0, ref_nm=1250.0
+    )
+    assert b_100 is None and int(wl_100.shape[0]) == ircs_j_100.num_wavelengths
+    assert math.isclose(float(w_100.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+    # 52.77 mas/px is smooth on-axis (max_shift_px <= 1.0 -> O(Q)), but Brillouin-clipped at 25 px tilt -> exact M
+    for sh_ok in (0.0, 1.0):
+        wl_52_ok, w_52_ok, b_52_ok = chebyshev_psf_quadrature(
+            ircs_j_52, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=sh_ok, ref_nm=1250.0
+        )
+        assert b_52_ok is not None and 32 <= int(wl_52_ok.shape[0]) < ircs_j_52.num_wavelengths
+        assert math.isclose(float(w_52_ok.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+    wl_52_clip, w_52_clip, b_52_clip = chebyshev_psf_quadrature(
+        ircs_j_52, pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=25.0, ref_nm=1250.0
+    )
+    assert b_52_clip is None and int(wl_52_clip.shape[0]) == ircs_j_52.num_wavelengths
+    # 20.57 mas/px remains strictly inside primary Brillouin even at full half-stamp geometric bound (64 px)
+    wl_20_geo, w_20_geo, b_20_geo = chebyshev_psf_quadrature(
+        ircs_filters[0], pupil_diameter_px=256, ref_fft_size=512, stamp=128, max_shift_px=64.0, ref_nm=1250.0
+    )
+    assert b_20_geo is not None and 32 <= int(wl_20_geo.shape[0]) < ircs_filters[0].num_wavelengths
+    assert math.isclose(float(w_20_geo.sum().item()), 1.0, rel_tol=0.0, abs_tol=1e-6)
+
+    # 3. Spy on batched_separable_matrix_dtft to verify exact DTFT slice counts across propagator & MeanOTF
+    pupil = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float32)
+    phase = torch.zeros((1, 2, 32, 32), dtype=torch.float32)
+    cfg = _OpticalCfg(fft_size=64, stamp=16, ref_nm=1250.0, frame_chunk=2)
+    orig_batched = poly_mod.batched_separable_matrix_dtft
+    seen_chunks: list[int] = []
+
+    def _spy_batched(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        seen_chunks.append(int(otf_chunk.shape[-3]))
+        return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_batched)
+    try:
+        # M > Q under use_chebyshev=True -> strictly Q < M slices in chunks <= 32
+        for filt in (sf_300, *ircs_filters):
+            seen_chunks.clear()
+            _ = integrated_polychromatic_on_axis_psf(phase, pupil, filt, cfg, use_chebyshev=True)
+            assert seen_chunks and max(seen_chunks) <= 32
+            assert 32 <= sum(seen_chunks) < filt.num_wavelengths
+
+        # Explicit small max_shift_px preserves O(Q) at 52.77 mas/px while default None guards full stamp
+        r_nodes_52, interp_52, gy_52, gx_52 = de_tilted_chebyshev_coherent_otf(
+            phase, pupil, ircs_j_52._wavelengths_nm_f64, ref_nm=1250.0, n_fft=64, frame_chunk=2, return_nodes=True
+        )
+        seen_chunks.clear()
+        _ = synthesize_polychromatic_psf_from_otf_nodes(
+            r_nodes_52, interp_52, ircs_j_52, stamp=16, ref_fft_size=64, pupil_diameter_px=32,
+            g_bar_y=gy_52, g_bar_x=gx_52, max_shift_px=0.5,
+        )
+        assert seen_chunks and max(seen_chunks) <= 32
+        assert 32 <= sum(seen_chunks) < ircs_j_52.num_wavelengths
+
+        # Entry validation in synthesize_polychromatic_psf_from_otf_nodes rejects bad interp_mat / g_bar shapes
+        with pytest.raises(ValueError, match="interp_mat"):
+            synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes_52, interp_52[:-1], ircs_j_52, stamp=16, ref_fft_size=64, pupil_diameter_px=32
+            )
+        with pytest.raises(ValueError, match="g_bar_y and g_bar_x"):
+            synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes_52, interp_52, ircs_j_52, stamp=16, ref_fft_size=64, pupil_diameter_px=32, g_bar_y=gy_52
+            )
+        with pytest.raises(ValueError, match="g_bar_y and g_bar_x"):
+            synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes_52, interp_52, ircs_j_52, stamp=16, ref_fft_size=64, pupil_diameter_px=32,
+                g_bar_y=torch.tensor([float("nan")]), g_bar_x=gx_52,
+            )
+
+        # M <= 32 under use_chebyshev=True -> strictly M slices
+        for sf_s in (canonical_h_filter(11, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS), small_filters[-1]):
+            seen_chunks.clear()
+            _ = integrated_polychromatic_on_axis_psf(phase, pupil, sf_s, cfg, use_chebyshev=True)
+            assert sum(seen_chunks) == sf_s.num_wavelengths
+
+        # use_chebyshev=False -> strictly all M=300 exact slices in chunks <= 32 (zero Chebyshev projection!)
+        seen_chunks.clear()
+        _ = integrated_polychromatic_on_axis_psf(phase, pupil, sf_300, cfg, use_chebyshev=False)
+        assert max(seen_chunks) <= 32 and sum(seen_chunks) == 300
+
+        # PolychromaticMeanOTFAccumulator -> strictly Q < M per IRCS filter and Q == M for M <= 32
+        acc = PolychromaticMeanOTFAccumulator(
+            pupil,
+            [ircs_filters[0], ircs_filters[1], ircs_filters[2], canonical_j_filter(11, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS)],
+            ref_nm=1250.0,
+            fft_size=64,
+            stamp=16,
+            frame_chunk=2,
+        )
+        acc.add_phase_window(phase[0])
+        seen_chunks.clear()
+        _ = acc.synthesize_mean_psfs(slice_chunk=32)
+        assert max(seen_chunks) <= 32
+        # 32 + 32 + 32 + 11 = 107 total DTFT slices vs 1065 + 748 + 896 + 11 = 2720!
+        assert sum(seen_chunks) < 200
+    finally:
+        monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_projected_chebyshev_high_tilt_dar_parity_across_propagator_decoders_and_mean_otf(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1.2: atol<=1e-5 & Hellinger<1e-6 parity at +-25 px tilt + Maunakea DAR across propagator, Veran/Unified decoders, and MeanOTF."""
+    from ultimate_project.models import (
+        ExposureConfig,
+        PSFReconstructionTransformer,
+        UnifiedVeranFieldPSFDecoder,
+        VeranFieldPSFDecoder,
+    )
+    import ultimate_project.models.psfr as psfr_mod
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.optics.pupil import PUPIL_SUPPORT_EPS, generate_subaru_pupil
+
+    def _direct_hellinger(p: torch.Tensor, q: torch.Tensor) -> float:
+        p64 = p.detach().to(device="cpu").to(dtype=torch.float64)
+        q64 = q.detach().to(device="cpu").to(dtype=torch.float64)
+        p_n = p64 / p64.sum(dim=(-2, -1), keepdim=True)
+        q_n = q64 / q64.sum(dim=(-2, -1), keepdim=True)
+        return float((0.5 * (p_n.sqrt() - q_n.sqrt()).square().sum(dim=(-2, -1))).sqrt().max().item())
+
+    # 1. 256x256 Subaru pupil + +-25 px off-center tilt + 45 deg Maunakea Ciddor DAR on IRCS_J (1,065 slices)
+    cfg256 = _OpticalCfg(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=2)
+    pupil256 = calibrated_amplitude(generate_subaru_pupil(npix=256, device=device, dtype=torch.float32))
+    illum256 = pupil256 > PUPIL_SUPPORT_EPS
+
+    gen = torch.Generator(device="cpu").manual_seed(20261224)
+    yy_px, xx_px = torch.meshgrid(torch.arange(256.0) - 128.0, torch.arange(256.0) - 128.0, indexing="ij")
+    # Realistic Kolmogorov k^(-11/6) turbulent phase (RMS = 0.9 rad at 1250 nm) + +-25 px off-center tilt
+    raw_noise = torch.randn((2, 2, 256, 256), generator=gen, dtype=torch.float32)
+    k_freqs = torch.fft.fftfreq(256, dtype=torch.float32) * 256.0
+    ky_k, kx_k = torch.meshgrid(k_freqs, k_freqs, indexing="ij")
+    kr_k = torch.hypot(ky_k, kx_k).clamp_min(1.0)
+    filt_k = kr_k.pow(-11.0 / 6.0)
+    filt_k[0, 0] = 0.0
+    turb_cpu = torch.fft.ifft2(torch.fft.fft2(raw_noise) * filt_k[None, None]).real
+    mask_cpu = illum256.detach().to(device="cpu")
+    t_mean = (turb_cpu * mask_cpu).sum(dim=(-2, -1), keepdim=True) / mask_cpu.sum()
+    t_std = (((turb_cpu - t_mean).square() * mask_cpu).sum(dim=(-2, -1), keepdim=True) / mask_cpu.sum()).sqrt()
+    turb_cpu = (turb_cpu - t_mean) / t_std * 0.9
+    # Heterogeneous batch tilts: Item 0 has strictly 0.0 px mean tilt (de-tilted turbulence);
+    # Item 1 has +25 px y-tilt and -22 px x-tilt so co-batching tests batch invariance across tilts.
+    _, _, turb_0_dt = fit_exposure_mean_tilt(turb_cpu[:1], mask_cpu.to(dtype=torch.float32))
+    tilt_1 = (2.0 * math.pi / 512.0) * (25.0 * yy_px - 22.0 * xx_px)
+    phase_b2 = (
+        torch.cat((turb_0_dt, turb_cpu[1:2] + tilt_1[None, None]), dim=0).to(device=device)
+        * illum256.to(dtype=torch.float32)
+    )
+
+    ircs_j_dar = ircs_j_filter(zenith_angle_deg=45.0, parallactic_angle_deg=25.0)
+    ircs_kp_dar = ircs_kp_filter(zenith_angle_deg=45.0, parallactic_angle_deg=-35.0)
+
+    orig_batched = poly_mod.batched_separable_matrix_dtft
+    with torch.no_grad():
+        for filt in (ircs_j_dar, ircs_kp_dar):
+            dtft_slices: list[int] = []
+
+            def _spy_b(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+                dtft_slices.append(int(otf_chunk.shape[-3]))
+                return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_b)
+            psf_cheb = integrated_polychromatic_on_axis_psf(phase_b2[1:2], pupil256, filt, cfg256, use_chebyshev=True)
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+
+            assert 32 <= sum(dtft_slices) < filt.num_wavelengths
+            psf_exact = integrated_polychromatic_on_axis_psf(phase_b2[1:2], pupil256, filt, cfg256, use_chebyshev=False)
+
+            assert torch.isfinite(psf_cheb).all() and bool((psf_cheb >= 0.0).all().item())
+            assert float(psf_cheb.detach().cpu().double().sum().item()) <= 1.0 + 1e-5
+            max_abs = float((psf_cheb - psf_exact).abs().max().cpu().item())
+            hell = _direct_hellinger(psf_cheb, psf_exact)
+            assert max_abs <= 1e-5, f"{filt.name} tilt+DAR max_abs={max_abs} > 1e-5"
+            assert hell < 1e-6, f"{filt.name} tilt+DAR Hellinger={hell} >= 1e-6"
+
+        # Heterogeneous co-batched invariance (atol=1e-7): 0.0 px tilt co-batched with +25.0 px tilt
+        psf_co = integrated_polychromatic_on_axis_psf(phase_b2, pupil256, ircs_j_dar, cfg256, use_chebyshev=True)
+        psf_s0 = integrated_polychromatic_on_axis_psf(phase_b2[:1], pupil256, ircs_j_dar, cfg256, use_chebyshev=True)
+        psf_s1 = integrated_polychromatic_on_axis_psf(phase_b2[1:2], pupil256, ircs_j_dar, cfg256, use_chebyshev=True)
+        assert torch.allclose(psf_co[:1], psf_s0, atol=1e-7)
+        assert torch.allclose(psf_co[1:2], psf_s1, atol=1e-7)
+
+        # PolychromaticMeanOTFAccumulator parity with DAR + unfactored 0 px & +25 px tilts on 1,065-slice IRCS_J
+        acc = PolychromaticMeanOTFAccumulator(
+            pupil256, [ircs_j_dar], ref_nm=1250.0, fft_size=512, stamp=128, frame_chunk=2, device=device
+        )
+        acc.add_phase_window(phase_b2[0])
+        acc.add_phase_window(phase_b2[1])
+        dtft_slices_acc: list[int] = []
+
+        def _spy_acc(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+            dtft_slices_acc.append(int(otf_chunk.shape[-3]))
+            return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_acc)
+        st_acc = acc.synthesize_mean_psfs()[0]
+        monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+        assert 32 <= sum(dtft_slices_acc) < ircs_j_dar.num_wavelengths
+
+        ref_mean_j = 0.5 * (
+            psf_co[0].detach().cpu().double() + psf_co[1].detach().cpu().double()
+        )
+        assert float((st_acc.detach().cpu() - ref_mean_j).abs().max().item()) <= 1e-5
+        assert _direct_hellinger(st_acc, ref_mean_j) < 1e-6
+
+        # 1b. Brillouin-clipped undersampled filters (52.77 mas/px & 100.0 mas/px, M=300 J-band) on 256x256 Subaru pupil:
+        # verify exact-M fallback eliminates Chebyshev Gibbs ringing across propagator & PolychromaticMeanOTFAccumulator,
+        # and explicit max_shift_px=1.0 preserves O(Q) spectral accuracy on smooth on-axis 52.77 mas/px.
+        wl_j300 = torch.linspace(1150.0, 1350.0, 300, dtype=torch.float64)
+        tr_j300 = (
+            torch.exp(-0.5 * ((wl_j300 - 1250.0) / 55.0).square())
+            * (0.88 + 0.12 * torch.sin(2.0 * math.pi * (wl_j300 - 1150.0) / 14.0))
+        )
+        sf_j300_52 = SpectralFilter.from_throughput(
+            wl_j300, tr_j300, pixel_scale_mas=IRCS_52MAS_PIXEL_SCALE_MAS, name="J300_52mas"
+        )
+        sf_j300_100 = SpectralFilter.from_throughput(
+            wl_j300, tr_j300, pixel_scale_mas=100.0, zenith_angle_deg=35.0, parallactic_angle_deg=20.0, name="J300_100mas"
+        )
+        for sf_us in (sf_j300_52, sf_j300_100):
+            seen_us: list[int] = []
+
+            def _spy_us(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+                seen_us.append(int(otf_chunk.shape[-3]))
+                return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_us)
+            psf_us_cheb = integrated_polychromatic_on_axis_psf(
+                phase_b2[:1], pupil256, sf_us, cfg256, use_chebyshev=True
+            )
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+            assert sum(seen_us) == sf_us.num_wavelengths
+
+            psf_us_exact = integrated_polychromatic_on_axis_psf(
+                phase_b2[:1], pupil256, sf_us, cfg256, use_chebyshev=False
+            )
+            assert float((psf_us_cheb - psf_us_exact).abs().max().cpu().item()) <= 1e-5
+            assert _direct_hellinger(psf_us_cheb, psf_us_exact) < 1e-6
+
+            if sf_us is sf_j300_52:
+                # On-axis 52.77 mas/px with explicit max_shift_px=1.0 stays on O(Q) < M with zero Gibbs ringing!
+                r_n52, im_52, gy52, gx52 = de_tilted_chebyshev_coherent_otf(
+                    phase_b2[:1], pupil256, sf_us._wavelengths_nm_f64, ref_nm=1250.0, n_fft=512, frame_chunk=2, return_nodes=True
+                )
+                seen_52_q: list[int] = []
+
+                def _spy_52q(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+                    seen_52_q.append(int(otf_chunk.shape[-3]))
+                    return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+                monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_52q)
+                psf_52_oq = synthesize_polychromatic_psf_from_otf_nodes(
+                    r_n52, im_52, sf_us, stamp=128, ref_fft_size=512, pupil_diameter_px=256,
+                    g_bar_y=gy52, g_bar_x=gx52, max_shift_px=1.0,
+                )
+                monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+                assert 32 <= sum(seen_52_q) < sf_us.num_wavelengths
+                assert float((psf_52_oq - psf_us_exact).abs().max().cpu().item()) <= 1e-5
+                assert _direct_hellinger(psf_52_oq, psf_us_exact) < 5e-6
+                if device.type != "mps":
+                    # In float64 (free of gamma=3.5 FP32 C_y quantization floor), O(Q) matches exact M to H < 1e-6
+                    r_n52_64, im_52_64, gy52_64, gx52_64 = de_tilted_chebyshev_coherent_otf(
+                        phase_b2[:1].double(), pupil256.double(), sf_us._wavelengths_nm_f64,
+                        ref_nm=1250.0, n_fft=512, frame_chunk=2, return_nodes=True,
+                    )
+                    psf_52_oq64 = synthesize_polychromatic_psf_from_otf_nodes(
+                        r_n52_64, im_52_64, sf_us, stamp=128, ref_fft_size=512, pupil_diameter_px=256,
+                        g_bar_y=gy52_64, g_bar_x=gx52_64, max_shift_px=1.0,
+                    )
+                    assert float((psf_52_oq64 - psf_us_exact.double()).abs().max().cpu().item()) <= 1e-5
+                    assert _direct_hellinger(psf_52_oq64, psf_us_exact) < 1e-6
+
+        acc_100 = PolychromaticMeanOTFAccumulator(
+            pupil256, [sf_j300_100], ref_nm=1250.0, fft_size=512, stamp=128, frame_chunk=2, device=device
+        )
+        acc_100.add_phase_window(phase_b2[0])
+        st_acc_100 = acc_100.synthesize_mean_psfs()[0]
+        assert float((st_acc_100.detach().cpu() - psf_us_exact[0].detach().cpu().double()).abs().max().item()) <= 1e-5
+        assert _direct_hellinger(st_acc_100, psf_us_exact[0]) < 1e-6
+
+    # 2. VeranFieldPSFDecoder & UnifiedVeranFieldPSFDecoder query_filter_psf parity against exact M-slice
+    pupil64 = _circular_pupil(64, device=device, dtype=torch.float32)
+    wl_300 = torch.linspace(1490.0, 1780.0, 300, dtype=torch.float64)
+    tr_300 = torch.exp(-0.5 * ((wl_300 - 1635.0) / 80.0).square()) * (
+        0.9 + 0.1 * torch.cos(2.0 * math.pi * (wl_300 - 1490.0) / 13.0)
+    )
+    sf_300_dar = SpectralFilter.from_throughput(
+        wl_300, tr_300, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=45.0, parallactic_angle_deg=20.0
+    )
+    sf_mono_native = SpectralFilter.monochromatic(1250.0)
+
+    for head_name in ("veran_otf", "unified_otf"):
+        torch.manual_seed(1201 if head_name == "veran_otf" else 1202)
+        cfg64 = ExposureConfig(
+            frame_size=28,
+            patch_grid=4,
+            modes=6,
+            command_tokens=3,
+            dim=24,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=2,
+            frame_chunk=2,
+            otf_frame_chunk=2,
+            stamp=32,
+            fft_size=128,
+            psf_head=head_name,
+        )
+        model = PSFReconstructionTransformer(pupil64, cfg64).to(device=device).eval()
+        dec = model.psf_decoder
+        assert isinstance(dec, (VeranFieldPSFDecoder, UnifiedVeranFieldPSFDecoder))
+        frames = torch.rand((1, 4, 28, 28), generator=gen, dtype=torch.float32).to(device=device)
+        cmds = torch.randn((1, 4, 6), generator=gen, dtype=torch.float32).to(device=device)
+        xy = torch.tensor([[[0.0, 0.0], [4.5, -3.0]]], device=device, dtype=torch.float32)
+
+        with torch.no_grad():
+            mem = model.encode(frames, cmds)
+
+            # Verify fast_native_mono stays on direct cached separable_matrix_dtft (0 batched/cheb calls)
+            batched_calls = [0]
+            cheb_calls = [0]
+            orig_cheb = psfr_mod.de_tilted_chebyshev_coherent_otf
+
+            def _spy_b_mono(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+                batched_calls[0] += int(otf_chunk.shape[-3])
+                return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+            def _spy_cheb_mono(*args: object, **kwargs: object) -> object:
+                cheb_calls[0] += 1
+                return orig_cheb(*args, **kwargs)
+
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_b_mono)
+            monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", _spy_cheb_mono)
+            psf_mono = model.query_filter_psf(mem, xy, sf_mono_native)
+            monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+            monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", orig_cheb)
+            assert batched_calls[0] == 0 and cheb_calls[0] == 0
+            assert psf_mono.shape == (1, 2, 32, 32) and bool((psf_mono >= 0.0).all().item())
+
+            # Verify O(P) coherent OTF storage & O(Q) < M DTFT slices + exact M-slice parity across
+            # smooth (20.57 mas/px -> O(Q)) and Brillouin-clipped (52.77 & 100.0 mas/px -> exact M) filters
+            for sf_test, expect_oq in (
+                (sf_300_dar, True),
+                (ircs_j_dar, True),
+                (sf_j300_52, False),
+                (sf_j300_100, False),
+            ):
+                seen_p: list[int] = []
+                seen_q_slices: list[int] = []
+
+                def _spy_cheb_p(*args: object, **kwargs: object) -> object:
+                    res = orig_cheb(*args, **kwargs)
+                    if kwargs.get("return_nodes"):
+                        seen_p.append(int(res[0].shape[-3]))  # type: ignore[index]
+                    return res
+
+                def _spy_b_q(otf_chunk: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+                    seen_q_slices.append(int(otf_chunk.shape[-3]))
+                    return orig_batched(otf_chunk, *args, **kwargs)  # type: ignore[arg-type]
+
+                monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", _spy_cheb_p)
+                monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", _spy_b_q)
+                psf_pred = model.query_filter_psf(mem, xy, sf_test)
+                monkeypatch.setattr(psfr_mod, "de_tilted_chebyshev_coherent_otf", orig_cheb)
+                monkeypatch.setattr(poly_mod, "batched_separable_matrix_dtft", orig_batched)
+
+                assert len(seen_p) == 1 and 3 <= seen_p[0] <= 12
+                if expect_oq:
+                    assert seen_p[0] < sum(seen_q_slices) < sf_test.num_wavelengths
+                else:
+                    assert sum(seen_q_slices) == sf_test.num_wavelengths
+                assert max(seen_q_slices) <= 32
+                assert torch.isfinite(psf_pred).all() and bool((psf_pred >= 0.0).all().item())
+                assert bool((psf_pred.sum(dim=(-2, -1)) <= 1.0 + 1e-5).all().item())
+
+                # Exact M-slice reference using the decoder's own (phase_bqt, d_sigma2) without Chebyshev OTF or PSF projection.
+                # Center the primary-Brillouin mask on the same star tilt + DAR centroid as query_filter_psf when clipped.
+                sp_t, sm_t = dec.decode_field_latents(mem, xy)
+                d_s2 = dec.predict_uncertainty_structure_function(sm_t, xy)
+                ph_bqt = dec.predict_coherent_phase(sp_t.transpose(1, 2))
+                assert torch.is_tensor(ph_bqt)
+                wl_ex = sf_test._wavelengths_nm_f64
+                gam_ex = sf_test.zoom_factors(pupil_diameter_px=64, fft_size=128, device="cpu", dtype=torch.float64)
+                dy_ex, dx_ex = sf_test.dar_shifts_px(pupil_diameter_px=64, fft_size=128, device="cpu", dtype=torch.float64)
+                w_ex = sf_test.weights.detach().to(device="cpu").to(dtype=torch.float64)
+                if expect_oq:
+                    ph_ref_in = ph_bqt
+                    sy_ex_all: torch.Tensor = dy_ex
+                    sx_ex_all: torch.Tensor = dx_ex
+                else:
+                    gy_ex, gx_ex, ph_ref_in = fit_exposure_mean_tilt(ph_bqt, dec.pupil, validate_pupil=False)
+                    ts_ex = (cfg64.ref_nm / wl_ex) * 128.0 / (2.0 * math.pi * gam_ex)
+                    sy_ex_all = gy_ex.detach().to(device="cpu").to(dtype=torch.float64).unsqueeze(-1) * ts_ex + dy_ex
+                    sx_ex_all = gx_ex.detach().to(device="cpu").to(dtype=torch.float64).unsqueeze(-1) * ts_ex + dx_ex
+                psf_ref = torch.zeros((1, 2, 32, 32), dtype=torch.float64)
+                for s0 in range(0, sf_test.num_wavelengths, 32):
+                    s1 = min(s0 + 32, sf_test.num_wavelengths)
+                    rc_ex = coherent_pupil_lag_otf(
+                        ph_ref_in, dec.pupil, wl_ex[s0:s1], ref_nm=cfg64.ref_nm, n_fft=128, frame_chunk=2, validate_pupil=False
+                    )
+                    ru_ex = uncertainty_pupil_lag_otf(d_s2, wl_ex[s0:s1], ref_nm=cfg64.ref_nm, max_exponent=40.0)
+                    p_ex_c = batched_separable_matrix_dtft(
+                        rc_ex * ru_ex,
+                        32,
+                        128,
+                        gam_ex[s0:s1],
+                        shift_y_px=sy_ex_all[..., s0:s1],
+                        shift_x_px=sx_ex_all[..., s0:s1],
+                        pixel_integration=sf_test.pixel_integration,
+                    ).detach().to(device="cpu").to(dtype=torch.float64)
+                    psf_ref = psf_ref + (w_ex[s0:s1][None, None, :, None, None] * p_ex_c).sum(dim=2)
+
+                max_err = float((psf_pred.detach().cpu().double() - psf_ref).abs().max().item())
+                hell_err = _direct_hellinger(psf_pred, psf_ref)
+                assert max_err <= 1e-5, f"{head_name} {sf_test.name}: max_err={max_err} > 1e-5"
+                assert hell_err < 1e-6, f"{head_name} {sf_test.name}: Hellinger={hell_err} >= 1e-6"
+
+            # accumulate_long_exposure_psf_cube parity on M=300 curve with per-window DAR
+            win_list = [
+                {"memory": mem, "weight": 0.4, "zenith_angle_deg": 20.0, "parallactic_angle_deg": 10.0},
+                {"memory": mem, "weight": 0.6, "zenith_angle_deg": 45.0, "parallactic_angle_deg": -25.0},
+            ]
+            cube = model.accumulate_long_exposure_psf_cube((w for w in win_list), xy, sf_300_dar)
+            ref_cube = (
+                0.4
+                * model.query_filter_psf(
+                    mem,
+                    xy,
+                    SpectralFilter.from_throughput(
+                        wl_300, tr_300, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=20.0, parallactic_angle_deg=10.0
+                    ),
+                ).detach().cpu().double()
+                + 0.6
+                * model.query_filter_psf(
+                    mem,
+                    xy,
+                    SpectralFilter.from_throughput(
+                        wl_300, tr_300, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=45.0, parallactic_angle_deg=-25.0
+                    ),
+                ).detach().cpu().double()
+            )
+            assert torch.allclose(cube.detach().cpu(), ref_cube.float(), atol=1e-6)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_projected_chebyshev_throughput_autograd_and_ieee_fp32_enforcement(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 1.2: throughput.requires_grad_(True) produces accurate finite non-zero gradients on M > Q curves under IEEE FP32."""
+    from contextlib import contextmanager
+
+    from ultimate_project.models import ExposureConfig, PSFReconstructionTransformer
+
+    pupil_side, fft_size, stamp = 32, 64, 16
+    cfg = _OpticalCfg(fft_size=fft_size, stamp=stamp, ref_nm=1250.0, frame_chunk=2)
+    pupil = _circular_pupil(pupil_side, device=device, dtype=torch.float32)
+
+    gen = torch.Generator(device="cpu").manual_seed(20261202)
+    phase = (0.7 * torch.randn((1, 3, pupil_side, pupil_side), generator=gen, dtype=torch.float32)).to(device=device)
+    # Asymmetric focal-plane weighting so chromatic magnification produces non-trivial dL/d(throughput)
+    yy_s, xx_s = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, stamp, device=device, dtype=torch.float32),
+        torch.linspace(-1.0, 1.0, stamp, device=device, dtype=torch.float32),
+        indexing="ij",
+    )
+    loss_mask = (xx_s.square() + 1.5 * yy_s.square() + 0.3 * xx_s)[None]
+
+    m_len = 120  # M = 120 > Q = 32 -> exercises projected Chebyshev weight folding w_cheb = w_M @ B
+    wl_t = torch.linspace(1170.0, 1350.0, m_len, device=device, dtype=torch.float32)
+    tr_base = (
+        torch.exp(-0.5 * ((wl_t - 1255.0) / 50.0).square())
+        * (0.8 + 0.2 * torch.sin(2.0 * math.pi * (wl_t - 1170.0) / 17.0))
+    ).detach()
+
+    # 1. integrated_polychromatic_on_axis_psf: projected O(Q) autograd matches exact M-slice autograd & finite diffs
+    tr_cheb = tr_base.clone().requires_grad_(True)
+    sf_cheb = SpectralFilter.from_throughput(
+        wl_t, tr_cheb, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=35.0, parallactic_angle_deg=15.0
+    )
+    assert sf_cheb.num_wavelengths == m_len
+    psf_cheb = integrated_polychromatic_on_axis_psf(phase, pupil, sf_cheb, cfg, use_chebyshev=True)
+    (psf_cheb * loss_mask).sum().backward()
+    assert tr_cheb.grad is not None and torch.isfinite(tr_cheb.grad).all()
+    assert tr_cheb.grad.abs().max().item() > 1e-6
+
+    tr_exact = tr_base.clone().requires_grad_(True)
+    sf_exact = SpectralFilter.from_throughput(
+        wl_t, tr_exact, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=35.0, parallactic_angle_deg=15.0
+    )
+    psf_exact = integrated_polychromatic_on_axis_psf(phase, pupil, sf_exact, cfg, use_chebyshev=False)
+    (psf_exact * loss_mask).sum().backward()
+    assert tr_exact.grad is not None and torch.isfinite(tr_exact.grad).all()
+    assert torch.allclose(tr_cheb.grad, tr_exact.grad, rtol=1e-3, atol=1e-5)
+
+    # 1b. Brillouin-clipped 100.0 mas/px (M=300 J-band) autograd: primary-Brillouin step guard yields
+    # exact-M dL/d(throughput) without Chebyshev Gibbs ringing
+    _, _, phase_notilt = fit_exposure_mean_tilt(phase, pupil)
+    wl_300_g = torch.linspace(1150.0, 1350.0, 300, device=device, dtype=torch.float32)
+    tr_300_base = (
+        torch.exp(-0.5 * ((wl_300_g - 1250.0) / 55.0).square())
+        * (0.85 + 0.15 * torch.sin(2.0 * math.pi * (wl_300_g - 1150.0) / 14.0))
+    ).detach()
+    tr_100_cheb = tr_300_base.clone().requires_grad_(True)
+    sf_100_cheb = SpectralFilter.from_throughput(
+        wl_300_g, tr_100_cheb, pixel_scale_mas=100.0, zenith_angle_deg=30.0, parallactic_angle_deg=10.0
+    )
+    _, _, b_100_g = chebyshev_psf_quadrature(
+        sf_100_cheb, pupil_diameter_px=pupil_side, ref_fft_size=fft_size, stamp=stamp, max_shift_px=0.0, ref_nm=1250.0
+    )
+    assert b_100_g is None
+    psf_100_cheb = integrated_polychromatic_on_axis_psf(phase_notilt, pupil, sf_100_cheb, cfg, use_chebyshev=True)
+    (psf_100_cheb * loss_mask).sum().backward()
+    assert tr_100_cheb.grad is not None and torch.isfinite(tr_100_cheb.grad).all()
+    assert tr_100_cheb.grad.abs().max().item() > 1e-6
+
+    tr_100_exact = tr_300_base.clone().requires_grad_(True)
+    sf_100_exact = SpectralFilter.from_throughput(
+        wl_300_g, tr_100_exact, pixel_scale_mas=100.0, zenith_angle_deg=30.0, parallactic_angle_deg=10.0
+    )
+    psf_100_exact = integrated_polychromatic_on_axis_psf(phase_notilt, pupil, sf_100_exact, cfg, use_chebyshev=False)
+    (psf_100_exact * loss_mask).sum().backward()
+    assert tr_100_exact.grad is not None and torch.isfinite(tr_100_exact.grad).all()
+    assert torch.allclose(tr_100_cheb.grad, tr_100_exact.grad, rtol=1e-3, atol=1e-5)
+
+    # Central finite-difference verification on interior throughput bins (CPU float64, zenith=0 so DAR anchor is stationary)
+    if device.type == "cpu":
+        wl_64 = wl_t.double()
+        tr_64 = tr_base.double().clone().requires_grad_(True)
+        sf_64 = SpectralFilter.from_throughput(wl_64, tr_64, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS)
+        psf_64 = integrated_polychromatic_on_axis_psf(
+            phase.double(), pupil.double(), sf_64, cfg, use_chebyshev=True
+        )
+        (psf_64 * loss_mask.double()).sum().backward()
+        assert tr_64.grad is not None
+        eps_fd = 1e-6
+        with torch.no_grad():
+            for idx_k in (15, 60, 100):
+                tp = tr_base.double().clone()
+                tm = tr_base.double().clone()
+                tp[idx_k] += eps_fd
+                tm[idx_k] -= eps_fd
+                lp = float(
+                    (
+                        integrated_polychromatic_on_axis_psf(
+                            phase.double(),
+                            pupil.double(),
+                            SpectralFilter.from_throughput(wl_64, tp, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+                            cfg,
+                            use_chebyshev=True,
+                        )
+                        * loss_mask.double()
+                    ).sum().item()
+                )
+                lm = float(
+                    (
+                        integrated_polychromatic_on_axis_psf(
+                            phase.double(),
+                            pupil.double(),
+                            SpectralFilter.from_throughput(wl_64, tm, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS),
+                            cfg,
+                            use_chebyshev=True,
+                        )
+                        * loss_mask.double()
+                    ).sum().item()
+                )
+                fd_grad = (lp - lm) / (2.0 * eps_fd)
+                assert math.isclose(float(tr_64.grad[idx_k].item()), fd_grad, rel_tol=1e-4, abs_tol=1e-7)
+
+    # 2. Both VeranFieldPSFDecoder and UnifiedVeranFieldPSFDecoder preserve throughput.requires_grad on M > Q
+    for head_name in ("veran_otf", "unified_otf"):
+        torch.manual_seed(1203 if head_name == "veran_otf" else 1204)
+        m_cfg = ExposureConfig(
+            frame_size=28,
+            patch_grid=4,
+            modes=6,
+            command_tokens=3,
+            dim=24,
+            decoder_dim=16,
+            heads=2,
+            encoder_pairs=1,
+            phase_depth=1,
+            psf_depth=1,
+            frame_chunk=2,
+            otf_frame_chunk=2,
+            stamp=stamp,
+            fft_size=fft_size,
+            psf_head=head_name,
+        )
+        model = PSFReconstructionTransformer(pupil, m_cfg).to(device=device).eval()
+        frames = torch.rand((1, 3, 28, 28), generator=gen, dtype=torch.float32).to(device=device)
+        cmds = torch.randn((1, 3, 6), generator=gen, dtype=torch.float32).to(device=device)
+        xy = torch.tensor([[[0.0, 0.0], [3.0, -2.5]]], device=device, dtype=torch.float32)
+
+        tr_dec = tr_base.clone().requires_grad_(True)
+        sf_dec = SpectralFilter.from_throughput(
+            wl_t, tr_dec, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=30.0, parallactic_angle_deg=25.0
+        )
+        mem = model.encode(frames, cmds)
+        psf_dec = model.query_filter_psf(mem, xy, sf_dec)
+        (psf_dec * loss_mask.unsqueeze(1)).sum().backward()
+        assert tr_dec.grad is not None and torch.isfinite(tr_dec.grad).all()
+        assert tr_dec.grad.abs().max().item() > 1e-6
+
+    # 3. IEEE FP32 forward+backward GEMM enforcement under set_float32_matmul_precision("high")
+    if device.type == "cpu":
+        orig_prec = torch.get_float32_matmul_precision()
+        orig_ctx = poly_mod._ieee_fp32_matmul_context
+        seen_precs: list[str] = []
+
+        @contextmanager
+        def _spy_ctx():
+            with orig_ctx():
+                seen_precs.append(torch.get_float32_matmul_precision())
+                yield
+
+        try:
+            torch.set_float32_matmul_precision("high")
+            monkeypatch.setattr(poly_mod, "_ieee_fp32_matmul_context", _spy_ctx)
+            # Test large L > 64 to exercise _PairwiseIEEEFP32MatmulFn forward & backward too
+            otf_in = torch.randn((1, 4, 127, 127), dtype=torch.complex64, requires_grad=True)
+            gam = torch.tensor([0.95, 1.0, 1.05, 1.1], dtype=torch.float64)
+            out_b = batched_separable_matrix_dtft(otf_in, 32, 128, gam, pixel_integration=True)
+            out_b.square().sum().backward()
+            monkeypatch.setattr(poly_mod, "_ieee_fp32_matmul_context", orig_ctx)
+            assert seen_precs and all(p == "highest" for p in seen_precs)
+            assert otf_in.grad is not None and torch.isfinite(otf_in.grad).all()
+            assert torch.get_float32_matmul_precision() == "high"
+        finally:
+            monkeypatch.setattr(poly_mod, "_ieee_fp32_matmul_context", orig_ctx)
+            torch.set_float32_matmul_precision(orig_prec)
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_chunk_batched_dtft_and_chebyshev_mps_split_cast_safety(
+    device: torch.device,
+) -> None:
+    """Task 1.2: static AST + functional verification that all DTFT/Chebyshev paths split .to(dtype=) and .to(device=)."""
+    import ast
+    import inspect
+    import textwrap
+
+    import ultimate_project.models.psfr as psfr_mod
+
+    # 1. Static AST guard: zero combined tensor .to(device=..., dtype=...) across all polychromatic helpers
+    checked_objs = (
+        ("chebyshev_psf_quadrature", chebyshev_psf_quadrature),
+        ("coherent_pupil_lag_otf", coherent_pupil_lag_otf),
+        ("build_batched_dtft_matrices", build_batched_dtft_matrices),
+        ("batched_separable_matrix_dtft", batched_separable_matrix_dtft),
+        ("synthesize_polychromatic_psf_from_otf_nodes", synthesize_polychromatic_psf_from_otf_nodes),
+        ("integrated_polychromatic_on_axis_psf", integrated_polychromatic_on_axis_psf),
+        ("PolychromaticMeanOTFAccumulator", PolychromaticMeanOTFAccumulator),
+        ("SpectralFilter.to", SpectralFilter.to),
+        ("SpectralFilter.zoom_factors", SpectralFilter.zoom_factors),
+        ("SpectralFilter.dar_shifts_px", SpectralFilter.dar_shifts_px),
+        ("uncertainty_pupil_lag_otf", uncertainty_pupil_lag_otf),
+        ("build_dtft_matrices", build_dtft_matrices),
+        ("separable_matrix_dtft", separable_matrix_dtft),
+        ("VeranFieldPSFDecoder.forward", psfr_mod.VeranFieldPSFDecoder.forward),
+        ("VeranFieldPSFDecoder.query_filter_psf", psfr_mod.VeranFieldPSFDecoder.query_filter_psf),
+        ("UnifiedVeranFieldPSFDecoder.forward", psfr_mod.UnifiedVeranFieldPSFDecoder.forward),
+        ("UnifiedVeranFieldPSFDecoder.query_filter_psf", psfr_mod.UnifiedVeranFieldPSFDecoder.query_filter_psf),
+    )
+    for obj_name, obj in checked_objs:
+        src = textwrap.dedent(inspect.getsource(obj))
+        tree = ast.parse(src)
+        bad_calls: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "to":
+                # Ignore SpectralFilter.to(...) method calls (which delegate internally to split _safe_to)
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "spectral_filter":
+                    continue
+                kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                has_device = "device" in kw_names or len(node.args) >= 2
+                has_dtype = "dtype" in kw_names
+                if has_device and has_dtype:
+                    bad_calls.append(f"L{node.lineno}: {ast.unparse(node)}")
+        assert bad_calls == [], f"{obj_name} has MPS-unsafe combined .to(device=..., dtype=...): {bad_calls}"
+
+    # 2. Functional cross-dtype/device cast safety: CPU float64 filter + device float32 phase/pupil
+    cfg = _OpticalCfg(fft_size=64, stamp=16, ref_nm=1250.0, frame_chunk=2)
+    pupil_f64 = _circular_pupil(32, device=torch.device("cpu"), dtype=torch.float64)
+    pupil_dev = pupil_f64.to(dtype=torch.float32).to(device=device)
+    gen = torch.Generator(device="cpu").manual_seed(1205)
+    phase_f32 = (0.4 * torch.randn((1, 2, 32, 32), generator=gen, dtype=torch.float32)).to(device=device)
+    wl_f64 = torch.linspace(1490.0, 1780.0, 80, dtype=torch.float64)
+    tr_f64 = torch.exp(-0.5 * ((wl_f64 - 1635.0) / 70.0).square())
+    sf_f64 = SpectralFilter.from_throughput(
+        wl_f64, tr_f64, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=30.0
+    )
+
+    psf_from_f64_pupil = integrated_polychromatic_on_axis_psf(phase_f32, pupil_f64, sf_f64, cfg, use_chebyshev=True)
+    psf_from_dev_pupil = integrated_polychromatic_on_axis_psf(phase_f32, pupil_dev, sf_f64.to(device=device), cfg, use_chebyshev=True)
+    assert psf_from_f64_pupil.device.type == device.type
+    assert psf_from_f64_pupil.dtype == torch.float32
+    assert torch.allclose(psf_from_f64_pupil, psf_from_dev_pupil, rtol=1e-6, atol=1e-7)
+
+    # Batched DTFT matches single-slice separable_matrix_dtft per slice across shifts and pixel integration
+    r_coh = coherent_pupil_lag_otf(phase_f32, pupil_dev, wl_f64[:5], ref_nm=1250.0, n_fft=64, frame_chunk=2)
+    gam5 = sf_f64._zoom_factors_for_wavelengths(wl_f64[:5], pupil_diameter_px=32, fft_size=64)
+    sy5 = torch.tensor([[1.2, -0.5, 0.0, 2.1, -1.7]], device=device, dtype=torch.float32)
+    sx5 = torch.tensor([[-0.8, 1.5, 0.3, -2.0, 0.9]], device=device, dtype=torch.float32)
+    psf_batched = batched_separable_matrix_dtft(
+        r_coh, 16, 64, gam5, shift_y_px=sy5, shift_x_px=sx5, pixel_integration=True
+    )
+    psf_loop = torch.stack(
+        [
+            separable_matrix_dtft(
+                r_coh[:, k],
+                16,
+                64,
+                gamma=float(gam5[k].item()),
+                shift_y_px=sy5[:, k],
+                shift_x_px=sx5[:, k],
+                pixel_integration=True,
+            )
+            for k in range(5)
+        ],
+        dim=1,
+    )
+    assert torch.allclose(psf_batched, psf_loop, atol=1e-6)
+
 
 
 

@@ -37,8 +37,8 @@ from ultimate_project.optics.polychromatic import (
     coherent_pupil_lag_otf,
     de_tilted_chebyshev_coherent_otf,
     integrated_polychromatic_on_axis_psf,
-    interpolate_chebyshev_otf_slice,
     separable_matrix_dtft,
+    synthesize_polychromatic_psf_from_otf_nodes,
     uncertainty_logit_dim,
     uncertainty_pupil_lag_otf,
     uncertainty_structure_function_from_logits,
@@ -1464,26 +1464,25 @@ class VeranFieldPSFDecoder(nn.Module):
 
         pup_px = max(self.pupil_shape) if pupil_diameter_px is None else int(pupil_diameter_px)
         sf = spectral_filter.to(device=field_xy.device, dtype=torch.float32)
-        gammas = sf.zoom_factors(
-            pupil_diameter_px=pup_px,
-            fft_size=self.cfg.fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
-        dar_y_cpu, dar_x_cpu = sf.dar_shifts_px(
-            pupil_diameter_px=pup_px,
-            fft_size=self.cfg.fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
         wl_cpu = sf._wavelengths_nm_f64
         m_count = sf.num_wavelengths
         px_integ = sf.pixel_integration
         fast_native_mono = (
             m_count == 1
             and sf.zenith_angle_deg == 0.0
-            and math.isclose(float(gammas[0].item()), 1.0, rel_tol=0.0, abs_tol=1e-12)
             and not px_integ
+            and math.isclose(
+                float(
+                    sf._zoom_factors_for_wavelengths(
+                        wl_cpu[:1],
+                        pupil_diameter_px=pup_px,
+                        fft_size=self.cfg.fft_size,
+                    )[0].item()
+                ),
+                1.0,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
         )
 
         cached_block_kv = self._project_block_kv(memory)
@@ -1515,6 +1514,9 @@ class VeranFieldPSFDecoder(nn.Module):
                 out_chunks.append(self._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False))
                 continue
 
+            keep_c128 = (phase_bqt.dtype == torch.float32) and (
+                phase_bqt.device.type != "mps" or not phase_bqt.requires_grad
+            )
             r_nodes, interp_mat, g_bar_y, g_bar_x = de_tilted_chebyshev_coherent_otf(
                 phase_bqt,
                 self.pupil,
@@ -1524,28 +1526,25 @@ class VeranFieldPSFDecoder(nn.Module):
                 frame_chunk=self.cfg.otf_frame_chunk,
                 validate_pupil=False,
                 return_nodes=True,
+                _keep_c128=keep_c128,
             )  # O(P) coherent OTF storage [B, Q_c, P, L_y, L_x]
 
-            chunk_psf = field_xy.new_zeros((b_size, q_stop - q_start, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
-            for m in range(m_count):
-                lam_m = float(wl_cpu[m].item())
-                gamma_m = float(gammas[m].item())
-                s_m = float(self.cfg.ref_nm) / lam_m
-                tilt_scale = (s_m * float(self.cfg.fft_size)) / (2.0 * math.pi * gamma_m)
-                shift_y_m = g_bar_y * tilt_scale + float(dar_y_cpu[m].item())
-                shift_x_m = g_bar_x * tilt_scale + float(dar_x_cpu[m].item())
-                r_tilde_m = interpolate_chebyshev_otf_slice(r_nodes, interp_mat[m])
-                r_unc_m = uncertainty_pupil_lag_otf(d_sigma2, lam_m, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                psf_m = separable_matrix_dtft(
-                    r_tilde_m * r_unc_m,
-                    self.cfg.stamp,
-                    self.cfg.fft_size,
-                    gamma=gamma_m,
-                    shift_y_px=shift_y_m,
-                    shift_x_px=shift_x_m,
-                    pixel_integration=px_integ,
-                )
-                chunk_psf = chunk_psf + sf.weights[m] * psf_m
+            chunk_psf = synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes,
+                interp_mat,
+                sf,
+                stamp=self.cfg.stamp,
+                ref_fft_size=self.cfg.fft_size,
+                pupil_diameter_px=pup_px,
+                ref_nm=self.cfg.ref_nm,
+                g_bar_y=g_bar_y,
+                g_bar_x=g_bar_x,
+                d_sigma2=d_sigma2,
+                max_exponent=40.0,
+                slice_chunk=32,
+                dtft_dtype=phase_bqt.dtype,
+                dtft_device=phase_bqt.device,
+            )
             out_chunks.append(chunk_psf)
         return torch.cat(out_chunks, dim=1)
 
@@ -1622,7 +1621,7 @@ class VeranFieldPSFDecoder(nn.Module):
         q_unique = int(rep_indices.numel())
         unique_xy = xy[:, rep_indices, :]  # [B, Q_f, 2]
 
-        lam_cpu = lam_all.detach().to(device="cpu", dtype=torch.float64)
+        lam_cpu = lam_all.detach().to(device="cpu").to(dtype=torch.float64)
         lam_shared_across_b = True if b_size == 1 else bool((lam_cpu == lam_cpu[:1]).all().item())
 
         cached_block_kv = self._project_block_kv(memory)
@@ -2719,26 +2718,25 @@ class UnifiedVeranFieldPSFDecoder(nn.Module):
 
         pup_px = max(self.pupil_shape) if pupil_diameter_px is None else int(pupil_diameter_px)
         sf = spectral_filter.to(device=field_xy.device, dtype=torch.float32)
-        gammas = sf.zoom_factors(
-            pupil_diameter_px=pup_px,
-            fft_size=self.cfg.fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
-        dar_y_cpu, dar_x_cpu = sf.dar_shifts_px(
-            pupil_diameter_px=pup_px,
-            fft_size=self.cfg.fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
         wl_cpu = sf._wavelengths_nm_f64
         m_count = sf.num_wavelengths
         px_integ = sf.pixel_integration
         fast_native_mono = (
             m_count == 1
             and sf.zenith_angle_deg == 0.0
-            and math.isclose(float(gammas[0].item()), 1.0, rel_tol=0.0, abs_tol=1e-12)
             and not px_integ
+            and math.isclose(
+                float(
+                    sf._zoom_factors_for_wavelengths(
+                        wl_cpu[:1],
+                        pupil_diameter_px=pup_px,
+                        fft_size=self.cfg.fft_size,
+                    )[0].item()
+                ),
+                1.0,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
         )
 
         cached_block_kv = self._project_block_kv(memory)
@@ -2768,6 +2766,9 @@ class UnifiedVeranFieldPSFDecoder(nn.Module):
                 out_chunks.append(self._project_otf_to_psf(r_coh * r_unc, 1.0, pixel_integration=False))
                 continue
 
+            keep_c128 = (phase_bqt.dtype == torch.float32) and (
+                phase_bqt.device.type != "mps" or not phase_bqt.requires_grad
+            )
             r_nodes, interp_mat, g_bar_y, g_bar_x = de_tilted_chebyshev_coherent_otf(
                 phase_bqt,
                 self.pupil,
@@ -2777,28 +2778,25 @@ class UnifiedVeranFieldPSFDecoder(nn.Module):
                 frame_chunk=self.cfg.otf_frame_chunk,
                 validate_pupil=False,
                 return_nodes=True,
+                _keep_c128=keep_c128,
             )
 
-            chunk_psf = field_xy.new_zeros((b_size, q_stop - q_start, self.cfg.stamp, self.cfg.stamp), dtype=torch.float32)
-            for m in range(m_count):
-                lam_m = float(wl_cpu[m].item())
-                gamma_m = float(gammas[m].item())
-                s_m = float(self.cfg.ref_nm) / lam_m
-                tilt_scale = (s_m * float(self.cfg.fft_size)) / (2.0 * math.pi * gamma_m)
-                shift_y_m = g_bar_y * tilt_scale + float(dar_y_cpu[m].item())
-                shift_x_m = g_bar_x * tilt_scale + float(dar_x_cpu[m].item())
-                r_tilde_m = interpolate_chebyshev_otf_slice(r_nodes, interp_mat[m])
-                r_unc_m = uncertainty_pupil_lag_otf(d_sigma2, lam_m, ref_nm=self.cfg.ref_nm, max_exponent=40.0)
-                psf_m = separable_matrix_dtft(
-                    r_tilde_m * r_unc_m,
-                    self.cfg.stamp,
-                    self.cfg.fft_size,
-                    gamma=gamma_m,
-                    shift_y_px=shift_y_m,
-                    shift_x_px=shift_x_m,
-                    pixel_integration=px_integ,
-                )
-                chunk_psf = chunk_psf + sf.weights[m] * psf_m
+            chunk_psf = synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes,
+                interp_mat,
+                sf,
+                stamp=self.cfg.stamp,
+                ref_fft_size=self.cfg.fft_size,
+                pupil_diameter_px=pup_px,
+                ref_nm=self.cfg.ref_nm,
+                g_bar_y=g_bar_y,
+                g_bar_x=g_bar_x,
+                d_sigma2=d_sigma2,
+                max_exponent=40.0,
+                slice_chunk=32,
+                dtft_dtype=phase_bqt.dtype,
+                dtft_device=phase_bqt.device,
+            )
             out_chunks.append(chunk_psf)
         return torch.cat(out_chunks, dim=1)
 
@@ -2922,7 +2920,7 @@ class UnifiedVeranFieldPSFDecoder(nn.Module):
         q_unique = int(rep_indices.numel())
         unique_xy = xy[:, rep_indices, :]  # [B, Q_f, 2]
 
-        lam_cpu = lam_all.detach().to(device="cpu", dtype=torch.float64)
+        lam_cpu = lam_all.detach().to(device="cpu").to(dtype=torch.float64)
         lam_shared_across_b = True if b_size == 1 else bool((lam_cpu == lam_cpu[:1]).all().item())
 
         cached_block_kv = self._project_block_kv(memory)

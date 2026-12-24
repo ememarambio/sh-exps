@@ -234,6 +234,89 @@ class _IEEEFP32MatmulFn(torch.autograd.Function):
         return grad_a, grad_b
 
 
+def _safe_to(
+    tensor: torch.Tensor,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """MPS-safe split ``.to(dtype=...)`` / ``.to(device=...)`` cast."""
+    out = tensor
+    if dtype is not None and device is not None:
+        if device.type == "mps":
+            if out.dtype != dtype:
+                out = out.to(dtype=dtype)
+            if out.device != device:
+                out = out.to(device=device)
+            return out
+        if out.device != device:
+            out = out.to(device=device)
+        if out.dtype != dtype:
+            out = out.to(dtype=dtype)
+        return out
+    if dtype is not None and out.dtype != dtype:
+        out = out.to(dtype=dtype)
+    if device is not None and out.device != device:
+        out = out.to(device=device)
+    return out
+
+
+def _pairwise_matmul_raw(a: torch.Tensor, b: torch.Tensor, block_k: int) -> torch.Tensor:
+    """Vectorized K-blocked power-of-two pairwise matmul cutting FP32 sequential-K rounding error."""
+    k_len = int(a.shape[-1])
+    if block_k <= 0 or k_len <= block_k:
+        return torch.matmul(a, b)
+    raw_blocks = (k_len + block_k - 1) // block_k
+    num_blocks = 1 << (raw_blocks - 1).bit_length()
+    blk = (k_len + num_blocks - 1) // num_blocks
+    pad = num_blocks * blk - k_len
+    if pad:
+        a = F.pad(a, (0, pad))
+        b = F.pad(b, (0, 0, 0, pad))
+    a_blk = a.unflatten(-1, (num_blocks, blk)).movedim(-2, -3)
+    b_blk = b.unflatten(-2, (num_blocks, blk))
+    prod = torch.matmul(a_blk, b_blk)
+    while prod.shape[-3] > 1:
+        half = prod.shape[-3] // 2
+        prod = prod[..., :half, :, :] + prod[..., half:, :, :]
+    return prod.squeeze(-3)
+
+
+class _PairwiseIEEEFP32MatmulFn(torch.autograd.Function):
+    """Autograd K-blocked pairwise IEEE FP32 matmul saving only ``(a, b)``."""
+
+    @staticmethod
+    def forward(ctx: Any, a: torch.Tensor, b: torch.Tensor, block_k: int) -> torch.Tensor:
+        ctx.save_for_backward(a, b)
+        ctx.block_k = int(block_k)
+        with _optical_autocast_disabled(a.device), _ieee_fp32_matmul_context():
+            return _pairwise_matmul_raw(a, b, ctx.block_k)
+
+    @staticmethod
+    def backward(
+        ctx: Any, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
+        a, b = ctx.saved_tensors
+        grad_a: torch.Tensor | None = None
+        grad_b: torch.Tensor | None = None
+        with _optical_autocast_disabled(a.device), _ieee_fp32_matmul_context():
+            g_out = grad_output.to(dtype=a.dtype)
+            if ctx.needs_input_grad[0]:
+                ga = torch.matmul(g_out, b.transpose(-2, -1))
+                grad_a = _reduce_broadcast_grad(ga, a.shape)
+            if ctx.needs_input_grad[1]:
+                gb = torch.matmul(a.transpose(-2, -1), g_out)
+                grad_b = _reduce_broadcast_grad(gb, b.shape)
+        return grad_a, grad_b, None
+
+
+def _dtft_pairwise_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """DTFT GEMM with vectorized pairwise K-blocking for large FP32 lag dimensions."""
+    if a.dtype == torch.float32 and a.ndim >= 2 and b.ndim >= 2 and int(a.shape[-1]) > 64:
+        return _PairwiseIEEEFP32MatmulFn.apply(a, b, 32)
+    return _ieee_fp32_matmul(a, b)
+
+
 def _ieee_fp32_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Matrix multiplication with forward and backward IEEE FP32 GEMM enforcement."""
     if a.ndim < 2 or b.ndim < 2:
@@ -270,7 +353,7 @@ def maunakea_ciddor_refractivity(
             raise ValueError("wavelength_nm must contain finite positive numbers, not booleans")
         orig_device = wavelength_nm.device
         compute_device = torch.device("cpu") if orig_device.type == "mps" else orig_device
-        wl = wavelength_nm.to(device=compute_device, dtype=torch.float64)
+        wl = _safe_to(wavelength_nm, device=compute_device, dtype=torch.float64)
         if not torch.isfinite(wl).all() or (wl <= 0.0).any():
             raise ValueError("wavelength_nm must be finite and strictly positive")
         sigma_sq = (1000.0 / wl).square()
@@ -282,7 +365,7 @@ def maunakea_ciddor_refractivity(
             * pt_scale
         )
         out_dtype = torch.float32 if orig_device.type == "mps" else torch.float64
-        return n_minus_1.to(device=orig_device, dtype=out_dtype)
+        return _safe_to(n_minus_1, device=orig_device, dtype=out_dtype)
 
     lam = _validate_positive_float(wavelength_nm, "wavelength_nm")
     sigma_sq = (1000.0 / lam) ** 2
@@ -340,8 +423,8 @@ def _resample_flux_preserving_matrix(
     num_slices: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build exact 1D flux-preserving piecewise-linear resampling outputs and ``[K, M]`` integration matrix."""
-    wl = wavelengths_nm.detach().to(device="cpu", dtype=torch.float64)
-    tr = throughput.detach().to(device="cpu", dtype=torch.float64)
+    wl = _safe_to(wavelengths_nm.detach(), device=torch.device("cpu"), dtype=torch.float64)
+    tr = _safe_to(throughput.detach(), device=torch.device("cpu"), dtype=torch.float64)
     if wl.ndim != 1 or tr.ndim != 1 or wl.shape[0] != tr.shape[0]:
         raise ValueError(
             f"Expected 1D wavelengths_nm and throughput of equal length, got {tuple(wl.shape)} and {tuple(tr.shape)}"
@@ -488,8 +571,8 @@ class SpectralFilter:
         wants_f64 = wl_raw.dtype == torch.float64 or tr_raw.dtype == torch.float64
         target_dtype = torch.float64 if (wants_f64 and target_device.type != "mps") else torch.float32
 
-        wl_cpu = wl_raw.detach().to(device="cpu", dtype=torch.float64)
-        tr_cpu = tr_raw.detach().to(device="cpu", dtype=torch.float64)
+        wl_cpu = _safe_to(wl_raw.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        tr_cpu = _safe_to(tr_raw.detach(), device=torch.device("cpu"), dtype=torch.float64)
 
         if not torch.isfinite(wl_cpu).all() or (wl_cpu <= 0.0).any():
             raise ValueError("wavelengths_nm must be finite and strictly positive")
@@ -527,7 +610,7 @@ class SpectralFilter:
                 tr_active_cpu,
                 max_wl,
             )
-            wl_tensor = wl_out_cpu.to(device=target_device, dtype=target_dtype)
+            wl_tensor = _safe_to(wl_out_cpu, device=target_device, dtype=target_dtype)
             lambda_eff = (
                 float(wl_out_cpu[0].item())
                 if wl_out_cpu.shape[0] == 1
@@ -535,16 +618,16 @@ class SpectralFilter:
             )
             if wants_grad:
                 tr_slice_dev = throughput.to(dtype=target_dtype)[i0 : i1 + 1]
-                spec_scale_dev = spec_scale_cpu.to(device=target_device, dtype=target_dtype)
+                spec_scale_dev = _safe_to(spec_scale_cpu, device=target_device, dtype=target_dtype)
                 tr_eff_dev = tr_slice_dev * spec_scale_dev
-                bin_mat_dev = bin_mat_cpu.to(device=target_device, dtype=target_dtype)
-                bin_widths_dev = bin_widths_cpu.to(device=target_device, dtype=target_dtype)
+                bin_mat_dev = _safe_to(bin_mat_cpu, device=target_device, dtype=target_dtype)
+                bin_widths_dev = _safe_to(bin_widths_cpu, device=target_device, dtype=target_dtype)
                 bin_flux_dev = bin_mat_dev @ tr_eff_dev
                 tr_tensor = bin_flux_dev / bin_widths_dev
                 weights_tensor = bin_flux_dev / bin_flux_dev.sum()
             else:
-                tr_tensor = tr_out_cpu.to(device=target_device, dtype=target_dtype)
-                weights_tensor = weights_cpu.to(device=target_device, dtype=target_dtype)
+                tr_tensor = _safe_to(tr_out_cpu, device=target_device, dtype=target_dtype)
+                weights_tensor = _safe_to(weights_cpu, device=target_device, dtype=target_dtype)
         else:
             widths_cpu = _trapezoidal_widths(wl_active_cpu)
             raw_cpu = tr_active_cpu * widths_cpu
@@ -557,22 +640,22 @@ class SpectralFilter:
                 if m_active == 1
                 else float((weights_cpu * wl_active_cpu).sum().item())
             )
-            wl_tensor = wl_active_cpu.to(device=target_device, dtype=target_dtype)
+            wl_tensor = _safe_to(wl_active_cpu, device=target_device, dtype=target_dtype)
             if wants_grad:
                 tr_slice_dev = throughput.to(dtype=target_dtype)[i0 : i1 + 1]
-                spec_scale_dev = spec_scale_cpu.to(device=target_device, dtype=target_dtype)
+                spec_scale_dev = _safe_to(spec_scale_cpu, device=target_device, dtype=target_dtype)
                 tr_tensor = tr_slice_dev * spec_scale_dev
-                widths_dev = widths_cpu.to(device=target_device, dtype=target_dtype)
+                widths_dev = _safe_to(widths_cpu, device=target_device, dtype=target_dtype)
                 raw_dev = tr_tensor * widths_dev
                 weights_tensor = raw_dev / raw_dev.sum()
             else:
-                tr_tensor = tr_active_cpu.to(device=target_device, dtype=target_dtype)
-                weights_tensor = weights_cpu.to(device=target_device, dtype=target_dtype)
+                tr_tensor = _safe_to(tr_active_cpu, device=target_device, dtype=target_dtype)
+                weights_tensor = _safe_to(weights_cpu, device=target_device, dtype=target_dtype)
 
         self._wavelengths_nm = wl_tensor
         self._throughput = tr_tensor
         self._weights = weights_tensor
-        self._wavelengths_nm_f64 = wl_tensor.detach().to(device="cpu", dtype=torch.float64)
+        self._wavelengths_nm_f64 = _safe_to(wl_tensor.detach(), device=torch.device("cpu"), dtype=torch.float64)
         self._effective_wavelength_nm = lambda_eff
         self._pixel_scale_mas = px_scale
         self._diameter_m = diam_m
@@ -801,6 +884,47 @@ class SpectralFilter:
             diameter_m=self._diameter_m,
         )
 
+    def _zoom_factors_for_wavelengths(
+        self,
+        wavelengths_f64: torch.Tensor,
+        *,
+        pupil_diameter_px: int = 256,
+        fft_size: int = 512,
+    ) -> torch.Tensor:
+        """Compute CPU ``float64`` zoom factors ``gamma(lambda)`` for arbitrary 1D ``wavelengths_f64``."""
+        pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
+        n_fft = _validate_positive_int(fft_size, "fft_size")
+        if self.num_wavelengths == 1 and self._pixel_scale_mas is None and int(wavelengths_f64.shape[0]) == 1:
+            return torch.ones((1,), dtype=torch.float64)
+        resolved_mas = self.resolve_pixel_scale_mas(pupil_diameter_px=pup_px, fft_size=n_fft)
+        scale_coeff = (float(pup_px) / float(n_fft)) * (1e-9 / self._diameter_m) * _RAD_TO_MAS
+        native_mas = wavelengths_f64 * scale_coeff
+        return resolved_mas / native_mas
+
+    def _dar_shifts_for_wavelengths(
+        self,
+        wavelengths_f64: torch.Tensor,
+        *,
+        pupil_diameter_px: int = 256,
+        fft_size: int = 512,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute CPU ``float64`` Ciddor DAR shifts ``(dar_y_px, dar_x_px)`` relative to ``effective_wavelength_nm``."""
+        pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
+        n_fft = _validate_positive_int(fft_size, "fft_size")
+        if self._zenith_angle_deg == 0.0:
+            zeros = torch.zeros_like(wavelengths_f64, dtype=torch.float64)
+            return zeros, zeros.clone()
+        n_wl = maunakea_ciddor_refractivity(wavelengths_f64)
+        assert torch.is_tensor(n_wl)
+        n_eff = maunakea_ciddor_refractivity(self._effective_wavelength_nm)
+        assert isinstance(n_eff, float)
+        tan_z = math.tan(math.radians(self._zenith_angle_deg))
+        delta_mas = (n_wl - n_eff) * (tan_z * _RAD_TO_MAS)
+        px_mas = self.resolve_pixel_scale_mas(pupil_diameter_px=pup_px, fft_size=n_fft)
+        delta_px = delta_mas / px_mas
+        pa_rad = math.radians(self._parallactic_angle_deg)
+        return delta_px * math.cos(pa_rad), delta_px * math.sin(pa_rad)
+
     def zoom_factors(
         self,
         *,
@@ -810,21 +934,17 @@ class SpectralFilter:
         dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         """Compute dimensionless per-wavelength zoom ``gamma_m = resolved_mas / native_mas(lambda_m)``."""
-        pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
-        n_fft = _validate_positive_int(fft_size, "fft_size")
         out_device = self._wavelengths_nm.device if device is None else torch.device(device)
         out_dtype = self._wavelengths_nm.dtype if dtype is None else dtype
         if out_device.type == "mps" and out_dtype == torch.float64:
             out_dtype = torch.float32
 
-        if self.num_wavelengths == 1 and self._pixel_scale_mas is None:
-            return torch.ones((1,), device=out_device, dtype=out_dtype)
-
-        resolved_mas = self.resolve_pixel_scale_mas(pupil_diameter_px=pup_px, fft_size=n_fft)
-        scale_coeff = (float(pup_px) / float(n_fft)) * (1e-9 / self._diameter_m) * _RAD_TO_MAS
-        native_mas = self._wavelengths_nm_f64 * scale_coeff
-        gamma = resolved_mas / native_mas
-        return gamma.to(device=out_device, dtype=out_dtype)
+        gamma = self._zoom_factors_for_wavelengths(
+            self._wavelengths_nm_f64,
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+        )
+        return _safe_to(gamma, device=out_device, dtype=out_dtype)
 
     def dar_shifts_px(
         self,
@@ -835,27 +955,18 @@ class SpectralFilter:
         dtype: torch.dtype = torch.float64,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute per-wavelength Maunakea Ciddor DAR pixel shifts ``(dar_y_px [M], dar_x_px [M])`` relative to ``lambda_eff``."""
-        pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
-        n_fft = _validate_positive_int(fft_size, "fft_size")
         out_device = self._wavelengths_nm.device if device is None else torch.device(device)
         out_dtype = torch.float32 if (out_device.type == "mps" and dtype == torch.float64) else dtype
 
-        if self._zenith_angle_deg == 0.0:
-            zeros = torch.zeros((self.num_wavelengths,), device=out_device, dtype=out_dtype)
-            return zeros, zeros.clone()
-
-        n_wl = maunakea_ciddor_refractivity(self._wavelengths_nm_f64)
-        assert torch.is_tensor(n_wl)
-        n_eff = maunakea_ciddor_refractivity(self._effective_wavelength_nm)
-        assert isinstance(n_eff, float)
-        tan_z = math.tan(math.radians(self._zenith_angle_deg))
-        delta_mas = (n_wl - n_eff) * (tan_z * _RAD_TO_MAS)
-        px_mas = self.resolve_pixel_scale_mas(pupil_diameter_px=pup_px, fft_size=n_fft)
-        delta_px = delta_mas / px_mas
-        pa_rad = math.radians(self._parallactic_angle_deg)
-        dar_y = (delta_px * math.cos(pa_rad)).to(device=out_device, dtype=out_dtype)
-        dar_x = (delta_px * math.sin(pa_rad)).to(device=out_device, dtype=out_dtype)
-        return dar_y, dar_x
+        dar_y, dar_x = self._dar_shifts_for_wavelengths(
+            self._wavelengths_nm_f64,
+            pupil_diameter_px=pupil_diameter_px,
+            fft_size=fft_size,
+        )
+        return (
+            _safe_to(dar_y, device=out_device, dtype=out_dtype),
+            _safe_to(dar_x, device=out_device, dtype=out_dtype),
+        )
 
     def to(
         self,
@@ -868,9 +979,9 @@ class SpectralFilter:
         if target_device.type == "mps" and target_dtype == torch.float64:
             target_dtype = torch.float32
         return SpectralFilter._from_processed(
-            wavelengths_nm=self._wavelengths_nm.to(device=target_device, dtype=target_dtype),
-            throughput=self._throughput.to(device=target_device, dtype=target_dtype),
-            weights=self._weights.to(device=target_device, dtype=target_dtype),
+            wavelengths_nm=_safe_to(self._wavelengths_nm, device=target_device, dtype=target_dtype),
+            throughput=_safe_to(self._throughput, device=target_device, dtype=target_dtype),
+            weights=_safe_to(self._weights, device=target_device, dtype=target_dtype),
             wavelengths_nm_f64=self._wavelengths_nm_f64,
             effective_wavelength_nm=self._effective_wavelength_nm,
             pixel_scale_mas=self._pixel_scale_mas,
@@ -993,6 +1104,7 @@ def coherent_pupil_lag_otf(
     n_fft: int | None = None,
     frame_chunk: int = 4,
     validate_pupil: bool = True,
+    _keep_c128: bool = False,
 ) -> torch.Tensor:
     """Compute time-averaged coherent pupil-lag OTF ``R_coh[..., 2*H_p - 1, 2*W_p - 1]``.
 
@@ -1044,7 +1156,7 @@ def coherent_pupil_lag_otf(
             wl_list = [_validate_positive_float(wavelength_nm.detach().cpu().item(), "wavelength_nm")]
         elif wavelength_nm.ndim == 1 and wavelength_nm.shape[0] >= 1:
             is_multi_wl = True
-            wl_cpu = wavelength_nm.detach().to(device="cpu", dtype=torch.float64)
+            wl_cpu = _safe_to(wavelength_nm.detach(), device=torch.device("cpu"), dtype=torch.float64)
             if not torch.isfinite(wl_cpu).all() or (wl_cpu <= 0.0).any():
                 raise ValueError("wavelength_nm must be finite and positive")
             wl_list = [float(v) for v in wl_cpu.tolist()]
@@ -1068,7 +1180,7 @@ def coherent_pupil_lag_otf(
             if (phase_ref.dtype == torch.float64 and phase_ref.device.type != "mps")
             else torch.float32
         )
-        pupil_fp = pupil.to(device=phase_ref.device, dtype=real_dtype)
+        pupil_fp = _safe_to(pupil, device=phase_ref.device, dtype=real_dtype)
         pupil_energy = pupil_fp.square().sum()
         norm_denom = float(t_frames) * pupil_energy
         use_ckpt = torch.is_grad_enabled() and (phase_ref.requires_grad or pupil_fp.requires_grad)
@@ -1092,8 +1204,29 @@ def coherent_pupil_lag_otf(
                     chunk_power = _coherent_chunk_power_sum(chunk, pupil_fp, scale, n_pad, real_dtype)
                 power_sum = power_sum + chunk_power
             power_mean = power_sum / norm_denom
-            r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean), dim=(-2, -1))
-            otfs.append(r_full[..., row_slice, col_slice])
+            if real_dtype == torch.float32:
+                if phase_ref.device.type != "mps":
+                    r_full = torch.fft.fftshift(
+                        torch.fft.ifft2(power_mean.to(dtype=torch.float64)), dim=(-2, -1)
+                    )
+                    r_crop = r_full[..., row_slice, col_slice]
+                    otfs.append(r_crop if _keep_c128 else r_crop.to(dtype=torch.complex64))
+                elif not power_mean.requires_grad:
+                    r_full = torch.fft.fftshift(
+                        torch.fft.ifft2(power_mean.to(device="cpu").to(dtype=torch.float64)), dim=(-2, -1)
+                    )
+                    r_crop = r_full[..., row_slice, col_slice]
+                    otfs.append(
+                        r_crop
+                        if _keep_c128
+                        else r_crop.to(dtype=torch.complex64).to(device=phase_ref.device)
+                    )
+                else:
+                    r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean), dim=(-2, -1))
+                    otfs.append(r_full[..., row_slice, col_slice])
+            else:
+                r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean), dim=(-2, -1))
+                otfs.append(r_full[..., row_slice, col_slice])
 
     if is_multi_wl:
         return torch.stack(otfs, dim=-3)
@@ -1140,10 +1273,10 @@ def _get_cached_tilt_fit_weights(
         w_y_cpu[mask_cpu] = gram_inv[0, 0] * y0 + gram_inv[0, 1] * x0
         w_x_cpu[mask_cpu] = gram_inv[1, 0] * y0 + gram_inv[1, 1] * x0
 
-        w_y = w_y_cpu.to(device=target_device, dtype=real_dtype)
-        w_x = w_x_cpu.to(device=target_device, dtype=real_dtype)
-        y_1d = y_1d_cpu.to(device=target_device, dtype=real_dtype)
-        x_1d = x_1d_cpu.to(device=target_device, dtype=real_dtype)
+        w_y = _safe_to(w_y_cpu, device=target_device, dtype=real_dtype)
+        w_x = _safe_to(w_x_cpu, device=target_device, dtype=real_dtype)
+        y_1d = _safe_to(y_1d_cpu, device=target_device, dtype=real_dtype)
+        x_1d = _safe_to(x_1d_cpu, device=target_device, dtype=real_dtype)
         mask_dev = mask_cpu.to(device=target_device)
 
     with _TILT_WEIGHTS_CACHE_LOCK:
@@ -1200,10 +1333,15 @@ def fit_exposure_mean_tilt(
 def _chebyshev_nodes_and_interp_matrix(
     s_query_f64: torch.Tensor,
     num_nodes: int,
+    *,
+    s_bounds: tuple[float, float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute first-kind Chebyshev nodes on ``[s_min, s_max]`` and exact ``[M, P]`` barycentric weights."""
-    s_min = float(s_query_f64.min().item())
-    s_max = float(s_query_f64.max().item())
+    if s_bounds is None:
+        s_min = float(s_query_f64.min().item())
+        s_max = float(s_query_f64.max().item())
+    else:
+        s_min, s_max = float(s_bounds[0]), float(s_bounds[1])
     s_mid = 0.5 * (s_min + s_max)
     s_half = 0.5 * (s_max - s_min)
 
@@ -1215,15 +1353,126 @@ def _chebyshev_nodes_and_interp_matrix(
 
     u_query = (s_query_f64 - s_mid) / s_half
     diff = u_query[:, None] - u_nodes[None, :]  # [M, P]
-    interp = torch.zeros((s_query_f64.shape[0], num_nodes), dtype=torch.float64)
-    for m in range(s_query_f64.shape[0]):
-        j_near = int(torch.argmin(diff[m].abs()).item())
-        if abs(float(diff[m, j_near].item())) <= 1e-14:
-            interp[m, j_near] = 1.0
-        else:
-            terms = w_bary / diff[m]
-            interp[m] = terms / terms.sum()
+    near = diff.abs() <= 1e-14
+    any_near = near.any(dim=1)
+    safe_diff = torch.where(near, torch.ones_like(diff), diff)
+    terms = w_bary[None, :] / safe_diff
+    interp = terms / terms.sum(dim=1, keepdim=True)
+    if bool(any_near.any().item()):
+        near_f = near.to(dtype=torch.float64)
+        interp = torch.where(any_near[:, None], near_f / near_f.sum(dim=1, keepdim=True), interp)
     return s_nodes, interp
+
+
+def chebyshev_psf_quadrature(
+    spectral_filter: SpectralFilter,
+    *,
+    pupil_diameter_px: int,
+    ref_fft_size: int,
+    stamp: int | tuple[int, int],
+    max_shift_px: float = 0.0,
+    ref_nm: float = 1250.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Select adaptive ``Q`` second-kind Chebyshev PSF nodes and fold ``M`` filter weights ``w_cheb = w_M @ B``.
+
+    Chooses ``Q = min(M, max(32, ceil(16 + 3.2 * r_max_lam_d * delta_s)))`` where
+    ``r_max_lam_d = (gamma_max * pupil_diameter_px / ref_fft_size) * (0.5 * max(S_y, S_x) + max_shift_px)``
+    and ``delta_s = (lambda_max - lambda_min) / lambda_eff``. When ``M <= Q``, ``delta_s <= 1e-12``, or
+    the shift-centered primary-Brillouin Nyquist boundary enters the stamp
+    (``(gamma_max / ref_fft_size) * (0.5 * max(S_y, S_x) + max_shift_px + box_half) > 0.5 + 1e-12``),
+    returns the exact ``M`` measured wavelengths and weights with ``b_mat = None`` to avoid Chebyshev
+    Gibbs ringing across the Heaviside Brillouin step. Otherwise constructs ``Q`` second-kind Chebyshev
+    (Chebyshev-Lobatto) nodes in ``s = ref_nm / lambda`` spanning ``[lambda_min, lambda_max]`` exactly
+    and folds all ``M`` filter weights linearly onto the ``Q`` nodes, preserving autograd flow when
+    ``spectral_filter.weights.requires_grad`` is ``True``.
+    """
+    if not isinstance(spectral_filter, SpectralFilter):
+        raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
+    pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
+    n_ref = _validate_positive_int(ref_fft_size, "ref_fft_size")
+    ref_val = _validate_positive_float(ref_nm, "ref_nm")
+    shift_max = _validate_finite_float(max_shift_px, "max_shift_px")
+    if shift_max < 0.0:
+        raise ValueError(f"max_shift_px must be nonnegative, got {max_shift_px!r}")
+    if isinstance(stamp, tuple):
+        if len(stamp) != 2:
+            raise ValueError(f"stamp tuple must have length 2, got {stamp!r}")
+        stamp_max = max(_validate_positive_int(stamp[0], "stamp[0]"), _validate_positive_int(stamp[1], "stamp[1]"))
+    else:
+        stamp_max = _validate_positive_int(stamp, "stamp")
+
+    wl_m_f64 = spectral_filter._wavelengths_nm_f64
+    m_count = int(wl_m_f64.shape[0])
+    w_src = spectral_filter.weights
+
+    if m_count <= 32:
+        w_out = w_src if w_src.requires_grad else _safe_to(w_src.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        return wl_m_f64, w_out, None
+
+    lam_min = float(wl_m_f64[0].item())
+    lam_max = float(wl_m_f64[-1].item())
+    delta_s = (lam_max - lam_min) / float(spectral_filter.effective_wavelength_nm)
+    if delta_s <= 1e-12:
+        w_out = w_src if w_src.requires_grad else _safe_to(w_src.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        return wl_m_f64, w_out, None
+
+    gamma_max = float(
+        spectral_filter._zoom_factors_for_wavelengths(
+            wl_m_f64[:1],
+            pupil_diameter_px=pup_px,
+            fft_size=n_ref,
+        )[0].item()
+    )
+    box_half = 0.5 if spectral_filter.pixel_integration else 0.0
+    brillouin_max = (gamma_max / float(n_ref)) * (0.5 * float(stamp_max) + shift_max + box_half)
+    if brillouin_max > (0.5 + 1e-12):
+        w_out = w_src if w_src.requires_grad else _safe_to(w_src.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        return wl_m_f64, w_out, None
+    r_max_lam_d = (gamma_max * float(pup_px) / float(n_ref)) * (0.5 * float(stamp_max) + shift_max)
+    q_nodes = min(m_count, max(32, int(math.ceil(16.0 + 3.2 * r_max_lam_d * delta_s))))
+    if q_nodes >= m_count:
+        w_out = w_src if w_src.requires_grad else _safe_to(w_src.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        return wl_m_f64, w_out, None
+
+    s_m_f64 = ref_val / wl_m_f64
+    s_min = float(s_m_f64[-1].item())
+    s_max = float(s_m_f64[0].item())
+    s_mid = 0.5 * (s_min + s_max)
+    s_half = 0.5 * (s_max - s_min)
+
+    q_idx = torch.arange(q_nodes, dtype=torch.float64)
+    u_nodes = torch.cos(math.pi * q_idx / float(q_nodes - 1))  # +1 -> -1 so wl_nodes is strictly increasing
+    u_nodes[0] = 1.0
+    u_nodes[-1] = -1.0
+    w_bary = (-1.0) ** q_idx
+    w_bary[0] = 0.5 * w_bary[0]
+    w_bary[-1] = 0.5 * w_bary[-1]
+
+    s_nodes = s_mid + s_half * u_nodes
+    s_nodes[0] = s_max
+    s_nodes[-1] = s_min
+    wl_nodes_f64 = ref_val / s_nodes
+    wl_nodes_f64[0] = wl_m_f64[0]
+    wl_nodes_f64[-1] = wl_m_f64[-1]
+
+    u_query = (s_m_f64 - s_mid) / s_half
+    diff = u_query[:, None] - u_nodes[None, :]  # [M, Q]
+    near = diff.abs() <= 1e-14
+    any_near = near.any(dim=1)
+    safe_diff = torch.where(near, torch.ones_like(diff), diff)
+    terms = w_bary[None, :] / safe_diff
+    b_mat_f64 = terms / terms.sum(dim=1, keepdim=True)
+    if bool(any_near.any().item()):
+        near_f = near.to(dtype=torch.float64)
+        b_mat_f64 = torch.where(any_near[:, None], near_f / near_f.sum(dim=1, keepdim=True), b_mat_f64)
+
+    if w_src.requires_grad:
+        b_dev = _safe_to(b_mat_f64, device=w_src.device, dtype=w_src.dtype)
+        w_cheb = _ieee_fp32_matmul(w_src, b_dev)
+    else:
+        w_m_f64 = _safe_to(w_src.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        w_cheb = torch.matmul(w_m_f64, b_mat_f64)
+    return wl_nodes_f64, w_cheb, b_mat_f64
 
 
 def interpolate_chebyshev_otf_slice(
@@ -1246,7 +1495,7 @@ def interpolate_chebyshev_otf_slice(
                 if (r_nodes.dtype == torch.complex128 and r_nodes.device.type != "mps")
                 else torch.float32
             )
-            row = interp_row.to(device=r_nodes.device, dtype=real_dtype).reshape(1, p_nodes)
+            row = _safe_to(interp_row, device=r_nodes.device, dtype=real_dtype).reshape(1, p_nodes)
             re_flat = r_nodes.real.to(dtype=real_dtype).reshape(*batch_shape, p_nodes, l_y * l_x)
             im_flat = r_nodes.imag.to(dtype=real_dtype).reshape(*batch_shape, p_nodes, l_y * l_x)
             re_slice = _ieee_fp32_matmul(row, re_flat).reshape(*batch_shape, l_y, l_x)
@@ -1257,7 +1506,7 @@ def interpolate_chebyshev_otf_slice(
             if (r_nodes.dtype == torch.float64 and r_nodes.device.type != "mps")
             else torch.float32
         )
-        row = interp_row.to(device=r_nodes.device, dtype=real_dtype).reshape(1, p_nodes)
+        row = _safe_to(interp_row, device=r_nodes.device, dtype=real_dtype).reshape(1, p_nodes)
         flat = r_nodes.to(dtype=real_dtype).reshape(*batch_shape, p_nodes, l_y * l_x)
         return _ieee_fp32_matmul(row, flat).reshape(*batch_shape, l_y, l_x)
 
@@ -1273,6 +1522,7 @@ def de_tilted_chebyshev_coherent_otf(
     validate_pupil: bool = True,
     return_tilt: bool = False,
     return_nodes: bool = False,
+    _keep_c128: bool = False,
 ) -> (
     torch.Tensor
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
@@ -1359,8 +1609,10 @@ def de_tilted_chebyshev_coherent_otf(
                     n_fft=n_pad,
                     frame_chunk=chunk_size,
                     validate_pupil=False,
+                    _keep_c128=_keep_c128,
                 )  # [..., M, L_y, L_x]
-                interp_mat = torch.eye(m_wl, device=phase_ref.device, dtype=real_dtype)
+                interp_dtype = torch.float64 if r_nodes.dtype == torch.complex128 else real_dtype
+                interp_mat = torch.eye(m_wl, device=r_nodes.device, dtype=interp_dtype)
                 return r_nodes, interp_mat, g_bar_y, g_bar_x
             s_nodes_f64, interp_f64 = _chebyshev_nodes_and_interp_matrix(s_m_f64, p_nodes)
             lam_nodes_f64 = ref_val / s_nodes_f64
@@ -1372,8 +1624,10 @@ def de_tilted_chebyshev_coherent_otf(
                 n_fft=n_pad,
                 frame_chunk=chunk_size,
                 validate_pupil=False,
+                _keep_c128=_keep_c128,
             )  # [..., P, L_y, L_x]
-            interp_mat = interp_f64.to(device=phase_ref.device, dtype=real_dtype)
+            interp_dtype = torch.float64 if r_nodes.dtype == torch.complex128 else real_dtype
+            interp_mat = _safe_to(interp_f64, device=r_nodes.device, dtype=interp_dtype)
             return r_nodes, interp_mat, g_bar_y, g_bar_x
 
         if exact_eval:
@@ -1413,7 +1667,7 @@ def de_tilted_chebyshev_coherent_otf(
         )  # [..., P, L_y, L_x]
 
         l_y, l_x = int(r_nodes.shape[-2]), int(r_nodes.shape[-1])
-        interp_mat = interp_f64.to(device=phase_ref.device, dtype=real_dtype)
+        interp_mat = _safe_to(interp_f64, device=phase_ref.device, dtype=real_dtype)
         re_interp = _ieee_fp32_matmul(interp_mat, r_nodes.real.reshape(*batch_shape, p_nodes, l_y * l_x))
         im_interp = _ieee_fp32_matmul(interp_mat, r_nodes.imag.reshape(*batch_shape, p_nodes, l_y * l_x))
         r_tilde = torch.complex(
@@ -1426,7 +1680,7 @@ def de_tilted_chebyshev_coherent_otf(
             return out_tilde, g_bar_y, g_bar_x
 
         trig_dtype = torch.float64 if phase_ref.device.type != "mps" else real_dtype
-        s_dev = s_m_f64.to(device=phase_ref.device, dtype=trig_dtype)
+        s_dev = _safe_to(s_m_f64, device=phase_ref.device, dtype=trig_dtype)
         ell_y = torch.arange(l_y, device=phase_ref.device, dtype=trig_dtype) - float(h_p - 1)
         ell_x = torch.arange(l_x, device=phase_ref.device, dtype=trig_dtype) - float(w_p - 1)
         ang_y = s_dev[:, None] * g_bar_y.to(trig_dtype)[..., None, None] * ell_y[None, :]
@@ -1573,8 +1827,8 @@ def build_compact_hann_psd_templates(
     harmonics[:, 0, 0] = 0.0
 
     return (
-        radial_templates.to(device=target_device, dtype=dtype),
-        harmonics.to(device=target_device, dtype=dtype),
+        _safe_to(radial_templates, device=target_device, dtype=dtype),
+        _safe_to(harmonics, device=target_device, dtype=dtype),
     )
 
 
@@ -1633,8 +1887,8 @@ def compact_hann_psd_from_logits(
             if (ring_logits.dtype == torch.float64 and ring_logits.device.type != "mps")
             else torch.float32
         )
-        radial_flat = radial_templates.to(device=ring_logits.device, dtype=real_dtype).reshape(r_rings, n_y * n_x)
-        harm_flat = angular_harmonics.to(device=ring_logits.device, dtype=real_dtype).reshape(4, n_y * n_x)
+        radial_flat = _safe_to(radial_templates, device=ring_logits.device, dtype=real_dtype).reshape(r_rings, n_y * n_x)
+        harm_flat = _safe_to(angular_harmonics, device=ring_logits.device, dtype=real_dtype).reshape(4, n_y * n_x)
 
         inv_r = 1.0 / float(r_rings)
         inv_ln2 = 1.0 / math.log(2.0)
@@ -1973,10 +2227,10 @@ def uncertainty_pupil_lag_otf(
                 tau = torch.clamp(0.5 * s_sq * d_fp, min=0.0, max=max_exp)
                 return torch.exp(-tau)
             if wavelength_nm.ndim == 1 and wavelength_nm.shape[0] >= 1:
-                wl_cpu = wavelength_nm.detach().to(device="cpu", dtype=torch.float64)
+                wl_cpu = _safe_to(wavelength_nm.detach(), device=torch.device("cpu"), dtype=torch.float64)
                 if not torch.isfinite(wl_cpu).all() or (wl_cpu <= 0.0).any():
                     raise ValueError("wavelength_nm must be finite and positive")
-                s_sq = (ref_val / wl_cpu).square().to(device=d_sigma2.device, dtype=real_dtype)
+                s_sq = _safe_to((ref_val / wl_cpu).square(), device=d_sigma2.device, dtype=real_dtype)
                 tau = torch.clamp(0.5 * s_sq[:, None, None] * d_fp[..., None, :, :], min=0.0, max=max_exp)
                 return torch.exp(-tau)
             raise ValueError(
@@ -2085,9 +2339,537 @@ def build_dtft_matrices(
             cos_mat = cos_mat * sinc_mtf
             sin_mat = sin_mat * sinc_mtf
         return (
-            cos_mat.to(device=target_device, dtype=dtype),
-            sin_mat.to(device=target_device, dtype=dtype),
+            _safe_to(cos_mat, device=target_device, dtype=dtype),
+            _safe_to(sin_mat, device=target_device, dtype=dtype),
         )
+
+
+def build_batched_dtft_matrices(
+    lag_len: int,
+    stamp: int,
+    ref_fft_size: int,
+    gammas: torch.Tensor,
+    *,
+    shift_px: float | torch.Tensor = 0.0,
+    pixel_integration: bool = False,
+    device: str | torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+    _validate: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build chunk-batched Matrix-DTFT cosine/sine factors ``[..., C, stamp, lag_len]`` with MPS-safe split casts.
+
+    Constructs ``float64`` trig tables (plus shift-centered primary-Brillouin Nyquist mask and optional
+    ``sinc`` pixel-box MTF) on CPU when ``device.type == "mps"`` (unless ``shift_px.requires_grad`` is
+    ``True`` on MPS, where autograd-preserving ``float32`` on MPS is used) and casts once per chunk via
+    split ``.to(dtype=...).to(device=...)``.
+    """
+    if _validate:
+        l_len = _validate_positive_int(lag_len, "lag_len")
+        if l_len % 2 == 0:
+            raise ValueError(f"lag_len must be odd (2*H_p - 1), got {l_len}")
+        s_len = _validate_positive_int(stamp, "stamp")
+        n_ref = _validate_positive_int(ref_fft_size, "ref_fft_size")
+        px_integ = _validate_bool(pixel_integration, "pixel_integration")
+
+        if not torch.is_tensor(gammas) or _contains_bool(gammas) or gammas.ndim != 1 or gammas.shape[0] < 1:
+            raise ValueError("gammas must be a non-empty 1D tensor of positive zoom factors")
+        c_len = int(gammas.shape[0])
+        gammas_f64 = _safe_to(gammas.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        if not bool(torch.isfinite(gammas_f64).all().item()) or bool((gammas_f64 <= 0.0).any().item()):
+            raise ValueError("gammas must be finite and strictly positive")
+
+        if torch.is_tensor(shift_px):
+            if _contains_bool(shift_px):
+                raise ValueError("shift_px must be finite real numbers, not booleans")
+            if shift_px.ndim >= 1 and int(shift_px.shape[-1]) not in (1, c_len):
+                raise ValueError(
+                    f"Expected tensor shift_px with trailing size 1 or {c_len}, got shape {tuple(shift_px.shape)}"
+                )
+            if not bool(torch.isfinite(shift_px).all().item()):
+                raise ValueError("shift_px must be finite")
+            target_device = shift_px.device if device is None else torch.device(device)
+            shift_req_grad = bool(shift_px.requires_grad)
+        else:
+            shift_val = _validate_finite_float(shift_px, "shift_px")
+            target_device = gammas.device if device is None else torch.device(device)
+            shift_req_grad = False
+
+        if target_device.type == "mps" and dtype == torch.float64:
+            raise ValueError("MPS devices do not support float64 tensors")
+        if dtype not in (torch.float32, torch.float64):
+            raise ValueError(f"Expected float32 or float64 dtype, got {dtype}")
+    else:
+        l_len = int(lag_len)
+        s_len = int(stamp)
+        n_ref = int(ref_fft_size)
+        px_integ = bool(pixel_integration)
+        c_len = int(gammas.shape[0])
+        gammas_f64 = gammas
+        if torch.is_tensor(shift_px):
+            target_device = shift_px.device if device is None else torch.device(device)
+            shift_req_grad = bool(shift_px.requires_grad)
+        else:
+            shift_val = float(shift_px)
+            target_device = gammas.device if device is None else torch.device(device)
+            shift_req_grad = False
+
+    with _optical_autocast_disabled(target_device):
+        if target_device.type == "mps":
+            if shift_req_grad:
+                trig_dev = target_device
+                trig_dtype = torch.float32
+            else:
+                trig_dev = torch.device("cpu")
+                trig_dtype = torch.float64
+        else:
+            trig_dev = target_device
+            trig_dtype = torch.float64
+
+        m = torch.arange(s_len, device=trig_dev, dtype=trig_dtype) - float(s_len // 2)
+        ell = torch.arange(l_len, device=trig_dev, dtype=trig_dtype) - float(l_len // 2)
+        gn = _safe_to(gammas_f64 / float(n_ref), device=trig_dev, dtype=trig_dtype)  # [C]
+
+        if torch.is_tensor(shift_px):
+            shift_t = _safe_to(shift_px, device=trig_dev, dtype=trig_dtype)
+            if shift_t.ndim == 0:
+                shift_t = shift_t.unsqueeze(0)
+            lead_ndim = shift_t.ndim - 1
+            gn_view = gn.view(*([1] * lead_ndim), c_len, 1)
+            m_view = m.view(*([1] * (lead_ndim + 1)), s_len)
+            m_shifted = m_view - shift_t.unsqueeze(-1)  # [..., 1 or C, S]
+        else:
+            lead_ndim = 0
+            gn_view = gn.view(c_len, 1)
+            m_shifted = (m - shift_val).unsqueeze(0).expand(c_len, s_len)  # [C, S]
+
+        ell_view = ell.view(*([1] * (lead_ndim + 2)), l_len)
+        angle = (2.0 * math.pi) * gn_view.unsqueeze(-1) * (m_shifted.unsqueeze(-1) * ell_view)
+        box_half = 0.5 if px_integ else 0.0
+        brillouin = ((gn_view * (m_shifted.abs() + box_half)) <= (0.5 + 1e-12)).to(dtype=trig_dtype).unsqueeze(-1)
+        cos_mat = torch.cos(angle) * brillouin
+        sin_mat = torch.sin(angle) * brillouin
+        if px_integ:
+            sinc_mtf = torch.sinc(gn.unsqueeze(-1) * ell.unsqueeze(0)).view(*([1] * lead_ndim), c_len, 1, l_len)
+            cos_mat = cos_mat * sinc_mtf
+            sin_mat = sin_mat * sinc_mtf
+        return (
+            _safe_to(cos_mat, device=target_device, dtype=dtype),
+            _safe_to(sin_mat, device=target_device, dtype=dtype),
+        )
+
+
+def _shifts_equal_for_reuse(
+    shift_y: float | torch.Tensor,
+    shift_x: float | torch.Tensor,
+) -> bool:
+    if not torch.is_tensor(shift_y) and not torch.is_tensor(shift_x):
+        return float(shift_y) == float(shift_x)
+    if torch.is_tensor(shift_y) and torch.is_tensor(shift_x):
+        if shift_y is shift_x:
+            return True
+        if shift_y.requires_grad or shift_x.requires_grad:
+            return False
+        if shift_y.device.type != "cpu" or shift_x.device.type != "cpu":
+            return False
+        return shift_y.shape == shift_x.shape and bool(torch.equal(shift_y, shift_x))
+    return False
+
+
+def batched_separable_matrix_dtft(
+    otf_chunk: torch.Tensor,
+    stamp: int | tuple[int, int],
+    ref_fft_size: int,
+    gammas: torch.Tensor,
+    *,
+    shift_y_px: float | torch.Tensor = 0.0,
+    shift_x_px: float | torch.Tensor = 0.0,
+    pixel_integration: bool = False,
+    cos_y: torch.Tensor | None = None,
+    sin_y: torch.Tensor | None = None,
+    cos_x: torch.Tensor | None = None,
+    sin_x: torch.Tensor | None = None,
+    _validate: bool = True,
+) -> torch.Tensor:
+    """Vectorized chunk-batched Matrix DTFT mapping ``[..., C, L_y, L_x] -> [..., C, S_y, S_x]``.
+
+    Executes outside AMP autocast with forward/backward 24-bit IEEE ``float32`` GEMMs (or ``float64``
+    when ``otf_chunk`` is double precision on non-MPS), primary-Brillouin masking, optional ``sinc``
+    pixel integration, and per-slice ``.clamp_min(0.0)`` Bochner nonnegativity.
+    """
+    if _validate:
+        if otf_chunk.ndim < 3:
+            raise ValueError(f"Expected otf_chunk with shape [..., C, L_y, L_x], got {tuple(otf_chunk.shape)}")
+        c_len, l_y, l_x = int(otf_chunk.shape[-3]), int(otf_chunk.shape[-2]), int(otf_chunk.shape[-1])
+        if c_len < 1 or l_y % 2 == 0 or l_x % 2 == 0:
+            raise ValueError(f"OTF chunk must have C >= 1 and odd (L_y, L_x), got {(c_len, l_y, l_x)}")
+        batch_chunk_shape = otf_chunk.shape[:-2]
+
+        if isinstance(stamp, tuple):
+            if len(stamp) != 2:
+                raise ValueError(f"stamp tuple must have length 2, got {stamp!r}")
+            stamp_y = _validate_positive_int(stamp[0], "stamp[0]")
+            stamp_x = _validate_positive_int(stamp[1], "stamp[1]")
+        else:
+            stamp_y = _validate_positive_int(stamp, "stamp")
+            stamp_x = stamp_y
+
+        n_ref = _validate_positive_int(ref_fft_size, "ref_fft_size")
+        px_integ = _validate_bool(pixel_integration, "pixel_integration")
+        if not torch.is_tensor(gammas) or _contains_bool(gammas) or gammas.ndim != 1 or int(gammas.shape[0]) != c_len:
+            raise ValueError(f"Expected 1D gammas of length {c_len}, got {type(gammas).__name__}")
+        gammas_f64 = _safe_to(gammas.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        if not bool(torch.isfinite(gammas_f64).all().item()) or bool((gammas_f64 <= 0.0).any().item()):
+            raise ValueError("gammas must be finite and strictly positive")
+
+        shift_y_val = _validate_shift_arg(shift_y_px, "shift_y_px", batch_chunk_shape)
+        shift_x_val = _validate_shift_arg(shift_x_px, "shift_x_px", batch_chunk_shape)
+        if (cos_y is None) != (sin_y is None):
+            raise ValueError("Provide both cos_y and sin_y or neither")
+        if (cos_x is None) != (sin_x is None):
+            raise ValueError("Provide both cos_x and sin_x or neither")
+    else:
+        c_len, l_y, l_x = int(otf_chunk.shape[-3]), int(otf_chunk.shape[-2]), int(otf_chunk.shape[-1])
+        batch_chunk_shape = otf_chunk.shape[:-2]
+        if isinstance(stamp, tuple):
+            stamp_y, stamp_x = int(stamp[0]), int(stamp[1])
+        else:
+            stamp_y = stamp_x = int(stamp)
+        n_ref = int(ref_fft_size)
+        px_integ = bool(pixel_integration)
+        gammas_f64 = gammas
+        shift_y_val = shift_y_px
+        shift_x_val = shift_x_px
+
+    with _optical_autocast_disabled(otf_chunk.device):
+        wants_f64 = otf_chunk.dtype in (torch.float64, torch.complex128) and otf_chunk.device.type != "mps"
+        real_dtype = torch.float64 if wants_f64 else torch.float32
+
+        if otf_chunk.is_complex():
+            a_mat = otf_chunk.real.to(dtype=real_dtype)
+            b_mat = otf_chunk.imag.to(dtype=real_dtype)
+        else:
+            a_mat = otf_chunk.to(dtype=real_dtype)
+            b_mat = None
+
+        if cos_y is None or sin_y is None:
+            c_y, s_y = build_batched_dtft_matrices(
+                l_y,
+                stamp_y,
+                n_ref,
+                gammas_f64,
+                shift_px=shift_y_val,
+                pixel_integration=px_integ,
+                device=otf_chunk.device,
+                dtype=real_dtype,
+                _validate=False,
+            )
+        else:
+            c_y = _safe_to(cos_y, device=otf_chunk.device, dtype=real_dtype)
+            s_y = _safe_to(sin_y, device=otf_chunk.device, dtype=real_dtype)
+            if _validate:
+                _validate_precomputed_dtft_pair(
+                    c_y, s_y, stamp_len=stamp_y, lag_len=l_y, batch_shape=batch_chunk_shape, name="y"
+                )
+
+        if cos_x is None or sin_x is None:
+            can_reuse = (
+                cos_y is None
+                and l_x == l_y
+                and stamp_x == stamp_y
+                and _shifts_equal_for_reuse(shift_y_val, shift_x_val)
+            )
+            if can_reuse:
+                c_x, s_x = c_y, s_y
+            else:
+                c_x, s_x = build_batched_dtft_matrices(
+                    l_x,
+                    stamp_x,
+                    n_ref,
+                    gammas_f64,
+                    shift_px=shift_x_val,
+                    pixel_integration=px_integ,
+                    device=otf_chunk.device,
+                    dtype=real_dtype,
+                    _validate=False,
+                )
+        else:
+            c_x = _safe_to(cos_x, device=otf_chunk.device, dtype=real_dtype)
+            s_x = _safe_to(sin_x, device=otf_chunk.device, dtype=real_dtype)
+            if _validate:
+                _validate_precomputed_dtft_pair(
+                    c_x, s_x, stamp_len=stamp_x, lag_len=l_x, batch_shape=batch_chunk_shape, name="x"
+                )
+
+        c_xt = c_x.transpose(-2, -1)
+        s_xt = s_x.transpose(-2, -1)
+        if b_mat is None:
+            raw = _dtft_pairwise_matmul(_dtft_pairwise_matmul(c_y, a_mat), c_xt) - _dtft_pairwise_matmul(
+                _dtft_pairwise_matmul(s_y, a_mat), s_xt
+            )
+        else:
+            re_y = _dtft_pairwise_matmul(c_y, a_mat) + _dtft_pairwise_matmul(s_y, b_mat)
+            im_y = _dtft_pairwise_matmul(c_y, b_mat) - _dtft_pairwise_matmul(s_y, a_mat)
+            raw = _dtft_pairwise_matmul(re_y, c_xt) + _dtft_pairwise_matmul(im_y, s_xt)
+
+        jacobian = _safe_to(
+            gammas_f64.square() / float(n_ref * n_ref),
+            device=otf_chunk.device,
+            dtype=real_dtype,
+        ).view(*([1] * (raw.ndim - 3)), c_len, 1, 1)
+        return (jacobian * raw).clamp_min(0.0)
+
+
+def synthesize_polychromatic_psf_from_otf_nodes(
+    r_nodes: torch.Tensor,
+    interp_mat: torch.Tensor,
+    spectral_filter: SpectralFilter,
+    *,
+    stamp: int | tuple[int, int],
+    ref_fft_size: int,
+    pupil_diameter_px: int,
+    ref_nm: float = 1250.0,
+    g_bar_y: torch.Tensor | None = None,
+    g_bar_x: torch.Tensor | None = None,
+    d_sigma2: torch.Tensor | None = None,
+    max_exponent: float = 40.0,
+    slice_chunk: int = 32,
+    max_shift_px: float | None = None,
+    dtft_dtype: torch.dtype | None = None,
+    dtft_device: str | torch.device | None = None,
+    accum_dtype: torch.dtype | None = None,
+    accum_device: torch.device | None = None,
+) -> torch.Tensor:
+    """Synthesize polychromatic PSF ``[..., S_y, S_x]`` from ``O(P)`` coherent OTF nodes via projected ``O(Q)`` Chebyshev DTFT.
+
+    When ``max_shift_px`` is ``None`` (default), uses the deterministic, batch-invariant geometric bound
+    ``0.5 * max(S_y, S_x) + max(|DAR|)`` for adaptive node selection and the primary-Brillouin step guard,
+    avoiding device-to-host syncs and covering arbitrary in-stamp star tilts (including unfactored
+    :class:`PolychromaticMeanOTFAccumulator` OTFs). Callers with a known tight shift bound (e.g.
+    ``max_shift_px <= 1.0`` for on-axis undersampled references) may pass ``max_shift_px`` explicitly.
+    """
+    if r_nodes.ndim < 3:
+        raise ValueError(f"Expected r_nodes shaped [..., P, L_y, L_x], got {tuple(r_nodes.shape)}")
+    if not isinstance(spectral_filter, SpectralFilter):
+        raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
+    step = _validate_positive_int(slice_chunk, "slice_chunk")
+    n_ref = _validate_positive_int(ref_fft_size, "ref_fft_size")
+    pup_px = _validate_positive_int(pupil_diameter_px, "pupil_diameter_px")
+    ref_val = _validate_positive_float(ref_nm, "ref_nm")
+
+    if isinstance(stamp, tuple):
+        if len(stamp) != 2:
+            raise ValueError(f"stamp tuple must have length 2, got {stamp!r}")
+        stamp_y = _validate_positive_int(stamp[0], "stamp[0]")
+        stamp_x = _validate_positive_int(stamp[1], "stamp[1]")
+    else:
+        stamp_y = _validate_positive_int(stamp, "stamp")
+        stamp_x = stamp_y
+
+    lead_shape = r_nodes.shape[:-3]
+    p_nodes, l_y, l_x = int(r_nodes.shape[-3]), int(r_nodes.shape[-2]), int(r_nodes.shape[-1])
+    if p_nodes < 1 or l_y % 2 == 0 or l_x % 2 == 0:
+        raise ValueError(f"r_nodes must have P >= 1 and odd (L_y, L_x), got {(p_nodes, l_y, l_x)}")
+    wl_m_f64 = spectral_filter._wavelengths_nm_f64
+    m_count = int(wl_m_f64.shape[0])
+    if not torch.is_tensor(interp_mat) or interp_mat.ndim != 2 or tuple(interp_mat.shape) != (m_count, p_nodes):
+        raise ValueError(
+            f"Expected 2D interp_mat with shape ({m_count}, {p_nodes}), got "
+            f"{tuple(interp_mat.shape) if torch.is_tensor(interp_mat) else type(interp_mat).__name__}"
+        )
+    if (g_bar_y is None) != (g_bar_x is None):
+        raise ValueError("Provide both g_bar_y and g_bar_x or neither")
+    has_tilt = g_bar_y is not None and g_bar_x is not None
+    if has_tilt:
+        assert g_bar_y is not None and g_bar_x is not None
+        if not torch.is_tensor(g_bar_y) or not torch.is_tensor(g_bar_x) or _contains_bool(g_bar_y) or _contains_bool(g_bar_x):
+            raise ValueError("g_bar_y and g_bar_x must be real tensors")
+        if tuple(g_bar_y.shape) != tuple(lead_shape) or tuple(g_bar_x.shape) != tuple(lead_shape):
+            raise ValueError(
+                f"Expected g_bar_y and g_bar_x with shape {tuple(lead_shape)}, got "
+                f"{tuple(g_bar_y.shape)} and {tuple(g_bar_x.shape)}"
+            )
+        if not bool((torch.isfinite(g_bar_y) & torch.isfinite(g_bar_x)).all().item()):
+            raise ValueError("g_bar_y and g_bar_x must be finite")
+
+    nodes_device = r_nodes.device
+    work_device = nodes_device if dtft_device is None else torch.device(dtft_device)
+
+    with _optical_autocast_disabled(work_device):
+        nodes_wants_f64 = r_nodes.dtype in (torch.float64, torch.complex128) and nodes_device.type != "mps"
+        nodes_real_dtype = torch.float64 if nodes_wants_f64 else torch.float32
+        if dtft_dtype is None:
+            dtft_real_dtype = (
+                torch.float64
+                if (nodes_real_dtype == torch.float64 and work_device.type != "mps")
+                else torch.float32
+            )
+        else:
+            if dtft_dtype not in (torch.float32, torch.float64):
+                raise ValueError(f"Expected float32 or float64 dtft_dtype, got {dtft_dtype}")
+            if work_device.type == "mps" and dtft_dtype == torch.float64:
+                raise ValueError("MPS devices do not support float64 DTFT execution")
+            dtft_real_dtype = dtft_dtype
+        dtft_complex_dtype = torch.complex128 if dtft_real_dtype == torch.float64 else torch.complex64
+
+        if max_shift_px is not None:
+            delta_max_px = _validate_finite_float(max_shift_px, "max_shift_px")
+            if delta_max_px < 0.0:
+                raise ValueError(f"max_shift_px must be nonnegative, got {max_shift_px!r}")
+        elif m_count > 32:
+            ep_wl = torch.stack((wl_m_f64[0], wl_m_f64[-1]))
+            dar_y_ep, dar_x_ep = spectral_filter._dar_shifts_for_wavelengths(
+                ep_wl, pupil_diameter_px=pup_px, fft_size=n_ref
+            )
+            max_dar = max(float(dar_y_ep.abs().max().item()), float(dar_x_ep.abs().max().item()))
+            delta_max_px = 0.5 * float(max(stamp_y, stamp_x)) + max_dar
+        else:
+            delta_max_px = 0.0
+
+        wl_eval_f64, w_eval, b_mat_f64 = chebyshev_psf_quadrature(
+            spectral_filter,
+            pupil_diameter_px=pup_px,
+            ref_fft_size=n_ref,
+            stamp=(stamp_y, stamp_x),
+            max_shift_px=delta_max_px,
+            ref_nm=ref_val,
+        )
+
+        # Project O(P) first-kind OTF nodes onto the Q second-kind PSF wavelengths when M > Q and P < M.
+        if b_mat_f64 is not None and p_nodes < m_count:
+            s_m_min = ref_val / float(wl_m_f64[-1].item())
+            s_m_max = ref_val / float(wl_m_f64[0].item())
+            _, interp_q_f64 = _chebyshev_nodes_and_interp_matrix(
+                ref_val / wl_eval_f64,
+                p_nodes,
+                s_bounds=(s_m_min, s_m_max),
+            )
+            interp_eval = _safe_to(interp_q_f64, device=nodes_device, dtype=nodes_real_dtype)
+        else:
+            wl_eval_f64 = wl_m_f64
+            w_eval = (
+                spectral_filter.weights
+                if spectral_filter.weights.requires_grad
+                else _safe_to(spectral_filter.weights.detach(), device=torch.device("cpu"), dtype=torch.float64)
+            )
+            interp_eval = _safe_to(interp_mat, device=nodes_device, dtype=nodes_real_dtype)
+
+        q_count = int(wl_eval_f64.shape[0])
+        gammas_eval_f64 = spectral_filter._zoom_factors_for_wavelengths(
+            wl_eval_f64, pupil_diameter_px=pup_px, fft_size=n_ref
+        )
+        dar_y_eval_f64, dar_x_eval_f64 = spectral_filter._dar_shifts_for_wavelengths(
+            wl_eval_f64, pupil_diameter_px=pup_px, fft_size=n_ref
+        )
+        px_integ = bool(spectral_filter.pixel_integration)
+
+        if has_tilt:
+            assert g_bar_y is not None and g_bar_x is not None
+            tilt_scale_f64 = (ref_val / wl_eval_f64) * float(n_ref) / (2.0 * math.pi * gammas_eval_f64)
+            tilt_req_grad = bool(g_bar_y.requires_grad or g_bar_x.requires_grad)
+            if work_device.type == "mps":
+                if not tilt_req_grad:
+                    shift_dev = torch.device("cpu")
+                    shift_dtype = torch.float64
+                else:
+                    shift_dev = work_device
+                    shift_dtype = torch.float32
+            else:
+                shift_dev = work_device
+                shift_dtype = torch.float64
+            gy_shift = _safe_to(g_bar_y if tilt_req_grad else g_bar_y.detach(), device=shift_dev, dtype=shift_dtype)
+            gx_shift = _safe_to(g_bar_x if tilt_req_grad else g_bar_x.detach(), device=shift_dev, dtype=shift_dtype)
+            ts_shift = _safe_to(tilt_scale_f64, device=shift_dev, dtype=shift_dtype)
+            dy_shift = _safe_to(dar_y_eval_f64, device=shift_dev, dtype=shift_dtype)
+            dx_shift = _safe_to(dar_x_eval_f64, device=shift_dev, dtype=shift_dtype)
+        else:
+            gy_shift = None
+            gx_shift = None
+            ts_shift = None
+            dy_shift = None
+            dx_shift = None
+
+        use_external_accum = (accum_dtype is not None or accum_device is not None) and not w_eval.requires_grad
+        out_device = work_device if accum_device is None else accum_device
+        out_dtype = dtft_real_dtype if accum_dtype is None else accum_dtype
+        if out_device.type == "mps" and out_dtype == torch.float64:
+            out_device = torch.device("cpu")
+
+        if use_external_accum:
+            w_eval_acc = _safe_to(w_eval, device=out_device, dtype=out_dtype)
+            out = torch.zeros((*lead_shape, stamp_y, stamp_x), device=out_device, dtype=out_dtype)
+        else:
+            w_eval_acc = _safe_to(w_eval, device=work_device, dtype=dtft_real_dtype)
+            out = torch.zeros((*lead_shape, stamp_y, stamp_x), device=work_device, dtype=dtft_real_dtype)
+
+        # Bound peak chunk memory (including vectorized K-blocked GEMM staging) on large 511 x 511 OTFs.
+        lead_count = math.prod(lead_shape) if lead_shape else 1
+        max_otf_elems = 16_777_216
+        per_slice_elems = max(1, lead_count * l_y * l_x)
+        eff_chunk = max(1, min(step, max_otf_elems // per_slice_elems))
+
+        if r_nodes.is_complex():
+            re_flat = r_nodes.real.to(dtype=nodes_real_dtype).reshape(*lead_shape, p_nodes, l_y * l_x)
+            im_flat = r_nodes.imag.to(dtype=nodes_real_dtype).reshape(*lead_shape, p_nodes, l_y * l_x)
+        else:
+            re_flat = r_nodes.to(dtype=nodes_real_dtype).reshape(*lead_shape, p_nodes, l_y * l_x)
+            im_flat = None
+
+        for s0 in range(0, q_count, eff_chunk):
+            s1 = min(s0 + eff_chunk, q_count)
+            c_len = s1 - s0
+            row_c = interp_eval[s0:s1]
+            re_c = _ieee_fp32_matmul(row_c, re_flat).reshape(*lead_shape, c_len, l_y, l_x)
+            if im_flat is not None:
+                im_c = _ieee_fp32_matmul(row_c, im_flat).reshape(*lead_shape, c_len, l_y, l_x)
+                r_c = torch.complex(re_c, im_c)
+            else:
+                r_c = re_c
+
+            target_r_dtype = dtft_complex_dtype if r_c.is_complex() else dtft_real_dtype
+            if r_c.device != work_device or r_c.dtype != target_r_dtype:
+                r_c = _safe_to(r_c, device=work_device, dtype=target_r_dtype)
+
+            if d_sigma2 is not None:
+                r_unc_c = uncertainty_pupil_lag_otf(
+                    d_sigma2,
+                    wl_eval_f64[s0:s1],
+                    ref_nm=ref_val,
+                    max_exponent=max_exponent,
+                )
+                r_c = r_c * r_unc_c
+
+            if has_tilt:
+                assert (
+                    gy_shift is not None
+                    and gx_shift is not None
+                    and ts_shift is not None
+                    and dy_shift is not None
+                    and dx_shift is not None
+                )
+                shift_y_c: torch.Tensor = gy_shift.unsqueeze(-1) * ts_shift[s0:s1] + dy_shift[s0:s1]
+                shift_x_c: torch.Tensor = gx_shift.unsqueeze(-1) * ts_shift[s0:s1] + dx_shift[s0:s1]
+            else:
+                shift_y_c = dar_y_eval_f64[s0:s1]
+                shift_x_c = dar_x_eval_f64[s0:s1]
+
+            psf_c = batched_separable_matrix_dtft(
+                r_c,
+                (stamp_y, stamp_x),
+                n_ref,
+                gammas_eval_f64[s0:s1],
+                shift_y_px=shift_y_c,
+                shift_x_px=shift_x_c,
+                pixel_integration=px_integ,
+                _validate=False,
+            )
+            w_c = w_eval_acc[s0:s1].view(*([1] * len(lead_shape)), c_len, 1, 1)
+            if use_external_accum:
+                psf_c_acc = _safe_to(psf_c, device=out_device, dtype=out_dtype)
+                out = out + (w_c * psf_c_acc).sum(dim=-3)
+            else:
+                out = out + (w_c * psf_c).sum(dim=-3)
+
+        return out.clamp_min(0.0)
 
 
 def _validate_shift_arg(
@@ -2212,8 +2994,8 @@ def separable_matrix_dtft(
                 dtype=real_dtype,
             )
         else:
-            c_y = cos_y.to(device=otf.device, dtype=real_dtype)
-            s_y = sin_y.to(device=otf.device, dtype=real_dtype)
+            c_y = _safe_to(cos_y, device=otf.device, dtype=real_dtype)
+            s_y = _safe_to(sin_y, device=otf.device, dtype=real_dtype)
             _validate_precomputed_dtft_pair(
                 c_y, s_y, stamp_len=stamp_y, lag_len=l_y, batch_shape=batch_shape, name="y"
             )
@@ -2241,8 +3023,8 @@ def separable_matrix_dtft(
                     dtype=real_dtype,
                 )
         else:
-            c_x = cos_x.to(device=otf.device, dtype=real_dtype)
-            s_x = sin_x.to(device=otf.device, dtype=real_dtype)
+            c_x = _safe_to(cos_x, device=otf.device, dtype=real_dtype)
+            s_x = _safe_to(sin_x, device=otf.device, dtype=real_dtype)
             _validate_precomputed_dtft_pair(
                 c_x, s_x, stamp_len=stamp_x, lag_len=l_x, batch_shape=batch_shape, name="x"
             )
@@ -2268,12 +3050,15 @@ def integrated_polychromatic_on_axis_psf(
     cfg: Any,
     *,
     use_chebyshev: bool = False,
+    slice_chunk: int = 32,
 ) -> torch.Tensor:
     """Propagate ``[B, T, H_p, W_p]`` J-band phase across 1D ``spectral_filter`` (``D_sigma2 = 0``).
 
-    Returns ``[B, stamp, stamp]`` on the resolved detector pixel grid, streaming slices in ``O(P)``
-    memory when ``use_chebyshev=True`` and folding both exposure-mean tilt and Ciddor DAR shifts
-    into the separable Matrix DTFT.
+    Returns ``[B, stamp, stamp]`` on the resolved detector pixel grid. When ``use_chebyshev=True``,
+    evaluates ``O(P)`` de-tilted Chebyshev coherent OTF nodes paired with chunk-batched projected
+    ``O(Q)`` Chebyshev PSF-node quadrature (exact ``M`` slices when ``M <= Q``). When
+    ``use_chebyshev=False``, evaluates all ``M`` exact wavelengths in vectorized ``slice_chunk``
+    batches with zero Chebyshev OTF or PSF approximation.
     """
     if not isinstance(spectral_filter, SpectralFilter):
         raise TypeError(f"Expected a SpectralFilter instance, got {type(spectral_filter).__name__}")
@@ -2281,6 +3066,7 @@ def integrated_polychromatic_on_axis_psf(
     if phase_j.ndim != 4 or phase_j.shape[-2:] != pupil.shape or phase_j.shape[0] < 1 or phase_j.shape[1] < 1:
         raise ValueError("Expected a nonempty [B, T, H_p, W_p] phase window on the calibrated pupil grid")
     use_cheb = _validate_bool(use_chebyshev, "use_chebyshev")
+    step = _validate_positive_int(slice_chunk, "slice_chunk")
 
     b_size, _, h_p, w_p = phase_j.shape
     ref_fft_size = _validate_positive_int(cfg.fft_size, "cfg.fft_size")
@@ -2300,23 +3086,12 @@ def integrated_polychromatic_on_axis_psf(
             else torch.float32
         )
         sf = spectral_filter.to(device=phase_j.device, dtype=real_dtype)
-        gammas = sf.zoom_factors(
-            pupil_diameter_px=pupil_px,
-            fft_size=ref_fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
-        dar_y_cpu, dar_x_cpu = sf.dar_shifts_px(
-            pupil_diameter_px=pupil_px,
-            fft_size=ref_fft_size,
-            device="cpu",
-            dtype=torch.float64,
-        )
         wl_cpu = sf._wavelengths_nm_f64
-        px_integ = sf.pixel_integration
-        out = phase_j.new_zeros((b_size, stamp, stamp), dtype=real_dtype)
 
         if use_cheb and sf.num_wavelengths > 3:
+            keep_c128 = (real_dtype == torch.float32) and (
+                phase_j.device.type != "mps" or not phase_j.requires_grad
+            )
             r_nodes, interp_mat, g_bar_y, g_bar_x = de_tilted_chebyshev_coherent_otf(
                 phase_j,
                 pupil,
@@ -2326,50 +3101,64 @@ def integrated_polychromatic_on_axis_psf(
                 frame_chunk=frame_chunk,
                 validate_pupil=False,
                 return_nodes=True,
+                _keep_c128=keep_c128,
             )
-            for m in range(sf.num_wavelengths):
-                lam_m = float(wl_cpu[m].item())
-                gamma_m = float(gammas[m].item())
-                s_m = ref_nm / lam_m
-                tilt_scale = (s_m * float(ref_fft_size)) / (2.0 * math.pi * gamma_m)
-                shift_y_m = g_bar_y * tilt_scale + float(dar_y_cpu[m].item())
-                shift_x_m = g_bar_x * tilt_scale + float(dar_x_cpu[m].item())
-                r_tilde_m = interpolate_chebyshev_otf_slice(r_nodes, interp_mat[m])
-                psf_m = separable_matrix_dtft(
-                    r_tilde_m,
-                    stamp,
-                    ref_fft_size,
-                    gamma=gamma_m,
-                    shift_y_px=shift_y_m,
-                    shift_x_px=shift_x_m,
-                    pixel_integration=px_integ,
-                )
-                out = out + sf.weights[m] * psf_m
-            return out
+            return synthesize_polychromatic_psf_from_otf_nodes(
+                r_nodes,
+                interp_mat,
+                sf,
+                stamp=stamp,
+                ref_fft_size=ref_fft_size,
+                pupil_diameter_px=pupil_px,
+                ref_nm=ref_nm,
+                g_bar_y=g_bar_y,
+                g_bar_x=g_bar_x,
+                slice_chunk=step,
+                dtft_dtype=real_dtype,
+                dtft_device=phase_j.device,
+            )
 
-        for m in range(sf.num_wavelengths):
-            lam_m = float(wl_cpu[m].item())
-            gamma_m = float(gammas[m].item())
-            r_coh = coherent_pupil_lag_otf(
+        gammas_cpu = sf._zoom_factors_for_wavelengths(
+            wl_cpu,
+            pupil_diameter_px=pupil_px,
+            fft_size=ref_fft_size,
+        )
+        dar_y_cpu, dar_x_cpu = sf._dar_shifts_for_wavelengths(
+            wl_cpu,
+            pupil_diameter_px=pupil_px,
+            fft_size=ref_fft_size,
+        )
+        px_integ = sf.pixel_integration
+        m_count = sf.num_wavelengths
+        l_y, l_x = 2 * h_p - 1, 2 * w_p - 1
+        eff_chunk = max(1, min(step, 16_777_216 // max(1, b_size * l_y * l_x)))
+        out = phase_j.new_zeros((b_size, stamp, stamp), dtype=real_dtype)
+
+        for s0 in range(0, m_count, eff_chunk):
+            s1 = min(s0 + eff_chunk, m_count)
+            c_len = s1 - s0
+            r_coh_c = coherent_pupil_lag_otf(
                 phase_j,
                 pupil,
-                lam_m,
+                wl_cpu[s0:s1],
                 ref_nm=ref_nm,
                 n_fft=n_fft_otf,
                 frame_chunk=frame_chunk,
                 validate_pupil=False,
             )
-            psf_m = separable_matrix_dtft(
-                r_coh,
+            psf_c = batched_separable_matrix_dtft(
+                r_coh_c,
                 stamp,
                 ref_fft_size,
-                gamma=gamma_m,
-                shift_y_px=float(dar_y_cpu[m].item()),
-                shift_x_px=float(dar_x_cpu[m].item()),
+                gammas_cpu[s0:s1],
+                shift_y_px=dar_y_cpu[s0:s1],
+                shift_x_px=dar_x_cpu[s0:s1],
                 pixel_integration=px_integ,
+                _validate=False,
             )
-            out = out + sf.weights[m] * psf_m
-        return out
+            w_c = sf.weights[s0:s1].view(1, c_len, 1, 1)
+            out = out + (w_c * psf_c).sum(dim=1)
+        return out.clamp_min(0.0)
 
 
 class PolychromaticMeanOTFAccumulator:
@@ -2543,8 +3332,8 @@ class PolychromaticMeanOTFAccumulator:
             self.power_sum.copy_(p_buf.to(device=self.accum_device))
         self.total_frames = int(cnt_t.item())
 
-    def mean_otf_nodes(self) -> list[torch.Tensor]:
-        """Compute per-filter dataset-mean coherent OTF nodes ``R_bar_coh`` (``complex64`` on ``self.device``)."""
+    def _mean_otf_nodes_c128(self) -> list[torch.Tensor]:
+        """Compute per-filter dataset-mean coherent OTF nodes ``R_bar_coh`` (``complex128`` on ``self.accum_device``)."""
         if self.total_frames <= 0:
             raise ValueError("Cannot compute mean OTF nodes from zero accumulated frames")
         h_p, w_p = self.pupil_shape
@@ -2559,111 +3348,43 @@ class PolychromaticMeanOTFAccumulator:
             for _filt, node_slice, _lam_nodes, _interp in self._filter_plans:
                 power_mean = self.power_sum[node_slice] / denom
                 r_full = torch.fft.fftshift(torch.fft.ifft2(power_mean, dim=(-2, -1)), dim=(-2, -1))
-                r_crop = r_full[:, row_slice, col_slice]
-                # Explicitly cast to complex64 BEFORE moving to self.device (MPS forbids complex128).
-                per_filter_nodes.append(r_crop.to(dtype=torch.complex64).to(device=self.device))
+                per_filter_nodes.append(r_full[:, row_slice, col_slice])
         return per_filter_nodes
+
+    def mean_otf_nodes(self) -> list[torch.Tensor]:
+        """Compute per-filter dataset-mean coherent OTF nodes ``R_bar_coh`` (``complex64`` on ``self.device``)."""
+        return [
+            # Explicitly cast to complex64 BEFORE moving to self.device (MPS forbids complex128).
+            r_crop.to(dtype=torch.complex64).to(device=self.device)
+            for r_crop in self._mean_otf_nodes_c128()
+        ]
 
     def synthesize_mean_psfs(self, *, slice_chunk: int = 32) -> torch.Tensor:
         """Synthesize ``[N_filt, stamp, stamp]`` dataset-mean polychromatic PSFs in IEEE ``float64``."""
         step = _validate_positive_int(slice_chunk, "slice_chunk")
-        per_filter_nodes = self.mean_otf_nodes()
+        per_filter_nodes = self._mean_otf_nodes_c128()
         h_p, w_p = self.pupil_shape
-        l_y = 2 * h_p - 1
-        l_x = 2 * w_p - 1
         pupil_px = max(h_p, w_p)
-        trig_dev = torch.device("cpu") if self.device.type == "mps" else self.device
-        m_1d = torch.arange(self.stamp, device=trig_dev, dtype=torch.float64) - float(self.stamp // 2)
-        ell_y = torch.arange(l_y, device=trig_dev, dtype=torch.float64) - float(l_y // 2)
-        ell_x = torch.arange(l_x, device=trig_dev, dtype=torch.float64) - float(l_x // 2)
 
         stamps_out: list[torch.Tensor] = []
-        with torch.no_grad(), _optical_autocast_disabled(self.device), _ieee_fp32_matmul_context():
+        with torch.no_grad(), _optical_autocast_disabled(self.device):
             for (filt, _node_slice, _lam_nodes, interp_f64), r_nodes_f in zip(
                 self._filter_plans, per_filter_nodes
             ):
-                m_f = int(filt.num_wavelengths)
-                p_f = int(r_nodes_f.shape[0])
-                gammas_f64 = filt.zoom_factors(
+                psf_f64 = synthesize_polychromatic_psf_from_otf_nodes(
+                    r_nodes_f,
+                    interp_f64,
+                    filt,
+                    stamp=self.stamp,
+                    ref_fft_size=self.fft_size,
                     pupil_diameter_px=pupil_px,
-                    fft_size=self.fft_size,
-                    device="cpu",
-                    dtype=torch.float64,
+                    ref_nm=self.ref_nm,
+                    slice_chunk=step,
+                    dtft_dtype=torch.float32,
+                    dtft_device=self.device,
+                    accum_dtype=torch.float64,
+                    accum_device=self.accum_device,
                 )
-                dar_y_f64, dar_x_f64 = filt.dar_shifts_px(
-                    pupil_diameter_px=pupil_px,
-                    fft_size=self.fft_size,
-                    device="cpu",
-                    dtype=torch.float64,
-                )
-                # Move off MPS to CPU before widening to float64.
-                weights_f64 = filt.weights.detach().to(device="cpu").to(dtype=torch.float64)
-                px_integ = bool(filt.pixel_integration)
-                box_half = 0.5 if px_integ else 0.0
-
-                interp_f32 = interp_f64.to(dtype=torch.float32).to(device=self.device)
-                re_flat = r_nodes_f.real.reshape(p_f, l_y * l_x)
-                im_flat = r_nodes_f.imag.reshape(p_f, l_y * l_x)
-                psf_f64 = torch.zeros((self.stamp, self.stamp), device=self.accum_device, dtype=torch.float64)
-
-                for s0 in range(0, m_f, step):
-                    s1 = min(s0 + step, m_f)
-                    c_len = s1 - s0
-                    row_c = interp_f32[s0:s1]
-                    a_c = _ieee_fp32_matmul(row_c, re_flat).reshape(c_len, l_y, l_x)
-                    b_c = _ieee_fp32_matmul(row_c, im_flat).reshape(c_len, l_y, l_x)
-                    r_c = torch.complex(a_c, b_c)
-
-                    g_c = gammas_f64[s0:s1].to(device=trig_dev)
-                    dy_c = dar_y_f64[s0:s1].to(device=trig_dev)
-                    dx_c = dar_x_f64[s0:s1].to(device=trig_dev)
-                    gn = g_c / float(self.fft_size)
-
-                    my_sh = m_1d[None, :] - dy_c[:, None]
-                    ang_y = (2.0 * math.pi) * gn[:, None, None] * (my_sh[:, :, None] * ell_y[None, None, :])
-                    br_y = ((gn[:, None] * (my_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[
-                        :, :, None
-                    ]
-                    cy = torch.cos(ang_y) * br_y
-                    sy = torch.sin(ang_y) * br_y
-                    if px_integ:
-                        sinc_y = torch.sinc(gn[:, None] * ell_y[None, :])[:, None, :]
-                        cy = cy * sinc_y
-                        sy = sy * sinc_y
-                    cy32 = (cy * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
-                    sy32 = (sy * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
-
-                    if l_x == l_y and bool(torch.equal(dy_c, dx_c)):
-                        cx32, sx32 = cy32, sy32
-                    else:
-                        mx_sh = m_1d[None, :] - dx_c[:, None]
-                        ang_x = (2.0 * math.pi) * gn[:, None, None] * (mx_sh[:, :, None] * ell_x[None, None, :])
-                        br_x = ((gn[:, None] * (mx_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[
-                            :, :, None
-                        ]
-                        cx = torch.cos(ang_x) * br_x
-                        sx = torch.sin(ang_x) * br_x
-                        if px_integ:
-                            sinc_x = torch.sinc(gn[:, None] * ell_x[None, :])[:, None, :]
-                            cx = cx * sinc_x
-                            sx = sx * sinc_x
-                        cx32 = (cx * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
-                        sx32 = (sx * g_c[:, None, None]).to(dtype=torch.float32).to(device=self.device)
-
-                    psf_chunk = separable_matrix_dtft(
-                        r_c,
-                        self.stamp,
-                        self.fft_size,
-                        gamma=1.0,
-                        cos_y=cy32,
-                        sin_y=sy32,
-                        cos_x=cx32,
-                        sin_x=sx32,
-                    )
-                    w_c = weights_f64[s0:s1].to(device=self.accum_device)[:, None, None]
-                    psf_chunk_f64 = psf_chunk.to(device=self.accum_device).to(dtype=torch.float64)
-                    psf_f64 = psf_f64 + (w_c * psf_chunk_f64).sum(dim=0)
-
                 stamps_out.append(psf_f64)
 
         return torch.stack(stamps_out, dim=0)
@@ -2678,12 +3399,15 @@ __all__ = [
     "all_anisotropic_uncertainty_logit_dim",
     "all_anisotropic_uncertainty_structure_function_from_logits",
     "analytical_pixel_scale_mas",
+    "batched_separable_matrix_dtft",
+    "build_batched_dtft_matrices",
     "build_compact_hann_psd_templates",
     "build_dtft_matrices",
     "build_dyadic_octave_hann_psd_templates",
     "canonical_h_filter",
     "canonical_j_filter",
     "canonical_ks_filter",
+    "chebyshev_psf_quadrature",
     "cholesky_tip_tilt_structure_function",
     "coherent_pupil_lag_otf",
     "compact_hann_psd_from_logits",
@@ -2697,6 +3421,7 @@ __all__ = [
     "maunakea_ciddor_refractivity",
     "psd_to_structure_function",
     "separable_matrix_dtft",
+    "synthesize_polychromatic_psf_from_otf_nodes",
     "uncertainty_logit_dim",
     "uncertainty_pupil_lag_otf",
     "uncertainty_structure_function_from_logits",
