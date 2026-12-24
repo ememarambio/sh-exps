@@ -1288,6 +1288,19 @@ def _get_cached_tilt_fit_weights(
     return w_y, w_x, y_1d, x_1d, mask_dev
 
 
+def _pairwise_sum_last_dim(x: torch.Tensor) -> torch.Tensor:
+    """Batch-invariant pairwise summation along the last dimension."""
+    cur = x
+    while cur.shape[-1] > 1:
+        n = int(cur.shape[-1])
+        half = n // 2
+        acc = cur[..., :half] + cur[..., half : 2 * half]
+        if n % 2 == 1:
+            acc = torch.cat((acc, cur[..., -1:]), dim=-1)
+        cur = acc
+    return cur.squeeze(-1)
+
+
 def fit_exposure_mean_tilt(
     phase_ref: torch.Tensor,
     pupil: torch.Tensor,
@@ -1322,8 +1335,13 @@ def fit_exposure_mean_tilt(
 
         phase_fp = phase_ref.to(dtype=real_dtype)
         phi_mean = phase_fp.mean(dim=-3)
-        g_bar_y = (phi_mean * w_y).sum(dim=(-2, -1))
-        g_bar_x = (phi_mean * w_x).sum(dim=(-2, -1))
+        weighted_xy = torch.stack(
+            ((phi_mean * w_y).flatten(-2), (phi_mean * w_x).flatten(-2)),
+            dim=-2,
+        )
+        g_bar_xy = _pairwise_sum_last_dim(weighted_xy)
+        g_bar_y = g_bar_xy[..., 0]
+        g_bar_x = g_bar_xy[..., 1]
 
         plane = g_bar_y[..., None, None, None] * y_1d[:, None] + g_bar_x[..., None, None, None] * x_1d[None, :]
         tilde_phi = torch.where(mask_dev, phase_fp - plane, torch.zeros_like(phase_fp))

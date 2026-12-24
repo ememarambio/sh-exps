@@ -2203,7 +2203,7 @@ class UnifiedVeranFieldPSFDecoder(nn.Module):
         self.num_zernike_modes = int(low_order_basis.shape[0])
         self.register_buffer("_zernike_basis", low_order_basis, persistent=False)
         ortho_basis_flat = torch.cat(
-            (pupil_mask.unsqueeze(0), low_order_basis),
+            (pupil_mask.to(device=low_order_basis.device).unsqueeze(0), low_order_basis),
             dim=0,
         ).reshape(1 + self.num_zernike_modes, h_p * w_p)
         self.register_buffer("_ortho_basis_flat", ortho_basis_flat, persistent=False)

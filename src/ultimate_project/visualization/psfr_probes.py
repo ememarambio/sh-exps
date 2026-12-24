@@ -258,7 +258,7 @@ def extract_psf_query_sliced_attention(
         d_sigma2 = d_sigma2_u[:, inv_idx]
         phase_bqt = phase_u[:, inv_idx]
 
-        lam_cpu = queries[..., 2].detach().to(device="cpu", dtype=torch.float64)
+        lam_cpu = queries[..., 2].detach().to(device="cpu").to(dtype=torch.float64)
         psf_rows: list[torch.Tensor] = []
         for b_idx in range(batch):
             lam_groups: dict[float, list[int]] = {}
@@ -417,7 +417,7 @@ def extract_psf_query_sliced_attention(
         d_sigma2 = psf_decoder.predict_uncertainty_structure_function(summary_t, queries[..., :2])
         phase_bqt = psf_decoder.predict_coherent_phase(spatial_t.transpose(1, 2))
         assert torch.is_tensor(phase_bqt)
-        lam_cpu = queries[..., 2].detach().to(device="cpu", dtype=torch.float64)
+        lam_cpu = queries[..., 2].detach().to(device="cpu").to(dtype=torch.float64)
         psf_rows: list[torch.Tensor] = []
         for b_idx in range(batch):
             lam_groups: dict[float, list[int]] = {}

@@ -17,7 +17,7 @@
 
 ## 4. Full-Suite Runtime, Cross-Device Parity, and OpenSpec Verification
 
-- [ ] 4.1 Run the full default repository test suite (`HOME=/tmp .venv/bin/pytest -q --durations=20`) and a targeted `--all-devices` cross-device optical/evaluation pass (`HOME=/tmp .venv/bin/pytest --all-devices tests/test_polychromatic_otf.py -q`), confirming zero `ultimate_project` `UserWarning` regressions, passing `2-rank gloo` DDP tests (where loopback TCP is permitted), and strict OpenSpec validation (`openspec validate accelerate-polychromatic-eval-and-tests --strict`).
+- [x] 4.1 Run the full default repository test suite (`HOME=/tmp .venv/bin/pytest -q --durations=20`) and a targeted `--all-devices` cross-device optical/evaluation pass (`HOME=/tmp .venv/bin/pytest --all-devices tests/test_polychromatic_otf.py -q`), confirming zero `ultimate_project` `UserWarning` regressions, passing `2-rank gloo` DDP tests (where loopback TCP is permitted), and strict OpenSpec validation (`openspec validate accelerate-polychromatic-eval-and-tests --strict`).
 
 ## Workflow follow-up
 

@@ -81,7 +81,7 @@ def _psf_centroid_xy(stamp: torch.Tensor, *, window_sigma_px: float | None = 5.0
     s = stamp.shape[-1]
     c = float(s // 2)
     coords = torch.arange(s, dtype=torch.float64) - c
-    p = stamp.detach().to(device="cpu", dtype=torch.float64)
+    p = stamp.detach().to(device="cpu").to(dtype=torch.float64)
     p = p / p.sum()
     cx = float((p * coords[None, :]).sum().item())
     cy = float((p * coords[:, None]).sum().item())
@@ -3046,7 +3046,7 @@ def test_dyadic_octave_hann_partition_of_unity_medians_and_v1_invariance(
         active_cpu = (f_cyc_cpu >= 0.5) & (f_cyc_cpu <= 128.0)
         assert torch.equal(active_cpu, (kr_cpu > 0.0) & (kr_cpu <= 0.5 * float(n_fft)))
 
-        rad_cpu = radial_templates.detach().to(device="cpu", dtype=torch.float64)
+        rad_cpu = radial_templates.detach().to(device="cpu").to(dtype=torch.float64)
         peak_cols = [2**r for r in range(num_rings)]  # cols 1, 2, 4, 8, 16, 32, 64, 128, 256 (|kx| == 2^r)
         peaks = torch.stack([rad_cpu[r, 0, peak_cols[r]] for r in range(num_rings)], dim=0)
         assert bool((peaks > 0.0).all().item())
