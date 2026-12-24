@@ -19995,21 +19995,25 @@ def test_render_polychromatic_ircs_eval_figure_and_10s_probe_figure_titles_and_l
         assert [len(ln.get_xdata()) for ln in dex_lines[:4]] == list(rad_counts)
         for ln in dex_lines[:4]:
             assert np.all(np.isfinite(ln.get_xdata())) and np.all(np.isfinite(ln.get_ydata()))
-        # 4 filters x (3 passband-masked curves: GT, PSFR, |dMTF|/MTF + 1 filter-colored u_cut line) = 16 Line2D artists
+        # 4 filters x 3 nominal-passband-masked curves (GT, PSFR, |dMTF|/MTF) + 2 undersampled Nyquist lines
+        # (IRCS_J 0.79, NB_1644 0.41) + 1 nominal u = D/lam_eff cutoff line = 15 Line2D artists
+        assert ax_mtf.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-5)
         mtf_lines = ax_mtf.get_lines()
-        assert len(mtf_lines) == 16
-        expected_u_cuts = (1248.38 / 1143.8, 1629.83 / 1443.4, 2112.52 / 1887.4, 1.0)
-        for f_i, u_cut_expected in enumerate(expected_u_cuts):
+        assert len(mtf_lines) == 15
+        for f_i in range(4):
             for sub_j in range(3):
-                ln = mtf_lines[4 * f_i + sub_j]
+                ln = mtf_lines[3 * f_i + sub_j]
                 xd = np.asarray(ln.get_xdata(), dtype=np.float64)
                 yd = np.asarray(ln.get_ydata(), dtype=np.float64)
                 assert xd.size > 0 and xd.size <= mtf_counts[f_i]
                 assert np.all(np.isfinite(xd)) and np.all(np.isfinite(yd))
-                assert float(np.max(xd)) <= u_cut_expected + 0.02
+                assert float(np.max(xd)) <= 1.0 + 1e-6
         # Bottom count strips carry the 3 matched IRCS filters (NB_1644 has unmatched synthetic counts)
         assert len(ax_npx.get_lines()) == 5  # 3 IRCS step curves + 2 vertical markers (core, Nyquist)
-        assert len(ax_nuv.get_lines()) == 7  # 3 IRCS step curves + 4 filter u_cut markers
+        assert len(ax_nuv.get_lines()) == 6  # 3 IRCS flush step curves + 2 undersampled Nyquist + 1 cutoff
+        for ln in ax_nuv.get_lines():
+            if len(ln.get_xdata()) > 2:
+                assert float(np.max(ln.get_xdata())) <= 1.0 + 1e-6
 
         poly_text = _collect_fig_strings(fig_poly)
         for tok in (
@@ -20026,7 +20030,10 @@ def test_render_polychromatic_ircs_eval_figure_and_10s_probe_figure_titles_and_l
             "2.44",
             "16.0",
             "dex",
-            "u/(D/lam)",
+            "u / (D / lam_eff)",
+            "u = D/lam_eff cutoff",
+            "IRCS_J 1D Nyquist",
+            "NB_1644 1D Nyquist",
             "7.92223",
             "|dMTF|/MTF",
             "N_px(r)",
@@ -20469,7 +20476,9 @@ def test_stamp_grid_geometry_bin_counts_partition_of_unity_and_ircs_grids() -> N
     )
 
     # 2. All three 20.57 mas/px IRCS filter grids (IRCS_J, IRCS_H, IRCS_Kp).
+    expected_nom_edges = np.column_stack([np.linspace(0.0, 1.0, 17)[:-1], np.linspace(0.0, 1.0, 17)[1:]])
     for filt in (ircs_j_filter(), ircs_h_filter(), ircs_kp_filter()):
+        u_cut_f = float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item())
         ref_px = analytical_pixel_scale_mas(
             filt.effective_wavelength_nm,
             pupil_diameter_px=256,
@@ -20482,7 +20491,7 @@ def test_stamp_grid_geometry_bin_counts_partition_of_unity_and_ircs_grids() -> N
             fft_size=512,
             patch_grid=32,
             scale_lam_d_per_px=(IRCS_20MAS_PIXEL_SCALE_MAS / ref_px) * (256.0 / 512.0),
-            mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+            mtf_cutoff_u_norm=u_cut_f,
         )
         assert g_f.radial_bin_counts.dtype == np.int64
         assert g_f.mtf_bin_counts.dtype == np.int64
@@ -20490,6 +20499,30 @@ def test_stamp_grid_geometry_bin_counts_partition_of_unity_and_ircs_grids() -> N
         assert int(g_f.mtf_bin_counts.sum()) == 16383
         assert (g_f.radial_bin_counts > 0).all()
         assert (g_f.mtf_bin_counts > 0).all()
+        # Option 3: exact 16 non-straddling nominal (0.0, 1.0] passband annuli across all filters,
+        # non-straddling blue-halfband annuli on (1.0, u_cut_f], and beyond_cutoff_mask on u > u_cut_f.
+        assert int(g_f.mtf_passband_mask.sum()) == 16
+        np.testing.assert_allclose(
+            g_f.mtf_edges_u_norm[g_f.mtf_passband_mask],
+            expected_nom_edges,
+            rtol=0.0,
+            atol=1e-12,
+        )
+        u_flat_f = g_f.u_norm.reshape(-1)
+        beyond_flat_f = g_f.beyond_cutoff_mask.reshape(-1)
+        assert np.array_equal(beyond_flat_f, u_flat_f > u_cut_f + 1e-12)
+        for b_idx, is_pb in enumerate(g_f.mtf_passband_mask.tolist()):
+            in_b = g_f.mtf_proj[:, b_idx] > 0.0
+            assert in_b.any()
+            if is_pb:
+                assert float(np.max(u_flat_f[in_b])) <= 1.0 + 1e-12
+            elif float(g_f.mtf_edges_u_norm[b_idx, 1]) <= u_cut_f + 1e-9:
+                assert float(np.min(u_flat_f[in_b])) > 1.0 + 1e-12
+                assert float(np.max(u_flat_f[in_b])) <= u_cut_f + 1e-12
+                assert not bool(beyond_flat_f[in_b].any())
+            else:
+                assert float(np.min(u_flat_f[in_b])) > u_cut_f + 1e-12
+                assert bool(beyond_flat_f[in_b].all())
         np.testing.assert_allclose(1.0 / g_f.radial_proj.max(axis=0), g_f.radial_bin_counts, rtol=0.0, atol=1e-12)
         np.testing.assert_allclose(1.0 / g_f.mtf_proj.max(axis=0), g_f.mtf_bin_counts, rtol=0.0, atol=1e-12)
 
@@ -21779,12 +21812,12 @@ def test_task31_passband_mtf_spike_masking_unclipped_dex_sample_counts_and_minia
     try:
         assert len(fig_ircs.axes) == 4
         ax_d, ax_m, ax_nr, ax_nm = fig_ircs.axes
-        assert ax_m.get_xlim() == pytest.approx((0.0, 1.03 * max(u_cuts)), abs=1e-5)
+        assert ax_m.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-5)
         for ln in ax_m.get_lines():
             if len(ln.get_xdata()) > 2:
                 xd = np.asarray(ln.get_xdata(), dtype=np.float64)
                 yd = np.asarray(ln.get_ydata(), dtype=np.float64)
-                assert float(np.max(xd)) <= max(u_cuts) + 1e-6
+                assert float(np.max(xd)) <= 1.0 + 1e-6
                 assert float(np.max(yd)) < 2.0  # 1e6 out-of-band spikes strictly masked!
         nr_steps = [ln for ln in ax_nr.get_lines() if len(ln.get_xdata()) > 2]
         nm_steps = [ln for ln in ax_nm.get_lines() if len(ln.get_xdata()) > 2]
@@ -21792,7 +21825,16 @@ def test_task31_passband_mtf_spike_masking_unclipped_dex_sample_counts_and_minia
         for fi, g in enumerate(geoms_ircs):
             np.testing.assert_allclose(nr_steps[fi].get_ydata(), g.radial_bin_counts, rtol=0.0, atol=0.0)
             np.testing.assert_allclose(
-                nm_steps[fi].get_ydata(), g.mtf_bin_counts[g.mtf_passband_mask], rtol=0.0, atol=0.0
+                nm_steps[fi].get_xdata(),
+                np.linspace(0.0, 1.0, int(g.mtf_passband_mask.sum()) + 1),
+                rtol=0.0,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                nm_steps[fi].get_ydata()[:-1],
+                g.mtf_bin_counts[g.mtf_passband_mask],
+                rtol=0.0,
+                atol=0.0,
             )
         ircs_labels = [ln.get_label() for ln in ax_d.get_lines()]
         assert any("Weak" in s for s in ircs_labels) and any("Mean-PSF IRCS_H" in s for s in ircs_labels)
@@ -22525,21 +22567,51 @@ def test_psfr_compare_eval_alignment_paired_deltas_modes_figures_and_validation(
         assert len(fig_t_zoom.axes) == 8
         # Top-row y-max stays zoomed around trained models (<= 0.25) without --show-mean-psf,
         # and expands above 0.45 when --show-mean-psf overlays Mean-PSF!
-        assert fig_t_zoom.axes[0].get_ylim()[1] < 0.25
+        ax_top0 = fig_t_zoom.axes[0]
+        ax_bot0 = fig_t_zoom.axes[4]
+        assert ax_top0.get_ylim()[1] < 0.25
         assert fig_t_base.axes[0].get_ylim()[1] > 0.45
+        # Verify tertile means are plotted as unconnected horizontally dodged markers with 95% bootstrap CIs
+        # and 2 vertical tertile boundary dividers (no piecewise-linear connecting trend lines!)
+        from matplotlib.container import ErrorbarContainer
+
+        eb_top = [c for c in ax_top0.containers if isinstance(c, ErrorbarContainer)]
+        eb_bot = [c for c in ax_bot0.containers if isinstance(c, ErrorbarContainer)]
+        assert len(eb_top) == 3
+        assert len(eb_bot) == 3
+        for eb in eb_top + eb_bot:
+            assert eb.lines[0].get_linestyle() == "None"
+        x_m0 = np.asarray(eb_top[0].lines[0].get_xdata(), dtype=np.float64)
+        x_m1 = np.asarray(eb_top[1].lines[0].get_xdata(), dtype=np.float64)
+        x_m2 = np.asarray(eb_top[2].lines[0].get_xdata(), dtype=np.float64)
+        assert np.all(x_m0 < x_m1) and np.all(x_m1 < x_m2)
+        top_leg_texts = [t.get_text() for t in ax_top0.get_legend().get_texts()]
+        assert any("Tertile boundaries" in s for s in top_leg_texts)
+        assert "95% bootstrap CI" in fig_t_zoom._suptitle.get_text()  # type: ignore[attr-defined]
     finally:
         plt.close(fig_t_zoom)
         plt.close(fig_t_base)
 
     fig_wf_c = _render_compare_widefield_figure(bundle_base, dpi=100)
+    fig_wf_base = _render_compare_widefield_figure({**bundle_base, "show_mean_psf": True}, dpi=100)
     try:
-        assert len(fig_wf_c.axes) == 4
-        ax_d, ax_m, ax_nr, ax_nm = fig_wf_c.axes
+        assert len(fig_wf_c.axes) == 5
+        ax_d, ax_m, ax_nr, ax_nm, ax_merr = fig_wf_c.axes
         assert ax_m.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-6)
+        wm_lo, wm_hi = ax_m.get_ylim()
+        we_lo, we_hi = ax_merr.get_ylim()
+        assert (-wm_lo) / (wm_hi - wm_lo) == pytest.approx((-we_lo) / (we_hi - we_lo), abs=1e-12)
+        assert we_hi < 0.20
+        assert fig_wf_base.axes[4].get_ylim()[1] > 0.45
         for ln in ax_d.get_lines():
             if len(ln.get_xdata()) > 2:
                 assert len(ln.get_xdata()) == 47
-        for ln in ax_m.get_lines():
+        gt_lines = [ln for ln in ax_m.get_lines() if len(ln.get_xdata()) > 2]
+        assert len(gt_lines) == 2
+        for gln in gt_lines:
+            assert float(gln.get_xdata()[-1]) == pytest.approx(1.0, abs=1e-12)
+            assert float(gln.get_ydata()[-1]) == pytest.approx(0.0, abs=1e-12)
+        for ln in ax_merr.get_lines():
             if len(ln.get_xdata()) > 2:
                 assert float(np.max(ln.get_xdata())) <= 1.0 + 1e-6
                 assert float(np.max(ln.get_ydata())) < 2.0
@@ -22548,26 +22620,64 @@ def test_psfr_compare_eval_alignment_paired_deltas_modes_figures_and_validation(
             geom_wf.radial_bin_counts,
             atol=0.0,
         )
+        nm_step = [ln for ln in ax_nm.get_lines() if len(ln.get_xdata()) > 2][0]
         np.testing.assert_allclose(
-            [ln for ln in ax_nm.get_lines() if len(ln.get_xdata()) > 2][0].get_ydata(),
+            nm_step.get_xdata(),
+            np.linspace(0.0, 1.0, int(geom_wf.mtf_passband_mask.sum()) + 1),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            nm_step.get_ydata()[:-1],
             geom_wf.mtf_bin_counts[geom_wf.mtf_passband_mask],
             atol=0.0,
         )
     finally:
         plt.close(fig_wf_c)
+        plt.close(fig_wf_base)
 
     fig_poly_c = _render_compare_polychromatic_figure(bundle_base, dpi=100)
+    fig_poly_base = _render_compare_polychromatic_figure({**bundle_base, "show_mean_psf": True}, dpi=100)
     try:
-        assert len(fig_poly_c.axes) == 4
-        ax_pd, ax_pm, ax_pnr, ax_pnm = fig_poly_c.axes
-        assert ax_pm.get_xlim() == pytest.approx((0.0, 1.03 * max(u_cuts)), abs=1e-5)
-        for ln in ax_pm.get_lines():
-            if len(ln.get_xdata()) > 2:
-                assert float(np.max(ln.get_xdata())) <= max(u_cuts) + 1e-6
-                assert float(np.max(ln.get_ydata())) < 2.0
+        assert len(fig_poly_c.axes) == 5
+        ax_pd, ax_pm, ax_pnr, ax_pnm, ax_perr = fig_poly_c.axes
+        assert ax_pm.get_xlim() == pytest.approx((0.0, 1.03), abs=1e-5)
+        # Zero-aligned twin y-axes: y=0 sits at identical vertical fraction on left GT MTF and right |dMTF|/MTF axes,
+        # and right axis auto-zooms tightly (< 0.20) around 0.04..0.07 model errors (expanding > 0.45 with --show-mean-psf)
+        pm_lo, pm_hi = ax_pm.get_ylim()
+        pe_lo, pe_hi = ax_perr.get_ylim()
+        assert (-pm_lo) / (pm_hi - pm_lo) == pytest.approx((-pe_lo) / (pe_hi - pe_lo), abs=1e-12)
+        assert pe_hi < 0.20
+        assert fig_poly_base.axes[4].get_ylim()[1] > 0.45
+        for ax_chk in (ax_pm, ax_perr):
+            for ln in ax_chk.get_lines():
+                if len(ln.get_xdata()) > 2:
+                    assert float(np.max(ln.get_xdata())) <= 1.0 + 1e-6
+                    assert float(np.max(ln.get_ydata())) < 2.0
+        pnm_steps = [ln for ln in ax_pnm.get_lines() if len(ln.get_xdata()) > 2]
+        assert len(pnm_steps) == 3
+        for fi, g in enumerate(geoms_ircs):
+            np.testing.assert_allclose(
+                pnm_steps[fi].get_xdata(),
+                np.linspace(0.0, 1.0, int(g.mtf_passband_mask.sum()) + 1),
+                rtol=0.0,
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                pnm_steps[fi].get_ydata()[:-1],
+                g.mtf_bin_counts[g.mtf_passband_mask],
+                rtol=0.0,
+                atol=0.0,
+            )
         assert [len(ln.get_xdata()) for ln in ax_pnr.get_lines() if len(ln.get_xdata()) > 2] == [59, 45, 35]
+        leg_poly = ax_perr.get_legend()
+        assert leg_poly is not None
+        leg_texts = [t.get_text() for t in leg_poly.get_texts()]
+        assert any("u = D/lam_eff cutoff" in s for s in leg_texts)
+        assert any("IRCS_J 1D Nyquist" in s and "0.79" in s for s in leg_texts)
+        assert "u / (D / lam_eff)" in ax_pnm.get_xlabel()
     finally:
         plt.close(fig_poly_c)
+        plt.close(fig_poly_base)
 
     # 5. pixel_softmax-only pair omits compare_polychromatic_ircs_10s cleanly
     out_pix_only = tmp_path / "out_compare_pix_only"

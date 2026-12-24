@@ -120,7 +120,7 @@ class StampGridGeometry:
     mtf_edges_u_norm: np.ndarray      # [B_mtf, 2]
     mtf_centers_u_norm: np.ndarray    # [B_mtf]
     mtf_bin_counts: np.ndarray        # [B_mtf] int64 (sum == stamp^2 - 1 excluding DC)
-    mtf_passband_mask: np.ndarray     # [B_mtf] bool (True on 0 < u_norm <= mtf_cutoff_u_norm)
+    mtf_passband_mask: np.ndarray     # [B_mtf] bool (True on 0 < u_norm <= min(1.0, mtf_cutoff_u_norm))
     mtf_proj: np.ndarray              # [S*S, B_mtf] column-normalized MTF indicator
     beyond_cutoff_mask: np.ndarray    # [S, S] bool (u_norm > mtf_cutoff_u_norm)
 
@@ -249,14 +249,27 @@ def build_stamp_grid_geometry(
 
     u_cut = float(mtf_cutoff_u_norm)
     cutoff = u_cut + 1e-12
-    pass_edges = np.linspace(0.0, u_cut, num_mtf_bins + 1, dtype=np.float64)
-    pass_knots = [float(pass_edges[i]) for i in range(num_mtf_bins)] + [cutoff]
+    u_nom = min(1.0, u_cut)
+    nom_cutoff = u_nom + 1e-12
+    pass_edges = np.linspace(0.0, u_nom, num_mtf_bins + 1, dtype=np.float64)
+    pass_knots = [float(pass_edges[i]) for i in range(num_mtf_bins)] + [nom_cutoff]
     raw_mtf_bins: list[tuple[float, float, float, float, bool]] = [
         (float(pass_edges[i]), float(pass_edges[i + 1]), pass_knots[i], pass_knots[i + 1], True)
         for i in range(num_mtf_bins)
     ]
     u_max = float(u_norm.max())
-    du = u_cut / float(num_mtf_bins)
+    du = u_nom / float(num_mtf_bins)
+    if u_cut > u_nom + 1e-12 and u_max > nom_cutoff:
+        n_blue = max(1, int(math.floor((u_cut - u_nom) / du + 0.5)))
+        blue_edges = np.linspace(u_nom, u_cut, n_blue + 1, dtype=np.float64)
+        prev_blue_knot = nom_cutoff
+        for j in range(n_blue):
+            next_blue_knot = cutoff if j == n_blue - 1 else float(blue_edges[j + 1])
+            if next_blue_knot > prev_blue_knot:
+                raw_mtf_bins.append(
+                    (float(blue_edges[j]), float(blue_edges[j + 1]), prev_blue_knot, next_blue_knot, False)
+                )
+                prev_blue_knot = next_blue_knot
     if u_max > cutoff:
         n_extra = int(math.ceil((u_max - u_cut) / du))
         prev_knot = cutoff
@@ -5518,7 +5531,7 @@ def run_psfr_compare_eval(args: Any) -> dict[str, Any]:
             if mpb_mat_0 is not None and mpb_mat_0.shape == mc_mat_0.shape:
                 pb_f = mpb_mat_0[fi, m_v]
             else:
-                pb_f = (u_f > 0.0) & (u_f <= u_cut_f + 1e-6)
+                pb_f = (u_f > 0.0) & (u_f <= min(1.0, u_cut_f) + 1e-6)
             if not pb_f.any():
                 pb_f = np.ones(u_f.shape, dtype=bool)
             p_mtf_pb.append(pb_f)

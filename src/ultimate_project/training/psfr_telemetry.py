@@ -149,6 +149,38 @@ def _resolve_tertile_splits(
     ]
 
 
+def _legacy_unsplit_mtf_bin_counts(
+    u_norm: np.ndarray,
+    u_cut: float,
+    num_mtf_bins: int = 16,
+) -> np.ndarray:
+    """Reconstruct legacy unsplit ``[0, u_cut]`` MTF bin counts for 9-key legacy polychromatic payloads."""
+    u_flat = np.asarray(u_norm, dtype=np.float64).reshape(-1)
+    cutoff = float(u_cut) + 1e-12
+    pass_edges = np.linspace(0.0, float(u_cut), num_mtf_bins + 1, dtype=np.float64)
+    pass_knots = [float(pass_edges[i]) for i in range(num_mtf_bins)] + [cutoff]
+    knots: list[tuple[float, float]] = [
+        (pass_knots[i], pass_knots[i + 1]) for i in range(num_mtf_bins)
+    ]
+    u_max = float(u_flat.max())
+    du = float(u_cut) / float(num_mtf_bins)
+    if u_max > cutoff:
+        n_extra = int(math.ceil((u_max - float(u_cut)) / du))
+        prev_knot = cutoff
+        for j in range(n_extra):
+            hi_nom = float(u_cut) + (j + 1) * du
+            next_knot = max(hi_nom, u_max + 1e-9) if j == n_extra - 1 else hi_nom
+            if next_knot > prev_knot:
+                knots.append((prev_knot, next_knot))
+                prev_knot = next_knot
+    counts: list[int] = []
+    for knot_lo, knot_hi in knots:
+        cnt = int(((u_flat > knot_lo) & (u_flat <= knot_hi)).sum())
+        if cnt > 0:
+            counts.append(cnt)
+    return np.asarray(counts, dtype=np.int64)
+
+
 def _resolve_polychromatic_filter_counts_and_cutoffs(
     opt_geom: Mapping[str, Any],
     payload: Mapping[str, Any],
@@ -265,13 +297,18 @@ def _resolve_polychromatic_filter_counts_and_cutoffs(
             if rebuilt is not None:
                 if r_cnt_f is None and rebuilt.radial_bin_counts.shape == (n_r,):
                     r_cnt_f = rebuilt.radial_bin_counts
-                if m_cnt_f is None and rebuilt.mtf_bin_counts.shape == (n_m,):
-                    m_cnt_f = rebuilt.mtf_bin_counts
+                if m_cnt_f is None:
+                    if rebuilt.mtf_bin_counts.shape == (n_m,):
+                        m_cnt_f = rebuilt.mtf_bin_counts
+                    else:
+                        legacy_cnt = _legacy_unsplit_mtf_bin_counts(rebuilt.u_norm, float(u_cut_f))
+                        if legacy_cnt.shape == (n_m,):
+                            m_cnt_f = legacy_cnt
                 if pb_f is None and rebuilt.mtf_passband_mask.shape == (n_m,) and bool(rebuilt.mtf_passband_mask.any()):
                     pb_f = rebuilt.mtf_passband_mask
 
         if pb_f is None:
-            inferred_pb = (u_f > 0.0) & (u_f <= u_cut_f + 1e-6)
+            inferred_pb = (u_f > 0.0) & (u_f <= min(1.0, float(u_cut_f)) + 1e-6)
             pb_f = inferred_pb if bool(inferred_pb.any()) else np.ones((n_m,), dtype=bool)
 
         rad_counts_list.append(r_cnt_f)
@@ -2142,13 +2179,16 @@ def render_polychromatic_ircs_eval_figure(
     """Render a headless ``Agg`` figure for ``eval/polychromatic_ircs_10s``.
 
     Masks ``NaN``-padded variable-bin rows per filter via ``np.isfinite(...)``, keeps focal-plane
-    ``dex(r)`` unclipped out to each filter's stamp corners, strictly masks MTF curves to per-filter
-    ``mtf_passband_mask`` (``u <= lambda_eff / lambda_min``) with filter-specific cutoff markers and
-    tightened ``xlim = (0.0, 1.03 * max(u_cut))``, overlays ``Weak / Moderate / Strong`` regime
-    curves and polychromatic ``Mean-PSF`` baselines when present, and pairs with color-matched
-    shared-x log-scaled ``N_px(r)`` / ``N_uv(u)`` bottom strips (``GridSpec(2, 2)``) whenever bin
+    ``dex(r)`` unclipped out to each filter's stamp corners, strictly masks MTF curves to the
+    non-straddling nominal ``mtf_passband_mask`` (``u <= 1.0`` in ``u / (D / lam_eff)``) with
+    labeled ``u = D/lam_eff cutoff`` and undersampled 1D detector Nyquist markers on
+    ``xlim = (0.0, 1.03)``, overlays ``Weak / Moderate / Strong`` regime curves and polychromatic
+    ``Mean-PSF`` baselines when present, and pairs with color-matched shared-x log-scaled
+    ``N_px(r)`` and flush bin-edge ``N_uv(u)`` bottom strips (``GridSpec(2, 2)``) whenever bin
     counts are present or reconstructible.
     """
+    from ultimate_project.evaluation.psfr_eval import analytical_pixel_scale_mas
+
     if int(dpi) < 36:
         raise ValueError("dpi must be >= 36")
 
@@ -2332,15 +2372,31 @@ def render_polychromatic_ircs_eval_figure(
 
         try:
             max_r_seen = 1.0
-            max_u_cut = max(u_cut_list) if u_cut_list else 1.0
+            max_dex_seen = 0.05
+            max_mtf_y_seen = 1.0
             max_rad_cnt = 1.0
             max_mtf_cnt = 1.0
             show_tertile_curves = tertiles is not None and rad_dex_obs is not None and n_filt <= 3
+            undersampled_nyq_markers: list[tuple[str, float]] = []
 
             for f_idx, fname in enumerate(filt_names):
                 col = palette[f_idx % len(palette)]
                 lam_nm = float(eff_wls[f_idx])
                 px_mas = float(px_scales[f_idx])
+                u_cut_f = float(u_cut_list[f_idx])
+                u_nom_f = min(1.0, u_cut_f)
+
+                lam_over_d_mas = float(
+                    analytical_pixel_scale_mas(
+                        lam_nm,
+                        pupil_diameter_px=1,
+                        fft_size=1,
+                        diameter_m=diam_m,
+                    )
+                )
+                u_nyq_1d = 0.5 * lam_over_d_mas / px_mas
+                if 0.0 < u_nyq_1d < 1.0 - 1e-6:
+                    undersampled_nyq_markers.append((fname, u_nyq_1d))
 
                 rad_valid = np.isfinite(rad_centers_mat[f_idx]) & np.isfinite(rad_dex_mat[f_idx])
                 if not rad_valid.any():
@@ -2354,6 +2410,7 @@ def render_polychromatic_ircs_eval_figure(
                         tertiles, _TERTILE_STYLE_SPECS, strict=True
                     ):
                         dex_reg = np.mean(rad_dex_obs[reg_idx, f_idx, :][:, rad_valid], axis=0).astype(np.float32)
+                        max_dex_seen = max(max_dex_seen, float(np.max(dex_reg)))
                         lbl = (
                             f"{fname} ({lam_nm:.0f} nm, {px_mas:.2f} mas/px) {reg_label}"
                             if reg_label == "Strong"
@@ -2362,6 +2419,7 @@ def render_polychromatic_ircs_eval_figure(
                         ax_dex.plot(r_f, dex_reg, color=col, linestyle=ls, linewidth=lw, alpha=alpha, label=lbl)
                 else:
                     dex_f = rad_dex_mat[f_idx, rad_valid].astype(np.float32)
+                    max_dex_seen = max(max_dex_seen, float(np.max(dex_f)))
                     ax_dex.plot(
                         r_f,
                         dex_f,
@@ -2372,6 +2430,7 @@ def render_polychromatic_ircs_eval_figure(
 
                 if fname in base_rad_by_name:
                     br_x, br_y = base_rad_by_name[fname]
+                    max_dex_seen = max(max_dex_seen, float(np.max(br_y)))
                     ax_dex.plot(
                         br_x,
                         br_y,
@@ -2390,17 +2449,23 @@ def render_polychromatic_ircs_eval_figure(
                 )
                 if not mtf_valid.any():
                     raise ValueError(f"Filter {fname!r} has zero finite MTF bins")
-                u_f_all = mtf_centers_mat[f_idx, mtf_valid].astype(np.float32)
+                u_f_all = mtf_centers_mat[f_idx, mtf_valid].astype(np.float64)
                 pb_f = pb_masks_list[f_idx]
-                if pb_f.shape != u_f_all.shape:
-                    u_cut_f = u_cut_list[f_idx]
-                    pb_f = (u_f_all > 0.0) & (u_f_all <= u_cut_f + 1e-6)
+                if pb_f.shape != u_f_all.shape or not pb_f.any():
+                    pb_f = (u_f_all > 0.0) & (u_f_all <= u_nom_f + 1e-6)
                     if not pb_f.any():
                         pb_f = np.ones(u_f_all.shape, dtype=bool)
-                u_f = u_f_all[pb_f]
-                mtf_t_f = mtf_true_mat[f_idx, mtf_valid][pb_f].astype(np.float32)
-                mtf_p_f = mtf_pred_mat[f_idx, mtf_valid][pb_f].astype(np.float32)
-                mtf_e_f = np.clip(mtf_err_mat[f_idx, mtf_valid][pb_f], 0.0, 1.5).astype(np.float32)
+                u_f_pb = u_f_all[pb_f]
+                nom_sub = u_f_pb <= u_nom_f + 1e-6
+                if not nom_sub.any():
+                    nom_sub = np.ones(u_f_pb.shape, dtype=bool)
+                pb_nom = np.zeros(u_f_all.shape, dtype=bool)
+                pb_nom[np.flatnonzero(pb_f)[nom_sub]] = True
+                u_f = u_f_all[pb_nom].astype(np.float32)
+                mtf_t_f = mtf_true_mat[f_idx, mtf_valid][pb_nom].astype(np.float32)
+                mtf_p_f = mtf_pred_mat[f_idx, mtf_valid][pb_nom].astype(np.float32)
+                mtf_e_f = np.clip(mtf_err_mat[f_idx, mtf_valid][pb_nom], 0.0, 1.5).astype(np.float32)
+                max_mtf_y_seen = max(max_mtf_y_seen, float(np.max(mtf_t_f)), float(np.max(mtf_e_f)))
 
                 ax_mtf.plot(u_f, mtf_t_f, color=col, linestyle="-", linewidth=1.35, alpha=0.85, label=f"GT MTF {fname}")
                 if show_tertile_curves and mtf_err_obs is not None:
@@ -2409,10 +2474,11 @@ def render_polychromatic_ircs_eval_figure(
                         tertiles, _TERTILE_STYLE_SPECS, strict=True
                     ):
                         err_reg = np.clip(
-                            np.mean(mtf_err_obs[reg_idx, f_idx, :][:, mtf_valid], axis=0)[pb_f],
+                            np.mean(mtf_err_obs[reg_idx, f_idx, :][:, mtf_valid], axis=0)[pb_nom],
                             0.0,
                             1.5,
                         ).astype(np.float32)
+                        max_mtf_y_seen = max(max_mtf_y_seen, float(np.max(err_reg)))
                         ax_mtf.plot(
                             u_f,
                             err_reg,
@@ -2423,14 +2489,15 @@ def render_polychromatic_ircs_eval_figure(
                             label=f"|dMTF|/MTF {fname} {reg_label}",
                         )
                 else:
+                    max_mtf_y_seen = max(max_mtf_y_seen, float(np.max(mtf_p_f)))
                     ax_mtf.plot(u_f, mtf_p_f, color=col, linestyle="--", linewidth=1.35, label=f"PSFR MTF {fname}")
                     ax_mtf.plot(u_f, mtf_e_f, color=col, linestyle=":", linewidth=1.2, label=f"|dMTF|/MTF {fname}")
 
                 if fname in base_mtf_err_by_name:
                     bm_x, bm_y = base_mtf_err_by_name[fname]
-                    u_cut_f = u_cut_list[f_idx]
-                    bm_pb = bm_x <= u_cut_f + 1e-6
+                    bm_pb = bm_x <= u_nom_f + 1e-6
                     if bm_pb.any():
+                        max_mtf_y_seen = max(max_mtf_y_seen, float(np.max(bm_y[bm_pb])))
                         ax_mtf.plot(
                             bm_x[bm_pb],
                             bm_y[bm_pb],
@@ -2441,9 +2508,6 @@ def render_polychromatic_ircs_eval_figure(
                             label=f"Mean-PSF |dMTF|/MTF {fname}",
                         )
 
-                u_cut_f = u_cut_list[f_idx]
-                ax_mtf.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.8, alpha=0.75)
-
                 if use_count_strips and ax_npx is not None and ax_nuv is not None:
                     r_cnt_f = rad_counts_list[f_idx]
                     if r_cnt_f is not None and r_cnt_f.shape == r_f.shape:
@@ -2452,31 +2516,85 @@ def render_polychromatic_ircs_eval_figure(
                         ax_npx.fill_between(r_f, 0.8, r_cnt_f, step="mid", color=col, alpha=0.12)
                     m_cnt_f = mtf_counts_list[f_idx]
                     if m_cnt_f is not None and m_cnt_f.shape == u_f_all.shape:
-                        m_cnt_pb = m_cnt_f[pb_f]
-                        if m_cnt_pb.size > 0:
-                            max_mtf_cnt = max(max_mtf_cnt, float(np.max(m_cnt_pb)))
-                            ax_nuv.step(u_f, m_cnt_pb, where="mid", color=col, linewidth=1.05, alpha=0.9, label=fname)
-                            ax_nuv.fill_between(u_f, 0.8, m_cnt_pb, step="mid", color=col, alpha=0.12)
-                    ax_nuv.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.75, alpha=0.7)
+                        m_cnt_nom = m_cnt_f[pb_nom]
+                        if m_cnt_nom.size > 0:
+                            max_mtf_cnt = max(max_mtf_cnt, float(np.max(m_cnt_nom)))
+                            edges_nom = _build_nominal_mtf_bin_edges(u_f_pb, u_cut_f, int(m_cnt_nom.size))
+                            mc_step = np.append(m_cnt_nom, m_cnt_nom[-1])
+                            ax_nuv.step(
+                                edges_nom,
+                                mc_step,
+                                where="post",
+                                color=col,
+                                linewidth=1.05,
+                                alpha=0.9,
+                                label=fname,
+                            )
+                            ax_nuv.fill_between(edges_nom, 0.8, mc_step, step="post", color=col, alpha=0.12)
+
+            for nyq_fname, u_nyq_val in undersampled_nyq_markers:
+                ax_mtf.axvline(
+                    u_nyq_val,
+                    color="#5B4685",
+                    linestyle=":",
+                    linewidth=1.05,
+                    alpha=0.9,
+                    label=f"{nyq_fname} 1D Nyquist ({u_nyq_val:.2f} D/lam_eff)",
+                )
+                if use_count_strips and ax_nuv is not None:
+                    ax_nuv.axvline(u_nyq_val, color="#5B4685", linestyle=":", linewidth=0.95, alpha=0.85)
+
+            ax_mtf.axvline(
+                1.0,
+                color="#697276",
+                linestyle="--",
+                linewidth=0.95,
+                alpha=0.85,
+                label="u = D/lam_eff cutoff",
+            )
+            if use_count_strips and ax_nuv is not None:
+                ax_nuv.axvline(1.0, color="#697276", linestyle="--", linewidth=0.85, alpha=0.8)
 
             ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
             ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
             ax_dex.set_xlim(0.0, max_r_seen * 1.02)
+            dex_headroom = 1.34 if (show_tertile_curves and base_rad_by_name) else 1.18
+            dex_top = max(0.04, max_dex_seen * dex_headroom)
+            ax_dex.set_ylim(-0.025 * dex_top, dex_top)
             if not use_count_strips:
-                ax_dex.set_xlabel("Angular radius (lam/D)")
+                ax_dex.set_xlabel("Angular radius (lam_eff/D)")
             ax_dex.set_ylabel("On-axis 1D radial error (dex)")
             ax_dex.set_title("On-Axis Broadband IRCS Radial Wing Profile Error (dex)")
             ax_dex.grid(True, alpha=0.25, linewidth=0.5)
-            ax_dex.legend(loc="upper right", frameon=False, ncol=2 if show_tertile_curves else 1)
+            ax_dex.legend(
+                loc="upper left",
+                bbox_to_anchor=(0.055, 0.99),
+                frameon=True,
+                facecolor="#FFFFFF",
+                framealpha=0.88,
+                edgecolor="none",
+                ncol=2 if show_tertile_curves else 1,
+            )
 
-            ax_mtf.set_xlim(0.0, 1.03 * max_u_cut)
-            ax_mtf.set_ylim(-0.02, 1.18)
+            _, mtf_lbls = ax_mtf.get_legend_handles_labels()
+            dense_mtf_leg = len(mtf_lbls) > 12
+            mtf_top = max(1.38, min(1.85, 1.30 * max_mtf_y_seen)) if dense_mtf_leg else 1.18
+            ax_mtf.set_xlim(0.0, 1.03)
+            ax_mtf.set_ylim(-0.025 * mtf_top, mtf_top)
             if not use_count_strips:
-                ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_mtf.set_xlabel(f"Spatial frequency u / (D / lam_eff) (D={diam_m:.5f} m)")
             ax_mtf.set_ylabel("Broadband radial MTF / relative error")
             ax_mtf.set_title("On-Axis Broadband IRCS Radial MTF & Relative Error")
             ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
-            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+            ax_mtf.legend(
+                loc="upper center" if dense_mtf_leg else "upper right",
+                frameon=True,
+                facecolor="#FFFFFF",
+                framealpha=0.88,
+                edgecolor="none",
+                ncol=3 if dense_mtf_leg else 2,
+                fontsize=5.8 if dense_mtf_leg else 6.4,
+            )
 
             if use_count_strips and ax_npx is not None and ax_nuv is not None:
                 ax_npx.set_yscale("log")
@@ -2484,13 +2602,13 @@ def render_polychromatic_ircs_eval_figure(
                 ax_npx.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=0.9)
                 ax_npx.set_ylim(0.8, max(2500.0, max_rad_cnt * 1.6))
                 ax_npx.set_ylabel("N_px(r)")
-                ax_npx.set_xlabel("Angular radius (lam/D)")
+                ax_npx.set_xlabel("Angular radius (lam_eff/D)")
                 ax_npx.grid(True, which="both", alpha=0.2, linewidth=0.5)
 
                 ax_nuv.set_yscale("log")
                 ax_nuv.set_ylim(0.8, max(2500.0, max_mtf_cnt * 1.6))
                 ax_nuv.set_ylabel("N_uv(u)")
-                ax_nuv.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_nuv.set_xlabel(f"Spatial frequency u / (D / lam_eff) (D={diam_m:.5f} m)")
                 ax_nuv.grid(True, which="both", alpha=0.2, linewidth=0.5)
 
             if suptitle_override is not None:
@@ -2557,6 +2675,128 @@ def _tertile_trend_xy(x: np.ndarray, y: np.ndarray) -> tuple[np.ndarray, np.ndar
     tx = np.asarray([float(np.mean(xv[s])) for s in splits], dtype=np.float64)
     ty = np.asarray([float(np.mean(yv[s])) for s in splits], dtype=np.float64)
     return tx, ty
+
+
+def _tertile_partition_x(
+    x: np.ndarray,
+) -> tuple[list[np.ndarray], np.ndarray, np.ndarray, float]:
+    """Partition finite ``x`` into up to 3 equal-count tertiles, returning ``(splits, tx_base, cuts, x_span)``."""
+    fin_idx = np.flatnonzero(np.isfinite(x))
+    if fin_idx.size == 0:
+        empty = np.empty((0,), dtype=np.float64)
+        return [], empty, empty, 0.0
+    order = fin_idx[np.argsort(x[fin_idx], kind="mergesort")]
+    x_span = float(np.ptp(x[order])) if order.size >= 2 else 0.0
+    if order.size < 3:
+        splits = [np.asarray([int(idx)], dtype=np.int64) for idx in order]
+        tx_base = np.asarray([float(x[idx]) for idx in order], dtype=np.float64)
+        return splits, tx_base, np.empty((0,), dtype=np.float64), x_span
+    splits = [s.astype(np.int64) for s in np.array_split(order, 3) if s.size > 0]
+    tx_base = np.asarray([float(np.mean(x[s])) for s in splits], dtype=np.float64)
+    cuts = np.asarray(
+        [0.5 * (float(x[splits[g][-1]]) + float(x[splits[g + 1][0]])) for g in range(len(splits) - 1)],
+        dtype=np.float64,
+    )
+    return splits, tx_base, cuts, x_span
+
+
+def _tertile_means_and_bootstrap_ci95(
+    y: np.ndarray,
+    splits: list[np.ndarray],
+    *,
+    n_boot: int = 4096,
+    seed: int = 20261224,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-tertile mean and deterministic ``95%`` percentile bootstrap CI ``(valid, mean, err_lo, err_hi)``."""
+    n_g = len(splits)
+    if n_g == 0:
+        empty = np.empty((0,), dtype=np.float64)
+        return np.empty((0,), dtype=bool), empty, empty, empty
+    rng = np.random.default_rng(int(seed))
+    valid_g = np.zeros((n_g,), dtype=bool)
+    means = np.full((n_g,), np.nan, dtype=np.float64)
+    err_lo = np.zeros((n_g,), dtype=np.float64)
+    err_hi = np.zeros((n_g,), dtype=np.float64)
+    for g_i, s_idx in enumerate(splits):
+        ys = y[s_idx]
+        ys = ys[np.isfinite(ys)]
+        if ys.size == 0:
+            continue
+        valid_g[g_i] = True
+        mean_y = float(np.mean(ys))
+        means[g_i] = mean_y
+        if ys.size >= 2 and float(np.ptp(ys)) > 0.0:
+            boot_idx = rng.integers(0, int(ys.size), size=(int(n_boot), int(ys.size)))
+            boot_means = np.mean(ys[boot_idx], axis=1)
+            ci_lo, ci_hi = np.percentile(boot_means, [2.5, 97.5])
+            err_lo[g_i] = max(0.0, mean_y - float(ci_lo))
+            err_hi[g_i] = max(0.0, float(ci_hi) - mean_y)
+    return valid_g, means, err_lo, err_hi
+
+
+def _dodge_x_offset(series_idx: int, n_series: int, x_span: float) -> float:
+    """Compute symmetric scale-invariant horizontal dodge offset so tertile CI caps never collide."""
+    if n_series <= 1 or x_span <= 0.0:
+        return 0.0
+    step_x = min(0.018 * x_span, 0.076 * x_span / float(n_series - 1))
+    return (float(series_idx) - 0.5 * float(n_series - 1)) * step_x
+
+
+def _draw_tertile_dividers(ax: Any, cuts: np.ndarray, *, include_label: bool = False) -> None:
+    """Draw subtle vertical tertile boundary dividers at the 33.3% and 66.7% turbulence splits."""
+    for c_i, cut_val in enumerate(cuts):
+        ax.axvline(
+            float(cut_val),
+            color="#7D878C",
+            linestyle=":",
+            linewidth=0.9,
+            alpha=0.75,
+            zorder=1,
+            label="Tertile boundaries (33% / 67%)" if (include_label and c_i == 0) else None,
+        )
+
+
+def _plot_dodged_tertile_ci(
+    ax: Any,
+    tx_base: np.ndarray,
+    y: np.ndarray,
+    splits: list[np.ndarray],
+    *,
+    dodge_dx: float = 0.0,
+    color: str,
+    marker: str = "o",
+    markersize: float = 5.0,
+    alpha: float = 0.96,
+    zorder: int = 5,
+    label: str | None = None,
+    seed: int = 20261224,
+) -> None:
+    """Plot unconnected horizontally dodged tertile means with ``95%`` bootstrap CI vertical error bars."""
+    valid_g, means, err_lo, err_hi = _tertile_means_and_bootstrap_ci95(y, splits, seed=seed)
+    if not valid_g.any():
+        return
+    unfilled = marker in ("x", "+", "|", "_")
+    eb_kwargs: dict[str, Any] = {
+        "linestyle": "none",
+        "marker": marker,
+        "markersize": markersize,
+        "elinewidth": 1.25,
+        "capsize": 2.6,
+        "capthick": 1.05,
+        "color": color,
+        "alpha": alpha,
+        "zorder": zorder,
+        "label": label,
+    }
+    if not unfilled:
+        eb_kwargs["markeredgecolor"] = "#FFFFFF"
+        eb_kwargs["markeredgewidth"] = 0.45
+    ax.errorbar(
+        tx_base[valid_g] + float(dodge_dx),
+        means[valid_g],
+        yerr=np.vstack((err_lo[valid_g], err_hi[valid_g])),
+        **eb_kwargs,
+    )
 
 
 def render_turbulence_eval_figure(
@@ -2684,77 +2924,169 @@ def render_turbulence_eval_figure(
                         )
 
             x_label_ho = "Incoming HO open-loop OPD RMS (nm, modes m >= 2)"
+            splits_ho, tx_ho, cuts_ho, span_ho = _tertile_partition_x(x_ho)
 
             # Panel (0, 0): 10.0 s Wide-Field Hellinger vs. Mean-PSF
             ax00 = axes[0, 0]
+            _draw_tertile_dividers(ax00, cuts_ho, include_label=True)
+            n_s00 = int(has_model) + int(has_base)
+            s_i00 = 0
             if has_model:
                 y_hell = _obs_mean_1d(npz_payload_10s["model_hellinger"], n_obs)
                 _plot_wind_scatter(ax00, y_hell, label="PSFR obs")
-                tx, ty = _tertile_trend_xy(x_ho, y_hell)
-                if tx.size >= 1:
-                    ax00.plot(tx, ty, color="#193D51", linewidth=1.7, marker="s", markersize=4.5, zorder=4, label="PSFR tertiles")
+                _plot_dodged_tertile_ci(
+                    ax00,
+                    tx_ho,
+                    y_hell,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i00, n_s00, span_ho),
+                    color="#193D51",
+                    marker="s",
+                    markersize=5.0,
+                    label="PSFR tertile +- 95% CI",
+                )
+                s_i00 += 1
             if has_base:
                 y_bhell = _obs_mean_1d(npz_payload_10s["baseline_hellinger"], n_obs)
-                bx, by = _tertile_trend_xy(x_ho, y_bhell)
-                ax00.scatter(x_ho, y_bhell, color="#D99B52", marker="x", s=22, alpha=0.7, zorder=2)
-                if bx.size >= 1:
-                    ax00.plot(bx, by, color="#D99B52", linestyle="--", linewidth=1.5, marker="^", markersize=4.0, zorder=3, label="Mean-PSF")
+                ax00.scatter(x_ho, y_bhell, color="#D99B52", marker="x", s=20, alpha=0.55, zorder=2)
+                _plot_dodged_tertile_ci(
+                    ax00,
+                    tx_ho,
+                    y_bhell,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i00, n_s00, span_ho),
+                    color="#D99B52",
+                    marker="^",
+                    markersize=4.8,
+                    zorder=4,
+                    label="Mean-PSF +- 95% CI",
+                )
             ax00.set_xlabel(x_label_ho)
             ax00.set_ylabel("Wide-field Hellinger distance")
             ax00.set_title("10.0 s Wide-Field Hellinger vs. Incoming Turbulence")
             ax00.grid(True, alpha=0.25, linewidth=0.5)
-            ax00.legend(loc="upper left", frameon=False)
+            ax00.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", framealpha=0.86, edgecolor="none")
 
             # Panel (0, 1): Core (<= 2.44 lam/D) vs. Super-Nyquist Wing (> 16 lam/D) dex
             ax01 = axes[0, 1]
-            if "model_radial_dex_core" in npz_payload_10s and "model_radial_dex_super_nyquist_wings" in npz_payload_10s:
+            _draw_tertile_dividers(ax01, cuts_ho)
+            has_mc_mw = (
+                "model_radial_dex_core" in npz_payload_10s
+                and "model_radial_dex_super_nyquist_wings" in npz_payload_10s
+            )
+            has_bw = "baseline_radial_dex_super_nyquist_wings" in npz_payload_10s
+            has_bc = "baseline_radial_dex_core" in npz_payload_10s
+            n_s01 = (2 if has_mc_mw else 0) + int(has_bw) + int(has_bc)
+            s_i01 = 0
+            if has_mc_mw:
                 y_core = _obs_mean_1d(npz_payload_10s["model_radial_dex_core"], n_obs)
                 y_wing = _obs_mean_1d(npz_payload_10s["model_radial_dex_super_nyquist_wings"], n_obs)
-                _plot_wind_scatter(ax01, y_wing, label=f"PSFR Wing (>{nyq_r:.0f} lam/D)", marker="o")
-                tx_w, ty_w = _tertile_trend_xy(x_ho, y_wing)
-                tx_c, ty_c = _tertile_trend_xy(x_ho, y_core)
-                if tx_w.size >= 1:
-                    ax01.plot(tx_w, ty_w, color="#CF7970", linewidth=1.7, marker="o", markersize=4.5, zorder=4, label=f"Wing >{nyq_r:.0f} lam/D")
-                if tx_c.size >= 1:
-                    ax01.plot(tx_c, ty_c, color="#193D51", linewidth=1.6, marker="s", markersize=4.5, zorder=4, label=f"Core <={core_r:.2f} lam/D")
-            if "baseline_radial_dex_super_nyquist_wings" in npz_payload_10s:
+                _plot_wind_scatter(ax01, y_wing, label=f"PSFR Wing obs (>{nyq_r:.0f} lam/D)", marker="o")
+                _plot_dodged_tertile_ci(
+                    ax01,
+                    tx_ho,
+                    y_wing,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i01, n_s01, span_ho),
+                    color="#CF7970",
+                    marker="o",
+                    markersize=5.0,
+                    label=f"Wing >{nyq_r:.0f} lam/D",
+                )
+                s_i01 += 1
+                _plot_dodged_tertile_ci(
+                    ax01,
+                    tx_ho,
+                    y_core,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i01, n_s01, span_ho),
+                    color="#193D51",
+                    marker="s",
+                    markersize=5.0,
+                    label=f"Core <={core_r:.2f} lam/D",
+                )
+                s_i01 += 1
+            if has_bw:
                 yb_w = _obs_mean_1d(npz_payload_10s["baseline_radial_dex_super_nyquist_wings"], n_obs)
-                bx_w, by_w = _tertile_trend_xy(x_ho, yb_w)
-                if bx_w.size >= 1:
-                    ax01.plot(bx_w, by_w, color="#D99B52", linestyle="--", linewidth=1.4, label="Mean-PSF Wing")
-            if "baseline_radial_dex_core" in npz_payload_10s:
+                _plot_dodged_tertile_ci(
+                    ax01,
+                    tx_ho,
+                    yb_w,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i01, n_s01, span_ho),
+                    color="#D99B52",
+                    marker="^",
+                    markersize=4.6,
+                    zorder=4,
+                    label="Mean-PSF Wing",
+                )
+                s_i01 += 1
+            if has_bc:
                 yb_c = _obs_mean_1d(npz_payload_10s["baseline_radial_dex_core"], n_obs)
-                bx_c, by_c = _tertile_trend_xy(x_ho, yb_c)
-                if bx_c.size >= 1:
-                    ax01.plot(bx_c, by_c, color="#48B0DA", linestyle="--", linewidth=1.35, label="Mean-PSF Core")
+                _plot_dodged_tertile_ci(
+                    ax01,
+                    tx_ho,
+                    yb_c,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i01, n_s01, span_ho),
+                    color="#48B0DA",
+                    marker="v",
+                    markersize=4.6,
+                    zorder=4,
+                    label="Mean-PSF Core",
+                )
             ax01.set_xlabel(x_label_ho)
             ax01.set_ylabel("Radial profile error (dex)")
             ax01.set_title(f"Core (<={core_r:.2f} lam/D) vs. Super-Nyquist Wing (>{nyq_r:.0f} lam/D)")
             ax01.grid(True, alpha=0.25, linewidth=0.5)
-            ax01.legend(loc="upper left", frameon=False)
+            ax01.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", framealpha=0.86, edgecolor="none")
 
             # Panel (1, 0): Passband MTF Relative Error (u <= D/lam)
             ax10 = axes[1, 0]
-            if "model_mtf_rel_error" in npz_payload_10s:
+            _draw_tertile_dividers(ax10, cuts_ho)
+            has_mm = "model_mtf_rel_error" in npz_payload_10s
+            has_bm = "baseline_mtf_rel_error" in npz_payload_10s
+            n_s10 = int(has_mm) + int(has_bm)
+            s_i10 = 0
+            if has_mm:
                 y_mtf = _obs_mean_1d(npz_payload_10s["model_mtf_rel_error"], n_obs)
                 _plot_wind_scatter(ax10, y_mtf, label="PSFR obs")
-                tx_m, ty_m = _tertile_trend_xy(x_ho, y_mtf)
-                if tx_m.size >= 1:
-                    ax10.plot(tx_m, ty_m, color="#193D51", linewidth=1.7, marker="s", markersize=4.5, zorder=4, label="PSFR tertiles")
-            if "baseline_mtf_rel_error" in npz_payload_10s:
+                _plot_dodged_tertile_ci(
+                    ax10,
+                    tx_ho,
+                    y_mtf,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i10, n_s10, span_ho),
+                    color="#193D51",
+                    marker="s",
+                    markersize=5.0,
+                    label="PSFR tertile +- 95% CI",
+                )
+                s_i10 += 1
+            if has_bm:
                 y_bmtf = _obs_mean_1d(npz_payload_10s["baseline_mtf_rel_error"], n_obs)
-                bx_m, by_m = _tertile_trend_xy(x_ho, y_bmtf)
-                ax10.scatter(x_ho, y_bmtf, color="#D99B52", marker="x", s=22, alpha=0.7, zorder=2)
-                if bx_m.size >= 1:
-                    ax10.plot(bx_m, by_m, color="#D99B52", linestyle="--", linewidth=1.5, marker="^", markersize=4.0, zorder=3, label="Mean-PSF")
+                ax10.scatter(x_ho, y_bmtf, color="#D99B52", marker="x", s=20, alpha=0.55, zorder=2)
+                _plot_dodged_tertile_ci(
+                    ax10,
+                    tx_ho,
+                    y_bmtf,
+                    splits_ho,
+                    dodge_dx=_dodge_x_offset(s_i10, n_s10, span_ho),
+                    color="#D99B52",
+                    marker="^",
+                    markersize=4.8,
+                    zorder=4,
+                    label="Mean-PSF +- 95% CI",
+                )
             ax10.set_xlabel(x_label_ho)
             ax10.set_ylabel("Passband |dMTF|/MTF (u <= D/lam)")
             ax10.set_title(f"10.0 s Passband MTF Relative Error (D={diam_m:.5f} m)")
             ax10.grid(True, alpha=0.25, linewidth=0.5)
-            ax10.legend(loc="upper left", frameon=False)
+            ax10.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", framealpha=0.86, edgecolor="none")
 
             # Panel (1, 1): OTF-head On-Axis Broadband IRCS |dStrehl| / Hellinger, OR Phase RMS vs. Zero-Phase
             ax11 = axes[1, 1]
+            _draw_tertile_dividers(ax11, cuts_ho)
             palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52")
             if has_poly:
                 f_names = [
@@ -2783,60 +3115,93 @@ def render_turbulence_eval_figure(
                     if base_key in npz_payload_10s
                     else None
                 )
+                n_s11 = len(f_names) + sum(1 for fn in f_names if base_arr is not None and fn in base_names)
+                s_i11 = 0
                 for f_i, fname in enumerate(f_names):
                     col = palette[f_i % len(palette)]
                     y_f = metric_arr[:, f_i]
                     if f_i == 0:
                         _plot_wind_scatter(ax11, y_f, label=f"{fname} obs")
                     else:
-                        ax11.scatter(x_ho, y_f, color=col, s=18, alpha=0.45, zorder=2)
-                    tx_f, ty_f = _tertile_trend_xy(x_ho, y_f)
-                    if tx_f.size >= 1:
-                        ax11.plot(tx_f, ty_f, color=col, linewidth=1.6, marker="o", markersize=4.0, zorder=4, label=f"PSFR {fname}")
+                        ax11.scatter(x_ho, y_f, color=col, s=16, alpha=0.35, zorder=2)
+                    _plot_dodged_tertile_ci(
+                        ax11,
+                        tx_ho,
+                        y_f,
+                        splits_ho,
+                        dodge_dx=_dodge_x_offset(s_i11, n_s11, span_ho),
+                        color=col,
+                        marker="o",
+                        markersize=4.8,
+                        label=f"PSFR {fname}",
+                    )
+                    s_i11 += 1
                     if base_arr is not None and fname in base_names:
                         bi = base_names.index(fname)
-                        bx_f, by_f = _tertile_trend_xy(x_ho, base_arr[:, bi])
-                        if bx_f.size >= 1:
-                            ax11.plot(
-                                bx_f,
-                                by_f,
-                                color=col,
-                                linestyle="--",
-                                linewidth=1.25,
-                                alpha=0.8,
-                                label=f"Mean-PSF {fname}",
-                            )
+                        _plot_dodged_tertile_ci(
+                            ax11,
+                            tx_ho,
+                            base_arr[:, bi],
+                            splits_ho,
+                            dodge_dx=_dodge_x_offset(s_i11, n_s11, span_ho),
+                            color=col,
+                            marker="^",
+                            markersize=4.5,
+                            alpha=0.78,
+                            zorder=4,
+                            label=f"Mean-PSF {fname}",
+                        )
+                        s_i11 += 1
                 ax11.set_ylabel("On-axis IRCS |dStrehl|" if use_strehl else "On-axis IRCS Hellinger")
                 ax11.set_title("10.0 s On-Axis Broadband IRCS Error vs. Turbulence")
             else:
-                if "phase_rms_rad" in npz_payload_10s:
+                has_ph = "phase_rms_rad" in npz_payload_10s
+                has_tph = "target_phase_rms_rad" in npz_payload_10s
+                n_s11 = int(has_ph) + int(has_tph)
+                s_i11 = 0
+                if has_ph:
                     y_ph = _obs_mean_1d(npz_payload_10s["phase_rms_rad"], n_obs)
                     _plot_wind_scatter(ax11, y_ph, label="PSFR Phase RMS")
-                    tx_p, ty_p = _tertile_trend_xy(x_ho, y_ph)
-                    if tx_p.size >= 1:
-                        ax11.plot(tx_p, ty_p, color="#193D51", linewidth=1.7, marker="s", markersize=4.5, zorder=4, label="PSFR tertiles")
-                if "target_phase_rms_rad" in npz_payload_10s:
+                    _plot_dodged_tertile_ci(
+                        ax11,
+                        tx_ho,
+                        y_ph,
+                        splits_ho,
+                        dodge_dx=_dodge_x_offset(s_i11, n_s11, span_ho),
+                        color="#193D51",
+                        marker="s",
+                        markersize=5.0,
+                        label="PSFR tertile +- 95% CI",
+                    )
+                    s_i11 += 1
+                if has_tph:
                     y_tph = _obs_mean_1d(npz_payload_10s["target_phase_rms_rad"], n_obs)
-                    bx_p, by_p = _tertile_trend_xy(x_ho, y_tph)
-                    ax11.scatter(x_ho, y_tph, color="#D99B52", marker="x", s=22, alpha=0.7, zorder=2)
-                    if bx_p.size >= 1:
-                        ax11.plot(
-                            bx_p,
-                            by_p,
-                            color="#D99B52",
-                            linestyle="--",
-                            linewidth=1.5,
-                            marker="^",
-                            markersize=4.0,
-                            zorder=3,
-                            label="Zero-phase baseline (sigma_phi,true)",
-                        )
+                    ax11.scatter(x_ho, y_tph, color="#D99B52", marker="x", s=20, alpha=0.55, zorder=2)
+                    _plot_dodged_tertile_ci(
+                        ax11,
+                        tx_ho,
+                        y_tph,
+                        splits_ho,
+                        dodge_dx=_dodge_x_offset(s_i11, n_s11, span_ho),
+                        color="#D99B52",
+                        marker="^",
+                        markersize=4.8,
+                        zorder=4,
+                        label="Zero-phase baseline (sigma_phi,true)",
+                    )
                 ax11.set_ylabel("Piston-free phase RMS (1250 nm rad)")
                 ax11.set_title("10.0 s Full-Observation Phase RMS vs. Zero-Phase")
 
             ax11.set_xlabel(x_label_ho)
             ax11.grid(True, alpha=0.25, linewidth=0.5)
-            ax11.legend(loc="upper left", frameon=False, ncol=2 if has_poly else 1)
+            ax11.legend(
+                loc="upper left",
+                frameon=True,
+                facecolor="#FFFFFF",
+                framealpha=0.86,
+                edgecolor="none",
+                ncol=2 if has_poly else 1,
+            )
 
             if first_scatter is not None and has_wind:
                 fig.colorbar(
@@ -2861,7 +3226,7 @@ def render_turbulence_eval_figure(
                         head_tag = f" | head={h_name}"
                 suptitle_turb = (
                     f"PSF-Reconstruction Transformer Turbulence Stratification "
-                    f"({dur_str}, N={n_obs} observations{frames_tag}){head_tag}"
+                    f"({dur_str}, N={n_obs} observations{frames_tag}, tertile means +- 95% bootstrap CI){head_tag}"
                 )
             fig.suptitle(suptitle_turb, fontsize=9.2, fontweight="bold")
             return fig
@@ -3243,6 +3608,9 @@ def _render_compare_turbulence_figure(
         FigureCanvasAgg(fig)
         axes = fig.subplots(2, 4, sharex="col")
         try:
+            splits_x, tx_base, cuts_x, x_span = _tertile_partition_x(x_vals)
+            n_per_tertile = int(round(float(n_obs) / float(len(splits_x)))) if splits_x else n_obs
+
             for col_i, (m_key, m_title, m_ylabel) in enumerate(panel_specs):
                 ax_top = axes[0, col_i]
                 ax_bot = axes[1, col_i]
@@ -3257,6 +3625,11 @@ def _render_compare_turbulence_figure(
                 models_mat = np.asarray(entry["models"], dtype=np.float64)
                 deltas_mat = np.asarray(entry["deltas"], dtype=np.float64)
                 base_vec = entry.get("baseline")
+                has_base_top = show_mean_psf and base_vec is not None
+                n_top_series = n_models + (1 if has_base_top else 0)
+
+                _draw_tertile_dividers(ax_top, cuts_x, include_label=(col_i == 0))
+                _draw_tertile_dividers(ax_bot, cuts_x)
 
                 for m_i in range(n_models):
                     col = palette[m_i % len(palette)]
@@ -3266,39 +3639,62 @@ def _render_compare_turbulence_figure(
                     y_del = deltas_mat[m_i]
                     fin_abs = np.isfinite(x_vals) & np.isfinite(y_abs)
                     if fin_abs.any():
-                        ax_top.scatter(x_vals[fin_abs], y_abs[fin_abs], color=col, marker=mk, s=16, alpha=0.32, zorder=2)
-                    tx, ty = _tertile_trend_xy(x_vals, y_abs)
-                    if tx.size >= 1:
-                        ax_top.plot(tx, ty, color=col, marker=mk, markersize=4.5, linewidth=1.7, zorder=4, label=lbl)
+                        ax_top.scatter(x_vals[fin_abs], y_abs[fin_abs], color=col, marker=mk, s=14, alpha=0.26, zorder=2)
+                    _plot_dodged_tertile_ci(
+                        ax_top,
+                        tx_base,
+                        y_abs,
+                        splits_x,
+                        dodge_dx=_dodge_x_offset(m_i, n_top_series, x_span),
+                        color=col,
+                        marker=mk,
+                        markersize=5.2,
+                        zorder=5,
+                        label=lbl,
+                    )
 
                     fin_del = np.isfinite(x_vals) & np.isfinite(y_del)
                     if fin_del.any():
-                        ax_bot.scatter(x_vals[fin_del], y_del[fin_del], color=col, marker=mk, s=16, alpha=0.32, zorder=2)
-                    dtx, dty = _tertile_trend_xy(x_vals, y_del)
-                    if dtx.size >= 1:
-                        ax_bot.plot(dtx, dty, color=col, marker=mk, markersize=4.5, linewidth=1.7, zorder=4, label=lbl)
+                        ax_bot.scatter(x_vals[fin_del], y_del[fin_del], color=col, marker=mk, s=14, alpha=0.26, zorder=2)
+                    _plot_dodged_tertile_ci(
+                        ax_bot,
+                        tx_base,
+                        y_del,
+                        splits_x,
+                        dodge_dx=_dodge_x_offset(m_i, n_models, x_span),
+                        color=col,
+                        marker=mk,
+                        markersize=5.2,
+                        zorder=5,
+                        label=lbl,
+                    )
 
-                if show_mean_psf and base_vec is not None:
+                if has_base_top:
                     b_arr = np.asarray(base_vec, dtype=np.float64).reshape(-1)
-                    btx, bty = _tertile_trend_xy(x_vals, b_arr)
-                    if btx.size >= 1:
-                        ax_top.plot(
-                            btx,
-                            bty,
-                            color="#697276",
-                            linestyle="--",
-                            marker="x",
-                            markersize=4.5,
-                            linewidth=1.35,
-                            zorder=3,
-                            label="Mean-PSF",
-                        )
+                    _plot_dodged_tertile_ci(
+                        ax_top,
+                        tx_base,
+                        b_arr,
+                        splits_x,
+                        dodge_dx=_dodge_x_offset(n_models, n_top_series, x_span),
+                        color="#697276",
+                        marker="X",
+                        markersize=5.0,
+                        zorder=4,
+                        label="Mean-PSF",
+                    )
 
                 ax_top.set_title(m_title)
                 ax_top.set_ylabel(m_ylabel)
                 ax_top.grid(True, alpha=0.25, linewidth=0.5)
                 if col_i == 0:
-                    ax_top.legend(loc="upper left", frameon=False)
+                    ax_top.legend(
+                        loc="upper left",
+                        frameon=True,
+                        facecolor="#FFFFFF",
+                        framealpha=0.88,
+                        edgecolor="none",
+                    )
 
                 ax_bot.axhline(0.0, color="#19272E", linestyle="--", linewidth=0.9, zorder=1)
                 ax_bot.set_xlabel(x_label)
@@ -3307,8 +3703,9 @@ def _render_compare_turbulence_figure(
 
             fig.suptitle(
                 f"PSF-Reconstruction Transformer Cross-Ablation 10.0 s Turbulence Comparison "
-                f"(N={n_obs} observations, K={n_models} models, ref={ref_label}, x={x_axis}, D={diam_m:.5f} m)",
-                fontsize=9.2,
+                f"(N={n_obs} observations, tertile means +- 95% bootstrap CI [n={n_per_tertile}], "
+                f"K={n_models} models, ref={ref_label}, x={x_axis}, D={diam_m:.5f} m)",
+                fontsize=9.1,
                 fontweight="bold",
             )
             return fig
@@ -3380,7 +3777,7 @@ def _render_compare_widefield_figure(
     }
     with matplotlib.rc_context(rc):
         fig = Figure(
-            figsize=(11.6, 5.9) if use_count_strips else (11.2, 4.6),
+            figsize=(12.0, 6.0) if use_count_strips else (11.6, 4.7),
             dpi=int(dpi),
             constrained_layout=True,
         )
@@ -3398,13 +3795,41 @@ def _render_compare_widefield_figure(
             ax_dex, ax_mtf = axes[0], axes[1]
             ax_npx = None
             ax_nuv = None
+        ax_err = ax_mtf.twinx()
 
         try:
+            max_err_seen = 0.0
             gt_mtf = wf.get("gt_mtf")
             if gt_mtf is not None:
                 gt_arr = np.asarray(gt_mtf, dtype=np.float64)
-                ax_mtf.plot(u_plot, gt_arr[0][pass_mask], color="#19272E", linewidth=1.35, label=f"GT MTF J ({j_nm:.0f} nm)")
-                ax_mtf.plot(u_plot, gt_arr[1][pass_mask], color="#697276", linestyle="-.", linewidth=1.2, label=f"GT MTF K ({k_nm:.0f} nm)")
+                # Anchor GT MTF analytically to (u = 1.0, MTF = 0.0) at the optical pupil cutoff u = D/lam.
+                if u_plot.size > 0 and float(u_plot[-1]) < 1.0 - 1e-6:
+                    u_gt = np.append(u_plot, 1.0)
+                    gt_j = np.append(gt_arr[0][pass_mask], 0.0)
+                    gt_k = np.append(gt_arr[1][pass_mask], 0.0)
+                else:
+                    u_gt = u_plot
+                    gt_j = gt_arr[0][pass_mask]
+                    gt_k = gt_arr[1][pass_mask]
+                ax_mtf.plot(
+                    u_gt,
+                    gt_j,
+                    color="#3D4A52",
+                    linestyle="-.",
+                    linewidth=1.1,
+                    alpha=0.55,
+                    label=f"GT MTF J ({j_nm:.0f} nm, left)",
+                )
+                ax_mtf.plot(
+                    u_gt,
+                    gt_k,
+                    color="#697276",
+                    linestyle=":",
+                    linewidth=1.15,
+                    alpha=0.6,
+                    label=f"GT MTF K ({k_nm:.0f} nm, left)",
+                )
+                ax_mtf.fill_between(u_gt, 0.0, gt_k, color="#697276", alpha=0.045)
 
             model_dex_list = wf["model_dex"]
             model_mtf_err_list = wf["model_mtf_err"]
@@ -3415,8 +3840,33 @@ def _render_compare_widefield_figure(
                 me = np.asarray(model_mtf_err_list[m_i], dtype=np.float64)
                 ax_dex.plot(r_lam_d, md[0], color=col, linestyle="-", linewidth=1.55, label=f"{lbl} J")
                 ax_dex.plot(r_lam_d, md[1], color=col, linestyle="--", linewidth=1.25, alpha=0.85, label=f"{lbl} K")
-                ax_mtf.plot(u_plot, np.clip(me[0][pass_mask], 0.0, 1.5), color=col, linestyle="-", linewidth=1.5, label=f"{lbl} |dMTF|/MTF J")
-                ax_mtf.plot(u_plot, np.clip(me[1][pass_mask], 0.0, 1.5), color=col, linestyle="--", linewidth=1.2, alpha=0.85, label=f"{lbl} |dMTF|/MTF K")
+                err_j = np.clip(me[0][pass_mask], 0.0, 1.5)
+                err_k = np.clip(me[1][pass_mask], 0.0, 1.5)
+                for arr_e in (err_j, err_k):
+                    fin_e = arr_e[np.isfinite(arr_e)]
+                    if fin_e.size > 0:
+                        max_err_seen = max(max_err_seen, float(np.max(fin_e)))
+                ax_err.plot(
+                    u_plot,
+                    err_j,
+                    color=col,
+                    linestyle="-",
+                    marker="o",
+                    markersize=2.4,
+                    linewidth=1.5,
+                    label=f"{lbl} |dMTF|/MTF J",
+                )
+                ax_err.plot(
+                    u_plot,
+                    err_k,
+                    color=col,
+                    linestyle="--",
+                    marker="s",
+                    markersize=2.2,
+                    linewidth=1.2,
+                    alpha=0.88,
+                    label=f"{lbl} |dMTF|/MTF K",
+                )
 
             if show_mean_psf:
                 b_dex = wf.get("baseline_dex")
@@ -3427,8 +3877,28 @@ def _render_compare_widefield_figure(
                     ax_dex.plot(r_lam_d, bd[1], color="#697276", linestyle=":", linewidth=1.25, label="Mean-PSF K")
                 if b_me is not None:
                     bm = np.asarray(b_me, dtype=np.float64)
-                    ax_mtf.plot(u_plot, np.clip(bm[0][pass_mask], 0.0, 1.5), color="#697276", linestyle="-.", linewidth=1.2, label="Mean-PSF |dMTF|/MTF J")
-                    ax_mtf.plot(u_plot, np.clip(bm[1][pass_mask], 0.0, 1.5), color="#697276", linestyle=":", linewidth=1.2, label="Mean-PSF |dMTF|/MTF K")
+                    berr_j = np.clip(bm[0][pass_mask], 0.0, 1.5)
+                    berr_k = np.clip(bm[1][pass_mask], 0.0, 1.5)
+                    for arr_be in (berr_j, berr_k):
+                        fin_be = arr_be[np.isfinite(arr_be)]
+                        if fin_be.size > 0:
+                            max_err_seen = max(max_err_seen, float(np.max(fin_be)))
+                    ax_err.plot(
+                        u_plot,
+                        berr_j,
+                        color="#697276",
+                        linestyle=(0, (5, 2, 1, 2)),
+                        linewidth=1.15,
+                        label="Mean-PSF |dMTF|/MTF J",
+                    )
+                    ax_err.plot(
+                        u_plot,
+                        berr_k,
+                        color="#697276",
+                        linestyle=":",
+                        linewidth=1.15,
+                        label="Mean-PSF |dMTF|/MTF K",
+                    )
 
             ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
             ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
@@ -3438,17 +3908,48 @@ def _render_compare_widefield_figure(
             ax_dex.set_ylabel("Wide-field 1D radial error (dex)")
             ax_dex.set_title("Cross-Ablation Wide-Field J/K Radial Wing Error (dex)")
             ax_dex.grid(True, alpha=0.25, linewidth=0.5)
-            ax_dex.legend(loc="upper right", frameon=False, ncol=2)
+            ax_dex.legend(
+                loc="upper center",
+                bbox_to_anchor=(0.52, 0.99),
+                frameon=True,
+                facecolor="#FFFFFF",
+                framealpha=0.88,
+                edgecolor="none",
+                ncol=2,
+            )
 
-            ax_mtf.axvline(1.0, color="#697276", linestyle="--", linewidth=0.9, label="u = D/lam cutoff")
+            bot_frac = 0.025
+            l_top = 1.05
+            headroom = 1.50 if n_models <= 3 else 1.62
+            err_base = max_err_seen if max_err_seen > 0.0 else 0.05
+            r_top = max(0.02, min(1.85, headroom * err_base))
+            ax_mtf.axvline(1.0, color="#697276", linestyle="--", linewidth=0.95, label="u = D/lam cutoff")
             ax_mtf.set_xlim(0.0, 1.03)
-            ax_mtf.set_ylim(-0.02, 1.15)
+            ax_mtf.set_ylim(-bot_frac * l_top, l_top)
+            ax_err.set_ylim(-bot_frac * r_top, r_top)
             if not use_count_strips:
                 ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
-            ax_mtf.set_ylabel("Radial MTF / relative error")
+            ax_mtf.set_ylabel("Wide-field GT radial MTF", color="#4A555B")
+            ax_mtf.tick_params(axis="y", labelcolor="#4A555B")
+            ax_err.set_ylabel("Passband relative error |dMTF|/MTF", color="#19272E")
+            ax_err.tick_params(axis="y", labelcolor="#19272E")
             ax_mtf.set_title("Cross-Ablation Wide-Field J/K Passband MTF Error")
             ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
-            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+            ax_err.grid(False)
+
+            h_err, l_err = ax_err.get_legend_handles_labels()
+            h_mtf, l_mtf = ax_mtf.get_legend_handles_labels()
+            if h_err or h_mtf:
+                ax_err.legend(
+                    h_err + h_mtf,
+                    l_err + l_mtf,
+                    loc="upper right",
+                    frameon=True,
+                    facecolor="#FFFFFF",
+                    framealpha=0.88,
+                    edgecolor="none",
+                    ncol=2,
+                )
 
             if use_count_strips and ax_npx is not None and ax_nuv is not None:
                 assert rad_counts is not None and mtf_counts is not None
@@ -3463,10 +3964,12 @@ def _render_compare_widefield_figure(
                 ax_npx.grid(True, which="both", alpha=0.2, linewidth=0.5)
 
                 mtf_cnt_pb = mtf_counts[pass_mask]
+                edges_wf = _build_nominal_mtf_bin_edges(u_plot, 1.0, int(mtf_cnt_pb.size))
+                cnt_wf_step = np.append(mtf_cnt_pb, mtf_cnt_pb[-1])
                 ax_nuv.set_yscale("log")
-                ax_nuv.step(u_plot, mtf_cnt_pb, where="mid", color="#193D51", linewidth=1.1)
-                ax_nuv.fill_between(u_plot, 0.8, mtf_cnt_pb, step="mid", color="#48B0DA", alpha=0.24)
-                ax_nuv.axvline(1.0, color="#697276", linestyle="--", linewidth=0.8)
+                ax_nuv.step(edges_wf, cnt_wf_step, where="post", color="#193D51", linewidth=1.1)
+                ax_nuv.fill_between(edges_wf, 0.8, cnt_wf_step, step="post", color="#48B0DA", alpha=0.24)
+                ax_nuv.axvline(1.0, color="#697276", linestyle="--", linewidth=0.85)
                 ax_nuv.set_ylim(0.8, max(2500.0, float(np.max(mtf_cnt_pb)) * 1.6))
                 ax_nuv.set_ylabel("N_uv(u)")
                 ax_nuv.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
@@ -3484,12 +3987,52 @@ def _render_compare_widefield_figure(
             raise
 
 
+def _build_nominal_mtf_bin_edges(
+    u_pb: np.ndarray,
+    u_cut: float,
+    k_nom: int,
+) -> np.ndarray:
+    """Construct strictly increasing ``[k_nom + 1]`` MTF bin edges in ``[0.0, 1.0]`` for flush ``N_uv(u)`` step strips."""
+    n_pb = int(u_pb.size)
+    if k_nom <= 0:
+        return np.asarray([0.0, 1.0], dtype=np.float64)
+    if u_cut > 0.0 and n_pb >= k_nom:
+        u_nom_top = min(1.0, float(u_cut))
+        candidates = [np.linspace(0.0, u_nom_top, n_pb + 1, dtype=np.float64)]
+        if abs(float(u_cut) - u_nom_top) > 1e-9:
+            candidates.append(np.linspace(0.0, float(u_cut), n_pb + 1, dtype=np.float64))
+        for cand_edges in candidates:
+            lo_ok = np.all(u_pb[:k_nom] >= cand_edges[:k_nom] - 1e-5)
+            hi_ok = np.all(u_pb[:k_nom] <= cand_edges[1 : k_nom + 1] + 1e-5)
+            if lo_ok and hi_ok:
+                edges = cand_edges[: k_nom + 1].copy()
+                edges[-1] = min(float(edges[-1]), 1.0)
+                if edges[-1] <= edges[-2]:
+                    edges[-1] = max(float(u_pb[k_nom - 1]), float(edges[-2]) + 1e-4)
+                return edges
+
+    u_nom = u_pb[:k_nom]
+    if k_nom == 1:
+        u0 = float(u_nom[0])
+        lo = max(0.0, 0.5 * u0)
+        hi = min(1.0, max(u0 + 0.03, 1.25 * u0))
+        return np.asarray([lo, max(hi, lo + 1e-4)], dtype=np.float64)
+    mids = 0.5 * (u_nom[:-1] + u_nom[1:])
+    lo0 = max(0.0, float(u_nom[0]) - 0.5 * float(u_nom[1] - u_nom[0]))
+    hi_last = min(1.0, float(u_nom[-1]) + 0.5 * float(u_nom[-1] - u_nom[-2]))
+    hi_last = max(hi_last, float(mids[-1]) + 1e-4)
+    return np.concatenate(([lo0], mids, [hi_last])).astype(np.float64)
+
+
 def _render_compare_polychromatic_figure(
     comparison_bundle: Mapping[str, Any],
     *,
     dpi: int = 150,
 ) -> Any:
-    """Render cross-ablation on-axis broadband IRCS unclipped dex(r) & passband MTF with per-filter strips."""
+    """Render cross-ablation on-axis broadband IRCS unclipped dex(r) & twin-axis nominal passband MTF."""
+    from ultimate_project.optics.ircs_filters import ircs_h_filter, ircs_j_filter, ircs_kp_filter
+    from ultimate_project.optics.polychromatic import analytical_pixel_scale_mas
+
     if int(dpi) < 36:
         raise ValueError("dpi must be >= 36")
 
@@ -3520,6 +4063,26 @@ def _render_compare_polychromatic_figure(
     core_r = float(opt_geom.get("core_radius_lam_d", 2.44))
     nyq_r = float(opt_geom.get("ao_nyquist_radius_lam_d", 16.0))
     diam_m = float(opt_geom.get("diameter_m", SUBARU_DIAMETER_M))
+    pup_px = int(opt_geom.get("pupil_diameter_px", 256))
+    fft_sz = int(opt_geom.get("fft_size", 512))
+
+    bundled_filters = {
+        "IRCS_J": ircs_j_filter(diameter_m=diam_m),
+        "IRCS_H": ircs_h_filter(diameter_m=diam_m),
+        "IRCS_Kp": ircs_kp_filter(diameter_m=diam_m),
+    }
+    raw_eff_wls = poly.get("eff_wavelengths_nm")
+    raw_px_scales = poly.get("pixel_scales_mas")
+    eff_wls_arr = (
+        np.asarray(raw_eff_wls, dtype=np.float64).reshape(-1)
+        if raw_eff_wls is not None
+        else None
+    )
+    px_scales_arr = (
+        np.asarray(raw_px_scales, dtype=np.float64).reshape(-1)
+        if raw_px_scales is not None
+        else None
+    )
 
     use_count_strips = any(rc is not None for rc in rad_counts) and any(mc is not None for mc in mtf_counts)
     filt_palette = ("#193D51", "#CF7970", "#2E8B57", "#5B4685", "#D99B52", "#48B0DA")
@@ -3534,13 +4097,13 @@ def _render_compare_polychromatic_figure(
         "axes.labelsize": 8.0,
         "xtick.labelsize": 7.4,
         "ytick.labelsize": 7.4,
-        "legend.fontsize": 6.2,
+        "legend.fontsize": 6.0,
         "figure.facecolor": "#FFFFFF",
         "axes.facecolor": "#FFFFFF",
     }
     with matplotlib.rc_context(rc):
         fig = Figure(
-            figsize=(11.6, 5.9) if use_count_strips else (11.2, 4.6),
+            figsize=(12.0, 6.0) if use_count_strips else (11.6, 4.7),
             dpi=int(dpi),
             constrained_layout=True,
         )
@@ -3558,52 +4121,103 @@ def _render_compare_polychromatic_figure(
             ax_dex, ax_mtf = axes[0], axes[1]
             ax_npx = None
             ax_nuv = None
+        ax_err = ax_mtf.twinx()
 
         try:
             max_r_seen = 1.0
-            max_u_cut = max(u_cuts) if u_cuts else 1.0
             max_rad_cnt = 1.0
             max_mtf_cnt = 1.0
+            max_err_seen = 0.0
+            undersampled_nyq_markers: list[tuple[str, float]] = []
 
             for f_i, fname in enumerate(filt_names):
                 col = filt_palette[f_i % len(filt_palette)]
                 r_f = np.asarray(rad_centers[f_i], dtype=np.float64).reshape(-1)
                 u_f_all = np.asarray(mtf_centers[f_i], dtype=np.float64).reshape(-1)
                 pb_f = np.asarray(mtf_pb_masks[f_i], dtype=bool).reshape(-1)
-                u_cut_f = u_cuts[f_i]
+                u_cut_f = u_cuts[f_i] if f_i < len(u_cuts) else 1.0
                 if pb_f.shape != u_f_all.shape or not pb_f.any():
                     pb_f = (u_f_all > 0.0) & (u_f_all <= u_cut_f + 1e-6)
                     if not pb_f.any():
                         pb_f = np.ones(u_f_all.shape, dtype=bool)
-                u_f = u_f_all[pb_f]
+
+                # Option B1: restrict displayed passband to well-conditioned nominal u <= 1.0 (D / lam_eff).
+                u_f_pb = u_f_all[pb_f]
+                nom_sub = u_f_pb <= 1.0 + 1e-6
+                if not nom_sub.any():
+                    nom_sub = np.ones(u_f_pb.shape, dtype=bool)
+                pb_nom = np.zeros(u_f_all.shape, dtype=bool)
+                pb_nom[np.flatnonzero(pb_f)[nom_sub]] = True
+                u_f = u_f_all[pb_nom]
                 max_r_seen = max(max_r_seen, float(np.max(r_f)))
+
+                # Resolve 1D detector Nyquist spatial frequency in units of D / lam_eff.
+                lam_eff_nm: float | None = None
+                if eff_wls_arr is not None and f_i < eff_wls_arr.size and math.isfinite(float(eff_wls_arr[f_i])) and float(eff_wls_arr[f_i]) > 0.0:
+                    lam_eff_nm = float(eff_wls_arr[f_i])
+                elif fname in bundled_filters:
+                    lam_eff_nm = float(bundled_filters[fname].effective_wavelength_nm)
+
+                px_mas: float | None = None
+                if px_scales_arr is not None and f_i < px_scales_arr.size and math.isfinite(float(px_scales_arr[f_i])) and float(px_scales_arr[f_i]) > 0.0:
+                    px_mas = float(px_scales_arr[f_i])
+                elif fname in bundled_filters:
+                    px_mas = float(bundled_filters[fname].resolve_pixel_scale_mas(pupil_diameter_px=pup_px, fft_size=fft_sz))
+
+                if lam_eff_nm is not None and px_mas is not None:
+                    lam_over_d_mas = float(
+                        analytical_pixel_scale_mas(
+                            lam_eff_nm,
+                            pupil_diameter_px=1,
+                            fft_size=1,
+                            diameter_m=diam_m,
+                        )
+                    )
+                    u_nyq_1d = 0.5 * lam_over_d_mas / px_mas
+                    if 0.0 < u_nyq_1d < 1.0 - 1e-6:
+                        undersampled_nyq_markers.append((fname, u_nyq_1d))
 
                 gt_f = gt_mtf[f_i]
                 if gt_f is not None:
+                    gt_nom = np.asarray(gt_f, dtype=np.float64)[pb_nom]
                     ax_mtf.plot(
                         u_f,
-                        np.asarray(gt_f, dtype=np.float64)[pb_f],
+                        gt_nom,
                         color=col,
-                        linestyle="-",
-                        linewidth=1.1,
-                        alpha=0.55,
-                        label=f"GT MTF {fname}",
+                        linestyle="-.",
+                        linewidth=1.05,
+                        alpha=0.45,
+                        label=f"GT MTF {fname} (left)",
                     )
+                    ax_mtf.fill_between(u_f, 0.0, gt_nom, color=col, alpha=0.04)
 
                 for m_i, mlbl in enumerate(model_labels):
                     ls = model_styles[m_i % len(model_styles)]
-                    lw = 1.65 if m_i == 0 else 1.35
+                    lw = 1.65 if m_i == 0 else 1.4
                     md_f = model_dex[m_i][f_i]
                     if md_f is not None:
-                        ax_dex.plot(r_f, np.asarray(md_f, dtype=np.float64), color=col, linestyle=ls, linewidth=lw, label=f"{mlbl} {fname}")
-                    me_f = model_mtf_err[m_i][f_i]
-                    if me_f is not None:
-                        ax_mtf.plot(
-                            u_f,
-                            np.clip(np.asarray(me_f, dtype=np.float64)[pb_f], 0.0, 1.5),
+                        ax_dex.plot(
+                            r_f,
+                            np.asarray(md_f, dtype=np.float64),
                             color=col,
                             linestyle=ls,
                             linewidth=lw,
+                            label=f"{mlbl} {fname}",
+                        )
+                    me_f = model_mtf_err[m_i][f_i]
+                    if me_f is not None:
+                        err_nom = np.clip(np.asarray(me_f, dtype=np.float64)[pb_nom], 0.0, 1.5)
+                        finite_err = err_nom[np.isfinite(err_nom)]
+                        if finite_err.size > 0:
+                            max_err_seen = max(max_err_seen, float(np.max(finite_err)))
+                        ax_err.plot(
+                            u_f,
+                            err_nom,
+                            color=col,
+                            linestyle=ls,
+                            linewidth=lw,
+                            marker="o",
+                            markersize=2.3,
                             label=f"{mlbl} |dMTF|/MTF {fname}",
                         )
 
@@ -3613,23 +4227,25 @@ def _render_compare_polychromatic_figure(
                             r_f,
                             np.asarray(base_dex[f_i], dtype=np.float64),
                             color=col,
-                            linestyle="-.",
+                            linestyle=(0, (5, 2, 1, 2)),
                             linewidth=1.1,
-                            alpha=0.65,
+                            alpha=0.72,
                             label=f"Mean-PSF {fname}",
                         )
                     if base_mtf_err is not None and base_mtf_err[f_i] is not None:
-                        ax_mtf.plot(
+                        berr_nom = np.clip(np.asarray(base_mtf_err[f_i], dtype=np.float64)[pb_nom], 0.0, 1.5)
+                        finite_berr = berr_nom[np.isfinite(berr_nom)]
+                        if finite_berr.size > 0:
+                            max_err_seen = max(max_err_seen, float(np.max(finite_berr)))
+                        ax_err.plot(
                             u_f,
-                            np.clip(np.asarray(base_mtf_err[f_i], dtype=np.float64)[pb_f], 0.0, 1.5),
+                            berr_nom,
                             color=col,
-                            linestyle="-.",
-                            linewidth=1.05,
-                            alpha=0.65,
+                            linestyle=(0, (5, 2, 1, 2)),
+                            linewidth=1.1,
+                            alpha=0.72,
                             label=f"Mean-PSF |dMTF|/MTF {fname}",
                         )
-
-                ax_mtf.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.8, alpha=0.75)
 
                 if use_count_strips and ax_npx is not None and ax_nuv is not None:
                     rc_f = rad_counts[f_i]
@@ -3643,31 +4259,95 @@ def _render_compare_polychromatic_figure(
                     if mc_f is not None:
                         mc_arr = np.asarray(mc_f, dtype=np.int64).reshape(-1)
                         if mc_arr.shape == u_f_all.shape:
-                            mc_pb = mc_arr[pb_f]
-                            if mc_pb.size > 0:
-                                max_mtf_cnt = max(max_mtf_cnt, float(np.max(mc_pb)))
-                                ax_nuv.step(u_f, mc_pb, where="mid", color=col, linewidth=1.05, alpha=0.9, label=fname)
-                                ax_nuv.fill_between(u_f, 0.8, mc_pb, step="mid", color=col, alpha=0.12)
-                    ax_nuv.axvline(u_cut_f, color=col, linestyle="--", linewidth=0.75, alpha=0.7)
+                            mc_nom = mc_arr[pb_nom]
+                            if mc_nom.size > 0:
+                                max_mtf_cnt = max(max_mtf_cnt, float(np.max(mc_nom)))
+                                edges_nom = _build_nominal_mtf_bin_edges(u_f_pb, u_cut_f, int(mc_nom.size))
+                                mc_step = np.append(mc_nom, mc_nom[-1])
+                                ax_nuv.step(
+                                    edges_nom,
+                                    mc_step,
+                                    where="post",
+                                    color=col,
+                                    linewidth=1.05,
+                                    alpha=0.9,
+                                    label=fname,
+                                )
+                                ax_nuv.fill_between(edges_nom, 0.8, mc_step, step="post", color=col, alpha=0.12)
+
+            for nyq_fname, u_nyq_val in undersampled_nyq_markers:
+                ax_mtf.axvline(
+                    u_nyq_val,
+                    color="#5B4685",
+                    linestyle=":",
+                    linewidth=1.05,
+                    alpha=0.9,
+                    label=f"{nyq_fname} 1D Nyquist ({u_nyq_val:.2f} D/lam_eff)",
+                )
+                if use_count_strips and ax_nuv is not None:
+                    ax_nuv.axvline(u_nyq_val, color="#5B4685", linestyle=":", linewidth=0.95, alpha=0.85)
+
+            ax_mtf.axvline(
+                1.0,
+                color="#697276",
+                linestyle="--",
+                linewidth=0.95,
+                alpha=0.85,
+                label="u = D/lam_eff cutoff",
+            )
+            if use_count_strips and ax_nuv is not None:
+                ax_nuv.axvline(1.0, color="#697276", linestyle="--", linewidth=0.85, alpha=0.8)
 
             ax_dex.axvline(core_r, color="#697276", linestyle="--", linewidth=0.9, label=f"{core_r:.2f} lam/D core")
             ax_dex.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=1.0, label=f"{nyq_r:.1f} lam/D Nyquist")
             ax_dex.set_xlim(0.0, max_r_seen * 1.02)
             if not use_count_strips:
-                ax_dex.set_xlabel("Angular radius (lam/D)")
+                ax_dex.set_xlabel("Angular radius (lam_eff/D)")
             ax_dex.set_ylabel("On-axis 1D radial error (dex)")
             ax_dex.set_title("Cross-Ablation Broadband IRCS Radial Wing Error (dex)")
             ax_dex.grid(True, alpha=0.25, linewidth=0.5)
-            ax_dex.legend(loc="upper right", frameon=False, ncol=2)
+            ax_dex.legend(
+                loc="upper left",
+                bbox_to_anchor=(0.055, 0.99),
+                frameon=True,
+                facecolor="#FFFFFF",
+                framealpha=0.88,
+                edgecolor="none",
+                ncol=2,
+            )
 
-            ax_mtf.set_xlim(0.0, 1.03 * max_u_cut)
-            ax_mtf.set_ylim(-0.02, 1.18)
+            # Option A1: zero-aligned twin y-axes (GT MTF on left [0, 1.05]; auto-zoomed |dMTF|/MTF on right).
+            bot_frac = 0.025
+            l_top = 1.05
+            headroom = 1.62 if len(model_labels) <= 2 else 1.75
+            err_base = max_err_seen if max_err_seen > 0.0 else 0.05
+            r_top = max(0.02, min(1.65, headroom * err_base))
+            ax_mtf.set_xlim(0.0, 1.03)
+            ax_mtf.set_ylim(-bot_frac * l_top, l_top)
+            ax_err.set_ylim(-bot_frac * r_top, r_top)
             if not use_count_strips:
-                ax_mtf.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
-            ax_mtf.set_ylabel("Broadband radial MTF / relative error")
+                ax_mtf.set_xlabel(f"Spatial frequency u / (D / lam_eff) (D={diam_m:.5f} m)")
+            ax_mtf.set_ylabel("Broadband GT radial MTF", color="#4A555B")
+            ax_mtf.tick_params(axis="y", labelcolor="#4A555B")
+            ax_err.set_ylabel("Passband relative error |dMTF|/MTF", color="#19272E")
+            ax_err.tick_params(axis="y", labelcolor="#19272E")
             ax_mtf.set_title("Cross-Ablation Broadband IRCS Passband MTF Error")
             ax_mtf.grid(True, alpha=0.25, linewidth=0.5)
-            ax_mtf.legend(loc="upper right", frameon=False, ncol=2)
+            ax_err.grid(False)
+
+            h_err, l_err = ax_err.get_legend_handles_labels()
+            h_mtf, l_mtf = ax_mtf.get_legend_handles_labels()
+            if h_err or h_mtf:
+                ax_err.legend(
+                    h_err + h_mtf,
+                    l_err + l_mtf,
+                    loc="upper right",
+                    frameon=True,
+                    facecolor="#FFFFFF",
+                    framealpha=0.88,
+                    edgecolor="none",
+                    ncol=2,
+                )
 
             if use_count_strips and ax_npx is not None and ax_nuv is not None:
                 ax_npx.set_yscale("log")
@@ -3675,13 +4355,13 @@ def _render_compare_polychromatic_figure(
                 ax_npx.axvline(nyq_r, color="#5B4685", linestyle=":", linewidth=0.9)
                 ax_npx.set_ylim(0.8, max(2500.0, max_rad_cnt * 1.6))
                 ax_npx.set_ylabel("N_px(r)")
-                ax_npx.set_xlabel("Angular radius (lam/D)")
+                ax_npx.set_xlabel("Angular radius (lam_eff/D)")
                 ax_npx.grid(True, which="both", alpha=0.2, linewidth=0.5)
 
                 ax_nuv.set_yscale("log")
                 ax_nuv.set_ylim(0.8, max(2500.0, max_mtf_cnt * 1.6))
                 ax_nuv.set_ylabel("N_uv(u)")
-                ax_nuv.set_xlabel(f"Spatial frequency u/(D/lam) (D={diam_m:.5f} m)")
+                ax_nuv.set_xlabel(f"Spatial frequency u / (D / lam_eff) (D={diam_m:.5f} m)")
                 ax_nuv.grid(True, which="both", alpha=0.2, linewidth=0.5)
 
             fig.suptitle(
