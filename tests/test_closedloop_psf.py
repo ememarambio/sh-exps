@@ -15650,12 +15650,16 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
         subaru64, sf_ircs, cfg64, geom=geom_ircs, pixel_scale_mas=52.77, device="cpu"
     )
     assert dl_ref_ircs.undersampled is True
+    assert dl_ref_ircs._lut_2d_table is not None and dl_ref_ircs._lut_2d_table.shape == (17, 17, 3)
+    assert dl_ref_ircs._lut_2d_lookup_table is not None and dl_ref_ircs._lut_2d_lookup_table.shape == (65, 65, 3)
+    assert np.array_equal(dl_ref_ircs._lut_2d_lookup_table[::4, ::4], dl_ref_ircs._lut_2d_table)
     sf_nyq_j = canonical_j_filter(5)
     geom_nyq64 = build_stamp_grid_geometry(64, pupil_diameter_px=64, fft_size=128, patch_grid=8)
     dl_ref_nyq = PolychromaticDLReference(
         subaru64, sf_nyq_j, cfg64, geom=geom_nyq64, pixel_scale_mas=ref_px_ircs, device="cpu"
     )
     assert dl_ref_nyq.undersampled is False
+    assert dl_ref_nyq._lut_2d_table is None
 
     yy64, xx64 = torch.meshgrid(
         torch.arange(64, dtype=torch.float64) - 32.0,
@@ -15664,10 +15668,33 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
     )
     gamma_ref_ircs = 52.77 / analytical_pixel_scale_mas(1250.0, pupil_diameter_px=64, fft_size=128)
     g_per_px_ircs = (2.0 * math.pi * gamma_ref_ircs) / 128.0
-    for sy, sx in shifts:
+    orig_render_ircs = dl_ref_ircs.render
+    for sy, sx in (*shifts, (0.30, 0.0), (2.37, -1.81), (0.46875, 0.46875), (2.46875, -1.53125)):
         ph_t = ((g_per_px_ircs * sy) * yy64 + (g_per_px_ircs * sx) * xx64).to(torch.float32)[None, None]
         st_ircs = integrated_polychromatic_on_axis_psf(ph_t, subaru64, sf_ircs, cfg64)[0]
-        dl_p, dl_fw, dl_ee = dl_ref_ircs.reference_for_stamp(st_ircs)
+        render_calls = [0]
+
+        def _spy_render_int(*args: object, **kwargs: object) -> torch.Tensor:
+            render_calls[0] += 1
+            return orig_render_ircs(*args, **kwargs)  # type: ignore[arg-type]
+
+        dl_ref_ircs.render = _spy_render_int  # type: ignore[method-assign]
+        try:
+            dl_p, dl_fw, dl_ee = dl_ref_ircs.reference_for_stamp(st_ircs)
+        finally:
+            dl_ref_ircs.render = orig_render_ircs  # type: ignore[method-assign]
+        assert render_calls[0] == 0, f"Expected zero render() calls for interior shift ({sy}, {sx})"
+
+        # Verify 2D bilinear LUT matches direct render(dy_est, dx_est) within rtol <= 2e-3
+        dy_e, dx_e = dl_ref_ircs.estimate_shift_px(st_ircs)
+        direct_st = dl_ref_ircs.render(dy_e, dx_e)
+        direct_m = evaluate_psf_stamp_batch(
+            direct_st, direct_st, pixel_scales_mas=52.77, geometry=geom_ircs, dl_peaks=1.0
+        )
+        assert math.isclose(dl_p, max(float(direct_m["strehl_pred"]), 1e-12), rel_tol=2e-3)
+        assert math.isclose(dl_fw, float(direct_m["fwhm_pred_mas"]), rel_tol=2e-3)
+        assert math.isclose(dl_ee, float(direct_m["ee50_pred_mas"]), rel_tol=2e-3)
+
         ev_ircs = evaluate_psf_stamp_batch(
             st_ircs, st_ircs, pixel_scales_mas=52.77, geometry=geom_ircs, dl_peaks=dl_p
         )
@@ -15675,6 +15702,27 @@ def test_group4_1_subpixel_strehl_fwhm_and_parseval_ee50_invariants() -> None:
         assert abs(float(ev_ircs["fwhm_pred_mas"]) / dl_fw - 1.0) <= 0.015, f"shift=({sy},{sx})"
         assert abs(float(ev_ircs["ee50_pred_mas"]) / dl_ee - 1.0) <= 0.015, f"shift=({sy},{sx})"
         assert float(ev_ircs["ee50_pred_mas"]) >= 20.0
+
+    # Near-border shift (> stamp // 4 = 16 px on 64x64) falls back cleanly to direct render(dy, dx)
+    edge_st_ircs = dl_ref_ircs.render(20.0, -18.0)
+    edge_calls = [0]
+
+    def _spy_render_edge(*args: object, **kwargs: object) -> torch.Tensor:
+        edge_calls[0] += 1
+        return orig_render_ircs(*args, **kwargs)  # type: ignore[arg-type]
+
+    dl_ref_ircs.render = _spy_render_edge  # type: ignore[method-assign]
+    try:
+        dl_p_e, dl_fw_e, dl_ee_e = dl_ref_ircs.reference_for_stamp(edge_st_ircs)
+    finally:
+        dl_ref_ircs.render = orig_render_ircs  # type: ignore[method-assign]
+    assert edge_calls[0] == 1
+    ev_edge_ircs = evaluate_psf_stamp_batch(
+        edge_st_ircs, edge_st_ircs, pixel_scales_mas=52.77, geometry=geom_ircs, dl_peaks=dl_p_e
+    )
+    assert abs(float(ev_edge_ircs["strehl_pred"]) - 1.0) <= 0.015
+    assert abs(float(ev_edge_ircs["fwhm_pred_mas"]) / dl_fw_e - 1.0) <= 0.015
+    assert abs(float(ev_edge_ircs["ee50_pred_mas"]) / dl_ee_e - 1.0) <= 0.015
 
     # 3. Sub-pixel shifted Nyquist 2D Gaussian (sigma >= 1.2 px): FWHM & EE50 match analytical within <= 4%
     xs_g = torch.arange(s_side, dtype=torch.float64) - float(s_side // 2)

@@ -4281,6 +4281,270 @@ def test_ircs_20mas_subpixel_strehl_fwhm_and_ee50_invariance(
 
 
 @pytest.mark.parametrize("device", _available_devices())
+def test_ircs_20mas_and_52mas_polychromatic_dl_reference_2d_lut_oq_and_fallback(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 2.2: O(Q)<M DL construction, zero render() on interior 2D LUT hits (rtol<=2e-3), and near-border fallback."""
+    import ultimate_project.evaluation.psfr_eval as eval_mod
+    from ultimate_project.evaluation.psfr_eval import (
+        PolychromaticDLReference,
+        build_stamp_grid_geometry,
+        evaluate_psf_stamp_batch,
+    )
+    from ultimate_project.optics.propagation import calibrated_amplitude
+    from ultimate_project.optics.pupil import generate_subaru_pupil
+
+    cfg = _OpticalCfg(fft_size=512, stamp=128, ref_nm=1250.0, frame_chunk=1)
+    pupil = calibrated_amplitude(generate_subaru_pupil(npix=256, device=device, dtype=torch.float32))
+    yy_px, xx_px = torch.meshgrid(
+        torch.arange(256, device=device, dtype=torch.float32) - 128.0,
+        torch.arange(256, device=device, dtype=torch.float32) - 128.0,
+        indexing="ij",
+    )
+
+    interior_shifts = (
+        (0.0, 0.0),
+        (0.25, 0.0),
+        (0.30, 0.0),
+        (0.5, 0.0),
+        (0.5, 0.5),
+        (0.37, 0.81),
+        (2.37, -1.81),
+        (0.46875, 0.46875),
+        (2.46875, -1.53125),
+    )
+
+    with torch.no_grad():
+        # Verify Nyquist IRCS_H also uses O(Q) < M during construction and skips 2D LUT.
+        filt_h = ircs_h_filter()
+        ref_px_h = analytical_pixel_scale_mas(
+            filt_h.effective_wavelength_nm, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M
+        )
+        geom_h = build_stamp_grid_geometry(
+            128,
+            pupil_diameter_px=256,
+            fft_size=512,
+            patch_grid=32,
+            scale_lam_d_per_px=(IRCS_20MAS_PIXEL_SCALE_MAS / ref_px_h) * 0.5,
+            mtf_cutoff_u_norm=float(filt_h.effective_wavelength_nm) / float(filt_h.wavelengths_nm[0].item()),
+        )
+        dl_h = PolychromaticDLReference(
+            pupil, filt_h, cfg, geom=geom_h, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, device=device
+        )
+        assert dl_h.undersampled is False
+        assert dl_h._lut_2d_table is None
+        assert 32 <= dl_h.num_quadrature_nodes < filt_h.num_wavelengths
+
+        # Verify undersampled 1,065-slice IRCS_J at both 20.57 and 52.77 mas/px.
+        for px_mas in (IRCS_20MAS_PIXEL_SCALE_MAS, IRCS_52MAS_PIXEL_SCALE_MAS):
+            filt = ircs_j_filter(pixel_scale_mas=px_mas)
+            assert filt.num_wavelengths == 1065
+            ref_px = analytical_pixel_scale_mas(
+                filt.effective_wavelength_nm, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M
+            )
+            geom = build_stamp_grid_geometry(
+                128,
+                pupil_diameter_px=256,
+                fft_size=512,
+                patch_grid=32,
+                scale_lam_d_per_px=(px_mas / ref_px) * 0.5,
+                mtf_cutoff_u_norm=float(filt.effective_wavelength_nm) / float(filt.wavelengths_nm[0].item()),
+            )
+
+            # Spy on chebyshev_psf_quadrature and PolychromaticDLReference.render during __init__
+            orig_quad = eval_mod.chebyshev_psf_quadrature
+            orig_render_cls = PolychromaticDLReference.render
+            init_quad_nodes: list[int] = []
+            init_render_calls = [0]
+
+            def _spy_quad(*args: object, **kwargs: object) -> object:
+                res = orig_quad(*args, **kwargs)  # type: ignore[arg-type]
+                init_quad_nodes.append(int(res[0].shape[0]))  # type: ignore[index]
+                return res
+
+            def _spy_render_init(self_ref: PolychromaticDLReference, *args: object, **kwargs: object) -> torch.Tensor:
+                init_render_calls[0] += 1
+                return orig_render_cls(self_ref, *args, **kwargs)  # type: ignore[arg-type]
+
+            monkeypatch.setattr(eval_mod, "chebyshev_psf_quadrature", _spy_quad)
+            monkeypatch.setattr(PolychromaticDLReference, "render", _spy_render_init)
+            try:
+                dl_ref = PolychromaticDLReference(
+                    pupil, filt, cfg, geom=geom, pixel_scale_mas=px_mas, device=device
+                )
+            finally:
+                monkeypatch.setattr(eval_mod, "chebyshev_psf_quadrature", orig_quad)
+                monkeypatch.setattr(PolychromaticDLReference, "render", orig_render_cls)
+
+            # (a) O(Q) < M DTFT node count during construction; dl0 populated from center cell [8, 8] without render()
+            assert dl_ref.undersampled is True
+            assert init_render_calls[0] == 0
+            assert init_quad_nodes and all(32 <= q < filt.num_wavelengths for q in init_quad_nodes)
+            assert 32 <= dl_ref.num_quadrature_nodes < filt.num_wavelengths
+            assert dl_ref._lut_2d_table is not None
+            assert dl_ref._lut_2d_table.shape == (17, 17, 3)
+            assert dl_ref._lut_2d_table.dtype == np.float64
+            assert dl_ref._lut_2d_lookup_table is not None
+            assert dl_ref._lut_2d_lookup_table.shape == (65, 65, 3)
+            assert np.array_equal(dl_ref._lut_2d_lookup_table[::4, ::4], dl_ref._lut_2d_table)
+            assert dl_ref.dl0_peak == float(dl_ref._lut_2d_table[8, 8, 0])
+            assert dl_ref.dl0_fwhm_mas == float(dl_ref._lut_2d_table[8, 8, 1])
+            assert dl_ref.dl0_ee50_mas == float(dl_ref._lut_2d_table[8, 8, 2])
+
+            gamma_ref = px_mas / analytical_pixel_scale_mas(
+                1250.0, pupil_diameter_px=256, fft_size=512, diameter_m=SUBARU_DIAMETER_M
+            )
+            g_per_px = (2.0 * math.pi * gamma_ref) / 512.0
+
+            # (b) & (c) Interior shifts (including cell midpoints): zero render() calls + rtol <= 2e-3 vs direct render
+            for sy, sx in interior_shifts:
+                if px_mas == IRCS_20MAS_PIXEL_SCALE_MAS or (sy, sx) == (0.46875, 0.46875):
+                    ph = (
+                        torch.zeros((1, 1, 256, 256), device=device, dtype=torch.float32)
+                        if (sy == 0.0 and sx == 0.0)
+                        else ((g_per_px * sy) * yy_px + (g_per_px * sx) * xx_px)[None, None]
+                    )
+                    stamp = integrated_polychromatic_on_axis_psf(ph, pupil, filt, cfg, use_chebyshev=True)[0]
+                else:
+                    stamp = dl_ref.render(sy, sx)
+
+                render_calls = [0]
+                orig_render = dl_ref.render
+
+                def _spy_render(*args: object, **kwargs: object) -> torch.Tensor:
+                    render_calls[0] += 1
+                    return orig_render(*args, **kwargs)  # type: ignore[arg-type]
+
+                monkeypatch.setattr(dl_ref, "render", _spy_render)
+                try:
+                    dl_peak, dl_fwhm, dl_ee50 = dl_ref.reference_for_stamp(stamp)
+                finally:
+                    monkeypatch.setattr(dl_ref, "render", orig_render)
+
+                assert render_calls[0] == 0, f"Expected 0 render() calls for interior shift ({sy}, {sx}) at {px_mas}"
+
+                # Compare 2D bilinear LUT output against direct render(dy_est, dx_est) + evaluate_psf_stamp_batch
+                dy_est, dx_est = dl_ref.estimate_shift_px(stamp)
+                direct_stamp = dl_ref.render(dy_est, dx_est)
+                assert bool((direct_stamp >= 0.0).all().item())
+                direct_m = evaluate_psf_stamp_batch(
+                    direct_stamp,
+                    direct_stamp,
+                    pixel_scales_mas=px_mas,
+                    geometry=geom,
+                    dl_peaks=1.0,
+                    device=dl_ref.metric_device,
+                )
+                ref_peak = max(float(direct_m["strehl_pred"]), 1e-12)
+                ref_fwhm = float(direct_m["fwhm_pred_mas"])
+                ref_ee50 = float(direct_m["ee50_pred_mas"])
+                assert math.isclose(dl_peak, ref_peak, rel_tol=2e-3, abs_tol=0.0), (
+                    f"{px_mas} ({sy},{sx}): dl_peak={dl_peak} vs {ref_peak}"
+                )
+                assert math.isclose(dl_fwhm, ref_fwhm, rel_tol=2e-3, abs_tol=0.0), (
+                    f"{px_mas} ({sy},{sx}): dl_fwhm={dl_fwhm} vs {ref_fwhm}"
+                )
+                assert math.isclose(dl_ee50, ref_ee50, rel_tol=2e-3, abs_tol=0.0), (
+                    f"{px_mas} ({sy},{sx}): dl_ee50={dl_ee50} vs {ref_ee50}"
+                )
+
+                ev = evaluate_psf_stamp_batch(
+                    stamp,
+                    stamp,
+                    pixel_scales_mas=px_mas,
+                    geometry=geom,
+                    dl_peaks=dl_peak,
+                    device=device,
+                )
+                assert abs(float(ev["strehl_pred"]) - 1.0) <= 0.015
+                assert abs(float(ev["fwhm_pred_mas"]) / dl_fwhm - 1.0) <= 0.015
+                assert abs(float(ev["ee50_pred_mas"]) / dl_ee50 - 1.0) <= 0.015
+
+            # (d) Near-border fallback when max(|iy_rel|, |ix_rel|) > stamp // 4 (32 px on 128x128)
+            edge_shift = (40.0, -35.0)
+            edge_stamp = dl_ref.render(*edge_shift)
+            edge_calls = [0]
+            edge_quad_nodes: list[int] = []
+            orig_render = dl_ref.render
+
+            def _spy_edge_render(*args: object, **kwargs: object) -> torch.Tensor:
+                edge_calls[0] += 1
+                return orig_render(*args, **kwargs)  # type: ignore[arg-type]
+
+            def _spy_edge_quad(*args: object, **kwargs: object) -> object:
+                res = orig_quad(*args, **kwargs)  # type: ignore[arg-type]
+                edge_quad_nodes.append(int(res[0].shape[0]))  # type: ignore[index]
+                return res
+
+            monkeypatch.setattr(dl_ref, "render", _spy_edge_render)
+            monkeypatch.setattr(eval_mod, "chebyshev_psf_quadrature", _spy_edge_quad)
+            try:
+                e_peak, e_fwhm, e_ee50 = dl_ref.reference_for_stamp(edge_stamp)
+            finally:
+                monkeypatch.setattr(dl_ref, "render", orig_render)
+                monkeypatch.setattr(eval_mod, "chebyshev_psf_quadrature", orig_quad)
+
+            assert edge_calls[0] == 1, f"Expected near-border fallback to call render() once at {px_mas}"
+            if px_mas == IRCS_52MAS_PIXEL_SCALE_MAS:
+                # Brillouin-clipped large shift at 52.77 mas/px dynamically falls back to exact M=1,065 slices
+                assert edge_quad_nodes == [filt.num_wavelengths]
+            else:
+                # 20.57 mas/px remains smooth inside primary Brillouin even at 40 px shift -> O(Q) < M
+                assert edge_quad_nodes and 32 <= edge_quad_nodes[0] < filt.num_wavelengths
+            ev_edge = evaluate_psf_stamp_batch(
+                edge_stamp,
+                edge_stamp,
+                pixel_scales_mas=px_mas,
+                geometry=geom,
+                dl_peaks=e_peak,
+                device=device,
+            )
+            assert abs(float(ev_edge["strehl_pred"]) - 1.0) <= 0.015
+            assert abs(float(ev_edge["fwhm_pred_mas"]) / e_fwhm - 1.0) <= 0.015
+            assert abs(float(ev_edge["ee50_pred_mas"]) / e_ee50 - 1.0) <= 0.015
+
+        # Also exercise non-zero Maunakea Ciddor DAR (asymmetric y/x DTFT path) on 64x64 miniature pupil
+        pup64 = calibrated_amplitude(generate_subaru_pupil(npix=64, device=device, dtype=torch.float32))
+        cfg64 = _OpticalCfg(fft_size=128, stamp=64, ref_nm=1250.0, frame_chunk=1)
+        filt_dar = ircs_j_filter(
+            pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, zenith_angle_deg=35.0, parallactic_angle_deg=25.0
+        )
+        ref_px_dar = analytical_pixel_scale_mas(
+            filt_dar.effective_wavelength_nm, pupil_diameter_px=64, fft_size=128, diameter_m=SUBARU_DIAMETER_M
+        )
+        geom_dar = build_stamp_grid_geometry(
+            64, pupil_diameter_px=64, fft_size=128, patch_grid=8, scale_lam_d_per_px=(IRCS_20MAS_PIXEL_SCALE_MAS / ref_px_dar) * 0.5
+        )
+        dl_dar = PolychromaticDLReference(
+            pup64, filt_dar, cfg64, geom=geom_dar, pixel_scale_mas=IRCS_20MAS_PIXEL_SCALE_MAS, device=device
+        )
+        assert dl_dar.undersampled is True and 32 <= dl_dar.num_quadrature_nodes < filt_dar.num_wavelengths
+        st_dar = dl_dar.render(0.37, -0.19)
+        orig_render_dar = dl_dar.render
+        dar_calls = [0]
+
+        def _spy_dar_render(*args: object, **kwargs: object) -> torch.Tensor:
+            dar_calls[0] += 1
+            return orig_render_dar(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(dl_dar, "render", _spy_dar_render)
+        try:
+            p_dar, fw_dar, ee_dar = dl_dar.reference_for_stamp(st_dar)
+        finally:
+            monkeypatch.setattr(dl_dar, "render", orig_render_dar)
+        assert dar_calls[0] == 0
+        dy_dar, dx_dar = dl_dar.estimate_shift_px(st_dar)
+        st_dar_dir = dl_dar.render(dy_dar, dx_dar)
+        ev_dar_dir = evaluate_psf_stamp_batch(
+            st_dar_dir, st_dar_dir, pixel_scales_mas=IRCS_20MAS_PIXEL_SCALE_MAS, geometry=geom_dar, dl_peaks=1.0, device=dl_dar.metric_device
+        )
+        assert math.isclose(p_dar, max(float(ev_dar_dir["strehl_pred"]), 1e-12), rel_tol=2e-3)
+        assert math.isclose(fw_dar, float(ev_dar_dir["fwhm_pred_mas"]), rel_tol=2e-3)
+        assert math.isclose(ee_dar, float(ev_dar_dir["ee50_pred_mas"]), rel_tol=2e-3)
+
+
+@pytest.mark.parametrize("device", _available_devices())
 def test_polychromatic_mean_otf_accumulator_flat_wavefront_analytical_limit(
     device: torch.device,
 ) -> None:
@@ -5350,6 +5614,7 @@ def test_chunk_batched_dtft_and_chebyshev_mps_split_cast_safety(
     import inspect
     import textwrap
 
+    import ultimate_project.evaluation.psfr_eval as eval_mod
     import ultimate_project.models.psfr as psfr_mod
 
     # 1. Static AST guard: zero combined tensor .to(device=..., dtype=...) across all polychromatic helpers
@@ -5361,6 +5626,7 @@ def test_chunk_batched_dtft_and_chebyshev_mps_split_cast_safety(
         ("synthesize_polychromatic_psf_from_otf_nodes", synthesize_polychromatic_psf_from_otf_nodes),
         ("integrated_polychromatic_on_axis_psf", integrated_polychromatic_on_axis_psf),
         ("PolychromaticMeanOTFAccumulator", PolychromaticMeanOTFAccumulator),
+        ("PolychromaticDLReference", eval_mod.PolychromaticDLReference),
         ("SpectralFilter.to", SpectralFilter.to),
         ("SpectralFilter.zoom_factors", SpectralFilter.zoom_factors),
         ("SpectralFilter.dar_shifts_px", SpectralFilter.dar_shifts_px),

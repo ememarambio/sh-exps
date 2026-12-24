@@ -61,11 +61,14 @@ from ultimate_project.optics import PUPIL_SUPPORT_EPS, SUBARU_DIAMETER_M
 from ultimate_project.optics.polychromatic import (
     PolychromaticMeanOTFAccumulator,
     SpectralFilter,
+    _dtft_pairwise_matmul,
     _ieee_fp32_matmul_context,
     _optical_autocast_disabled,
+    _safe_to,
     canonical_h_filter,
     canonical_j_filter,
     canonical_ks_filter,
+    chebyshev_psf_quadrature,
     coherent_pupil_lag_otf,
     integrated_polychromatic_on_axis_psf,
     ircs_h_filter,
@@ -839,6 +842,7 @@ def _subpixel_strehl_fwhm_ee50_batch_torch(
     gl_w: torch.Tensor,
     *,
     eps: float = 1e-12,
+    nyquist_sampled: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute unclamped sub-pixel Fourier-peak Strehl, continuous radial FWHM (mas), and unit-Parseval EE50 (mas)."""
     b_size, s_side, _ = stamps.shape
@@ -980,33 +984,42 @@ def _subpixel_strehl_fwhm_ee50_batch_torch(
         cx_v = cx[idx_v]
         cy_v = cy[idx_v]
 
-        half_span = min(6.0, max(0.5, 0.5 * float(s_side) - 1.0))
-        n_sub = max(4, int(round((2.0 * half_span) / h_sub)))
-        sub_offs = (torch.arange(n_sub, device=dev, dtype=torch.float64) + 0.5 - 0.5 * float(n_sub)) * h_sub
-        r_sub_max = max(0.5, half_span - 0.5)
+        if nyquist_sampled:
+            half_span = min(6.0, max(0.5, 0.5 * float(s_side) - 1.0))
+            n_sub = max(4, int(round((2.0 * half_span) / h_sub)))
+            sub_offs = (torch.arange(n_sub, device=dev, dtype=torch.float64) + 0.5 - 0.5 * float(n_sub)) * h_sub
+            r_sub_max = max(0.5, half_span - 0.5)
 
-        core_patch = _evaluate_local_fourier_grid_torch(
-            f_v, freqs, nyq_mask, (cy_v + center)[:, None] + sub_offs[None, :], (cx_v + center)[:, None] + sub_offs[None, :], s_side
-        )
-        # Only use Fourier-upsampled core when the stamp is Nyquist-sampled without Gibbs/sinc ringing.
-        # Undersampled detectors (e.g. IRCS 52.77 mas/px) and non-bandlimited spikes fall through directly
-        # to exact 8-point Gauss-Legendre pixel-square circular aperture overlap.
-        is_bandlimited_core = core_patch.amin(dim=(-2, -1)) >= (-0.02 * core_patch.amax(dim=(-2, -1)))
-        core_cell_flux = core_patch.clamp_min(0.0) * (h_sub * h_sub)
+            core_patch = _evaluate_local_fourier_grid_torch(
+                f_v,
+                freqs,
+                nyq_mask,
+                (cy_v + center)[:, None] + sub_offs[None, :],
+                (cx_v + center)[:, None] + sub_offs[None, :],
+                s_side,
+            )
+            # Only use Fourier-upsampled core when the stamp is Nyquist-sampled without Gibbs/sinc ringing.
+            # Undersampled detectors (scale_lam_d_per_px > 0.5, e.g. IRCS 20.57 / 52.77 mas/px) and
+            # non-bandlimited spikes fall through directly to exact 8-point Gauss-Legendre pixel-square
+            # circular aperture overlap so EE50 stays smooth across all sub-pixel phases.
+            is_bandlimited_core = core_patch.amin(dim=(-2, -1)) >= (-0.02 * core_patch.amax(dim=(-2, -1)))
+            core_cell_flux = core_patch.clamp_min(0.0) * (h_sub * h_sub)
 
-        z0 = torch.zeros(n_v, device=dev, dtype=torch.float64)
-        e_sub_max = _circle_square_overlap_flux_torch(
-            core_cell_flux,
-            z0,
-            z0,
-            torch.full((n_v,), r_sub_max, device=dev, dtype=torch.float64),
-            sub_offs,
-            sub_offs,
-            gl_t,
-            gl_w,
-            cell_size=h_sub,
-        )
-        use_core = is_bandlimited_core & (e_sub_max >= 0.50)
+            z0 = torch.zeros(n_v, device=dev, dtype=torch.float64)
+            e_sub_max = _circle_square_overlap_flux_torch(
+                core_cell_flux,
+                z0,
+                z0,
+                torch.full((n_v,), r_sub_max, device=dev, dtype=torch.float64),
+                sub_offs,
+                sub_offs,
+                gl_t,
+                gl_w,
+                cell_size=h_sub,
+            )
+            use_core = is_bandlimited_core & (e_sub_max >= 0.50)
+        else:
+            use_core = torch.zeros((n_v,), device=dev, dtype=torch.bool)
         ee_v = torch.empty(n_v, device=dev, dtype=torch.float64)
 
         if bool(use_core.any().item()):
@@ -1084,20 +1097,63 @@ def _resolve_dl_peaks_array(
     return np.full((m_total,), max(dl_circ, 1e-12), dtype=np.float64)
 
 
+def _upsample_periodic_2d_lut(table: np.ndarray, *, factor: int = 4) -> np.ndarray:
+    """Trigonometrically upsample a ``1.0 px``-periodic ``[N+1, N+1, C]`` LUT (even ``N``) to ``[U*N+1, U*N+1, C]``.
+
+    Splits the Nyquist frequency ``N // 2`` symmetrically (``0.5`` each at ``+N // 2`` and ``-N // 2``)
+    along both axes to preserve real-valued trigonometric interpolation, wraps ``[0, U*N)`` to ``[0, U*N]``,
+    and pins exact rendered vertices ``[::U, ::U] = table``.
+    """
+    n_p1 = int(table.shape[0])
+    n_per = n_p1 - 1
+    u_fac = int(factor)
+    if table.ndim != 3 or table.shape[0] != table.shape[1] or n_per < 2 or (n_per % 2) != 0 or u_fac < 2:
+        return table.copy()
+    if not bool(np.isfinite(table).all()):
+        return table.copy()
+
+    n_half = n_per // 2
+    m_per = n_per * u_fac
+    spec = np.fft.fft2(table[:n_per, :n_per, :], axes=(0, 1))
+    pad = np.zeros((m_per, m_per, int(table.shape[2])), dtype=np.complex128)
+
+    axis_map: tuple[tuple[slice, slice, float], ...] = (
+        (slice(0, n_half), slice(0, n_half), 1.0),
+        (slice(n_half + 1, n_per), slice(m_per - n_half + 1, m_per), 1.0),
+        (slice(n_half, n_half + 1), slice(n_half, n_half + 1), 0.5),
+        (slice(n_half, n_half + 1), slice(m_per - n_half, m_per - n_half + 1), 0.5),
+    )
+    for s0, d0, w0 in axis_map:
+        for s1, d1, w1 in axis_map:
+            pad[d0, d1, :] += (w0 * w1) * spec[s0, s1, :]
+
+    up_per = np.fft.ifft2(pad, axes=(0, 1)).real * float(u_fac * u_fac)
+    up_full = np.empty((m_per + 1, m_per + 1, int(table.shape[2])), dtype=np.float64)
+    up_full[:m_per, :m_per, :] = up_per
+    up_full[m_per, :m_per, :] = up_per[0, :, :]
+    up_full[:m_per, m_per, :] = up_per[:, 0, :]
+    up_full[m_per, m_per, :] = up_per[0, 0, :]
+    up_full[::u_fac, ::u_fac, :] = table
+    up_full[..., 0] = np.maximum(up_full[..., 0], 1e-12)
+    return up_full
+
+
 class PolychromaticDLReference:
     """Pixel-phase-matched diffraction-limited reference for a 1D :class:`SpectralFilter`.
 
     For Nyquist-sampled filters (``scale_lam_d_per_px <= 0.5``), the diffraction-limited peak,
     FWHM, and EE50 are sub-pixel shift-invariant and computed once at ``(0, 0)``.
-    For undersampled filters (``scale_lam_d_per_px > 0.5``, e.g., IRCS ``52.77 mas/px`` with
-    pixel integration), an aliased pixel-integrated PSF depends strongly on sub-pixel phase;
+    For undersampled filters (``scale_lam_d_per_px > 0.5``, e.g., IRCS ``20.57`` or ``52.77 mas/px``
+    with pixel integration), an aliased pixel-integrated PSF depends strongly on sub-pixel phase;
     this helper estimates the sub-pixel shift via 5x5 windowed-centroid inversion against the
-    filter's own diffraction-limited pixel-phase LUT, renders the matched DL stamp via
-    :func:`separable_matrix_dtft`, and returns ``(dl_peak, dl_fwhm_mas, dl_ee50_mas)``.
-    Note that on aberrated undersampled stamps the resulting referenced Strehl is the pixelated
-    peak ratio against an identically sampled diffraction-limited stamp rather than the continuous
-    optical Strehl; predicted and target stamps share the same estimator so ``strehl_abs_error``
-    remains directly comparable.
+    filter's own diffraction-limited 1D pixel-phase LUT, serves interior stamps
+    (``max(|iy_rel|, |ix_rel|) <= stamp // 4``) in ``O(1)`` via 2D bilinear interpolation on a
+    precomputed ``[17, 17, 3]`` sub-pixel table of ``(dl_peak, dl_fwhm_mas, dl_ee50_mas)`` over
+    ``[-0.5, +0.5]^2 px``, and falls back to projected ``O(Q)`` Chebyshev chunk-batched Matrix DTFT
+    :meth:`render` for near-border stamps. Note that on aberrated undersampled stamps the resulting
+    referenced Strehl is the pixelated peak ratio against an identically sampled diffraction-limited
+    stamp rather than the continuous optical Strehl; predicted and target stamps share the same
+    estimator so ``strehl_abs_error`` remains directly comparable.
     """
 
     def __init__(
@@ -1123,14 +1179,16 @@ class PolychromaticDLReference:
         self.undersampled = bool(geom.scale_lam_d_per_px > 0.5 + 1e-6)
         self.stamp = int(cfg.stamp)
         self.ref_fft_size = int(cfg.fft_size)
+        self._ref_nm = float(cfg.ref_nm)
 
         pupil_t = (
-            pupil.detach().to(device=dev, dtype=torch.float32)
+            _safe_to(pupil.detach(), device=dev, dtype=torch.float32)
             if torch.is_tensor(pupil)
-            else torch.as_tensor(pupil, device=dev, dtype=torch.float32)
+            else _safe_to(torch.as_tensor(pupil), device=dev, dtype=torch.float32)
         )
         h_p, w_p = int(pupil_t.shape[-2]), int(pupil_t.shape[-1])
         pupil_px = max(h_p, w_p)
+        self._pupil_px = pupil_px
         n_fft_otf = (
             max(self.ref_fft_size, 2 * h_p, 2 * w_p)
             if self.ref_fft_size < max(2 * h_p - 1, 2 * w_p - 1)
@@ -1138,6 +1196,7 @@ class PolychromaticDLReference:
         )
 
         sf_dev = spectral_filter.to(device=dev, dtype=torch.float32)
+        self._spectral_filter = sf_dev
         self._weights = sf_dev.weights.detach()
         self._gammas_f64 = sf_dev.zoom_factors(
             pupil_diameter_px=pupil_px,
@@ -1156,7 +1215,25 @@ class PolychromaticDLReference:
         self._dar_x_f64 = dar_x.detach()
         self._dar_y = [float(v) for v in self._dar_y_f64.tolist()]
         self._dar_x = [float(v) for v in self._dar_x_f64.tolist()]
+        self._max_dar_y = float(self._dar_y_f64.abs().max().item())
+        self._max_dar_x = float(self._dar_x_f64.abs().max().item())
+        self._max_dar = max(self._max_dar_y, self._max_dar_x)
         self._pixel_integration = bool(sf_dev.pixel_integration)
+
+        cached_shift_bound = 0.5 + self._max_dar
+        gam_q, dy_q, dx_q, w_q = self._build_quadrature_plan(
+            stamp_side=self.stamp,
+            max_shift_px=cached_shift_bound,
+        )
+        self._q_plan: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, float] = (
+            gam_q,
+            dy_q,
+            dx_q,
+            w_q,
+            self.stamp,
+            cached_shift_bound,
+        )
+        self.num_quadrature_nodes = int(gam_q.shape[0])
 
         with torch.inference_mode():
             zero_phase = torch.zeros((1, 1, h_p, w_p), device=dev, dtype=torch.float32)
@@ -1164,28 +1241,51 @@ class PolychromaticDLReference:
                 zero_phase,
                 pupil_t,
                 float(sf_dev.effective_wavelength_nm),
-                ref_nm=float(cfg.ref_nm),
+                ref_nm=self._ref_nm,
                 n_fft=n_fft_otf,
                 frame_chunk=1,
             ).detach()
-            dl0 = self.render(0.0, 0.0)
-            dl0_m = evaluate_psf_stamp_batch(
-                dl0,
-                dl0,
-                pixel_scales_mas=self.pixel_scale_mas,
-                geometry=self.geom,
-                dl_peaks=1.0,
-                device=self.metric_device,
-            )
-            self.dl0_peak = max(float(dl0_m["strehl_pred"]), 1e-12)
-            self.dl0_fwhm_mas = float(dl0_m["fwhm_pred_mas"])
-            self.dl0_ee50_mas = float(dl0_m["ee50_pred_mas"])
+            self._a_dl = self._r_dl.real.to(dtype=torch.float32)
+            b_cand = self._r_dl.imag.to(dtype=torch.float32) if self._r_dl.is_complex() else None
+            self._has_imag = b_cand is not None and bool((b_cand != 0.0).any().item())
+            self._b_dl = b_cand if self._has_imag else None
 
             self._lut_rad = min(2, max(1, (self.stamp - 1) // 2))
             self._grid_s = np.linspace(-0.5, 0.5, 41, dtype=np.float64)
             self._c_map_y: np.ndarray | None = None
             self._c_map_x: np.ndarray | None = None
+            self._lut_2d_size: int = 17
+            self._lut_2d_grid: np.ndarray = np.linspace(-0.5, 0.5, self._lut_2d_size, dtype=np.float64)
+            self._lut_2d_table: np.ndarray | None = None
+            self._lut_2d_lookup_table: np.ndarray | None = None
+
             if self.undersampled:
+                g_n = self._lut_2d_size
+                st_2d = self._render_2d_subpixel_lut_stamps(
+                    torch.from_numpy(self._lut_2d_grid), chunk_size=32
+                )
+                ev_2d = evaluate_psf_stamp_batch(
+                    st_2d,
+                    st_2d,
+                    pixel_scales_mas=self.pixel_scale_mas,
+                    geometry=self.geom,
+                    dl_peaks=1.0,
+                    chunk_size=int(st_2d.shape[0]),
+                    device=self.metric_device,
+                )
+                table = np.empty((g_n, g_n, 3), dtype=np.float64)
+                table[..., 0] = np.maximum(
+                    np.asarray(ev_2d["strehl_pred"], dtype=np.float64), 1e-12
+                ).reshape(g_n, g_n)
+                table[..., 1] = np.asarray(ev_2d["fwhm_pred_mas"], dtype=np.float64).reshape(g_n, g_n)
+                table[..., 2] = np.asarray(ev_2d["ee50_pred_mas"], dtype=np.float64).reshape(g_n, g_n)
+                self._lut_2d_table = table
+                self._lut_2d_lookup_table = _upsample_periodic_2d_lut(table, factor=4)
+                mid = g_n // 2
+                self.dl0_peak = float(table[mid, mid, 0])
+                self.dl0_fwhm_mas = float(table[mid, mid, 1])
+                self.dl0_ee50_mas = float(table[mid, mid, 2])
+
                 lut_side = min(2 * self._lut_rad + 7, self.stamp)
                 if lut_side % 2 == 0 and lut_side < self.stamp:
                     lut_side += 1
@@ -1194,7 +1294,7 @@ class PolychromaticDLReference:
                 y1 = min(lut_side, c_mid + self._lut_rad + 1)
                 coords = np.arange(lut_side, dtype=np.float64) - float(c_mid)
                 st_y_all, st_x_all = self._render_1d_lut_sweeps(
-                    torch.from_numpy(self._grid_s), stamp_side=lut_side
+                    torch.from_numpy(self._grid_s), stamp_side=lut_side, chunk_size=32
                 )
                 st_y_np = st_y_all.float().cpu().numpy().astype(np.float64)
                 st_x_np = st_x_all.float().cpu().numpy().astype(np.float64)
@@ -1208,119 +1308,277 @@ class PolychromaticDLReference:
                 )
                 self._c_map_y = np.maximum.accumulate(np.asarray(cy_vals, dtype=np.float64))
                 self._c_map_x = np.maximum.accumulate(np.asarray(cx_vals, dtype=np.float64))
+            else:
+                dl0 = self.render(0.0, 0.0)
+                dl0_m = evaluate_psf_stamp_batch(
+                    dl0,
+                    dl0,
+                    pixel_scales_mas=self.pixel_scale_mas,
+                    geometry=self.geom,
+                    dl_peaks=1.0,
+                    device=self.metric_device,
+                )
+                self.dl0_peak = max(float(dl0_m["strehl_pred"]), 1e-12)
+                self.dl0_fwhm_mas = float(dl0_m["fwhm_pred_mas"])
+                self.dl0_ee50_mas = float(dl0_m["ee50_pred_mas"])
+
+    def _build_quadrature_plan(
+        self,
+        *,
+        stamp_side: int,
+        max_shift_px: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Select projected ``O(Q)`` Chebyshev (or Brillouin-guarded exact ``M``) DL DTFT nodes."""
+        wl_q_f64, w_q, _ = chebyshev_psf_quadrature(
+            self._spectral_filter,
+            pupil_diameter_px=self._pupil_px,
+            ref_fft_size=self.ref_fft_size,
+            stamp=int(stamp_side),
+            max_shift_px=float(max_shift_px),
+            ref_nm=self._ref_nm,
+        )
+        gammas_q_f64 = self._spectral_filter._zoom_factors_for_wavelengths(
+            wl_q_f64,
+            pupil_diameter_px=self._pupil_px,
+            fft_size=self.ref_fft_size,
+        ).detach()
+        dar_y_q_f64, dar_x_q_f64 = self._spectral_filter._dar_shifts_for_wavelengths(
+            wl_q_f64,
+            pupil_diameter_px=self._pupil_px,
+            fft_size=self.ref_fft_size,
+        )
+        w_q_dev = _safe_to(w_q.detach(), device=self.device, dtype=torch.float32)
+        return gammas_q_f64, dar_y_q_f64.detach(), dar_x_q_f64.detach(), w_q_dev
+
+    def _resolve_quadrature_plan(
+        self,
+        *,
+        stamp_side: int,
+        max_shift_px: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        gam_q, dy_q, dx_q, w_q, cached_side, cached_shift = self._q_plan
+        if int(stamp_side) == cached_side and float(max_shift_px) <= cached_shift + 1e-12:
+            return gam_q, dy_q, dx_q, w_q
+        return self._build_quadrature_plan(stamp_side=int(stamp_side), max_shift_px=float(max_shift_px))
+
+    def _build_1d_dtft_factors(
+        self,
+        m_shifted_f64: torch.Tensor,
+        ell_f64: torch.Tensor,
+        gn_f64: torch.Tensor,
+        sinc_f64: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build ``float64`` 1D cosine/sine Matrix-DTFT factors and split-cast safely to ``self.device`` ``float32``."""
+        box_half = 0.5 if self._pixel_integration else 0.0
+        ang = (2.0 * math.pi) * gn_f64[:, None, None] * (m_shifted_f64[:, :, None] * ell_f64[None, None, :])
+        br = ((gn_f64[:, None] * (m_shifted_f64.abs() + box_half)) <= (0.5 + 1e-12)).to(dtype=torch.float64)[
+            :, :, None
+        ]
+        cos_m = torch.cos(ang) * br
+        sin_m = torch.sin(ang) * br
+        if sinc_f64 is not None:
+            cos_m = cos_m * sinc_f64[:, None, :]
+            sin_m = sin_m * sinc_f64[:, None, :]
+        return (
+            _safe_to(cos_m, device=self.device, dtype=torch.float32),
+            _safe_to(sin_m, device=self.device, dtype=torch.float32),
+        )
+
+    def _render_2d_subpixel_lut_stamps(
+        self,
+        grid_2d_f64: torch.Tensor,
+        *,
+        chunk_size: int = 32,
+    ) -> torch.Tensor:
+        """Render ``[G * G, S, S]`` DL stamps over ``grid_2d_f64 x grid_2d_f64`` via separable ``O(Q)`` DTFT."""
+        side = self.stamp
+        n_ref = self.ref_fft_size
+        dev = self.device
+        comp_dev = torch.device("cpu") if dev.type == "mps" else dev
+        l_y, l_x = int(self._r_dl.shape[-2]), int(self._r_dl.shape[-1])
+        g_n = int(grid_2d_f64.shape[0])
+        g2d_cpu = _safe_to(grid_2d_f64.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        max_s = float(g2d_cpu.abs().max().item())
+        g2d = _safe_to(g2d_cpu, device=comp_dev, dtype=torch.float64)
+        gam_q, dy_q, dx_q, w_q = self._resolve_quadrature_plan(
+            stamp_side=side,
+            max_shift_px=max_s + self._max_dar,
+        )
+        m_1d = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
+        ell_y = torch.arange(l_y, device=comp_dev, dtype=torch.float64) - float(l_y // 2)
+        ell_x = torch.arange(l_x, device=comp_dev, dtype=torch.float64) - float(l_x // 2)
+        same_xy = (l_y == l_x) and bool(torch.equal(dy_q, dx_q))
+
+        q_tot = int(gam_q.shape[0])
+        step = max(1, int(chunk_size))
+        c_step = max(1, min(step, 4_500_000 // max(1, g_n * side * max(l_y, l_x))))
+        num_blocks = (1 << (((l_x + 31) // 32) - 1).bit_length()) if l_x > 64 else 1
+        gy_step = max(1, min(g_n, 67_108_864 // max(1, c_step * num_blocks * side * g_n * side)))
+
+        with _optical_autocast_disabled(dev), _ieee_fp32_matmul_context():
+            a_mat = self._a_dl
+            b_mat = self._b_dl
+            has_imag = self._has_imag
+            out = torch.zeros((g_n, g_n, side, side), device=dev, dtype=torch.float32)
+
+            for s0 in range(0, q_tot, c_step):
+                s1 = min(s0 + c_step, q_tot)
+                c_len = s1 - s0
+                g_c = _safe_to(gam_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                dy_c = _safe_to(dy_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                gn = g_c / float(n_ref)
+                sinc_y = torch.sinc(gn[:, None] * ell_y[None, :]) if self._pixel_integration else None
+
+                my_all = (m_1d[None, None, :] - (g2d[None, :, None] + dy_c[:, None, None])).reshape(c_len, g_n * side)
+                cy_32, sy_32 = self._build_1d_dtft_factors(my_all, ell_y, gn, sinc_y)
+                if same_xy:
+                    cxt_32 = cy_32.transpose(-2, -1)
+                    sxt_32 = sy_32.transpose(-2, -1)
+                else:
+                    dx_c = _safe_to(dx_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                    sinc_x = torch.sinc(gn[:, None] * ell_x[None, :]) if self._pixel_integration else None
+                    mx_all = (m_1d[None, None, :] - (g2d[None, :, None] + dx_c[:, None, None])).reshape(
+                        c_len, g_n * side
+                    )
+                    cx_32, sx_32 = self._build_1d_dtft_factors(mx_all, ell_x, gn, sinc_x)
+                    cxt_32 = cx_32.transpose(-2, -1)
+                    sxt_32 = sx_32.transpose(-2, -1)
+
+                jac = _safe_to(gn * gn, device=dev, dtype=torch.float32)[:, None, None, None, None]
+                w_c = w_q[s0:s1][:, None, None, None, None]
+
+                if not has_imag:
+                    cya = _dtft_pairwise_matmul(cy_32, a_mat).reshape(c_len, g_n, side, l_x)
+                    sya = _dtft_pairwise_matmul(sy_32, a_mat).reshape(c_len, g_n, side, l_x)
+                    for gy0 in range(0, g_n, gy_step):
+                        gy1 = min(gy0 + gy_step, g_n)
+                        gc = gy1 - gy0
+                        cya_g = cya[:, gy0:gy1].reshape(c_len, gc * side, l_x)
+                        sya_g = sya[:, gy0:gy1].reshape(c_len, gc * side, l_x)
+                        raw = (
+                            _dtft_pairwise_matmul(cya_g, cxt_32) - _dtft_pairwise_matmul(sya_g, sxt_32)
+                        ).reshape(c_len, gc, side, g_n, side).permute(0, 1, 3, 2, 4)
+                        out[gy0:gy1] = out[gy0:gy1] + (w_c * (jac * raw).clamp_min(0.0)).sum(dim=0)
+                else:
+                    assert b_mat is not None
+                    re_y = (
+                        _dtft_pairwise_matmul(cy_32, a_mat) + _dtft_pairwise_matmul(sy_32, b_mat)
+                    ).reshape(c_len, g_n, side, l_x)
+                    im_y = (
+                        _dtft_pairwise_matmul(cy_32, b_mat) - _dtft_pairwise_matmul(sy_32, a_mat)
+                    ).reshape(c_len, g_n, side, l_x)
+                    for gy0 in range(0, g_n, gy_step):
+                        gy1 = min(gy0 + gy_step, g_n)
+                        gc = gy1 - gy0
+                        re_g = re_y[:, gy0:gy1].reshape(c_len, gc * side, l_x)
+                        im_g = im_y[:, gy0:gy1].reshape(c_len, gc * side, l_x)
+                        raw = (
+                            _dtft_pairwise_matmul(re_g, cxt_32) + _dtft_pairwise_matmul(im_g, sxt_32)
+                        ).reshape(c_len, gc, side, g_n, side).permute(0, 1, 3, 2, 4)
+                        out[gy0:gy1] = out[gy0:gy1] + (w_c * (jac * raw).clamp_min(0.0)).sum(dim=0)
+
+            return out.clamp_min(0.0).reshape(g_n * g_n, side, side)
 
     def _render_1d_lut_sweeps(
         self,
         grid_s_f64: torch.Tensor,
         *,
         stamp_side: int,
-        chunk_size: int = 128,
+        chunk_size: int = 32,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Vectorized IEEE-FP32 separable Matrix DTFT sweep over 1D sub-pixel ``grid_s_f64`` shifts."""
+        """Vectorized projected ``O(Q)`` IEEE-FP32 separable Matrix DTFT sweep over 1D sub-pixel ``grid_s_f64`` shifts."""
         side = int(stamp_side)
         n_ref = self.ref_fft_size
         dev = self.device
         comp_dev = torch.device("cpu") if dev.type == "mps" else dev
         l_y, l_x = int(self._r_dl.shape[-2]), int(self._r_dl.shape[-1])
         n_s = int(grid_s_f64.shape[0])
-        gs = grid_s_f64.to(device=comp_dev, dtype=torch.float64)
+        gs_cpu = _safe_to(grid_s_f64.detach(), device=torch.device("cpu"), dtype=torch.float64)
+        max_s = float(gs_cpu.abs().max().item())
+        gs = _safe_to(gs_cpu, device=comp_dev, dtype=torch.float64)
+        gam_q, dy_q, dx_q, w_q = self._resolve_quadrature_plan(
+            stamp_side=side,
+            max_shift_px=max_s + self._max_dar,
+        )
         m_1d = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
         ell_y = torch.arange(l_y, device=comp_dev, dtype=torch.float64) - float(l_y // 2)
         ell_x = torch.arange(l_x, device=comp_dev, dtype=torch.float64) - float(l_x // 2)
-        box_half = 0.5 if self._pixel_integration else 0.0
+        same_xy = (l_y == l_x) and bool(torch.equal(dy_q, dx_q))
 
         with _optical_autocast_disabled(dev), _ieee_fp32_matmul_context():
-            a_mat = self._r_dl.real.to(dtype=torch.float32)  # [1, L_y, L_x]
-            b_mat = self._r_dl.imag.to(dtype=torch.float32) if self._r_dl.is_complex() else None
-            has_imag = b_mat is not None and bool((b_mat != 0.0).any().item())
+            a_mat = self._a_dl
+            b_mat = self._b_dl
+            has_imag = self._has_imag
             out_y = torch.zeros((n_s, side, side), device=dev, dtype=torch.float32)
             out_x = torch.zeros((n_s, side, side), device=dev, dtype=torch.float32)
-            m_tot = int(self._gammas_f64.shape[0])
+            q_tot = int(gam_q.shape[0])
             step = max(1, int(chunk_size))
-            for s0 in range(0, m_tot, step):
-                s1 = min(s0 + step, m_tot)
+            for s0 in range(0, q_tot, step):
+                s1 = min(s0 + step, q_tot)
                 c_len = s1 - s0
-                g_c = self._gammas_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
-                dy_c = self._dar_y_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
-                dx_c = self._dar_x_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+                g_c = _safe_to(gam_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                dy_c = _safe_to(dy_q[s0:s1], device=comp_dev, dtype=torch.float64)
                 gn = g_c / float(n_ref)
                 sinc_y = torch.sinc(gn[:, None] * ell_y[None, :]) if self._pixel_integration else None
-                sinc_x = torch.sinc(gn[:, None] * ell_x[None, :]) if self._pixel_integration else None
 
                 my0 = m_1d[None, :] - dy_c[:, None]
-                ang_y0 = (2.0 * math.pi) * gn[:, None, None] * (my0[:, :, None] * ell_y[None, None, :])
-                br_y0 = ((gn[:, None] * (my0.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                cy0 = torch.cos(ang_y0) * br_y0
-                sy0 = torch.sin(ang_y0) * br_y0
-                if sinc_y is not None:
-                    cy0 = cy0 * sinc_y[:, None, :]
-                    sy0 = sy0 * sinc_y[:, None, :]
-                cy0_32 = cy0.to(device=dev, dtype=torch.float32)
-                sy0_32 = sy0.to(device=dev, dtype=torch.float32)
-
-                mx0 = m_1d[None, :] - dx_c[:, None]
-                ang_x0 = (2.0 * math.pi) * gn[:, None, None] * (mx0[:, :, None] * ell_x[None, None, :])
-                br_x0 = ((gn[:, None] * (mx0.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                cx0 = torch.cos(ang_x0) * br_x0
-                sx0 = torch.sin(ang_x0) * br_x0
-                if sinc_x is not None:
-                    cx0 = cx0 * sinc_x[:, None, :]
-                    sx0 = sx0 * sinc_x[:, None, :]
-                cx0_t32 = cx0.to(device=dev, dtype=torch.float32).transpose(-2, -1)
-                sx0_t32 = sx0.to(device=dev, dtype=torch.float32).transpose(-2, -1)
-
+                cy0_32, sy0_32 = self._build_1d_dtft_factors(my0, ell_y, gn, sinc_y)
                 my_all = (m_1d[None, None, :] - (gs[None, :, None] + dy_c[:, None, None])).reshape(c_len, n_s * side)
-                ang_ya = (2.0 * math.pi) * gn[:, None, None] * (my_all[:, :, None] * ell_y[None, None, :])
-                br_ya = ((gn[:, None] * (my_all.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                cya = torch.cos(ang_ya) * br_ya
-                sya = torch.sin(ang_ya) * br_ya
-                if sinc_y is not None:
-                    cya = cya * sinc_y[:, None, :]
-                    sya = sya * sinc_y[:, None, :]
-                cya_32 = cya.to(device=dev, dtype=torch.float32)
-                sya_32 = sya.to(device=dev, dtype=torch.float32)
+                cya_32, sya_32 = self._build_1d_dtft_factors(my_all, ell_y, gn, sinc_y)
 
-                mx_all = (m_1d[None, None, :] - (gs[None, :, None] + dx_c[:, None, None])).reshape(c_len, n_s * side)
-                ang_xa = (2.0 * math.pi) * gn[:, None, None] * (mx_all[:, :, None] * ell_x[None, None, :])
-                br_xa = ((gn[:, None] * (mx_all.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                cxa = torch.cos(ang_xa) * br_xa
-                sxa = torch.sin(ang_xa) * br_xa
-                if sinc_x is not None:
-                    cxa = cxa * sinc_x[:, None, :]
-                    sxa = sxa * sinc_x[:, None, :]
-                cxa_t32 = cxa.to(device=dev, dtype=torch.float32).transpose(-2, -1)
-                sxa_t32 = sxa.to(device=dev, dtype=torch.float32).transpose(-2, -1)
+                if same_xy:
+                    cx0_t32 = cy0_32.transpose(-2, -1)
+                    sx0_t32 = sy0_32.transpose(-2, -1)
+                    cxa_t32 = cya_32.transpose(-2, -1)
+                    sxa_t32 = sya_32.transpose(-2, -1)
+                else:
+                    dx_c = _safe_to(dx_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                    sinc_x = torch.sinc(gn[:, None] * ell_x[None, :]) if self._pixel_integration else None
+                    mx0 = m_1d[None, :] - dx_c[:, None]
+                    cx0_32, sx0_32 = self._build_1d_dtft_factors(mx0, ell_x, gn, sinc_x)
+                    cx0_t32 = cx0_32.transpose(-2, -1)
+                    sx0_t32 = sx0_32.transpose(-2, -1)
+                    mx_all = (m_1d[None, None, :] - (gs[None, :, None] + dx_c[:, None, None])).reshape(
+                        c_len, n_s * side
+                    )
+                    cxa_32, sxa_32 = self._build_1d_dtft_factors(mx_all, ell_x, gn, sinc_x)
+                    cxa_t32 = cxa_32.transpose(-2, -1)
+                    sxa_t32 = sxa_32.transpose(-2, -1)
 
-                jac = (gn * gn).to(device=dev, dtype=torch.float32)[:, None, None, None]
-                w_c = self._weights[s0:s1][:, None, None, None]
+                jac = _safe_to(gn * gn, device=dev, dtype=torch.float32)[:, None, None, None]
+                w_c = w_q[s0:s1][:, None, None, None]
                 if not has_imag:
-                    acx0 = torch.matmul(a_mat, cx0_t32)
-                    asx0 = torch.matmul(a_mat, sx0_t32)
-                    raw_y = (torch.matmul(cya_32, acx0) - torch.matmul(sya_32, asx0)).reshape(c_len, n_s, side, side)
+                    acx0 = _dtft_pairwise_matmul(a_mat, cx0_t32)
+                    asx0 = _dtft_pairwise_matmul(a_mat, sx0_t32)
+                    raw_y = (
+                        _dtft_pairwise_matmul(cya_32, acx0) - _dtft_pairwise_matmul(sya_32, asx0)
+                    ).reshape(c_len, n_s, side, side)
 
-                    cy0a = torch.matmul(cy0_32, a_mat)
-                    sy0a = torch.matmul(sy0_32, a_mat)
+                    cy0a = _dtft_pairwise_matmul(cy0_32, a_mat)
+                    sy0a = _dtft_pairwise_matmul(sy0_32, a_mat)
                     raw_x = (
-                        (torch.matmul(cy0a, cxa_t32) - torch.matmul(sy0a, sxa_t32))
+                        (_dtft_pairwise_matmul(cy0a, cxa_t32) - _dtft_pairwise_matmul(sy0a, sxa_t32))
                         .reshape(c_len, side, n_s, side)
                         .permute(0, 2, 1, 3)
                     )
                 else:
                     assert b_mat is not None
-                    acx0 = torch.matmul(a_mat, cx0_t32) + torch.matmul(b_mat, sx0_t32)
-                    bcx0 = torch.matmul(b_mat, cx0_t32) - torch.matmul(a_mat, sx0_t32)
-                    raw_y = (torch.matmul(cya_32, acx0) + torch.matmul(sya_32, bcx0)).reshape(c_len, n_s, side, side)
+                    acx0 = _dtft_pairwise_matmul(a_mat, cx0_t32) + _dtft_pairwise_matmul(b_mat, sx0_t32)
+                    bcx0 = _dtft_pairwise_matmul(b_mat, cx0_t32) - _dtft_pairwise_matmul(a_mat, sx0_t32)
+                    raw_y = (
+                        _dtft_pairwise_matmul(cya_32, acx0) + _dtft_pairwise_matmul(sya_32, bcx0)
+                    ).reshape(c_len, n_s, side, side)
 
-                    re_y0 = torch.matmul(cy0_32, a_mat) + torch.matmul(sy0_32, b_mat)
-                    im_y0 = torch.matmul(cy0_32, b_mat) - torch.matmul(sy0_32, a_mat)
+                    re_y0 = _dtft_pairwise_matmul(cy0_32, a_mat) + _dtft_pairwise_matmul(sy0_32, b_mat)
+                    im_y0 = _dtft_pairwise_matmul(cy0_32, b_mat) - _dtft_pairwise_matmul(sy0_32, a_mat)
                     raw_x = (
-                        (torch.matmul(re_y0, cxa_t32) + torch.matmul(im_y0, sxa_t32))
+                        (_dtft_pairwise_matmul(re_y0, cxa_t32) + _dtft_pairwise_matmul(im_y0, sxa_t32))
                         .reshape(c_len, side, n_s, side)
                         .permute(0, 2, 1, 3)
                     )
                 out_y = out_y + (w_c * (jac * raw_y).clamp_min(0.0)).sum(dim=0)
                 out_x = out_x + (w_c * (jac * raw_x).clamp_min(0.0)).sum(dim=0)
-            return out_y, out_x
+            return out_y.clamp_min(0.0), out_x.clamp_min(0.0)
 
     def render(
         self,
@@ -1328,7 +1586,7 @@ class PolychromaticDLReference:
         shift_x_px: float,
         *,
         stamp_side: int | None = None,
-        chunk_size: int = 128,
+        chunk_size: int = 32,
     ) -> torch.Tensor:
         """Render the diffraction-limited polychromatic stamp shifted by ``(shift_y_px, shift_x_px)``."""
         side = self.stamp if stamp_side is None else int(stamp_side)
@@ -1336,61 +1594,83 @@ class PolychromaticDLReference:
         dev = self.device
         comp_dev = torch.device("cpu") if dev.type == "mps" else dev
         l_y, l_x = int(self._r_dl.shape[-2]), int(self._r_dl.shape[-1])
+        req_shift = max(abs(float(shift_y_px)) + self._max_dar_y, abs(float(shift_x_px)) + self._max_dar_x)
+        gam_q, dy_q, dx_q, w_q = self._resolve_quadrature_plan(
+            stamp_side=side,
+            max_shift_px=req_shift,
+        )
         m_y = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
         m_x = torch.arange(side, device=comp_dev, dtype=torch.float64) - float(side // 2)
         ell_y = torch.arange(l_y, device=comp_dev, dtype=torch.float64) - float(l_y // 2)
         ell_x = torch.arange(l_x, device=comp_dev, dtype=torch.float64) - float(l_x // 2)
-        box_half = 0.5 if self._pixel_integration else 0.0
+        same_xy = (
+            (l_y == l_x)
+            and (float(shift_y_px) == float(shift_x_px))
+            and bool(torch.equal(dy_q, dx_q))
+        )
 
         with _optical_autocast_disabled(dev), _ieee_fp32_matmul_context():
-            a_mat = self._r_dl.real.to(dtype=torch.float32)
-            b_mat = self._r_dl.imag.to(dtype=torch.float32) if self._r_dl.is_complex() else None
-            has_imag = b_mat is not None and bool((b_mat != 0.0).any().item())
+            a_mat = self._a_dl
+            b_mat = self._b_dl
+            has_imag = self._has_imag
             out = torch.zeros((side, side), device=dev, dtype=torch.float32)
-            m_tot = int(self._gammas_f64.shape[0])
+            q_tot = int(gam_q.shape[0])
             step = max(1, int(chunk_size))
-            for s0 in range(0, m_tot, step):
-                s1 = min(s0 + step, m_tot)
-                g_c = self._gammas_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
-                sy_c = float(shift_y_px) + self._dar_y_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
-                sx_c = float(shift_x_px) + self._dar_x_f64[s0:s1].to(device=comp_dev, dtype=torch.float64)
+            for s0 in range(0, q_tot, step):
+                s1 = min(s0 + step, q_tot)
+                g_c = _safe_to(gam_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                sy_c = float(shift_y_px) + _safe_to(dy_q[s0:s1], device=comp_dev, dtype=torch.float64)
                 gn = g_c / float(n_ref)
-
+                sinc_y = torch.sinc(gn[:, None] * ell_y[None, :]) if self._pixel_integration else None
                 my_sh = m_y[None, :] - sy_c[:, None]
-                mx_sh = m_x[None, :] - sx_c[:, None]
-                ang_y = (2.0 * math.pi) * gn[:, None, None] * (my_sh[:, :, None] * ell_y[None, None, :])
-                ang_x = (2.0 * math.pi) * gn[:, None, None] * (mx_sh[:, :, None] * ell_x[None, None, :])
-                br_y = ((gn[:, None] * (my_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                br_x = ((gn[:, None] * (mx_sh.abs() + box_half)) <= (0.5 + 1e-12)).to(torch.float64)[:, :, None]
-                cy = torch.cos(ang_y) * br_y
-                sy = torch.sin(ang_y) * br_y
-                cx = torch.cos(ang_x) * br_x
-                sx = torch.sin(ang_x) * br_x
-                if self._pixel_integration:
-                    sinc_y = torch.sinc(gn[:, None] * ell_y[None, :])[:, None, :]
-                    sinc_x = torch.sinc(gn[:, None] * ell_x[None, :])[:, None, :]
-                    cy = cy * sinc_y
-                    sy = sy * sinc_y
-                    cx = cx * sinc_x
-                    sx = sx * sinc_x
-                cy32 = cy.to(device=dev, dtype=torch.float32)
-                sy32 = sy.to(device=dev, dtype=torch.float32)
-                cxt32 = cx.to(device=dev, dtype=torch.float32).transpose(-2, -1)
-                sxt32 = sx.to(device=dev, dtype=torch.float32).transpose(-2, -1)
-                jac = (gn * gn).to(device=dev, dtype=torch.float32)[:, None, None]
+                cy32, sy32 = self._build_1d_dtft_factors(my_sh, ell_y, gn, sinc_y)
+                if same_xy:
+                    cxt32 = cy32.transpose(-2, -1)
+                    sxt32 = sy32.transpose(-2, -1)
+                else:
+                    sx_c = float(shift_x_px) + _safe_to(dx_q[s0:s1], device=comp_dev, dtype=torch.float64)
+                    sinc_x = torch.sinc(gn[:, None] * ell_x[None, :]) if self._pixel_integration else None
+                    mx_sh = m_x[None, :] - sx_c[:, None]
+                    cx32, sx32 = self._build_1d_dtft_factors(mx_sh, ell_x, gn, sinc_x)
+                    cxt32 = cx32.transpose(-2, -1)
+                    sxt32 = sx32.transpose(-2, -1)
+                jac = _safe_to(gn * gn, device=dev, dtype=torch.float32)[:, None, None]
                 if not has_imag:
-                    raw = torch.matmul(torch.matmul(cy32, a_mat), cxt32) - torch.matmul(
-                        torch.matmul(sy32, a_mat), sxt32
+                    raw = _dtft_pairwise_matmul(_dtft_pairwise_matmul(cy32, a_mat), cxt32) - _dtft_pairwise_matmul(
+                        _dtft_pairwise_matmul(sy32, a_mat), sxt32
                     )
                 else:
                     assert b_mat is not None
-                    re_y = torch.matmul(cy32, a_mat) + torch.matmul(sy32, b_mat)
-                    im_y = torch.matmul(cy32, b_mat) - torch.matmul(sy32, a_mat)
-                    raw = torch.matmul(re_y, cxt32) + torch.matmul(im_y, sxt32)
+                    re_y = _dtft_pairwise_matmul(cy32, a_mat) + _dtft_pairwise_matmul(sy32, b_mat)
+                    im_y = _dtft_pairwise_matmul(cy32, b_mat) - _dtft_pairwise_matmul(sy32, a_mat)
+                    raw = _dtft_pairwise_matmul(re_y, cxt32) + _dtft_pairwise_matmul(im_y, sxt32)
                 psf_c = (jac * raw).clamp_min(0.0)
-                w_c = self._weights[s0:s1][:, None, None]
+                w_c = w_q[s0:s1][:, None, None]
                 out = out + (w_c * psf_c).sum(dim=0)
-            return out
+            return out.clamp_min(0.0)
+
+    def _lookup_2d_lut(self, frac_y: float, frac_x: float) -> tuple[float, float, float]:
+        """Bilinearly interpolate ``(dl_peak, dl_fwhm_mas, dl_ee50_mas)`` from the upsampled sub-pixel LUT."""
+        table = self._lut_2d_lookup_table if self._lut_2d_lookup_table is not None else self._lut_2d_table
+        assert table is not None
+        n_m1 = int(table.shape[0]) - 1
+        fy = min(0.5, max(-0.5, float(frac_y)))
+        fx = min(0.5, max(-0.5, float(frac_x)))
+        uy = (fy + 0.5) * float(n_m1)
+        ux = (fx + 0.5) * float(n_m1)
+        i0 = min(n_m1 - 1, max(0, int(math.floor(uy))))
+        j0 = min(n_m1 - 1, max(0, int(math.floor(ux))))
+        i1 = i0 + 1
+        j1 = j0 + 1
+        ty = uy - float(i0)
+        tx = ux - float(j0)
+        vals = (
+            (1.0 - ty) * (1.0 - tx) * table[i0, j0]
+            + (1.0 - ty) * tx * table[i0, j1]
+            + ty * (1.0 - tx) * table[i1, j0]
+            + ty * tx * table[i1, j1]
+        )
+        return (max(float(vals[0]), 1e-12), float(vals[1]), float(vals[2]))
 
     def estimate_shift_px(self, stamp: torch.Tensor | np.ndarray) -> tuple[float, float]:
         """Estimate sub-pixel shift ``(dy_px, dx_px)`` by inverting the 5x5 windowed-centroid pixel-phase LUT."""
@@ -1439,6 +1719,12 @@ class PolychromaticDLReference:
         if not self.undersampled:
             return (self.dl0_peak, self.dl0_fwhm_mas, self.dl0_ee50_mas)
         dy, dx = self.estimate_shift_px(stamp)
+        iy_rel = int(round(dy))
+        ix_rel = int(round(dx))
+        if self._lut_2d_table is not None and max(abs(iy_rel), abs(ix_rel)) <= self.stamp // 4:
+            frac_y = min(0.5, max(-0.5, dy - float(iy_rel)))
+            frac_x = min(0.5, max(-0.5, dx - float(ix_rel)))
+            return self._lookup_2d_lut(frac_y, frac_x)
         with torch.inference_mode():
             dl_stamp = self.render(dy, dx)
             dl_m = evaluate_psf_stamp_batch(
@@ -1764,6 +2050,7 @@ def evaluate_psf_stamp_batch(
                 scalars_t["mtf_beyond_cutoff_true"][sl] = 0.0
 
             # 4. Unclamped sub-pixel Fourier-peak Strehl, continuous radial FWHM (mas), and Parseval EE50 (mas).
+            is_nyquist = bool(geom.scale_lam_d_per_px <= 0.5 + 1e-6)
             sr_p, fw_p, ee_p = _subpixel_strehl_fwhm_ee50_batch_torch(
                 pred_c,
                 f_pred_spec,
@@ -1777,6 +2064,7 @@ def evaluate_psf_stamp_batch(
                 gl_t,
                 gl_w,
                 eps=eps,
+                nyquist_sampled=is_nyquist,
             )
             sr_t, fw_t, ee_t = _subpixel_strehl_fwhm_ee50_batch_torch(
                 targ_c,
@@ -1791,6 +2079,7 @@ def evaluate_psf_stamp_batch(
                 gl_t,
                 gl_w,
                 eps=eps,
+                nyquist_sampled=is_nyquist,
             )
             scalars_t["strehl_pred"][sl] = sr_p
             scalars_t["strehl_true"][sl] = sr_t
